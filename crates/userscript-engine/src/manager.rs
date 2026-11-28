@@ -13,9 +13,11 @@ use arc_swap::ArcSwap;
 use common::db::redb::{Durability, ReadableTable};
 use common::db::{tables, Db, DbError};
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 /// Manages a collection of userscripts. Every operation exists in a profile-aware `*_in` form;
@@ -39,6 +41,46 @@ pub struct UserscriptManager {
     cookies: crate::cookies::GmCookieJar,
     /// Capability-token key: random per process (pages refresh tokens after a restart).
     token_key: TokenKey,
+    /// Scripts whose run counters changed since the last write to disk.
+    dirty_runs: Arc<parking_lot::Mutex<HashSet<(String, String)>>>,
+    /// A delayed flush of `dirty_runs` is already scheduled.
+    flush_scheduled: Arc<AtomicBool>,
+    /// Milliseconds before a scheduled flush ([`RUN_FLUSH_DELAY`] unless a test shortens it).
+    flush_delay_ms: Arc<AtomicU64>,
+}
+
+/// Run counters reach the disk this long after the first unsaved run (one batched write for
+/// everything counted meanwhile). A crash loses at most this much counting.
+pub const RUN_FLUSH_DELAY: Duration = Duration::from_secs(5);
+/// Longest error message kept.
+pub const MAX_ERROR_LEN: usize = 200;
+
+/// A thrown message made safe to show: control and invisible format characters (bidi marks,
+/// zero-width characters, BOM, ...) are dropped, runs of whitespace collapse to one space, and
+/// the text is cut to [`MAX_ERROR_LEN`] characters.
+pub fn clean_error(e: &str) -> String {
+    fn invisible(c: char) -> bool {
+        c.is_control()
+            || matches!(c as u32,
+                0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E
+                | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+                | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
+                | 0xE0001 | 0xE0020..=0xE007F)
+    }
+    let mut out = String::new();
+    let mut gap = false;
+    for c in e.chars() {
+        if c.is_whitespace() {
+            gap = !out.is_empty();
+        } else if !invisible(c) {
+            if gap {
+                out.push(' ');
+                gap = false;
+            }
+            out.push(c);
+        }
+    }
+    out.chars().take(MAX_ERROR_LEN).collect()
 }
 
 fn key(profile: &str, id: &str) -> (String, String) {
@@ -79,6 +121,9 @@ impl UserscriptManager {
                 rand::rngs::OsRng.fill_bytes(&mut k);
                 TokenKey::new(k.to_vec())
             },
+            dirty_runs: Default::default(),
+            flush_scheduled: Default::default(),
+            flush_delay_ms: Arc::new(AtomicU64::new(RUN_FLUSH_DELAY.as_millis() as u64)),
             storage,
         })
     }
@@ -465,11 +510,82 @@ impl UserscriptManager {
             .get_mut(&key(profile, script_id))
             .ok_or_else(|| Error::ScriptNotFound(script_id.to_string()))?;
         script.record_execution();
-        // Periodically persist (every 10 executions; no fsync, counters are best-effort)
-        if script.execution_count % 10 == 0 {
-            self.save_script(script, Durability::Eventual)?;
-        }
+        drop(scripts);
+        self.mark_runs_dirty(vec![key(profile, script_id)]);
         Ok(())
+    }
+
+    /// Count reported runs: `(script id, thrown message)` per script that ran. Updates memory at
+    /// once and schedules one batched write ([`RUN_FLUSH_DELAY`]); unknown (uninstalled) ids are
+    /// skipped. Returns how many were counted.
+    pub fn record_runs_in(&self, profile: &str, runs: &[(String, Option<String>)]) -> usize {
+        let mut touched = Vec::new();
+        {
+            let mut scripts = self.scripts.write();
+            for (id, err) in runs {
+                if let Some(s) = scripts.get_mut(&key(profile, id)) {
+                    s.record_run(err.as_deref().map(clean_error));
+                    touched.push(key(profile, id));
+                }
+            }
+        }
+        let n = touched.len();
+        if n > 0 {
+            self.mark_runs_dirty(touched);
+        }
+        n
+    }
+
+    /// Record an error for runs that were already counted (an async rejection after the first
+    /// report, or an error that follows a clean report for the same document). Counts nothing.
+    pub fn record_run_errors_in(&self, profile: &str, errs: &[(String, String)]) {
+        let mut touched = Vec::new();
+        {
+            let mut scripts = self.scripts.write();
+            for (id, e) in errs {
+                if let Some(s) = scripts.get_mut(&key(profile, id)) {
+                    s.last_error = Some(clean_error(e));
+                    touched.push(key(profile, id));
+                }
+            }
+        }
+        if !touched.is_empty() {
+            self.mark_runs_dirty(touched);
+        }
+    }
+
+    fn mark_runs_dirty(&self, keys: Vec<(String, String)>) {
+        self.dirty_runs.lock().extend(keys);
+        if self.flush_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                let delay = Duration::from_millis(self.flush_delay_ms.load(Ordering::Relaxed));
+                let (scripts, dirty, db, sched) = (
+                    self.scripts.clone(),
+                    self.dirty_runs.clone(),
+                    self.db.clone(),
+                    self.flush_scheduled.clone(),
+                );
+                rt.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    sched.store(false, Ordering::Release);
+                    flush_runs(&scripts, &dirty, &db);
+                });
+            }
+            // No runtime (a plain thread): write right away.
+            Err(_) => {
+                self.flush_scheduled.store(false, Ordering::Release);
+                self.flush_runs();
+            }
+        }
+    }
+
+    /// Queue the unsaved run counters for the background writer now (also called at shutdown,
+    /// before the database is synced).
+    pub fn flush_runs(&self) {
+        flush_runs(&self.scripts, &self.dirty_runs, &self.db);
     }
 
     /// Load all userscripts from the database. Rows that no longer parse (the pre-rewrite
@@ -559,6 +675,59 @@ impl UserscriptManager {
             total_executions,
         }
     }
+}
+
+/// A script's namespaced key, run count, last run and last error.
+type RunRow = (
+    String,
+    u64,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<String>,
+);
+
+/// Write the run counters of every dirty script in one deferred transaction. The stored row is
+/// patched, not replaced, so a concurrent edit (enabled flag, update) is never overwritten.
+fn flush_runs(
+    scripts: &RwLock<HashMap<(String, String), Userscript>>,
+    dirty: &parking_lot::Mutex<HashSet<(String, String)>>,
+    db: &Db,
+) {
+    let keys: Vec<_> = std::mem::take(&mut *dirty.lock()).into_iter().collect();
+    let rows: Vec<RunRow> = {
+        let g = scripts.read();
+        keys.iter()
+            .filter_map(|k| g.get(k))
+            .map(|s| {
+                (
+                    ns(&s.profile, &s.id),
+                    s.execution_count,
+                    s.last_executed,
+                    s.last_error.clone(),
+                )
+            })
+            .collect()
+    };
+    if rows.is_empty() {
+        return;
+    }
+    db.defer_keep(move |t| {
+        let mut tbl = t.open_table(tables::USERSCRIPTS)?;
+        for (k, count, last, err) in rows {
+            let Some(cur) = tbl.get(k.as_str())?.map(|v| v.value().to_vec()) else {
+                continue;
+            };
+            let Ok(mut s) = serde_json::from_slice::<Userscript>(&cur) else {
+                continue;
+            };
+            s.execution_count = count;
+            s.last_executed = last;
+            s.last_error = err;
+            if let Ok(json) = serde_json::to_vec(&s) {
+                tbl.insert(k.as_str(), json.as_slice())?;
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Statistics about userscripts
@@ -792,5 +961,103 @@ console.log('test');
         let stats = manager.stats();
         assert_eq!(stats.enabled_scripts, 0);
         assert_eq!(stats.disabled_scripts, 1);
+    }
+
+    #[test]
+    fn reported_runs_count_with_error_state_per_profile() {
+        let d = tempdir().unwrap();
+        let m = UserscriptManager::new(d.path().to_path_buf()).unwrap();
+        let a = m.install_in("default", TEST_SCRIPT.to_string()).unwrap();
+        m.install_in("work", TEST_SCRIPT.to_string()).unwrap();
+        let n = m.record_runs_in(
+            "default",
+            &[
+                (a.clone(), Some("boom\n\u{7}x\u{202e}y\u{200b}  z".into())),
+                ("gone".into(), None),
+            ],
+        );
+        assert_eq!(n, 1, "unknown ids are skipped");
+        let s = m.get_in("default", &a).unwrap();
+        assert_eq!(s.execution_count, 1);
+        assert!(s.last_executed.is_some());
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("boom xy z"),
+            "control and bidi characters stripped, whitespace collapsed"
+        );
+        assert_eq!(
+            m.get_in("work", &a).unwrap().execution_count,
+            0,
+            "profiles are separate"
+        );
+        m.record_runs_in("default", &[(a.clone(), None)]);
+        let s = m.get_in("default", &a).unwrap();
+        assert_eq!(
+            (s.execution_count, s.last_error),
+            (2, None),
+            "a clean run clears the error"
+        );
+        assert_eq!(m.stats().total_executions, 2);
+        m.record_runs_in("default", &[(a.clone(), Some("e".repeat(1000)))]);
+        assert_eq!(
+            m.get_in("default", &a).unwrap().last_error.unwrap().len(),
+            MAX_ERROR_LEN
+        );
+    }
+
+    #[test]
+    fn run_counters_persist_without_clobbering_other_edits() {
+        let d = tempdir().unwrap();
+        let id;
+        {
+            let m = UserscriptManager::new(d.path().to_path_buf()).unwrap();
+            id = m.install(TEST_SCRIPT.to_string()).unwrap();
+            m.record_runs_in(
+                "default",
+                &[(id.clone(), Some("bad".into())), (id.clone(), None)],
+            );
+            m.record_runs_in("default", &[(id.clone(), Some("last".into()))]);
+            // an edit made after counting (immediate write) must survive the flush
+            m.set_enabled(&id, false).unwrap();
+            m.flush_runs();
+            m.db.flush_deferred();
+        }
+        let m = UserscriptManager::new(d.path().to_path_buf()).unwrap();
+        m.load_all().unwrap();
+        let s = m.get(&id).unwrap();
+        assert_eq!(s.execution_count, 3);
+        assert!(s.last_executed.is_some());
+        assert_eq!(s.last_error.as_deref(), Some("last"));
+        assert!(!s.enabled);
+    }
+
+    #[tokio::test]
+    async fn run_flush_is_batched_and_delayed() {
+        let d = tempdir().unwrap();
+        let m = UserscriptManager::new(d.path().to_path_buf()).unwrap();
+        m.flush_delay_ms.store(100, Ordering::Relaxed);
+        let id = m.install(TEST_SCRIPT.to_string()).unwrap();
+        for _ in 0..50 {
+            m.record_runs_in("default", &[(id.clone(), None)]);
+        }
+        assert_eq!(
+            m.dirty_runs.lock().len(),
+            1,
+            "dirty until the delayed flush"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(m.dirty_runs.lock().is_empty(), "flushed after the delay");
+        assert!(!m.flush_scheduled.load(Ordering::Acquire));
+        m.db.flush_deferred();
+        let row =
+            m.db.read(|r| {
+                let t = r.open_table(tables::USERSCRIPTS).map_err(DbError::from)?;
+                let v = t.get(ns("default", &id).as_str()).map_err(DbError::from)?;
+                Ok::<_, Error>(v.map(|v| v.value().to_vec()))
+            })
+            .unwrap()
+            .unwrap();
+        let s: Userscript = serde_json::from_slice(&row).unwrap();
+        assert_eq!(s.execution_count, 50);
     }
 }

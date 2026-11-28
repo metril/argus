@@ -362,3 +362,56 @@ test("GM_info.platform comes from userAgentData or the user agent", async () => 
   assert.equal((await ua("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.4 Safari/605.1.15")).os, "mac");
   assert.equal((await ua("test-agent")).os, "unknown");
 });
+
+test("run report: one batched POST per document with who ran and who threw (message truncated)", async () => {
+  const env = makeEnv();
+  const cfg = { doc: "DOC1" };
+  await run(env, { id: "ok", cfg }, () => 1);
+  await new Promise((resolve) => runScript(env, { id: "bad", cfg }, function () { resolve(); throw new Error("x".repeat(500)); }));
+  runScript(env, { id: "unw", cfg, unwrap: true, code: "void 0;" }, () => 1);
+  assert.equal(env.backend.calls.filter((c) => c.path === "report").length, 0, "debounced, not sent per script");
+  await until(() => env.backend.calls.some((c) => c.path === "report"), 4000);
+  await sleep(50);
+  const reps = env.backend.calls.filter((c) => c.path === "report");
+  assert.equal(reps.length, 1, "one request for the whole document");
+  const init = reps[0].init;
+  assert.equal(init.method, "POST");
+  assert.equal(init.keepalive, true);
+  assert.equal(init.credentials, "omit");
+  assert.equal("X-GM-Token" in (init.headers || {}), false, "bound to the document, not a script token");
+  const body = JSON.parse(init.body);
+  assert.equal(body.doc, "DOC1");
+  const by = Object.fromEntries(body.runs.map((r) => [r.id, r]));
+  assert.deepEqual(Object.keys(by).sort(), ["bad", "ok", "unw"]);
+  assert.equal(by.ok.err, undefined);
+  assert.equal(by.unw.err, undefined);
+  assert.equal(by.bad.err.length, 200);
+  assert.equal(env.consoleCalls.error.length, 1, "the throw is still logged for the page owner");
+});
+
+test("run report: nothing is sent without a document id", async () => {
+  const env = makeEnv();
+  await run(env, { id: "ok" }, () => 1);
+  await sleep(1800);
+  assert.equal(env.backend.calls.filter((c) => c.path === "report").length, 0);
+});
+
+test("run report: an async rejection after the first flush is reported on its own", async () => {
+  const env = makeEnv();
+  const cfg = { doc: "DOC2" };
+  runScript(env, { id: "late", cfg }, function () { return new Promise((_, rej) => setTimeout(() => rej(new Error("late failure")), 2000)); });
+  await until(() => env.backend.calls.filter((c) => c.path === "report").length === 1, 4000);
+  assert.deepEqual(JSON.parse(env.backend.calls.find((c) => c.path === "report").init.body).runs, [{ id: "late" }]);
+  await until(() => env.backend.calls.filter((c) => c.path === "report").length === 2, 5000);
+  const second = JSON.parse(env.backend.calls.filter((c) => c.path === "report")[1].init.body);
+  assert.deepEqual(second.runs, [{ id: "late", err: "late failure" }]);
+});
+
+test("run report: sandboxed frames (opaque origin) send nothing and do not retry", async () => {
+  const env = makeEnv();
+  env.W.origin = "null";
+  await run(env, { id: "sb", cfg: { doc: "DOC3" } }, () => 1);
+  await sleep(1800);
+  assert.equal(env.backend.calls.filter((c) => c.path === "report").length, 0);
+  assert.equal(env.consoleCalls.error.length + env.consoleCalls.warn.length, 0, "quiet");
+});
