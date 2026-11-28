@@ -212,7 +212,15 @@ fn kind_of(id: &str) -> &'static str {
 fn rate_cell(bytes_per_s: f64) -> impl IntoView {
     match rate_parts(bytes_per_s) {
         Some((v, u)) => view! { <span class="rv">{v}</span><span class="ru">{u}</span> }.into_any(),
-        None => view! { <span class="idle">"idle"</span> }.into_any(),
+        // The same two empty slots as a value, so the width is identical by construction.
+        None => view! {
+            <span class="idle">
+                <span class="rv"></span>
+                <span class="ru"></span>
+                <i>"idle"</i>
+            </span>
+        }
+        .into_any(),
     }
 }
 

@@ -124,25 +124,43 @@ impl UrlState {
     }
 }
 
-/// Three significant digits, rolling over to the next unit at 1000.
+/// Longest number text any formatter below can produce ("999", "99.9", "9.99"), in characters.
+/// The `.rv` slot in `style/main.css` reserves at least this many `ch`; a test keeps them equal.
+#[cfg(test)]
+const VALUE_CHARS: usize = 4;
+/// Longest unit text of the rate and byte formatters; the `.ru` slots reserve at least this.
+#[cfg(test)]
+const RATE_UNIT_CHARS: usize = 4;
+#[cfg(test)]
+const BYTE_UNIT_CHARS: usize = 2;
+
+const BYTE_UNITS: [&str; 6] = ["kB", "MB", "GB", "TB", "PB", "EB"];
+const RATE_UNITS: [&str; 5] = ["kbps", "Mbps", "Gbps", "Tbps", "Pbps"];
+
+/// Three significant digits, rolling over to the next unit at 1000. The decimals follow the
+/// rounded value, so 9.996 is "10.0" and 99.96 is "100", never "10.00" or "100.0". The last
+/// unit saturates at 999.
 fn three_sig(mut v: f64, units: &[&'static str]) -> (String, &'static str) {
-    let mut u = 0;
-    let fmt = |v: f64| {
-        if v >= 100.0 {
-            format!("{v:.0}")
-        } else if v >= 10.0 {
-            format!("{v:.1}")
-        } else {
-            format!("{v:.2}")
-        }
-    };
-    let mut s = fmt(v);
-    while s.parse::<f64>().unwrap_or(0.0) >= 1000.0 && u + 1 < units.len() {
-        v /= 1000.0;
-        u += 1;
-        s = fmt(v);
+    if !v.is_finite() {
+        return ("999".to_string(), units[units.len() - 1]);
     }
-    (s, units[u])
+    let mut u = 0;
+    loop {
+        // The first precision whose rounded text still has three significant digits at most.
+        let fit = (0..=2usize).rev().find_map(|d| {
+            let s = format!("{v:.d$}");
+            let int = s.find('.').unwrap_or(s.len());
+            (int + d <= 3).then_some(s)
+        });
+        match fit {
+            Some(s) => return (s, units[u]),
+            None if u + 1 < units.len() => {
+                v /= 1000.0;
+                u += 1;
+            }
+            None => return ("999".to_string(), units[u]),
+        }
+    }
 }
 
 /// Decimal SI bytes: `("412", "MB")`, `("1.07", "GB")`. Plain bytes have no decimals.
@@ -150,7 +168,7 @@ pub fn bytes_parts(n: u64) -> (String, &'static str) {
     if n < 1000 {
         return (n.to_string(), "B");
     }
-    three_sig(n as f64 / 1000.0, &["kB", "MB", "GB", "TB"])
+    three_sig(n as f64 / 1000.0, &BYTE_UNITS)
 }
 
 pub fn bytes_text(n: u64) -> String {
@@ -164,7 +182,7 @@ pub fn rate_parts(bytes_per_s: f64) -> Option<(String, &'static str)> {
     if bits.is_nan() || bits < 1000.0 {
         return None;
     }
-    Some(three_sig(bits / 1000.0, &["kbps", "Mbps", "Gbps"]))
+    Some(three_sig(bits / 1000.0, &RATE_UNITS))
 }
 
 /// "94.3 Mbps", or "idle".
@@ -180,7 +198,7 @@ pub fn bits_axis(bits: f64) -> String {
     if bits < 1000.0 {
         return "0".to_string();
     }
-    let (v, u) = three_sig(bits / 1000.0, &["kbps", "Mbps", "Gbps"]);
+    let (v, u) = three_sig(bits / 1000.0, &RATE_UNITS);
     let v = if v.contains('.') {
         v.trim_end_matches('0').trim_end_matches('.').to_string()
     } else {
@@ -385,6 +403,73 @@ mod tests {
         // Rounding up to 1000 moves to the next unit.
         assert_eq!(bytes_text(999_700), "1.00 MB");
         assert_eq!(bytes_text(999_999_999), "1.00 GB");
+    }
+
+    #[test]
+    fn rounding_never_makes_a_fourth_digit() {
+        assert_eq!(bytes_text(9_996), "10.0 kB");
+        assert_eq!(bytes_text(99_960), "100 kB");
+        assert_eq!(bytes_text(999_400), "999 kB");
+        assert_eq!(bytes_text(999_500), "1.00 MB");
+        assert_eq!(rate_text(1_249.0), "9.99 kbps");
+        assert_eq!(rate_text(1_249.5), "10.0 kbps");
+        assert_eq!(rate_text(1_250.0), "10.0 kbps");
+        assert_eq!(rate_text(12_493.0), "99.9 kbps");
+        assert_eq!(rate_text(12_495.9), "100 kbps");
+        assert_eq!(bytes_text(u64::MAX), "18.4 EB");
+        assert_eq!(rate_text(f64::MAX), "999 Pbps");
+    }
+
+    /// The CSS slots must hold the longest text the formatters produce.
+    #[test]
+    fn formatter_lengths_fit_the_css_slots() {
+        let (mut maxv, mut maxur, mut maxub) = (0, 0, 0);
+        let mut n = 0u64;
+        let mut vals = vec![];
+        for e in 0..=19 {
+            let p = 10f64.powi(e);
+            for m in [
+                1.0, 1.5, 9.0, 9.9, 9.94, 9.95, 9.99, 9.996, 9.9996, 99.4, 99.94, 99.95, 99.96,
+                99.99, 99.999, 100.0, 999.4, 999.49, 999.5, 999.9, 999.999,
+            ] {
+                for d in [-1.0, 0.0, 1.0] {
+                    vals.push((m * p + d).max(0.0));
+                }
+            }
+        }
+        for v in vals {
+            n += 1;
+            let (s, u) = bytes_parts(v as u64);
+            maxv = maxv.max(s.len());
+            maxub = maxub.max(u.len());
+            assert!(s.len() <= VALUE_CHARS, "{v} -> {s} {u}");
+            if let Some((s, u)) = rate_parts(v / 8.0) {
+                maxur = maxur.max(u.len());
+                assert!(s.len() <= VALUE_CHARS, "{v} -> {s} {u}");
+            }
+        }
+        assert!(n > 1000);
+        assert_eq!(
+            (maxv, maxur, maxub),
+            (VALUE_CHARS, RATE_UNIT_CHARS, BYTE_UNIT_CHARS)
+        );
+        let css = include_str!("../../../style/main.css");
+        let width = |sel: &str| -> f64 {
+            let at = css
+                .find(sel)
+                .unwrap_or_else(|| panic!("{sel} missing in css"));
+            let rule = &css[at..css[at..].find('}').unwrap() + at];
+            let w = rule.split("width:").nth(1).unwrap();
+            w[..w.find("ch").unwrap()].parse().unwrap()
+        };
+        // Tabular digits are one `ch` each; a point is narrower than a digit.
+        assert!(width(".trp .rv{") >= VALUE_CHARS as f64);
+        assert!(width(".trp .ru{") >= RATE_UNIT_CHARS as f64);
+        assert!(width(".trp .ru.b{") >= BYTE_UNIT_CHARS as f64);
+        assert!(
+            css.contains(".trp .rv{display:inline-block;width:"),
+            "value slot is fixed, not min-width"
+        );
     }
 
     #[test]
