@@ -814,3 +814,130 @@ us_test!(tmp_sw_baseline, |s| {
     s.goto(&s.url("us.test", "/")).await;
     assert_eq!(sw_register(&s).await, "registered");
 });
+
+/// Wait until the manager has counted `want` runs for script `id`; returns it.
+async fn wait_runs(s: &Session, id: &str, want: u64) -> userscript_engine::Userscript {
+    let m = s.proxy.userscripts();
+    for _ in 0..400 {
+        if let Some(u) = m.get(id) {
+            if u.execution_count >= want {
+                return u;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!(
+        "script never reached {want} counted runs: {:?}\n{}",
+        m.get(id).map(|u| u.execution_count),
+        s.dump()
+    );
+}
+
+us_test!(runs_are_counted_when_the_page_reports_them, |s| {
+    let scoped = |name: &str, run_at: &str, body: &str| {
+        format!(
+            "// ==UserScript==\n// @name {name}\n// @namespace us\n// @version 1.0\n// @match *://us.test/run/*\n// @run-at {run_at}\n// @grant none\n// ==/UserScript==\n{body}\n"
+        )
+    };
+    let ok = s.proxy.install_userscript(&scoped(
+        "ran-ok",
+        "document-start",
+        "document.documentElement.dataset.argusUs = 'ran';",
+    ));
+    let bad = s.proxy.install_userscript(&scoped(
+        "ran-bad",
+        "document-end",
+        "throw new Error('boom from the script');",
+    ));
+    html(&s, "/run/a", page("", "x"));
+    html(&s, "/other", page("", "y"));
+    let m = s.proxy.userscripts();
+    assert_eq!(m.get(&ok).unwrap().execution_count, 0);
+    s.goto(&s.url("us.test", "/run/a")).await;
+    assert_eq!(
+        s.eval("document.documentElement.dataset.argusUs").await,
+        "ran"
+    );
+    let a = wait_runs(&s, &ok, 1).await;
+    assert!(a.last_executed.is_some());
+    assert!(a.last_error.is_none());
+    let b = wait_runs(&s, &bad, 1).await;
+    assert_eq!(b.execution_count, 1, "a script that threw still ran");
+    assert!(
+        b.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("boom from the script")),
+        "{:?}",
+        b.last_error
+    );
+    // One page view is one run each: nothing is counted twice.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert_eq!(m.get(&ok).unwrap().execution_count, 1);
+    // A page the scripts do not match changes nothing.
+    s.goto(&s.url("us.test", "/other")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert_eq!(m.get(&ok).unwrap().execution_count, 1);
+    assert_eq!(m.get(&bad).unwrap().execution_count, 1);
+    // A reload is a second run.
+    s.goto(&s.url("us.test", "/run/a")).await;
+    wait_runs(&s, &ok, 2).await;
+});
+
+us_test!(
+    runs_are_reported_under_a_nonce_only_csp_with_connect_none,
+    |s| {
+        let id = s.proxy.install_userscript(&script(
+            "csp-run",
+            "// @run-at document-start\n// @grant none",
+            "window.__ran = 1;",
+        ));
+        s.origin.route(
+            "/",
+            MockResponse::html(page(
+                "<script nonce=\"N0\">window.__page = 1;</script>",
+                "x",
+            ))
+            .header(
+                "content-security-policy",
+                "script-src 'nonce-N0'; connect-src 'none'",
+            ),
+        );
+        s.goto(&s.url("us.test", "/")).await;
+        s.wait_for("script ran", "window.__ran === 1").await;
+        wait_runs(&s, &id, 1).await;
+        s.assert_clean().await;
+    }
+);
+
+us_test!(
+    a_connect_src_none_page_keeps_blocking_its_own_fetches,
+    |s| {
+        let id = s.proxy.install_userscript(&script(
+            "csp-own",
+            "// @run-at document-start\n// @grant none",
+            "window.__ran = 1;",
+        ));
+        s.origin.route(
+            "/",
+            MockResponse::html(page(
+                "<script nonce=\"N0\">window.__page = 1;</script>",
+                "x",
+            ))
+            .header(
+                "content-security-policy",
+                "script-src 'nonce-N0'; connect-src 'none'",
+            ),
+        );
+        s.goto(&s.url("us.test", "/")).await;
+        wait_runs(&s, &id, 1).await;
+        // The page's own requests stay under its policy (only /__adblock__/ was added).
+        let r = s
+            .eval("fetch('/').then(() => 'allowed', () => 'blocked')")
+            .await;
+        assert_eq!(r, "blocked");
+        let r = s
+        .eval("fetch('/__adblock__/gm/v1/nope', {method: 'POST'}).then(() => 'reached', () => 'blocked')")
+        .await;
+        assert_eq!(r, "reached", "the backend path is the one thing allowed");
+    }
+);

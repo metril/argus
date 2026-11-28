@@ -110,6 +110,8 @@ fn UsRow(
                     })}
                     <span>{match n_sites { None => "every site".to_string(), Some(n) => format!("{n} site{}", if n == 1 { "" } else { "s" }) }}</span>
                     <span class="x">{format!("runs {}\u{d7}", format_number(s_meta.execution_count))}</span>
+                    {s_meta.last_executed.clone().map(|t| view! { <span class="x" title=fmt_abs(&t)>{format!("last run {}", rel_time(&t))}</span> })}
+                    {s_meta.last_error.clone().map(|e| view! { <span class="pill p-error" title=e>"Error"</span> })}
                     <span>{format!("{} stored", fmt_bytes(s_meta.storage_bytes))}</span>
                     {s_meta.last_update_check.clone().map(|t| view! { <span class="x" title=fmt_abs(&t)>{format!("checked {}", rel_time(&t))}</span> })}
                     {if has_src {
@@ -215,6 +217,15 @@ pub fn InstalledPanel(ctx: Ctx) -> impl IntoView {
         };
         dead.set(Vec::new());
         feed.reload(from, false, None);
+    });
+    // A changed run total means some script ran: re-read the loaded rows in place.
+    let runs_seen = StoredValue::new(ctx.runs.get_untracked());
+    Effect::new(move |_| {
+        let n = ctx.runs.get();
+        if runs_seen.get_value() != n {
+            runs_seen.set_value(n);
+            feed.refresh_loaded();
+        }
     });
     Effect::new(move |_| {
         let so = sort.get();
@@ -367,7 +378,7 @@ pub fn InstalledPanel(ctx: Ctx) -> impl IntoView {
                             items=feed.items
                             row_h=row_h
                             as_list=true
-                            key=|s: &Userscript| format!("{}|{}|{}|{}|{}|{}|{}|{}", s.id, s.enabled, s.version.clone().unwrap_or_default(), s.pending_update.is_some(), s.error, s.updated_at, s.last_update_check.clone().unwrap_or_default(), s.execution_count)
+                            key=|s: &Userscript| format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", s.id, s.enabled, s.version.clone().unwrap_or_default(), s.pending_update.is_some(), s.error, s.updated_at, s.last_update_check.clone().unwrap_or_default(), s.execution_count, s.last_executed.clone().unwrap_or_default(), s.last_error.clone().unwrap_or_default())
                             render=Callback::new(move |script: Userscript| view! { <UsRow script=script ctx=ctx busy=busy on_toggle=toggle /> }.into_any())
                             on_end=Callback::new(move |()| feed.more())
                             error=feed.error

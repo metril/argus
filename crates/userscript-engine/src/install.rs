@@ -570,6 +570,7 @@ pub fn finish_update(
     s.updated_at = Utc::now();
     s.last_executed = installed.last_executed;
     s.execution_count = installed.execution_count;
+    s.last_error = installed.last_error.clone();
     Ok(s)
 }
 

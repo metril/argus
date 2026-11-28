@@ -39,6 +39,21 @@ use userscript_engine::{ScriptIndex, UserscriptManager};
 pub const DOC_CAP: usize = 4096;
 /// A document's bundle URLs must be fetched within this long.
 pub const DOC_TTL: Duration = Duration::from_secs(60);
+/// A document may report its runs for this long after it was planned (pages load slowly and
+/// keep scripts running for a while).
+pub const RUN_TTL: Duration = Duration::from_secs(600);
+/// Documents awaiting run reports (oldest evicted first).
+pub const RUN_DOC_CAP: usize = 8192;
+/// Cap on a run report body.
+const REPORT_CAP: usize = 64 * 1024;
+/// A report body (a few hundred bytes in practice) must arrive within this long.
+const REPORT_READ: Duration = Duration::from_secs(5);
+/// Run reports accepted per profile per [`REPORT_WINDOW`].
+pub const REPORTS_PER_WINDOW: u32 = 240;
+pub const REPORT_WINDOW: Duration = Duration::from_secs(60);
+/// Invalid reports (unknown document, wrong host or profile, malformed) tolerated per host per
+/// [`REPORT_WINDOW`]; past it the host's reports are refused without reading them.
+pub const JUNK_PER_WINDOW: u32 = 60;
 /// Token lifetime.
 const TOKEN_TTL: u64 = 3600;
 /// Cap on JSON request bodies.
@@ -184,11 +199,204 @@ impl DocStore {
     }
 }
 
+/// What the in-page runtime may report for one document: exactly the scripts it was handed.
+struct RunDoc {
+    profile: String,
+    host: String,
+    ids: Vec<String>,
+    /// A first report for the script was taken (it was counted).
+    counted: Vec<bool>,
+    /// An error report for the script was taken (an error is never downgraded to clean).
+    errored: Vec<bool>,
+    created: Instant,
+}
+
+/// One reported run: the script id and, when it threw, the (truncated) message.
+pub type RunItem = (String, Option<String>);
+
+/// What a report changes for one script.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunEffect {
+    /// First report for the script in this document: one more run (with the error, if any).
+    Count(String, Option<String>),
+    /// An error for a run that was already counted (clean first, error after): no recount.
+    Error(String, String),
+}
+
+/// Documents one host may have pending at once; beyond it the host evicts its own oldest.
+pub const RUN_DOC_PER_HOST: usize = 256;
+
+type RunInner = (
+    HashMap<String, RunDoc>,
+    VecDeque<String>,
+    HashMap<String, usize>,
+);
+
+/// Bounded, expiring map of documents that may still report runs. A script is counted once per
+/// document; an error can still be added afterwards, never removed.
+pub struct RunStore {
+    inner: Mutex<RunInner>,
+    cap: usize,
+    per_host: usize,
+    ttl: Duration,
+}
+
+fn drop_doc(g: &mut RunInner, id: &str) {
+    if let Some(d) = g.0.remove(id) {
+        if let Some(n) = g.2.get_mut(&d.host) {
+            *n -= 1;
+            if *n == 0 {
+                g.2.remove(&d.host);
+            }
+        }
+    }
+}
+
+impl RunStore {
+    pub fn new(cap: usize, ttl: Duration) -> Self {
+        Self::with_host_cap(cap, RUN_DOC_PER_HOST, ttl)
+    }
+
+    pub fn with_host_cap(cap: usize, per_host: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(Default::default()),
+            cap,
+            per_host,
+            ttl,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn insert(&self, id: &str, doc: RunDoc) {
+        let mut g = self.inner.lock();
+        // Expired first, then the global cap (oldest first).
+        while let Some(front) = g.1.front().cloned() {
+            let expired =
+                g.0.get(&front)
+                    .is_none_or(|d| d.created.elapsed() > self.ttl);
+            if expired || g.1.len() >= self.cap {
+                g.1.pop_front();
+                drop_doc(&mut g, &front);
+            } else {
+                break;
+            }
+        }
+        // A host at its own cap evicts only its own oldest document, so one page in a reload
+        // loop cannot push other hosts' pending documents out.
+        if g.2.get(&doc.host).is_some_and(|n| *n >= self.per_host) {
+            let host = doc.host.clone();
+            let oldest =
+                g.1.iter()
+                    .find(|i| g.0.get(*i).is_some_and(|d| d.host == host))
+                    .cloned();
+            if let Some(o) = oldest {
+                g.1.retain(|i| *i != o);
+                drop_doc(&mut g, &o);
+            }
+        }
+        *g.2.entry(doc.host.clone()).or_default() += 1;
+        g.1.push_back(id.to_string());
+        g.0.insert(id.to_string(), doc);
+    }
+
+    /// Is `id` a live document of `host` in `profile`? (cheap validity check, changes nothing)
+    pub fn valid(&self, id: &str, host: &str, profile: &str) -> bool {
+        self.inner.lock().0.get(id).is_some_and(|d| {
+            d.created.elapsed() <= self.ttl && d.host == host && d.profile == profile
+        })
+    }
+
+    /// What a report changes: scripts planned for document `id` (on `host`, in `profile`) that
+    /// are new, or whose clean run turns out to have an error. `None` when the document is
+    /// unknown, expired or belongs to another host or profile.
+    pub fn accept(
+        &self,
+        id: &str,
+        host: &str,
+        profile: &str,
+        items: Vec<RunItem>,
+    ) -> Option<Vec<RunEffect>> {
+        let mut g = self.inner.lock();
+        let d = g.0.get_mut(id)?;
+        if d.created.elapsed() > self.ttl || d.host != host || d.profile != profile {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (sid, err) in items {
+            let Some(i) = d.ids.iter().position(|x| *x == sid) else {
+                continue;
+            };
+            if !d.counted[i] {
+                d.counted[i] = true;
+                d.errored[i] = err.is_some();
+                out.push(RunEffect::Count(sid, err));
+            } else if let (Some(e), false) = (err, d.errored[i]) {
+                d.errored[i] = true;
+                out.push(RunEffect::Error(sid, e));
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Fixed-window request counter per key.
+struct RateGate {
+    inner: Mutex<HashMap<String, (Instant, u32)>>,
+    max: u32,
+    window: Duration,
+    /// Most keys remembered (a full table forgets expired windows, then the lot).
+    keys: usize,
+}
+
+impl RateGate {
+    fn new(max: u32, window: Duration) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            max,
+            window,
+            keys: 1024,
+        }
+    }
+
+    /// Count one use of `key`; false once it is over the limit for the window.
+    fn allow(&self, key: &str) -> bool {
+        let mut g = self.inner.lock();
+        if g.len() >= self.keys && !g.contains_key(key) {
+            g.retain(|_, v| v.0.elapsed() <= self.window);
+            if g.len() >= self.keys {
+                g.clear();
+            }
+        }
+        let e = g.entry(key.to_string()).or_insert((Instant::now(), 0));
+        if e.0.elapsed() > self.window {
+            *e = (Instant::now(), 0);
+        }
+        e.1 += 1;
+        e.1 <= self.max
+    }
+
+    /// Is `key` already over the limit? (does not count)
+    fn blocked(&self, key: &str) -> bool {
+        self.inner
+            .lock()
+            .get(key)
+            .is_some_and(|e| e.0.elapsed() <= self.window && e.1 > self.max)
+    }
+}
+
 /// Result of matching a document against the profile's scripts.
 pub struct DocPlan {
     /// `<script src>` paths, in order.
     pub srcs: Vec<String>,
-    /// Some script talks to the backend (the policy must allow `fetch` to `/__adblock__/`).
+    /// The page talks to the backend (run reports, GM calls): the policy must allow `fetch` to
+    /// `/__adblock__/`. Always set for a planned document.
     pub connect: bool,
     /// Some script adds styles (`GM_addStyle`, `@unwrap`): needs the style nonce.
     pub style: bool,
@@ -299,6 +507,9 @@ pub struct GmHost {
     sw_policy: std::sync::atomic::AtomicU8,
     ext: Arc<ExtHub>,
     pub docs: DocStore,
+    pub runs: RunStore,
+    report_gate: RateGate,
+    junk_gate: RateGate,
     limits: Mutex<Limits>,
     budget: Arc<Semaphore>,
 }
@@ -424,6 +635,9 @@ impl GmHost {
             ),
             ext: ExtHub::shared(),
             docs: DocStore::new(DOC_CAP, DOC_TTL),
+            runs: RunStore::new(RUN_DOC_CAP, RUN_TTL),
+            report_gate: RateGate::new(REPORTS_PER_WINDOW, REPORT_WINDOW),
+            junk_gate: RateGate::new(JUNK_PER_WINDOW, REPORT_WINDOW),
             limits: Mutex::new(Limits::default()),
             budget: Arc::new(Semaphore::new(BODY_BUDGET)),
         }
@@ -567,13 +781,14 @@ impl GmHost {
             return None;
         }
         cands.sort_by_key(|c| group(c.run_at));
-        let mut connect = false;
+        // Every document with scripts reports its runs to the backend (`report`), so the page
+        // policy must always allow `fetch` to `/__adblock__/`.
+        let connect = true;
         let mut style = false;
         let ids: Vec<String> = cands
             .iter()
             .map(|c| {
                 let grants = bundle::runtime_grants(&c.script.metadata);
-                connect |= !grants.is_empty();
                 style |= c.script.metadata.unwrap || grants.iter().any(|g| g == "gm_addstyle");
                 c.script.id.clone()
             })
@@ -586,6 +801,14 @@ impl GmHost {
         // every other page behaves exactly as without the bridge.
         let mdoc = ext_session.map(|s| self.ext.register_doc(profile, origin, names, s, store));
         let ext_bound = mdoc.is_some();
+        let run_doc = RunDoc {
+            profile: profile.to_string(),
+            host: host.to_string(),
+            counted: vec![false; ids.len()],
+            errored: vec![false; ids.len()],
+            ids: ids.clone(),
+            created: Instant::now(),
+        };
         let doc = Doc {
             index: Arc::clone(guard),
             fetched: vec![false; ids.len()],
@@ -599,6 +822,7 @@ impl GmHost {
         };
         let n = doc.ids.len();
         let id = self.docs.insert(doc);
+        self.runs.insert(&id, run_doc);
         let srcs = (0..n)
             .map(|i| format!("{}us/{id}.{i}.js", crate::csp::INTERNAL_PREFIX))
             .collect();
@@ -666,6 +890,7 @@ impl GmHost {
         );
         opts.shared_runtime = true;
         opts.mdoc = chunk.mdoc.as_deref();
+        opts.doc = Some(id);
         let b = bundle::generate(&[cs], &opts);
         Response::builder()
             .status(StatusCode::OK)
@@ -892,6 +1117,9 @@ impl GmHost {
         if req.method() != Method::POST {
             return forbidden();
         }
+        if route == "report" {
+            return self.report(req, c).await;
+        }
         // Order matters: nothing is read from the body until the caller is a verified script
         // with a free slot and the global byte budget has room.
         if route != "xhr" && !JSON_ROUTES.contains(&route) {
@@ -982,6 +1210,114 @@ impl GmHost {
             Ok(v) => gm_json(200, json!({"ok": true, "result": v})),
             Err(e) => gm_err(&e),
         }
+    }
+
+    /// `report`: the page's runtime says which of the document's scripts ran and which threw.
+    /// Bound to the document the scripts were planned for (an unguessable id that only that
+    /// page's markup carries), counted once per script, rate-limited per profile.
+    async fn report(&self, req: Request<Incoming>, c: &Caller<'_>) -> Response<ProxyBody> {
+        let h = req.headers().clone();
+        if !same_origin_ok(&h, c.origin, true) {
+            return forbidden();
+        }
+        if !media_is(&h, "application/json") {
+            return gm_json(
+                415,
+                GmError::new(
+                    ErrorCode::BadRequest,
+                    "content type must be application/json",
+                )
+                .to_json(),
+            );
+        }
+        if header(&h, "content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n > REPORT_CAP)
+        {
+            return gm_err(&GmError::new(ErrorCode::QuotaExceeded, "report too large"));
+        }
+        // A host that keeps sending invalid reports is cut off before anything is read.
+        if self.junk_gate.blocked(c.host) {
+            return gm_err(&GmError::new(ErrorCode::QuotaExceeded, "too many reports"));
+        }
+        let body = match self.read_report_body(req.into_body(), REPORT_READ).await {
+            Ok(b) => b,
+            Err(e) => return gm_err(&e),
+        };
+        match self.report_inner(c, &body) {
+            Ok(n) => gm_json(200, json!({"ok": true, "result": {"counted": n}})),
+            Err(e) => gm_err(&e),
+        }
+    }
+
+    /// Read a report body: the worst case ([`REPORT_CAP`]) is reserved from the global body
+    /// budget first (refused unread when it is exhausted) and released when the read ends; the
+    /// whole read must finish within `limit`.
+    async fn read_report_body<B>(&self, body: B, limit: Duration) -> GmResult<Bytes>
+    where
+        B: hyper::body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let Some(_held) = self.reserve(REPORT_CAP) else {
+            return Err(GmError::new(ErrorCode::QuotaExceeded, "too many requests"));
+        };
+        match tokio::time::timeout(limit, Limited::new(body, REPORT_CAP).collect()).await {
+            Ok(Ok(b)) => Ok(b.to_bytes()),
+            Ok(Err(_)) => Err(GmError::new(ErrorCode::BadRequest, "body read failed")),
+            Err(_) => Err(GmError::new(ErrorCode::BadRequest, "body read timed out")),
+        }
+    }
+
+    /// The accounting half of [`Self::report`]: parse, bind to the document, count. Invalid
+    /// reports are charged to the sending host only; the profile's budget is charged for
+    /// reports that name a live document of that host, so a page cannot use it up with junk.
+    pub fn report_inner(&self, c: &Caller<'_>, body: &[u8]) -> GmResult<usize> {
+        let junk = |e: GmError| {
+            if !self.junk_gate.allow(c.host) {
+                return GmError::new(ErrorCode::QuotaExceeded, "too many reports");
+            }
+            e
+        };
+        let bad = |m: &str| junk(GmError::new(ErrorCode::BadRequest, m.to_string()));
+        let v: Value = serde_json::from_slice(body).map_err(|e| bad(&format!("bad JSON: {e}")))?;
+        let doc = v
+            .get("doc")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("doc required"))?;
+        let runs = v
+            .get("runs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| bad("runs must be an array"))?;
+        if !self.runs.valid(doc, c.host, c.profile) {
+            return Err(junk(GmError::new(ErrorCode::NotFound, "unknown document")));
+        }
+        if !self.report_gate.allow(c.profile) {
+            return Err(GmError::new(ErrorCode::QuotaExceeded, "too many reports"));
+        }
+        let items: Vec<RunItem> = runs
+            .iter()
+            .filter_map(|r| {
+                let id = r.get("id")?.as_str()?.to_string();
+                let err = r
+                    .get("err")
+                    .and_then(Value::as_str)
+                    .map(|e| e.chars().take(300).collect::<String>());
+                Some((id, err))
+            })
+            .collect();
+        let effects = self
+            .runs
+            .accept(doc, c.host, c.profile, items)
+            .ok_or_else(|| GmError::new(ErrorCode::NotFound, "unknown document"))?;
+        let (mut counts, mut errs) = (Vec::new(), Vec::new());
+        for e in effects {
+            match e {
+                RunEffect::Count(id, err) => counts.push((id, err)),
+                RunEffect::Error(id, err) => errs.push((id, err)),
+            }
+        }
+        c.manager.record_run_errors_in(c.profile, &errs);
+        Ok(c.manager.record_runs_in(c.profile, &counts))
     }
 
     /// `menu/wait`: long poll for triggers of this script's commands.
@@ -1944,5 +2280,394 @@ mod tests {
         assert!(same_origin_ok(&g, "https://a.test", false));
         g.insert("origin", "null".parse().unwrap());
         assert!(!same_origin_ok(&g, "https://a.test", false));
+    }
+
+    fn run_doc(host: &str, profile: &str, ids: &[&str]) -> RunDoc {
+        RunDoc {
+            profile: profile.into(),
+            host: host.into(),
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            counted: vec![false; ids.len()],
+            errored: vec![false; ids.len()],
+            created: Instant::now(),
+        }
+    }
+
+    fn item(id: &str, err: Option<&str>) -> RunItem {
+        (id.to_string(), err.map(str::to_string))
+    }
+
+    fn count(id: &str, err: Option<&str>) -> RunEffect {
+        RunEffect::Count(id.to_string(), err.map(str::to_string))
+    }
+
+    #[test]
+    fn run_reports_are_bound_to_the_document_and_counted_once() {
+        let s = RunStore::new(8, Duration::from_secs(60));
+        s.insert("d1", run_doc("a.test", "p", &["x", "y"]));
+        assert!(
+            s.accept("nope", "a.test", "p", vec![]).is_none(),
+            "unknown doc"
+        );
+        assert!(
+            s.accept("d1", "b.test", "p", vec![item("x", None)])
+                .is_none(),
+            "wrong host"
+        );
+        assert!(
+            s.accept("d1", "a.test", "q", vec![item("x", None)])
+                .is_none(),
+            "wrong profile"
+        );
+        // A script that was not planned for the document is dropped; the rest counts.
+        let got = s
+            .accept(
+                "d1",
+                "a.test",
+                "p",
+                vec![item("zzz", None), item("x", Some("boom")), item("x", None)],
+            )
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![count("x", Some("boom"))],
+            "duplicate in one report counted once"
+        );
+        // Replay of the same report adds nothing; the other script can still be counted.
+        assert!(s
+            .accept("d1", "a.test", "p", vec![item("x", None)])
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            s.accept("d1", "a.test", "p", vec![item("y", None)])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(s
+            .accept("d1", "a.test", "p", vec![item("y", None)])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn an_error_wins_over_an_earlier_clean_report_and_is_never_downgraded() {
+        let s = RunStore::new(8, Duration::from_secs(60));
+        s.insert("d1", run_doc("a.test", "p", &["x"]));
+        // A page posts a clean run before the runtime's own report: counted once ...
+        assert_eq!(
+            s.accept("d1", "a.test", "p", vec![item("x", None)])
+                .unwrap(),
+            vec![count("x", None)]
+        );
+        // ... and the runtime's error report still lands, without a second count.
+        assert_eq!(
+            s.accept("d1", "a.test", "p", vec![item("x", Some("real"))])
+                .unwrap(),
+            vec![RunEffect::Error("x".into(), "real".into())]
+        );
+        // Neither a clean report nor another error changes it afterwards.
+        assert!(s
+            .accept("d1", "a.test", "p", vec![item("x", None)])
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .accept("d1", "a.test", "p", vec![item("x", Some("other"))])
+            .unwrap()
+            .is_empty());
+        // A late async error after the first flush is recorded.
+        s.insert("d2", run_doc("a.test", "p", &["y"]));
+        s.accept("d2", "a.test", "p", vec![item("y", None)])
+            .unwrap();
+        assert_eq!(
+            s.accept("d2", "a.test", "p", vec![item("y", Some("late"))])
+                .unwrap(),
+            vec![RunEffect::Error("y".into(), "late".into())]
+        );
+    }
+
+    #[test]
+    fn run_store_expires_and_is_bounded_and_one_host_cannot_evict_another() {
+        let s = RunStore::new(2, Duration::from_millis(10));
+        s.insert("d1", run_doc("a.test", "p", &["x"]));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            s.accept("d1", "a.test", "p", vec![item("x", None)])
+                .is_none(),
+            "expired"
+        );
+        let s = RunStore::new(2, Duration::from_secs(60));
+        for i in 0..5 {
+            s.insert(&format!("d{i}"), run_doc("a.test", "p", &["x"]));
+        }
+        assert!(s.len() <= 2);
+        assert!(
+            s.accept("d0", "a.test", "p", vec![item("x", None)])
+                .is_none(),
+            "oldest evicted"
+        );
+        // Fairness: a host over its own cap evicts its own oldest documents only.
+        let s = RunStore::with_host_cap(100, 3, Duration::from_secs(60));
+        s.insert("victim", run_doc("b.test", "p", &["x"]));
+        for i in 0..50 {
+            s.insert(&format!("loop{i}"), run_doc("a.test", "p", &["x"]));
+        }
+        assert!(
+            s.valid("victim", "b.test", "p"),
+            "other hosts keep their documents"
+        );
+        assert_eq!(s.len(), 4, "3 for the looping host plus the victim");
+        assert!(!s.valid("loop0", "a.test", "p"));
+        assert!(s.valid("loop49", "a.test", "p"));
+    }
+
+    #[test]
+    fn report_rate_is_limited_per_key_and_window() {
+        let g = RateGate::new(3, Duration::from_millis(50));
+        assert!((0..3).all(|_| g.allow("a")));
+        assert!(!g.allow("a"), "over the limit");
+        assert!(g.blocked("a"));
+        assert!(g.allow("b"), "another key is unaffected");
+        std::thread::sleep(Duration::from_millis(70));
+        assert!(g.allow("a"), "a new window");
+        assert!(!g.blocked("a"));
+    }
+
+    #[test]
+    fn the_gate_table_is_bounded() {
+        let mut g = RateGate::new(3, Duration::from_secs(60));
+        g.keys = 8;
+        for i in 0..100 {
+            g.allow(&format!("k{i}"));
+        }
+        assert!(g.inner.lock().len() <= 8);
+    }
+
+    const SCRIPT: &str = "// ==UserScript==\n// @name T\n// @namespace n\n// @match *://page.test/*\n// @grant none\n// ==/UserScript==\nvoid 0;";
+
+    fn doc_id(plan: &DocPlan) -> String {
+        let src = &plan.srcs[0];
+        let f = src.rsplit('/').next().unwrap();
+        f.rsplit_once('.')
+            .unwrap()
+            .0
+            .rsplit_once('.')
+            .unwrap()
+            .0
+            .to_string()
+    }
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        m: Arc<UserscriptManager>,
+        host: GmHost,
+        id: String,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let m = Arc::new(UserscriptManager::new(dir.path().to_path_buf()).unwrap());
+            let id = m.install_in("default", SCRIPT.to_string()).unwrap();
+            m.install_in("work", SCRIPT.to_string()).unwrap();
+            Rig {
+                _dir: dir,
+                m,
+                host: GmHost::new(),
+                id,
+            }
+        }
+        fn caller<'a>(&'a self, profile: &'a str, host: &'a str) -> Caller<'a> {
+            Caller {
+                manager: &self.m,
+                host,
+                origin: "https://page.test",
+                profile,
+                ext: None,
+            }
+        }
+        fn plan(&self) -> String {
+            let plan = self
+                .host
+                .plan_document_in(
+                    &self.m.index_for("default"),
+                    "default",
+                    "page.test",
+                    "https://page.test/x",
+                    "https://page.test",
+                    true,
+                )
+                .expect("planned");
+            doc_id(&plan)
+        }
+        fn report(&self, doc: &str, err: Option<&str>) -> GmResult<usize> {
+            let mut run = json!({"id": self.id});
+            if let Some(e) = err {
+                run["err"] = json!(e);
+            }
+            let b = serde_json::to_vec(&json!({"doc": doc, "runs": [run]})).unwrap();
+            self.host
+                .report_inner(&self.caller("default", "page.test"), &b)
+        }
+        fn script(&self) -> userscript_engine::Userscript {
+            self.m.get_in("default", &self.id).unwrap()
+        }
+    }
+
+    #[test]
+    fn report_counts_for_the_planned_profile_script_only() {
+        let r = Rig::new();
+        let doc = r.plan();
+        let body = |doc: &str, ids: &[&str]| {
+            let runs: Vec<_> = ids.iter().map(|i| json!({"id": i})).collect();
+            serde_json::to_vec(&json!({"doc": doc, "runs": runs})).unwrap()
+        };
+        // Another profile cannot report for this document.
+        assert!(r
+            .host
+            .report_inner(&r.caller("work", "page.test"), &body(&doc, &[&r.id]))
+            .is_err());
+        assert_eq!(r.m.get_in("work", &r.id).unwrap().execution_count, 0);
+        // Unknown script id: nothing counted. A made-up document is refused.
+        assert_eq!(
+            r.host
+                .report_inner(&r.caller("default", "page.test"), &body(&doc, &["nope"]))
+                .unwrap(),
+            0
+        );
+        assert!(r.report("fake", None).is_err());
+        // The real report counts once; its replay does not.
+        assert_eq!(r.report(&doc, Some("ReferenceError: x")).unwrap(), 1);
+        assert_eq!(r.report(&doc, Some("ReferenceError: x")).unwrap(), 0);
+        let s = r.script();
+        assert_eq!(s.execution_count, 1);
+        assert_eq!(s.last_error.as_deref(), Some("ReferenceError: x"));
+        assert!(s.last_executed.is_some());
+        assert_eq!(
+            r.m.get_in("work", &r.id).unwrap().execution_count,
+            0,
+            "other profile untouched"
+        );
+        // Malformed bodies are bad requests.
+        let c = r.caller("default", "page.test");
+        assert!(r.host.report_inner(&c, b"{").is_err());
+        assert!(r.host.report_inner(&c, br#"{"doc":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn error_ordering_across_reports_and_documents() {
+        let r = Rig::new();
+        // A page posts a clean run first (it can read the document id); the runtime's error
+        // report for the same document still wins, and the run is counted once.
+        let d1 = r.plan();
+        assert_eq!(r.report(&d1, None).unwrap(), 1);
+        assert_eq!(r.script().last_error, None);
+        r.report(&d1, Some("real error")).unwrap();
+        let s = r.script();
+        assert_eq!(
+            (s.execution_count, s.last_error.as_deref()),
+            (1, Some("real error"))
+        );
+        // A clean report in the same document cannot hide it.
+        r.report(&d1, None).unwrap();
+        assert_eq!(r.script().last_error.as_deref(), Some("real error"));
+        // A late async error after the first flush is recorded.
+        let d2 = r.plan();
+        r.report(&d2, None).unwrap();
+        assert_eq!(
+            r.script().last_error,
+            None,
+            "a clean run from a later document clears it"
+        );
+        r.report(&d2, Some("late rejection")).unwrap();
+        let s = r.script();
+        assert_eq!(
+            (s.execution_count, s.last_error.as_deref()),
+            (2, Some("late rejection"))
+        );
+        // Only a clean run from a later document clears it.
+        let d3 = r.plan();
+        r.report(&d3, None).unwrap();
+        let s = r.script();
+        assert_eq!((s.execution_count, s.last_error), (3, None));
+    }
+
+    #[tokio::test]
+    async fn report_body_reads_reserve_the_budget_and_time_out() {
+        use http_body_util::{Full, StreamBody};
+        let r = Rig::new();
+        // Budget exhausted: refused without reading (a body that would fail the test if polled).
+        let all = r.host.reserve(BODY_BUDGET).expect("whole budget");
+        let never = StreamBody::new(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+                panic!("body read despite an exhausted budget")
+            },
+        ));
+        let e = r
+            .host
+            .read_report_body(Box::pin(never), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(e.code, ErrorCode::QuotaExceeded), "{e:?}");
+        drop(all);
+        // A normal body reads, and its reservation is released afterwards.
+        let b = r
+            .host
+            .read_report_body(Full::new(Bytes::from_static(b"{}")), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(&b[..], b"{}");
+        assert!(
+            r.host.reserve(BODY_BUDGET).is_some(),
+            "released after the read"
+        );
+        // A stalled body times out and releases its reservation too.
+        let stalled = StreamBody::new(futures_util::stream::pending::<
+            Result<Frame<Bytes>, std::io::Error>,
+        >());
+        let e = r
+            .host
+            .read_report_body(Box::pin(stalled), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(e.code, ErrorCode::BadRequest), "{e:?}");
+        assert!(
+            r.host.reserve(BODY_BUDGET).is_some(),
+            "released after the timeout"
+        );
+    }
+
+    #[test]
+    fn junk_reports_never_use_up_the_profiles_budget() {
+        let r = Rig::new();
+        let junk = serde_json::to_vec(&json!({"doc": "made-up", "runs": [{"id": r.id}]})).unwrap();
+        let evil = r.caller("default", "evil.test");
+        let mut refused = 0;
+        for _ in 0..(REPORTS_PER_WINDOW as usize * 3) {
+            if r.host.report_inner(&evil, &junk).is_err() {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, REPORTS_PER_WINDOW as usize * 3);
+        assert!(
+            r.host.junk_gate.blocked("evil.test"),
+            "the sending host is cut off"
+        );
+        assert!(!r.host.junk_gate.blocked("page.test"));
+        assert!(
+            !r.host.report_gate.blocked("default"),
+            "the profile's budget is untouched"
+        );
+        // Real documents of other pages keep reporting.
+        let doc = r.plan();
+        assert_eq!(r.report(&doc, None).unwrap(), 1);
+        // Cross-host / cross-profile misuse is junk too and is charged to the sender only.
+        let wrong = r.caller("default", "evil.test");
+        let b = serde_json::to_vec(&json!({"doc": doc, "runs": [{"id": r.id}]})).unwrap();
+        assert!(r.host.report_inner(&wrong, &b).is_err());
+        assert_eq!(
+            r.host.report_gate.inner.lock().get("default").map(|e| e.1),
+            Some(1)
+        );
     }
 }

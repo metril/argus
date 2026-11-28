@@ -920,20 +920,68 @@ function (cfg, entries, W) {
   }
 
   // ---- 4. running entries ---------------------------------------------------------------------
+  // Run reports: which scripts of this document ran (and which threw) go to the proxy in one
+  // batch per document, shortly after the last script ran or when the page is hidden. The queue
+  // lives in the shared closure (SH.rep) so the one-script bundles of a document share it.
+  function reporter() {
+    if (SH.rep) { return SH.rep; }
+    var q = [], timer = null;
+    function msgOf(err) {
+      var m = "";
+      try { m = err && err.message !== undefined ? Str(err.message) : Str(err); } catch (x) { m = "error"; }
+      return sSlice(m, 0, 200);
+    }
+    function flush() {
+      if (timer !== null) { clearT(timer); timer = null; }
+      if (!q.length || !_fetch || !cfg.doc) { return; }
+      // A sandboxed frame has an opaque origin ("null"): the proxy refuses its reports, so do not send.
+      try { if (W.origin === "null") { q = []; return; } } catch (x) { /* ignore */ }
+      var parts = [], i;
+      for (i = 0; i < q.length; i++) {
+        aPush(parts, '{"id":' + JSONstringify(q[i].id) + (q[i].err === null ? "" : ',"err":' + JSONstringify(q[i].err)) + "}");
+      }
+      q = [];
+      var body = '{"doc":' + JSONstringify(cfg.doc) + ',"runs":[' + aJoin(parts, ",") + "]}";
+      try {
+        pThen(_fetch(cfg.base + "/v1/report", {
+          method: "POST", credentials: "omit", cache: "no-store", keepalive: true, redirect: "error",
+          headers: { "Content-Type": "application/json" }, body: body
+        }), null, function () { /* a lost report only loses a count */ });
+      } catch (x) { /* ignore */ }
+    }
+    function arm() { if (timer === null) { timer = setT(flush, 1500); } }
+    try { addEL(W, "pagehide", flush); } catch (x) { /* ignore */ }
+    try { addEL(D, "visibilitychange", function () { if (D.visibilityState === "hidden") { flush(); } }); } catch (x) { /* ignore */ }
+    SH.rep = {
+      // A later error for an id still queued (an async script that rejected) updates its entry.
+      note: function (id, failed, err) {
+        var m = failed ? msgOf(err) : null;
+        for (var i = 0; i < q.length; i++) {
+          if (q[i].id === id) { if (failed) { q[i].err = m; } return; }
+        }
+        aPush(q, { id: id, err: m });
+        arm();
+      }
+    };
+    return SH.rep;
+  }
+  function noteRun(id, failed, err) { try { reporter().note(id, failed, err); } catch (x) { /* never disturb the page */ } }
   function runEntry(e) {
     var d = e.d;
     try {
       var made = makeApi(d, d.values);
       var go = function () {
-        if (d.unwrap) { injectRaw(d.code, d.name); return; }
+        if (d.unwrap) { injectRaw(d.code, d.name); noteRun(d.id, false); return; }
         var args = [];
         for (var i = 0; i < d.params.length; i++) { aPush(args, made.api[d.params[i]]); }
-        var r = fApply(e.f, W, args);
-        if (r && isFn(r.then)) { pThen(r, null, function (err) { conErr("[userscript " + d.name + "]", err); }); }
+        var r;
+        try { r = fApply(e.f, W, args); } catch (err) { conErr("[userscript " + d.name + "]", err); noteRun(d.id, true, err); return; }
+        noteRun(d.id, false);
+        if (r && isFn(r.then)) { pThen(r, null, function (err) { conErr("[userscript " + d.name + "]", err); noteRun(d.id, true, err); }); }
       };
       if (!d.values && d.grants.length) { pThen(made.ensureLoaded(), function () { safeCall(d.name, go); }); }
       else { safeCall(d.name, go); }
-    } catch (err) { conErr("[userscript " + d.name + "]", err); }
+    } catch (err) { conErr("[userscript " + d.name + "]", err); noteRun(d.id, true, err); }
   }
   function injectRaw(code, name) {
     var s = mkEl(D, "script");
