@@ -1347,3 +1347,9 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 .seg button:disabled{cursor:not-allowed}
 .card-footer .fnote{margin:0 auto 0 0;flex:1 1 260px;min-width:0}
 .bt-err{display:block;color:var(--text-2);overflow-wrap:anywhere;margin-top:2px}
+/* footers wrap: a long note takes its own line, the buttons stay at the right */
+.card-footer{flex-wrap:wrap}
+.select.cap,.irow>.select,.fc>.select{max-width:300px;justify-self:start}
+@media (max-width:640px){
+  .card-footer .fnote{flex:1 1 100%;margin:0}
+}

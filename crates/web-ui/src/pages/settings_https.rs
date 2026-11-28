@@ -240,23 +240,29 @@ pub fn HttpsCard() -> impl IntoView {
                 </Show>
 
                 <Show when=move || mode.get() == "uploaded">
-                    <div class="card-b">
-                        <label class="lname" for="https-cert">"Certificate chain (PEM, server certificate first)"</label>
-                        <textarea id="https-cert" class="input" rows="5" spellcheck="false"
-                            placeholder="-----BEGIN CERTIFICATE-----"
-                            prop:value=move || cert_pem.get()
-                            on:input=move |ev| cert_pem.set(event_target_value(&ev))></textarea>
-                        <label class="lname" for="https-key" style="margin-top:8px;display:block">"Private key (PEM)"</label>
-                        <textarea id="https-key" class="input" rows="4" spellcheck="false" autocomplete="off"
-                            placeholder="-----BEGIN PRIVATE KEY-----"
-                            prop:value=move || key_pem.get()
-                            on:input=move |ev| key_pem.set(event_target_value(&ev))></textarea>
-                        <div style="margin-top:8px">
-                            <button class="btn primary sm" type="button"
-                                disabled=move || busy.get() || cert_pem.get().trim().is_empty() || key_pem.get().trim().is_empty()
-                                on:click=move |_| upload()>"Upload and use"</button>
-                            <small class="hint" style="margin-left:8px">"The key is stored on the server with owner-only permissions and is never shown again."</small>
+                    <div class="frow">
+                        <div class="fl">
+                            <span class="lname">"Certificate files"</span>
+                            <small>"The key is stored on the server with owner-only permissions and is never shown again."</small>
                         </div>
+                        <div class="fc">
+                            <label class="lname" for="https-cert">"Certificate chain (PEM, server certificate first)"</label>
+                            <textarea id="https-cert" class="input" rows="5" spellcheck="false"
+                                placeholder="-----BEGIN CERTIFICATE-----"
+                                prop:value=move || cert_pem.get()
+                                on:input=move |ev| cert_pem.set(event_target_value(&ev))></textarea>
+                            <label class="lname" for="https-key">"Private key (PEM)"</label>
+                            <textarea id="https-key" class="input" rows="4" spellcheck="false" autocomplete="off"
+                                placeholder="-----BEGIN PRIVATE KEY-----"
+                                prop:value=move || key_pem.get()
+                                on:input=move |ev| key_pem.set(event_target_value(&ev))></textarea>
+                            <div>
+                                <button class="btn primary sm" type="button"
+                                    disabled=move || busy.get() || cert_pem.get().trim().is_empty() || key_pem.get().trim().is_empty()
+                                    on:click=move |_| upload()>"Upload and use"</button>
+                            </div>
+                        </div>
+                        <div></div>
                     </div>
                 </Show>
 

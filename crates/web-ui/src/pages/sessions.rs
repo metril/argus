@@ -138,7 +138,7 @@ fn SessionsInner() -> impl IntoView {
         <div class="card">
             <div class="card-h">
                 <h3>"Active sessions"</h3><span class="sub">"All users"</span>
-                <div class="r"><ConfirmButton label="Revoke all except mine" confirm_label="Sign out others?" on_confirm=revoke_others /></div>
+                <div class="r"><ConfirmButton no_icon=true label="Revoke all except mine" confirm_label="Sign out others?" on_confirm=revoke_others /></div>
             </div>
             <Scroller feed=sessions class="tbl-wrap">
                 <table class="tbl rc" role="table">
@@ -159,7 +159,7 @@ fn SessionsInner() -> impl IntoView {
                                         <td role="cell" class="r">{if s.current {
                                             view! { <span class="dim">"current"</span> }.into_any()
                                         } else {
-                                            view! { <ConfirmButton label="Revoke" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
+                                            view! { <ConfirmButton no_icon=true label="Revoke" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
                                         }}</td>
                                     </tr>
                                 }
@@ -191,7 +191,7 @@ fn SessionsInner() -> impl IntoView {
                                         <td role="cell" class="r">{if t.revoked {
                                             view! { <span class="dim">"revoked"</span> }.into_any()
                                         } else {
-                                            view! { <ConfirmButton label="Revoke" confirm_label="Confirm revoke" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
+                                            view! { <ConfirmButton no_icon=true label="Revoke" confirm_label="Confirm revoke" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
                                         }}</td>
                                     </tr>
                                 }

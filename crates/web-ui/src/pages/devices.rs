@@ -361,7 +361,7 @@ pub fn DevicesPage() -> impl IntoView {
                                                 {if has_token { "Reissue token" } else { "Issue token" }}
                                             </button>
                                             {has_token.then(|| view! {
-                                                <ConfirmButton label="Revoke token" confirm_label="Revoke?"
+                                                <ConfirmButton no_icon=true label="Revoke token" confirm_label="Revoke?"
                                                     on_confirm=Callback::new(move |()| revoke(dr.clone())) />
                                             })}
                                             <ConfirmButton label="Delete" confirm_label="Delete?"

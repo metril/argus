@@ -310,7 +310,7 @@ pub fn BypassPage() -> impl IntoView {
                     </span>
                     <span class="ba">
                         <button class="btn sm" type="button" on:click=move |_| check_now()>"Retry now"</button>
-                        <ConfirmButton
+                        <ConfirmButton no_icon=true
                             label="Decrypt anyway"
                             confirm_label="Decrypt anyway?"
                             on_confirm=Callback::new(move |()| set_setting(UpdateBypassSettings { decrypt_without_lists: Some(true), ..Default::default() }, "Decryption enabled without bypass lists"))

@@ -197,7 +197,7 @@ pub fn TokensPage() -> impl IntoView {
                             <span class="rv">
                                 {live.then(|| {
                                     let id = t.id.clone();
-                                    view! { <ConfirmButton label="Revoke" confirm_label="Revoke?" cancel=true
+                                    view! { <ConfirmButton no_icon=true label="Revoke" confirm_label="Revoke?" cancel=true
                                         on_confirm=Callback::new(move |_| revoke.run(id.clone())) /> }
                                 })}
                             </span>
@@ -305,7 +305,7 @@ pub fn TokensPage() -> impl IntoView {
                     let (id1, id2, id3, id4) = (t.id.clone(), t.id.clone(), t.id.clone(), t.id.clone());
                     view! {
                         {live.then(|| view! {
-                            <span class="tk-fl"><ConfirmButton large=true label="Revoke" confirm_label="Revoke?" cancel=true
+                            <span class="tk-fl"><ConfirmButton no_icon=true large=true label="Revoke" confirm_label="Revoke?" cancel=true
                                 on_confirm=Callback::new(move |_| { drawer_open.set(false); revoke.run(id1.clone()); }) /></span>
                         })}
                         <button type="button" class="btn" on:click=move |_| go_a.run(format!("/tokens/new?from={id2}"))>"Duplicate"</button>

@@ -294,7 +294,7 @@ fn PolicyTop(reload: RwSignal<u32>) -> impl IntoView {
                 </div>
                 <div class="irow">
                     <div class="lbl"><label for="menu-btn-sel">"Userscript menu button"</label><small>"Corner button listing GM menu commands, without the panel"</small></div>
-                    <select class="select" id="menu-btn-sel"
+                    <select class="select cap" id="menu-btn-sel"
                         prop:value=move || panel.get().map(|p| p.menu_button).unwrap_or_default()
                         on:change=move |ev| ep_menu(PanelSettingsInput {
                             menu_button: Some(event_target_value(&ev)), ..Default::default()
@@ -346,7 +346,7 @@ fn TempCard(reload: RwSignal<u32>) -> impl IntoView {
                 <span class="sub">"Granted from the in-page panel. They expire on their own."</span>
                 <div class="r">
                     <Show when=move || !grants.get().is_empty()>
-                        <ConfirmButton label="Revoke all" confirm_label="Revoke all?" on_confirm=revoke_all />
+                        <ConfirmButton no_icon=true label="Revoke all" confirm_label="Revoke all?" on_confirm=revoke_all />
                     </Show>
                 </div>
             </div>
@@ -372,7 +372,7 @@ fn TempCard(reload: RwSignal<u32>) -> impl IntoView {
                                 <div class="trow">
                                     <span class="mono th" title=title>{what}</span>
                                     <span class="tm dim">{fmt_remaining(g.remaining_secs)}</span>
-                                    <ConfirmButton
+                                    <ConfirmButton no_icon=true
                                         label="Revoke"
                                         on_confirm=Callback::new(move |()| {
                                             let id = id.clone();
