@@ -28,9 +28,10 @@ pub use abp::{
 pub use ext::{classify_rejected, scriptlet_alias_table, ExtKind, ExtRule};
 pub use iplist::{IpRange, IpSet};
 
-/// Bumped whenever conversion output could change for the same input (part of the persisted
-/// engine's cache key).
-pub const CONVERTER_VERSION: u32 = 7;
+/// Bumped whenever conversion output could change for the same input, or what a build stores per
+/// list changes (row counts, extended-rule states): it is part of the persisted engine's cache
+/// key, so a bump makes the first start after an upgrade rebuild instead of loading stale figures.
+pub const CONVERTER_VERSION: u32 = 8;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

@@ -108,9 +108,9 @@ pub fn count_text(f: &FilterList) -> CountText {
         "0 applied \u{b7} all rules are duplicates".to_string()
     } else if also > 0 {
         format!(
-            "{} applied \u{b7} {} duplicates",
+            "{} applied \u{b7} {}",
             format_number(active as u64),
-            format_number(also as u64)
+            count_noun(also, "duplicate", "duplicates")
         )
     } else {
         format!("{} applied", format_number(active as u64))
@@ -1267,6 +1267,8 @@ mod tests {
         f.rule_count = 3;
         f.duplicate_count = Some(13929);
         assert_eq!(count_text(&f).plain(), "3 applied \u{b7} 13,929 duplicates");
+        f.duplicate_count = Some(1);
+        assert_eq!(count_text(&f).plain(), "3 applied \u{b7} 1 duplicate");
         f.rule_count = 0;
         f.redundant = true;
         assert_eq!(

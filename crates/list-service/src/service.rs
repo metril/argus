@@ -327,8 +327,6 @@ pub(crate) async fn read_capped(
     Ok(body)
 }
 
-/// Approximate rule count: non-empty, non-comment lines (replaced by the build report once the
-/// list is compiled).
 /// What a list row shows: rules applied, and duplicates (repeats plus rules a shorter rule
 /// covers). These are the page's own "Applied" and "Duplicates" counts for the same list.
 pub(crate) fn list_counts(report: &filter_engine::ListReport) -> (usize, usize) {
@@ -338,6 +336,8 @@ pub(crate) fn list_counts(report: &filter_engine::ListReport) -> (usize, usize) 
     )
 }
 
+/// Approximate rule count: non-empty, non-comment lines (replaced by the build report once the
+/// list is compiled).
 fn count_rules(content: &str) -> usize {
     content
         .lines()
