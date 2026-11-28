@@ -298,16 +298,24 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
                 })}
             </div>
             {move || outcome.get().map(|o| {
-                let surprised = !o.surprises.is_empty();
+                let surprised = o.surprised;
+                let none = o.rows.is_empty();
                 view! {
                     <div class=if surprised { "banner warn cat-out" } else { "banner ok cat-out" } role="status">
                         <Icon name=if surprised { "alert" } else { "check" } />
                         <span class="bt">
-                            {surprised.then(|| view! { <b>"This is not what the preview showed. "</b> })}
-                            {o.surprises.iter().map(|x| view! { <span class="cat-sur">{x.clone()}</span> }).collect_view()}
-                            {o.lines.iter().map(|x| view! { <span class="cat-line">{x.clone()}</span> }).collect_view()}
+                            {surprised.then(|| view! { <b class="cat-sur">"This is not what the preview showed."</b> })}
+                            {none.then(|| view! { <span class="cat-line">"Nothing changed."</span> })}
+                            {o.rows.iter().map(|r| view! {
+                                <span class="cat-line">
+                                    <span class="muted">{r.head}": "</span>
+                                    {r.items.iter().enumerate().map(|(i, it)| view! {
+                                        {(i > 0).then_some(", ")}{it.name.clone()}{it.extra.then(|| view! { <span class="muted">" (not in preview)"</span> })}
+                                    }).collect_view()}
+                                </span>
+                            }).collect_view()}
                         </span>
-                        <span class="ba"><button type="button" class="btn" on:click=move |_| outcome.set(None)>"Dismiss"</button></span>
+                        <button type="button" class="icon-btn sm" aria-label="Dismiss" on:click=move |_| outcome.set(None)><Icon name="x" /></button>
                     </div>
                 }
             })}

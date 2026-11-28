@@ -210,6 +210,8 @@ pub async fn get_custom_report(State(state): State<Arc<AppState>>) -> ApiResult<
 /// and IP lists; statistics are not affected. `list_id` and `list_name` name the list of the
 /// matching rule (or of the exception) when known. Without `source_url` the request is tested as
 /// loaded from its own site, so `$third-party` rules do not match; pass the page that loads it.
+/// `list_id` and `list_name` need `lists:read`. `protection_off` is true while protection is
+/// switched off: nothing is blocked then, whatever the rules say.
 #[utoipa::path(
     post, path = "/rules/test", tag = "rules",
     security(("bearer_auth" = ["rules:read"])),
@@ -218,6 +220,7 @@ pub async fn get_custom_report(State(state): State<Arc<AppState>>) -> ApiResult<
 )]
 pub async fn test_url(
     State(state): State<Arc<AppState>>,
+    Extension(p): Extension<Principal>,
     ApiJson(req): ApiJson<TestUrlRequest>,
 ) -> ApiResult<Json<TestUrlResponse>> {
     req.validate()?;
@@ -226,7 +229,11 @@ pub async fn test_url(
     // The live decision, as the proxy takes it: IP lists and the domain set (hosts-style lists)
     // first, then the engine. Without the bookkeeping, so statistics are not affected.
     let r = state.shared_engine.check_deferred(&req.url, &source, &kind);
-    let list_id = r.list_id.clone();
+    // Which list a rule came from is list data: only a caller who may read lists gets it.
+    let list_id = r
+        .list_id
+        .clone()
+        .filter(|_| p.has(api_types::Scope::ListsRead));
     let list_name = match &list_id {
         Some(id) => {
             let (st, id) = (state.clone(), id.clone());
@@ -243,6 +250,7 @@ pub async fn test_url(
         rewritten_url: r.rewritten_url,
         list_id,
         list_name,
+        protection_off: !state.shared_engine.is_enabled(),
     }))
 }
 

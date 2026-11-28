@@ -393,6 +393,9 @@ pub struct TestUrlResponse {
     /// Name of that list.
     #[serde(default)]
     pub list_name: Option<String>,
+    /// True while protection is switched off: nothing is blocked, whatever the rules say.
+    #[serde(default)]
+    pub protection_off: bool,
 }
 
 // ---------------------------------------------------------------------------

@@ -57,6 +57,7 @@ impl AuthState {
             }
             // `me()` already tried a (single-flight) refresh before giving up.
             Err(ApiError::Unauthorized | ApiError::Forbidden(_)) => {
+                super::draft::clear_all();
                 self.user.set(None);
             }
             Err(e) => {
@@ -118,7 +119,8 @@ impl AuthState {
         // Attempt to logout on server (ignore errors)
         let _ = client.logout().await;
 
-        // Clear local state
+        // Clear local state, and any unsaved text kept for the next person at this tab.
+        super::draft::clear_all();
         self.user.set(None);
         self.error.set(None);
         self.is_loading.set(false);

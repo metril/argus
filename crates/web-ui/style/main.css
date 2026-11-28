@@ -1071,7 +1071,7 @@ table.tk-t td.lu,table.tk-t td.ex{white-space:nowrap}
 .flp .fl-panel[hidden]{display:none}
 .fl-cq{container-type:inline-size;min-width:0}
 .flp .search.grow{max-width:360px}
-.flp .badge{height:18px;padding:0 7px;font-size:11px}
+.flp .badge{height:20px;padding:0 8px;font:500 11px/1 var(--font-mono);letter-spacing:.02em;text-transform:none;border:0;background:var(--surface-3);color:var(--text-2)}
 .flp .seg.sm button{height:22px;padding:0 8px;font-size:12px}
 
 /* lists */
@@ -1119,11 +1119,17 @@ table.tk-t td.lu,table.tk-t td.ex{white-space:nowrap}
 .flp h1:focus{outline:none}
 .lrow .why a{color:var(--accent)}
 
-/* info tooltip */
+/* info tooltip: a 24px hit area around a 14px glyph; a label and its icon are one unit (.tl) */
 .tip-wrap{display:inline-flex;align-items:center;flex:none}
-.tip{display:inline-grid;place-items:center;width:20px;height:20px;padding:0;border:0;border-radius:50%;background:none;color:var(--text-2);cursor:help}
+.tip{display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:50%;background:none;color:var(--text-2);cursor:help}
+.tip svg{width:14px;height:14px}
 .tip:hover,.tip:focus-visible{color:var(--text)}
-.tip.badge{width:auto;height:18px;padding:0 7px;border-radius:var(--r-pill);border:1px solid var(--line-strong);font:500 11px/1 var(--font-mono);letter-spacing:.04em;color:var(--text-2)}
+.tip:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.tl{display:inline-flex;align-items:center;gap:4px}
+.tl>.tip-wrap{margin-inline:-5px 0}
+.tl-t,.tl .sw .dim{font-size:var(--fs-13);color:var(--text-2);font-weight:400;line-height:20px;position:relative;top:1px}
+@supports (text-box:trim-both cap alphabetic){.tl-t,.tl .sw .dim{text-box:trim-both cap alphabetic;top:0}}
+.tip.badge{width:auto;height:20px;padding:0 8px;border-radius:var(--r-pill);border:0;background:var(--surface-3);font:500 11px/1 var(--font-mono);letter-spacing:.02em;color:var(--text-2)}
 .tipb{position:fixed;left:0;top:0;visibility:hidden;z-index:200;width:280px;max-width:calc(100vw - 16px);background:var(--text);color:var(--bg);padding:8px 10px;border-radius:var(--r-ctl);font:400 12px/1.45 var(--font-ui);box-shadow:var(--shadow);text-align:left;white-space:normal}
 .tipb[hidden]{display:none}
 
@@ -1163,7 +1169,7 @@ table.tk-t td.lu,table.tk-t td.ex{white-space:nowrap}
 .c-ignored{background:var(--ctl)}
 .lbox{border:1px solid var(--line);border-radius:var(--r-card);background:var(--surface);overflow:hidden;min-width:0}
 .lbox.rbox{max-height:340px;overflow:auto}
-.lscroll{position:relative;max-height:min(58vh,560px);overflow:auto;overscroll-behavior:contain}
+.lscroll{position:relative;overflow:auto;overscroll-behavior:contain}
 .lspace{position:relative}
 .lview{position:sticky;top:0;overflow:hidden}
 .lrows{will-change:transform}
@@ -1208,7 +1214,7 @@ li.flr.sk{height:48px}
   .flp .search.grow{max-width:none;flex:1 1 100%}
 }
 @media (max-width:560px){
-  .flp .seg.lf{-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}
+  .flp .banner .bt{flex-basis:calc(100% - 34px)}
 }
 
 /* my rules and test a URL */
@@ -1222,3 +1228,36 @@ li.flr.sk{height:48px}
 .tu-out code{overflow-wrap:anywhere}
 
 .flp .empty,.modal .srow .txt small{color:var(--text-2)}
+
+/* Filters: controls row, toolbar, viewer box, result panels */
+.fl-hline{display:flex;flex-wrap:wrap;align-items:center;gap:8px 24px}
+.fl-grp{display:inline-flex;align-items:center;gap:8px}
+.flp .seg.flt{flex-wrap:wrap;overflow:visible}
+.flp .seg.flt button{flex:0 0 auto}
+.fl-body{display:contents}
+.fl-body[hidden]{display:none}
+.fl-never{display:flex;flex-direction:column;gap:2px}
+.fl-box .vlist{scrollbar-gutter:auto}
+.flp .toolbar{display:grid;grid-template-columns:minmax(240px,1fr) auto auto auto;gap:8px;align-items:center}
+.flp .toolbar .search.grow{max-width:none}
+.flp .toolbar .fl-tbr{display:contents}
+.flp .goto .input{width:132px}
+input[type=number]{-moz-appearance:textfield;appearance:textfield}
+input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.cat-out .bt{display:flex;flex-direction:column;gap:2px}
+.cat-out b{font-weight:600}
+.cat-line{font-weight:400}
+.cat-filters .select{flex:1 1 140px;width:auto}
+@media (max-width:1100px){
+  .flp .toolbar{grid-template-columns:minmax(0,1fr) auto auto}
+  .flp .toolbar .search.grow,.flp .toolbar .seg.flt{grid-column:1/-1}
+  .flp .toolbar .goto{grid-column:1/3}
+  .flp .goto .input{width:100%}
+}
+@media (max-width:700px){
+  .toasts,body:has(.drawer) .toasts{top:auto;bottom:calc(var(--s3) + env(safe-area-inset-bottom,0px))}
+}
+.toast .x{display:inline-grid;place-items:center;width:32px;height:32px;margin:-8px -8px -8px var(--s2);padding:0;border-radius:var(--r-ctl);color:var(--text-2)}
+.toast .x:hover{background:var(--surface-2);color:var(--text)}
+.cat-out{flex-wrap:nowrap;align-items:flex-start}
+.cat-out .bt{flex:1 1 0}

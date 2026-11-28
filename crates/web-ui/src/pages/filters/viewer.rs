@@ -11,26 +11,34 @@ use leptos_router::hooks::{use_navigate, use_params_map};
 
 use super::build::{nudge_build_poll, watch_build, BuildWatch};
 use super::logic::{
-    cap_q, fetch_error_text, parse_line_anchor, pill_kind, segment_counts, summary_bar,
-    toggle_filter, verdict, waiting_text, LineFilter, RowStatus, Tone, ViewerKey,
+    cap_q, digits_only, fetch_error_text, parse_line_anchor, pill_kind, segment_counts,
+    summary_bar, toggle_filter, verdict, waiting_text, LineFilter, RowStatus, Tone, ViewerKey,
 };
-use super::window::{wanted, Chunk, Geometry, Need, Window, PAGE};
+use super::window::{box_height, cap_for_window, wanted, Chunk, Geometry, Need, Window, PAGE};
 use super::{
     focus_soon,
     lists::{remember_open, restore_list},
 };
 use crate::api::filters::{FilterList, LineSeek};
 use crate::api::{ApiClient, ApiError};
-use crate::components::{ConfirmButton, Icon, Layout, Pill, Segmented, Switch, Tip};
+use crate::components::{ConfirmButton, Icon, Layout, Pill, Segmented, Switch, Tip, TipLabel};
 use crate::pages::vlist::{query_get, query_set};
 use crate::state::{use_app_state, Toast};
 use crate::utils::{copy_text, format_number};
 
 const ROW_WIDE: f64 = 36.0;
-const ROW_NARROW: f64 = 104.0;
+const ROW_NARROW: f64 = 88.0;
 /// Width of the lines box under which rows stack (matches the CSS container query).
 const NARROW_PX: i32 = 640;
 const SKELETON_ROWS: usize = 10;
+
+/// The tallest the lines box may be in this window.
+fn window_cap() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.inner_height().ok())
+        .and_then(|h| h.as_f64())
+        .map_or(560.0, cap_for_window)
+}
 
 /// Why a page is being fetched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +206,8 @@ fn ListPage(id: String) -> impl IntoView {
     let win = RwSignal::new(Window::default());
     let first = RwSignal::new((0usize, 0.0f64));
     let view_h = RwSignal::new(560.0f64);
+    // The tallest the lines box may be; its real height is its rows up to this.
+    let cap_h = RwSignal::new(window_cap());
     let narrow = RwSignal::new(false);
     let inflight = RwSignal::new(false);
     let err = RwSignal::new(Option::<String>::None);
@@ -453,7 +463,6 @@ fn ListPage(id: String) -> impl IntoView {
         };
         let el: web_sys::HtmlElement = el.into();
         let top = el.scroll_top() as f64;
-        view_h.set(el.client_height() as f64);
         if (top - prog_top.get_value()).abs() > 2.0 && target.get_untracked().is_some() {
             target.set(None);
         }
@@ -465,10 +474,7 @@ fn ListPage(id: String) -> impl IntoView {
             let b: web_sys::HtmlElement = b.into();
             narrow.set(b.client_width() < NARROW_PX);
         }
-        if let Some(el) = scroll_ref.get_untracked() {
-            let el: web_sys::HtmlElement = el.into();
-            view_h.set(el.client_height() as f64);
-        }
+        cap_h.set(window_cap());
     };
     let resize = window_event_listener(leptos::ev::resize, move |_| measure());
     let resize = StoredValue::new_local(Some(resize));
@@ -690,6 +696,22 @@ fn ListPage(id: String) -> impl IntoView {
     };
     let show_skeleton =
         move || win.with(|w| w.is_empty()) && err.with(|e| e.is_none()) && !no_text.get();
+    // The box is as tall as its rows (placeholders while loading), up to the cap.
+    Effect::new(move |_| {
+        let total = win.with(|w| w.total);
+        let rows = if total == 0 && show_skeleton() {
+            SKELETON_ROWS
+        } else {
+            total
+        };
+        view_h.set(box_height(rows, row_h.get(), cap_h.get()));
+    });
+    // Back from the hidden "never downloaded" state the box has to be measured again.
+    Effect::new(move |_| {
+        if !no_text.get() {
+            Timeout::new(0, measure).forget();
+        }
+    });
     let empty_msg = move || {
         if no_text.get() {
             Some("There are no lines yet: the list has not been downloaded.")
@@ -715,8 +737,8 @@ fn ListPage(id: String) -> impl IntoView {
                 <div class="row">
                     <h1 id="fl-title" tabindex="-1">{move || list.with(|l| l.as_ref().map(|l| l.name.clone()).unwrap_or_default())}</h1>
                     {move || list.with(|l| l.as_ref().map(|l| { let s = RowStatus::of(l); view! { <Pill kind=s.kind() text=s.text() /> } }))}
-                    {move || list.with(|l| l.as_ref().is_some_and(|l| l.trusted)).then(|| view! { <Tip badge="trusted" text="Can rewrite pages and run scripts." /> })}
-                    {move || list.with(|l| l.as_ref().is_some_and(|l| l.allowlist)).then(|| view! { <span class="badge">"allowlist"</span> })}
+                    {move || list.with(|l| l.as_ref().is_some_and(|l| l.trusted)).then(|| view! { <Tip badge="Trusted" text="Can rewrite pages and run scripts." /> })}
+                    {move || list.with(|l| l.as_ref().is_some_and(|l| l.allowlist)).then(|| view! { <span class="badge">"Allowlist"</span> })}
                 </div>
                 <div class="row fl-url">
                     <span class="mono muted url" title=move || list.with(|l| l.as_ref().map(|l| l.url.clone()).unwrap_or_default())>
@@ -730,16 +752,16 @@ fn ListPage(id: String) -> impl IntoView {
                 <button type="button" class="btn" on:click=update>"Update"</button>
             </div>
         </div>
-        <div class="row fl-hline">
-            <span class="row">
+        <div class="fl-hline">
+            <span class="tl">
                 <Switch label="Trusted" text=Signal::derive(|| "Trusted".to_string())
                     checked=Signal::derive(move || list.with(|l| l.as_ref().is_some_and(|l| l.trusted)))
                     disabled=Signal::derive(move || flag_busy.get() || list.with(|l| l.is_none()))
                     on_change=Callback::new(move |v: bool| set_flag.run((true, v))) />
-                <Tip text="Lets this list rewrite pages and run scripts. Turn on only for lists you trust." label="About Trusted" />
+                <Tip text="Turn on only for lists you trust: they can rewrite pages and run scripts." label="About Trusted" />
             </span>
-            <span class="row">
-                <span class="muted">"Type"</span>
+            <span class="fl-grp">
+                <TipLabel text="Type" tip="A blocklist blocks what it lists; an allowlist always lets it through." tip_label="About the list type" />
                 <Segmented label="Type" class="sm" options=type_options
                     value=Signal::derive(move || match pending_type.get() {
                         Some(true) => "allow".to_string(),
@@ -752,7 +774,6 @@ fn ListPage(id: String) -> impl IntoView {
                         let want = v == "allow";
                         pending_type.set((want != allowlist()).then_some(want));
                     }) />
-                <Tip text="Blocklist: blocks what it lists. Allowlist: never blocks what it lists." label="About the list type" />
             </span>
         </div>
         {move || pending_type.get().map(|to_allow| view! {
@@ -789,7 +810,7 @@ fn ListPage(id: String) -> impl IntoView {
             view! {
                 <div class="banner info" role="status"><Icon name="info" /><span class="bt">
                     {if off {
-                        "This list is off. It is judged on its own, not in the current build, so nothing is marked as also in another list."
+                        "This list is off. It is judged on its own, not in the current build, so nothing is marked as a duplicate."
                     } else {
                         "This list changed since the last build. It is judged on its own, not in the current build, until the next build finishes."
                     }}
@@ -802,6 +823,13 @@ fn ListPage(id: String) -> impl IntoView {
         {move || notice.get().map(|n| view! {
             <div class="banner info" role="status"><Icon name="info" /><span class="bt">{n}</span></div>
         })}
+        {move || no_text.get().then(|| view! {
+            <div class="card tk-card fl-never" role="status">
+                <b>"No rules yet."</b>
+                <span class="muted">"This list has never downloaded. Update tries again."</span>
+            </div>
+        })}
+        <div class="fl-body" hidden=move || no_text.get()>
         <div class="card tk-card fl-sum">
             <div class="sumbar" role="group" aria-label="Rule outcomes">
                 {move || counts.with(summary_bar).into_iter().filter(|s| s.count > 0).map(|s| {
@@ -838,16 +866,16 @@ fn ListPage(id: String) -> impl IntoView {
                         debounce.set_value(Some(Timeout::new(250, move || q.set(cap_q(&v)))));
                     } />
             </div>
-            <Segmented class="flt lf" label="Show lines" options=line_options
+            <Segmented class="flt" label="Show lines" options=line_options
                 value=Signal::derive(move || filter.get().segment_value())
                 counts=seg_counts
                 on_change=Callback::new(move |v: String| filter.set(LineFilter::from_key(&v))) />
-            <span class="tbr">
+            <span class="tbr fl-tbr">
                 <div class="goto">
                     <label class="sr" for="lgoto">"Go to line"</label>
-                    <input id="lgoto" class="input mono" type="number" min="1" inputmode="numeric" placeholder="Go to line"
+                    <input id="lgoto" class="input mono" type="text" inputmode="numeric" autocomplete="off" placeholder="Go to line"
                         prop:value=move || goto_text.get()
-                        on:input=move |ev| goto_text.set(event_target_value(&ev))
+                        on:input=move |ev| goto_text.set(digits_only(&event_target_value(&ev)))
                         on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { ev.prevent_default(); submit_goto() } />
                 </div>
                 <Switch label="Show comments" text=Signal::derive(|| "Show comments".to_string())
@@ -858,6 +886,7 @@ fn ListPage(id: String) -> impl IntoView {
             <div class="lbox" id="fl-lbox" node_ref=box_ref>
                 <div class="lrow lh" aria-hidden="true"><span>"Line"</span><span>"Rule"</span><span>"Status"</span><span>"Reason"</span></div>
                 <div class="lscroll" id="fl-lines" node_ref=scroll_ref tabindex="0" role="region" aria-label="List lines"
+                    style=move || format!("height:{}px", view_h.get())
                     on:scroll=on_scroll>
                     <div class="lspace" style=move || format!("height:{}px", space_px())>
                         <div class="lview" style=move || format!("height:{}px;--lh:{}px", space_px().min(view_h.get()), row_h.get())>
@@ -901,6 +930,7 @@ fn ListPage(id: String) -> impl IntoView {
                     if total > 0 && end { "End of list" } else if total > 0 { "Scroll for more" } else { "" }
                 }}</span>
             </div>
+        </div>
         </div>
     }
 }

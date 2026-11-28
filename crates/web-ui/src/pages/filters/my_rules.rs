@@ -4,39 +4,24 @@ use super::build::nudge_build_poll;
 use super::logic::{editor_status, is_problem, line_from_validate, pill_kind, rule_count, verdict};
 use crate::api::ApiClient;
 use crate::components::{ConfirmButton, Icon, Pill, Segmented};
-use crate::state::use_app_state;
+use crate::state::draft::{self, Draft, Restore};
+use crate::state::{use_app_state, use_auth_state};
 use api_types::ValidateRulesResponse;
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 
 const LINE_PX: i32 = 19;
 
-const DRAFT_KEY: &str = "argus.filters.my-rules.draft";
-
-/// The unsaved text kept for this browser tab (`sessionStorage`), if any.
-fn draft_load() -> Option<String> {
-    web_sys::window()?
-        .session_storage()
-        .ok()??
-        .get_item(DRAFT_KEY)
-        .ok()?
-}
-
-fn draft_save(text: &str) {
-    if let Some(Ok(Some(st))) = web_sys::window().map(|w| w.session_storage()) {
-        let _ = st.set_item(DRAFT_KEY, text);
-    }
-}
-
-fn draft_clear() {
-    if let Some(Ok(Some(st))) = web_sys::window().map(|w| w.session_storage()) {
-        let _ = st.remove_item(DRAFT_KEY);
-    }
-}
-
 #[component]
 pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
     let app = use_app_state();
+    // Drafts belong to the signed-in account; with none, nothing is kept or restored.
+    let user_id = use_auth_state()
+        .user
+        .get_untracked()
+        .map(|u| u.id)
+        .unwrap_or_default();
+    let uid = StoredValue::new(user_id);
     let text = RwSignal::new(String::new());
     let saved = RwSignal::new(String::new());
     let etag = RwSignal::new(Option::<String>::None);
@@ -59,15 +44,23 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
     Effect::new(move |_| dirty.set(text.get() != saved.get()));
     // Whatever is typed is kept for this tab, so a reload or a stray click never loses it.
     Effect::new(move |_| {
-        let (t, s, ok) = (text.get(), saved.get(), loaded.get());
-        if !ok {
+        let (t, s, tag, ok) = (text.get(), saved.get(), etag.get(), loaded.get());
+        // While the saved rules and the draft disagree, the draft keeps the base it was typed on.
+        if !ok || conflict.get() || uid.with_value(String::is_empty) {
             return;
         }
+        let user = uid.get_value();
         draft_t.set_value(Some(Timeout::new(250, move || {
             if t == s {
-                draft_clear();
+                draft::clear(&user);
             } else {
-                draft_save(&t);
+                // What it was typed over travels with it, so a later restore can tell.
+                draft::save(&Draft {
+                    user,
+                    base_etag: tag,
+                    base_hash: draft::hash_text(&s),
+                    text: t,
+                });
             }
         })));
     });
@@ -102,17 +95,25 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
     };
 
     let load = move || {
+        let user = uid.get_value();
         wasm_bindgen_futures::spawn_local(async move {
             match ApiClient::new().get_custom_rules().await {
                 Ok((resp, tag)) => {
-                    // Text typed before a reload or a close comes back, with a notice.
-                    let draft = draft_load().filter(|d| *d != resp.rules);
-                    let _ = restored.try_set(draft.is_some());
-                    let _ = text.try_set(draft.unwrap_or_else(|| resp.rules.clone()));
+                    // Text typed before a reload or a close comes back, with a notice. When the
+                    // saved rules changed since it was typed, the user chooses instead.
+                    let mine = (!user.is_empty()).then(|| draft::load(&user)).flatten();
+                    let (shown, was_restored, was_stale) =
+                        match draft::judge(mine, &tag, &resp.rules) {
+                            Restore::Nothing => (resp.rules.clone(), false, false),
+                            Restore::Restored(t) => (t, true, false),
+                            Restore::Stale(t) => (t, false, true),
+                        };
+                    let _ = restored.try_set(was_restored);
+                    let _ = text.try_set(shown);
                     let _ = saved.try_set(resp.rules);
                     let _ = etag.try_set(tag);
                     let _ = load_err.try_set(None);
-                    let _ = conflict.try_set(false);
+                    let _ = conflict.try_set(was_stale);
                     let _ = save_err.try_set(None);
                     check();
                 }
@@ -136,6 +137,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
             save_err.set(None);
             let rules = text.get_untracked();
             let app = app.clone();
+            let user = uid.get_value();
             wasm_bindgen_futures::spawn_local(async move {
                 match ApiClient::new().update_custom_rules(&rules, &tag).await {
                     Ok((_, new_tag)) => {
@@ -143,7 +145,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
                         saved.set(rules);
                         conflict.set(false);
                         restored.set(false);
-                        draft_clear();
+                        draft::clear(&user);
                         nudge_build_poll();
                         app.success("Rules saved, engine recompiling");
                     }
@@ -168,8 +170,10 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
             save_err.set(None);
             let save_with = save_with.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match ApiClient::new().custom_rules_etag().await {
-                    Ok(tag) => {
+                match ApiClient::new().get_custom_rules().await {
+                    Ok((theirs, tag)) => {
+                        // Their version becomes the base; what is typed stays.
+                        saved.set(theirs.rules);
                         etag.set(tag.clone());
                         conflict.set(false);
                         saving.set(false);
@@ -197,7 +201,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
         move |_| take_etag(false)
     };
     let reload_theirs = Callback::new(move |()| {
-        draft_clear();
+        draft::clear(&uid.get_value());
         restored.set(false);
         load();
     });
@@ -262,7 +266,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
             })}
             {move || conflict.get().then(|| view! {
                 <div class="banner warn" role="alert"><Icon name="alert" />
-                    <span class="bt"><b>"These rules changed somewhere else."</b>" Choose what happens to what you typed."</span>
+                    <span class="bt"><b>"These rules changed somewhere else."</b>" Keep editing means your next Save replaces the other version."</span>
                     <span class="ba">
                         <ConfirmButton large=true no_icon=true cancel=true label="Reload theirs" confirm_label="Discard mine?" on_confirm=reload_theirs />
                         <button type="button" class="btn" disabled=move || saving.get() on:click=keep_editing.clone()>"Keep editing"</button>
@@ -272,7 +276,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
             {move || save_err.get().map(|e| view! { <div class="banner err" role="alert"><Icon name="alert" /><span class="bt">{e}</span></div> })}
             <div class="card-footer">
                 <span class="dim" aria-live="polite">{move || editor_status(rule_count(&text.get()), report.with(|r| r.as_ref().map(|_| problems.get())), dirty.get())}</span>
-                <button type="button" class="btn primary" disabled=move || saving.get() || !dirty.get() || !loaded.get() on:click=save>
+                <button type="button" class="btn primary" disabled=move || saving.get() || conflict.get() || !dirty.get() || !loaded.get() on:click=save>
                     {move || if saving.get() { "Saving…" } else { "Save" }}
                 </button>
             </div>

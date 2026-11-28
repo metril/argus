@@ -15,6 +15,7 @@ use leptos::prelude::*;
 
 use crate::components::{Layout, Tabs};
 
+pub use guard::install_pop_guard;
 pub use viewer::FilterViewPage;
 
 use build::watch_build;
@@ -84,8 +85,11 @@ pub fn FiltersPage() -> impl IntoView {
                 </div>
             </div>
             <LeaveGuard guard=guard on_keep=Callback::new(move |()| {
-                crate::components::tabs::push_tab("rules", false);
-                tab.set("rules".to_string());
+                // Back to the editor, unless it is already showing.
+                if tab.get_untracked() != "rules" {
+                    crate::components::tabs::push_tab("rules", false);
+                    tab.set("rules".to_string());
+                }
             }) />
             <Tabs items=items active=tab label="Filters sections" />
             <div role="tabpanel" id="panel-lists" aria-labelledby="tab-lists" class="fl-panel" hidden=move || tab.get() != "lists">

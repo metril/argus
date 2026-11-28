@@ -136,6 +136,23 @@ pub fn Tip(
     }
 }
 
+/// A text label with its info icon as one unit: `Label (i)`. The icon sits 4px from the label
+/// and is centred on the capitals; the hit area stays 24px.
+#[component]
+pub fn TipLabel(
+    /// The label.
+    #[prop(into)]
+    text: String,
+    /// One short plain sentence.
+    #[prop(into)]
+    tip: String,
+    /// Accessible name of the icon button.
+    #[prop(into)]
+    tip_label: String,
+) -> impl IntoView {
+    view! { <span class="tl"><span class="tl-t">{text}</span><Tip text=tip label=tip_label /></span> }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

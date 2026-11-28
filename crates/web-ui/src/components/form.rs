@@ -148,7 +148,7 @@ pub fn Segmented(
                         }
                     >
                         {l}
-                        {counts.map(|c| view! { {move || c.get().get(idx).map(|n| view! { <span class="n">{n.to_string()}</span> })} })}
+                        {counts.map(|c| view! { {move || c.get().get(idx).map(|n| view! { <span class="n">{crate::utils::format_number(*n as u64)}</span> })} })}
                     </button>
                 }
             }).collect_view()}

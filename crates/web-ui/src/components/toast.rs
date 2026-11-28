@@ -3,6 +3,7 @@
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 
+use super::icon::Icon;
 use crate::state::{use_app_state, Toast};
 
 /// Container showing all active toasts.
@@ -36,7 +37,7 @@ fn ToastItem(toast: Toast, on_close: Callback<()>) -> impl IntoView {
             {toast.action.map(|a| view! {
                 <button type="button" class="btn sm toast-act" on:click=move |_| { a.run.run(()); on_close.run(()); }>{a.label}</button>
             })}
-            <button type="button" class="x" aria-label="Dismiss" on:click=move |_| on_close.run(())>"x"</button>
+            <button type="button" class="x" aria-label="Dismiss" on:click=move |_| on_close.run(())><Icon name="x" /></button>
         </div>
     }
 }

@@ -239,7 +239,7 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
             <div class="flr-n">
                 <a class="lnk flr-nm" href=format!("/filters/{href_id}") title=move || r.with(|f| f.name.clone())
                     on:click=move |_| remember_open(&id)>{move || r.with(|f| f.name.clone())}</a>
-                {move || r.with(|f| f.trusted).then(|| view! { <Tip badge="trusted" text="Can rewrite pages and run scripts." /> })}
+                {move || r.with(|f| f.trusted).then(|| view! { <Tip badge="Trusted" text="Can rewrite pages and run scripts." /> })}
                 {move || r.with(|f| f.allowlist).then(|| view! { <span class="badge">"allowlist"</span> })}
             </div>
             <div class="flr-s">

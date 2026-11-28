@@ -2,6 +2,9 @@
 //! in-page banner (Leave / Keep editing) for links, the Back and Forward buttons, and navigation
 //! started from code (for example "View contents" in a list row).
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 use wasm_bindgen::{closure::Closure, JsCast};
@@ -55,12 +58,85 @@ fn here() -> (String, String) {
     (path, rest)
 }
 
+/// What a Back or Forward step means for unsaved edits.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PopStep {
+    /// Nothing to protect, or still on this page (a tab change loses nothing).
+    Allow,
+    /// To another page with unsaved edits: put the address back and ask.
+    Block,
+}
+
+pub fn pop_step(was: &str, now: &str, dirty: bool) -> PopStep {
+    if dirty && was != now {
+        PopStep::Block
+    } else {
+        PopStep::Allow
+    }
+}
+
+/// Told where a blocked step wanted to go.
+type OnBlock = Rc<dyn Fn(String)>;
+
+thread_local! {
+    static DIRTY: Cell<bool> = const { Cell::new(false) };
+    static ON_BLOCK: RefCell<Option<OnBlock>> = const { RefCell::new(None) };
+    static INSTALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Watch Back and Forward for the whole app, from before the router starts. The router follows
+/// a step as soon as it hears of it (and would unmount this page first), so the guard has to be
+/// the first listener; it is told by `LeaveGuard` whether there is anything to protect. The
+/// address has already changed when this fires: within the page (a tab change) nothing is lost;
+/// to another page, put the address back and ask.
+pub fn install_pop_guard() {
+    if INSTALLED.with(|i| i.replace(true)) {
+        return;
+    }
+    let pop = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+        let (path, rest) = here();
+        // Where the page was before this step: kept up to date by tab changes and by this very
+        // handler, on every step, whether or not there is anything to protect.
+        let (cur_path, cur_rest) = crate::components::tabs::last_location()
+            .unwrap_or_else(|| (path.clone(), rest.clone()));
+        let on_block = ON_BLOCK.with(|b| b.borrow().clone());
+        let dirty_now = DIRTY.with(Cell::get);
+        match on_block {
+            Some(on_block) if pop_step(&cur_path, &path, dirty_now) == PopStep::Block => {
+                // The router must not follow it.
+                ev.stop_immediate_propagation();
+                if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
+                    let _ = h.push_state_with_url(
+                        &wasm_bindgen::JsValue::NULL,
+                        "",
+                        Some(&format!("{cur_path}{cur_rest}")),
+                    );
+                }
+                crate::components::tabs::remember_location(cur_path, cur_rest);
+                on_block(format!("{path}{rest}"));
+            }
+            _ => crate::components::tabs::remember_location(path, rest),
+        }
+    });
+    if let Some(w) = web_sys::window() {
+        let _ = w.add_event_listener_with_callback_and_bool(
+            "popstate",
+            pop.as_ref().unchecked_ref(),
+            true,
+        );
+    }
+    pop.forget();
+}
+
 /// Ask before leaving. `on_keep` is called when the user chooses to keep editing.
 #[component]
 pub fn LeaveGuard(guard: NavGuard, on_keep: Callback<()>) -> impl IntoView {
     let navigate = use_navigate();
     let (dirty, pending) = (guard.dirty, guard.pending);
-    let at = StoredValue::new_local(here());
+    {
+        let (p, r) = here();
+        crate::components::tabs::remember_location(p, r);
+    }
 
     let unload = window_event_listener_untyped("beforeunload", move |ev: web_sys::Event| {
         if dirty.try_get_untracked().unwrap_or(false) {
@@ -83,55 +159,26 @@ pub fn LeaveGuard(guard: NavGuard, on_keep: Callback<()>) -> impl IntoView {
             pending.set(Some(h));
         }
     });
-    // Back and Forward: the address has already changed when this fires. Within this page (a
-    // tab change) nothing is lost; to another page, put the address back and ask.
-    let pop = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
-        if !dirty.try_get_untracked().unwrap_or(false) {
-            return;
-        }
-        let (path, rest) = here();
-        let (cur_path, cur_rest) = at.get_value();
-        if path == cur_path {
-            at.set_value((path, rest));
-            return;
-        }
-        // The router must not follow it.
-        ev.stop_immediate_propagation();
-        if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
-            let _ = h.push_state_with_url(
-                &wasm_bindgen::JsValue::NULL,
-                "",
-                Some(&format!("{cur_path}{cur_rest}")),
-            );
-        }
-        pending.set(Some(format!("{path}{rest}")));
-    });
     if let Some(w) = web_sys::window() {
         let _ = w.add_event_listener_with_callback_and_bool(
             "click",
             click.as_ref().unchecked_ref(),
             true,
         );
-        let _ = w.add_event_listener_with_callback_and_bool(
-            "popstate",
-            pop.as_ref().unchecked_ref(),
-            true,
-        );
     }
-    let holder = StoredValue::new_local(Some((unload, click, pop)));
+    ON_BLOCK.with(|b| *b.borrow_mut() = Some(Rc::new(move |to: String| pending.set(Some(to)))));
+    Effect::new(move |_| DIRTY.with(|d| d.set(dirty.get())));
+    let holder = StoredValue::new_local(Some((unload, click)));
     on_cleanup(move || {
+        DIRTY.with(|d| d.set(false));
+        ON_BLOCK.with(|b| *b.borrow_mut() = None);
         holder.try_update_value(|h| {
-            if let Some((u, c, p)) = h.take() {
+            if let Some((u, c)) = h.take() {
                 u.remove();
                 if let Some(w) = web_sys::window() {
                     let _ = w.remove_event_listener_with_callback_and_bool(
                         "click",
                         c.as_ref().unchecked_ref(),
-                        true,
-                    );
-                    let _ = w.remove_event_listener_with_callback_and_bool(
-                        "popstate",
-                        p.as_ref().unchecked_ref(),
                         true,
                     );
                 }
@@ -159,5 +206,18 @@ pub fn LeaveGuard(guard: NavGuard, on_keep: Callback<()>) -> impl IntoView {
                 </div>
             }
         })}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_to_another_page_is_blocked_only_with_unsaved_edits() {
+        assert_eq!(pop_step("/filters", "/dashboard", true), PopStep::Block);
+        assert_eq!(pop_step("/filters", "/dashboard", false), PopStep::Allow);
+        // A tab change stays on /filters: nothing is lost.
+        assert_eq!(pop_step("/filters", "/filters", true), PopStep::Allow);
     }
 }

@@ -3,6 +3,20 @@
 use leptos::prelude::*;
 use wasm_bindgen::{closure::Closure, JsCast};
 
+thread_local! {
+    static LAST: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The address (path, query and hash) the page last knew it was at: set by tab changes and by
+/// whoever watches Back and Forward, so a guard never works from a stale one.
+pub fn last_location() -> Option<(String, String)> {
+    LAST.with(|l| l.borrow().clone())
+}
+
+pub fn remember_location(path: String, rest: String) {
+    LAST.with(|l| *l.borrow_mut() = Some((path, rest)));
+}
+
 /// Record a tab change in the history (`?tab=id`, or no query for the default tab) so Back works.
 pub fn push_tab(id: &str, is_default: bool) {
     if let Some(w) = web_sys::window() {
@@ -13,6 +27,11 @@ pub fn push_tab(id: &str, is_default: bool) {
                 format!("{path}?tab={id}")
             };
             let _ = h.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
+            let (p, q) = match url.split_once('?') {
+                Some((p, q)) => (p.to_string(), format!("?{q}")),
+                None => (url.clone(), String::new()),
+            };
+            remember_location(p, q);
         }
     }
 }

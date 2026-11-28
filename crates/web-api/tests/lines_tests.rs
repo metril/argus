@@ -692,3 +692,38 @@ async fn adding_a_trusted_list_is_audited_like_turning_trust_on() {
     assert_eq!(trust.len(), 1, "{log}");
     assert_eq!(trust[0]["target"], "t1");
 }
+
+#[tokio::test]
+async fn url_test_names_the_list_only_for_lists_read_and_reports_protection_off() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    add(&ctx, "dc", "||doubleclick.net^\n", true).await;
+    ctx.state.list_service.reload_now().await;
+    let body = json!({"url": "https://doubleclick.net/ads.js", "resource_type": "script"});
+    let narrow = ctx.token(&admin, &["rules:read"]).await;
+    let t: Value = ctx
+        .bearer("POST", "/api/v1/rules/test", &narrow)
+        .json(&body)
+        .await
+        .json();
+    assert_eq!(t["blocked"], true);
+    assert!(
+        t["list_id"].is_null() && t["list_name"].is_null(),
+        "no lists:read, no list: {t}"
+    );
+    assert_eq!(t["protection_off"], false);
+    let wide = ctx.token(&admin, &["rules:read", "lists:read"]).await;
+    let t: Value = ctx
+        .bearer("POST", "/api/v1/rules/test", &wide)
+        .json(&body)
+        .await
+        .json();
+    assert_eq!(t["list_id"], "dc");
+    // Protection off: nothing is blocked, and the answer says why.
+    ctx.state.shared_engine.set_enabled(false);
+    let t: Value = admin.post("/api/v1/rules/test").json(&body).await.json();
+    assert_eq!(
+        (t["blocked"].clone(), t["protection_off"].clone()),
+        (false.into(), true.into())
+    );
+}

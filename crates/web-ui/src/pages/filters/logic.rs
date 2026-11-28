@@ -105,10 +105,10 @@ pub fn count_text(f: &FilterList) -> CountText {
             format!("{} when on", count_noun(active, "rule", "rules"))
         }
     } else if f.redundant && active == 0 {
-        "0 active \u{b7} all rules already in other lists".to_string()
+        "0 active \u{b7} all rules are duplicates".to_string()
     } else if also > 0 {
         format!(
-            "{} active \u{b7} {} also in other lists",
+            "{} active \u{b7} {} duplicates",
             format_number(active as u64),
             format_number(also as u64)
         )
@@ -218,7 +218,7 @@ impl LineFilter {
             Self::Network => "Network",
             Self::Cosmetic => "Cosmetic",
             Self::Extended => "Extended",
-            Self::Duplicate => "Duplicate",
+            Self::Duplicate => "Duplicates",
             Self::Issues => "Issues",
             Self::Applied => "Applied",
             Self::Ignored => "Ignored",
@@ -298,7 +298,7 @@ pub fn summary_bar(counts: &BTreeMap<String, usize>) -> Vec<BarSeg> {
         ),
         (
             "also",
-            "Also in other lists",
+            "Duplicates",
             c(counts, "duplicate") + c(counts, "covered"),
             LineFilter::Duplicate,
         ),
@@ -822,13 +822,13 @@ pub fn fetch_error_text(raw: &str) -> String {
     format!("Couldn't download: {why}.")
 }
 
-/// "Showing 1,201\u{2013}1,218 of 1,100,000": the rows in view (`last` is exclusive).
+/// "Rules 1,201\u{2013}1,218 of 1,100,000": the rows in view (`last` is exclusive).
 pub fn range_text(first: usize, last: usize, total: usize) -> String {
     if total == 0 {
         return "No lines".to_string();
     }
     format!(
-        "Showing {}\u{2013}{} of {}",
+        "Rules {}\u{2013}{} of {}",
         format_number(first as u64 + 1),
         format_number(last.max(first + 1) as u64),
         format_number(total as u64)
@@ -1049,13 +1049,27 @@ pub fn preview_vm(r: &ApplyCollectionResponse, name_of: &dyn Fn(&str) -> String)
     }
 }
 
+/// One name in a result row; `extra` when the preview did not show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeItem {
+    pub name: String,
+    pub extra: bool,
+}
+
+/// "Added", "Turned on", "Made trusted" or "Left alone", with the lists it names (each once).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeRow {
+    pub head: &'static str,
+    pub items: Vec<OutcomeItem>,
+}
+
 /// What applying a collection actually did, compared with the preview the user saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutcomeVm {
-    /// One line per kind of change, trust changes and lists left alone always named.
-    pub lines: Vec<String>,
-    /// Lists the preview did not show: "Added X", "Turned on Y", "Made Z trusted", "Left alone W".
-    pub surprises: Vec<String>,
+    /// One row per kind of change; trust changes and lists left alone are always named.
+    pub rows: Vec<OutcomeRow>,
+    /// True when something happened that the preview did not show.
+    pub surprised: bool,
 }
 
 pub fn apply_outcome(
@@ -1063,51 +1077,51 @@ pub fn apply_outcome(
     actual: &ApplyCollectionResponse,
     name_of: &dyn Fn(&str) -> String,
 ) -> OutcomeVm {
-    let join = |ids: &[String]| {
-        ids.iter()
-            .map(|i| name_of(i))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut lines = Vec::new();
-    for (head, ids) in [
-        ("Added", &actual.add),
-        ("Turned on", &actual.enable),
-        ("Made trusted", &actual.trust),
-    ] {
-        if !ids.is_empty() {
-            lines.push(format!("{head}: {}.", join(ids)));
+    // Each list once per row, whatever the response holds.
+    fn uniq(ids: &[String]) -> Vec<&String> {
+        let mut seen: Vec<&String> = Vec::new();
+        for i in ids {
+            if !seen.contains(&i) {
+                seen.push(i);
+            }
         }
+        seen
     }
-    for c in &actual.conflict {
-        lines.push(format!(
-            "Left alone: {}.",
-            conflict_text(&name_of(&c.id), &c.reason)
-        ));
-    }
-    if lines.is_empty() {
-        lines.push("Nothing changed.".to_string());
-    }
-    let mut surprises = Vec::new();
+    let mut rows = Vec::new();
     for (head, now, was) in [
         ("Added", &actual.add, &preview.add),
         ("Turned on", &actual.enable, &preview.enable),
         ("Made trusted", &actual.trust, &preview.trust),
     ] {
-        let extra: Vec<String> = now.iter().filter(|i| !was.contains(i)).cloned().collect();
-        if !extra.is_empty() {
-            surprises.push(format!("{head} (not in the preview): {}", join(&extra)));
+        let items: Vec<OutcomeItem> = uniq(now)
+            .into_iter()
+            .map(|i| OutcomeItem {
+                name: name_of(i),
+                extra: !was.contains(i),
+            })
+            .collect();
+        if !items.is_empty() {
+            rows.push(OutcomeRow { head, items });
         }
     }
+    let mut left: Vec<OutcomeItem> = Vec::new();
     for c in &actual.conflict {
-        if !preview.conflict.iter().any(|p| p.id == c.id) {
-            surprises.push(format!(
-                "Left alone (not in the preview): {}",
-                conflict_text(&name_of(&c.id), &c.reason)
-            ));
+        let item = OutcomeItem {
+            name: conflict_text(&name_of(&c.id), &c.reason),
+            extra: !preview.conflict.iter().any(|p| p.id == c.id),
+        };
+        if !left.contains(&item) {
+            left.push(item);
         }
     }
-    OutcomeVm { lines, surprises }
+    if !left.is_empty() {
+        rows.push(OutcomeRow {
+            head: "Left alone",
+            items: left,
+        });
+    }
+    let surprised = rows.iter().any(|r| r.items.iter().any(|i| i.extra));
+    OutcomeVm { rows, surprised }
 }
 
 /// Toast after applying a collection: what changed, with trust changes and lists left alone named.
@@ -1148,6 +1162,11 @@ pub fn line_span(text: &str, n: usize) -> Option<(u32, u32)> {
     None
 }
 
+/// What a number box that takes only digits keeps of what was typed.
+pub fn digits_only(s: &str) -> String {
+    s.chars().filter(char::is_ascii_digit).take(9).collect()
+}
+
 /// The editor footer's left side.
 pub fn editor_status(rules: usize, problems: Option<usize>, unsaved: bool) -> String {
     let mut s = count_noun(rules, "rule", "rules");
@@ -1155,9 +1174,11 @@ pub fn editor_status(rules: usize, problems: Option<usize>, unsaved: bool) -> St
         Some(0) | None => {}
         Some(n) => s.push_str(&format!(" \u{b7} {n} need attention")),
     }
-    if unsaved {
-        s.push_str(" \u{b7} unsaved changes");
-    }
+    s.push_str(if unsaved {
+        " \u{b7} unsaved changes"
+    } else {
+        " \u{b7} no changes to save"
+    });
     s
 }
 
@@ -1213,15 +1234,12 @@ mod tests {
         assert_eq!(count_text(&f).plain(), "61,204 active");
         f.rule_count = 3;
         f.duplicate_count = Some(13929);
-        assert_eq!(
-            count_text(&f).plain(),
-            "3 active \u{b7} 13,929 also in other lists"
-        );
+        assert_eq!(count_text(&f).plain(), "3 active \u{b7} 13,929 duplicates");
         f.rule_count = 0;
         f.redundant = true;
         assert_eq!(
             count_text(&f).main,
-            "0 active \u{b7} all rules already in other lists"
+            "0 active \u{b7} all rules are duplicates"
         );
         let mut b = list("b");
         b.invalid_count = 24;
@@ -1318,7 +1336,7 @@ mod tests {
             by,
             vec![
                 ("Applied", 55),
-                ("Also in other lists", 15),
+                ("Duplicates", 15),
                 ("Not applied", 4),
                 ("Ignored", 7)
             ]
@@ -1770,7 +1788,7 @@ mod tests {
         assert_eq!(cap_q("short"), "short");
         assert_eq!(
             range_text(1200, 1218, 1_100_000),
-            "Showing 1,201\u{2013}1,218 of 1,100,000"
+            "Rules 1,201\u{2013}1,218 of 1,100,000"
         );
         assert_eq!(range_text(0, 0, 0), "No lines");
     }
@@ -1836,12 +1854,17 @@ mod tests {
         let t = "! mine\n\n||ads.example^\nexample.com##.x\n  \n";
         assert_eq!(rule_count(t), 2);
         assert_eq!(rule_count(""), 0);
+        assert_eq!(digits_only("12a,3\u{663}4"), "1234");
+        assert_eq!(digits_only("1234567890123"), "123456789");
         assert_eq!(line_span(t, 1), Some((0, 6)));
         assert_eq!(line_span(t, 3), Some((8, 22)));
         assert_eq!(line_span(t, 99), None);
         // Offsets count UTF-16 units, as the textarea does.
         assert_eq!(line_span("\u{1F600}x\nb", 2), Some((4, 5)));
-        assert_eq!(editor_status(1, Some(0), false), "1 rule");
+        assert_eq!(
+            editor_status(1, Some(0), false),
+            "1 rule \u{b7} no changes to save"
+        );
         assert_eq!(
             editor_status(1200, Some(2), true),
             "1,200 rules \u{b7} 2 need attention \u{b7} unsaved changes"
@@ -2033,11 +2056,21 @@ mod tests {
     fn the_apply_result_says_what_the_preview_did_not() {
         let name = |i: &str| i.to_uppercase();
         let shown = resp(&["a"], &["b"], &[], &[]);
-        // As previewed: plain lines, nothing surprising.
+        let row = |o: &OutcomeVm, head: &str| {
+            o.rows.iter().find(|r| r.head == head).map(|r| {
+                r.items
+                    .iter()
+                    .map(|i| (i.name.clone(), i.extra))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // As previewed: plain rows, nothing surprising.
         let same = apply_outcome(&shown, &resp(&["a"], &["b"], &[], &[]), &name);
-        assert!(same.surprises.is_empty());
-        assert_eq!(same.lines, vec!["Added: A.", "Turned on: B."]);
-        // A new signed release landed in between: more added, a trust grant, a conflict.
+        assert!(!same.surprised);
+        assert_eq!(row(&same, "Added"), Some(vec![("A".into(), false)]));
+        assert_eq!(row(&same, "Turned on"), Some(vec![("B".into(), false)]));
+        // A new signed release landed in between: more added, a trust grant, a conflict. Each
+        // name appears once per row, marked as extra.
         let got = resp(
             &["a", "c"],
             &["b", "d"],
@@ -2045,32 +2078,43 @@ mod tests {
             &[("e", "another URL is installed")],
         );
         let out = apply_outcome(&shown, &got, &name);
+        assert!(out.surprised);
         assert_eq!(
-            out.surprises,
-            vec![
-                "Added (not in the preview): C",
-                "Turned on (not in the preview): D",
-                "Made trusted (not in the preview): C",
-                "Left alone (not in the preview): E is installed from a different URL",
-            ]
+            row(&out, "Added"),
+            Some(vec![("A".into(), false), ("C".into(), true)])
         );
-        assert!(
-            out.lines.iter().any(|l| l == "Made trusted: C."),
-            "trust changes are always named"
+        assert_eq!(
+            row(&out, "Turned on"),
+            Some(vec![("B".into(), false), ("D".into(), true)])
         );
-        assert!(
-            out.lines.iter().any(|l| l.starts_with("Left alone: E")),
+        assert_eq!(
+            row(&out, "Made trusted"),
+            Some(vec![("C".into(), true)]),
+            "trust is always named"
+        );
+        assert_eq!(
+            row(&out, "Left alone"),
+            Some(vec![("E is installed from a different URL".into(), true)]),
             "so are conflicts"
         );
         // A conflict the preview showed is named but is not a surprise.
         let seen = resp(&["a"], &[], &[], &[("e", "another URL is installed")]);
         let out = apply_outcome(&seen, &seen.clone(), &name);
-        assert!(out.surprises.is_empty());
-        assert!(out.lines.iter().any(|l| l.starts_with("Left alone: E")));
-        assert_eq!(
-            apply_outcome(&shown, &resp(&[], &[], &[], &[]), &name).lines,
-            vec!["Nothing changed."]
-        );
+        assert!(!out.surprised);
+        assert!(row(&out, "Left alone").is_some());
+        assert!(apply_outcome(&shown, &resp(&[], &[], &[], &[]), &name)
+            .rows
+            .is_empty());
+    }
+
+    #[test]
+    fn a_list_repeated_in_the_response_is_named_once() {
+        let name = |i: &str| i.to_uppercase();
+        let dup = resp(&["x", "x", "y"], &[], &["x", "x"], &[]);
+        let out = apply_outcome(&dup, &dup.clone(), &name);
+        let added: Vec<_> = out.rows[0].items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(added, ["X", "Y"]);
+        assert_eq!(out.rows[1].items.len(), 1);
     }
 
     #[test]

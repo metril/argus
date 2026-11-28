@@ -102,6 +102,10 @@ pub fn TestUrlTab() -> impl IntoView {
                 {move || match result.get() {
                     None if error.get().is_none() => view! { <div class="hint">"Enter a URL and press Test."</div> }.into_any(),
                     None => ().into_any(),
+                    Some(r) if r.protection_off => view! {
+                        <div class="banner warn" role="status"><Icon name="alert" />
+                            <span class="bt"><b>"Protection is off."</b>" Nothing is blocked while it is off, so this URL is not blocked."</span></div>
+                    }.into_any(),
                     Some(r) if r.blocked => view! {
                         <div class="banner err"><Icon name="x" />
                             <span class="bt">

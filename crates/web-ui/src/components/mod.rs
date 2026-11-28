@@ -35,5 +35,5 @@ pub use pill::Pill;
 pub use profile_selector::ProfileSelector;
 pub use sidebar::Sidebar;
 pub use tabs::{push_tab, Tabs};
-pub use tip::Tip;
+pub use tip::{Tip, TipLabel};
 pub use toast::ToastContainer;

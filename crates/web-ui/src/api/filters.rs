@@ -278,11 +278,6 @@ impl ApiClient {
         self.get(&path).await
     }
 
-    /// Fetch the current `ETag` of the custom rules, leaving what the user typed alone.
-    pub async fn custom_rules_etag(&self) -> Result<Option<String>, ApiError> {
-        self.get_custom_rules().await.map(|(_, tag)| tag)
-    }
-
     /// What a build would make of each line of `rules`, judged as the user's own (trusted) rules.
     pub async fn validate_my_rules(&self, rules: &str) -> Result<ValidateRulesResponse, ApiError> {
         self.post(

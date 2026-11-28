@@ -888,7 +888,12 @@ fn plan_collection(state: &AppState, id: &str) -> ApiResult<CollectionPlan> {
         already: vec![],
         conflict: vec![],
     };
+    let mut seen = std::collections::HashSet::new();
     for lid in &c.lists {
+        // A list named twice in a collection is planned (and reported) once.
+        if !seen.insert(lid.as_str()) {
+            continue;
+        }
         let Some(e) = doc.entries.iter().find(|e| &e.id == lid) else {
             continue;
         };

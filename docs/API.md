@@ -187,8 +187,10 @@ disabled or the password is wrong.
   `PUT /lists/{id}` and a collection apply do) when the new list is trusted.
 - `POST /rules/test` uses the live decision (IP lists, the domain set, then the engine), without
   touching statistics, and returns `list_id` / `list_name` of the list that owns the matching rule
-  or exception when known. Without `source_url` the request is tested as loaded from its own
-  site, so `$third-party` rules do not match.
+  or exception when known; both need `lists:read` (a caller with only `rules:read` gets them as
+  null). `protection_off` is true while protection is switched off: nothing is blocked then,
+  whatever the rules say. Without `source_url` the request is tested as loaded from its own site,
+  so `$third-party` rules do not match.
 - `GET /lists/{id}/report`, `GET /rules/custom/report`: `ListReport` of the last build (detected
   format, network/cosmetic/ext/skipped/deduped/rejected counts, first parse issues, header metadata,
   content SHA). `conversion_errors` (lines that are not rules) and `rejected` (rules the engine's

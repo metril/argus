@@ -7587,6 +7587,10 @@
               "null"
             ]
           },
+          "protection_off": {
+            "description": "True while protection is switched off: nothing is blocked, whatever the rules say.",
+            "type": "boolean"
+          },
           "redirected": {
             "type": "boolean"
           },
@@ -20471,7 +20475,7 @@
             ]
           }
         ],
-        "summary": "Would this request be blocked, and by which rule? Uses the live engine, including the domain\nand IP lists; statistics are not affected. `list_id` and `list_name` name the list of the\nmatching rule (or of the exception) when known. Without `source_url` the request is tested as\nloaded from its own site, so `$third-party` rules do not match; pass the page that loads it.",
+        "summary": "Would this request be blocked, and by which rule? Uses the live engine, including the domain\nand IP lists; statistics are not affected. `list_id` and `list_name` name the list of the\nmatching rule (or of the exception) when known. Without `source_url` the request is tested as\nloaded from its own site, so `$third-party` rules do not match; pass the page that loads it.\n`list_id` and `list_name` need `lists:read`. `protection_off` is true while protection is\nswitched off: nothing is blocked then, whatever the rules say.",
         "tags": [
           "rules"
         ]

@@ -168,6 +168,17 @@ impl Window {
     }
 }
 
+/// Height of the lines box: its rows, never more than `cap`. A list of one line is one row tall.
+pub fn box_height(rows: usize, row_h: f64, cap: f64) -> f64 {
+    (rows as f64 * row_h).min(cap.max(row_h))
+}
+
+/// The tallest the lines box may be in a window `inner_h` px tall: 62% of it, between 240 and
+/// 640 px. The CSS sets no height of its own, so this is exactly what the box measures.
+pub fn cap_for_window(inner_h: f64) -> f64 {
+    (inner_h * 0.62).clamp(240.0, 640.0).round()
+}
+
 /// Where a scroll box of `total` rows of `row_h` px, `view_h` px tall, is looking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Geometry {
@@ -223,6 +234,23 @@ pub fn wanted(first: usize, visible: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    use super::{box_height, cap_for_window};
+
+    #[test]
+    fn the_cap_follows_the_window_within_bounds() {
+        assert_eq!(cap_for_window(900.0), 558.0);
+        assert_eq!(cap_for_window(300.0), 240.0);
+        assert_eq!(cap_for_window(2000.0), 640.0);
+    }
+
+    #[test]
+    fn the_box_is_as_tall_as_its_rows_up_to_the_cap() {
+        assert_eq!(box_height(0, 36.0, 560.0), 0.0);
+        assert_eq!(box_height(1, 36.0, 560.0), 36.0);
+        assert_eq!(box_height(3, 104.0, 560.0), 312.0);
+        assert_eq!(box_height(225_000, 36.0, 560.0), 560.0);
+    }
+
     use super::*;
 
     fn line(n: usize) -> ListLine {
