@@ -44,7 +44,10 @@ pub use cookie::{
 pub use filter_engine::formats::{ExtKind, ExtRule};
 pub use headers::{is_removable_header, HeaderEdit};
 pub use hls::{apply_hls, HlsPrune, MAX_HLS_BYTES};
-pub use index::{BuildOptions, CnameDecision, ExtIndex, ExtStats, KindStats, RuleIssue, RuleState};
+pub use index::{
+    set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats, KindStats, RuleIssue,
+    RuleState, IP_BLIND_WHY,
+};
 pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 pub use parse::{
     parse_rule, target, Action, HeaderMatch, HtmlRemoval, Injection, ParsedRule, RuleError,

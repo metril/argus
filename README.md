@@ -363,7 +363,8 @@ Rules the network engine cannot express are handed to the extended-rule index (`
 built in the same off-thread compile step as the engine, persisted with it (same cache key) and
 swapped in together with it, so a request never pairs one build's engine with another build's
 extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 forward path
-(plain and MITM); WebSocket and HTTP/3 requests see only the network engine.
+(plain and MITM); WebSocket handshakes see the network engine and the `$ipaddress` check only
+(Argus never speaks HTTP/3 upstream and strips `Alt-Svc`, so there is no QUIC path).
 
 | Modifier / syntax | Status | Needs a trusted list |
 | --- | --- | --- |
@@ -375,6 +376,12 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 | `$permissions` (documents) | enforced | no |
 | `$urltransform` (same origin, path and query only, fetched transparently) | enforced | yes |
 | `$method`, `$to`, `$denyallow` | enforced | no |
+| `$redirect` / `$redirect-rule` the engine cannot hold (with `to`, `method`, `denyallow`, strict party): the named neutered resource is served; highest `:priority` wins; `@@` exceptions honoured | enforced | no |
+| `$urlskip` (top-level navigations only, 307 straight to the extracted `http(s)` URL; chains of at most 8 hops; none where Argus is off for the site or an `@@...$document` exception applies; needs Fetch Metadata, which every current browser sends) | enforced | yes |
+| `$ipaddress` (the address the connection really uses, before any byte is sent, pooled connections and WebSocket handshakes included; `lan`, `loopback`, prefixes, regex) | enforced; not judged, and shown as not enforced, while an upstream proxy is set | no |
+| `$cname` rules and `@@...$cname` exceptions (the canonical name the dial already resolved, no extra lookup; while CNAME uncloaking is on) | enforced | no |
+| `$generichide` combined with other options, `$specifichide`, `$elemhide` | enforced (`$generichide` + `$specifichide` hides nothing, as `$elemhide`) | no |
+| `$genericblock` | parsed only (uBO does not support it either; the engine cannot tell generic rules apart) | n/a |
 | `$header` (blocks a response whose header matches) | enforced | no |
 | HTML filters `##^`, `$$` (`:has-text`, `tag-content`, `min/max-length`) | enforced (`parent-elements` ignored: partial) | no |
 | `#%#` JavaScript | enforced (runs before page scripts, after the boot runtime) | yes |
@@ -382,6 +389,12 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 | Extended CSS the engine rejected (`#?#`, `#$?#`) | partial: in-page evaluator (`:has-text`, `:matches-css*`, `:matches-attr`, `:matches-path`, `:min-text-length`, `:upward`, `:xpath`) | no |
 | `$popup` | parsed only (no opener information in request headers) | n/a |
 | `$stealth`, `$network`, `$referrerpolicy`, other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
+
+**Redirect rules split across the engines.** A `$redirect-rule` the network engine holds is asked
+for when an extended rule blocks the request (the engine cannot see that block), and answers it with
+the resource; an extended rule's own resource wins when both exist, and the blocking rule is the one
+logged. A request blocked by `$ipaddress` after the connection is made is a plain block: as in uBlock
+Origin, that check runs once the connection exists, too late to substitute a resource.
 
 **Trust.** `$replace`, `$urltransform`, `#%#`, snippets and unknown scriptlets let a list author
 rewrite content or run code in every page, so they are dropped (and counted per list in

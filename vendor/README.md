@@ -10,7 +10,7 @@ starts with a `// Modified by Argus: <why>` header, as Apache-2.0 section 4 requ
 
 | Crate | Upstream | Version | Local patches |
 |---|---|---|---|
-| `wreq` | <https://github.com/0x676e67/wreq> | 6.0.0-rc.31 | 1, 2, 3, 4, 5, 6, 7 |
+| `wreq` | <https://github.com/0x676e67/wreq> | 6.0.0-rc.31 | 1, 2, 3, 4, 5, 6, 7, connect gate |
 | `wreq-util` | <https://github.com/0x676e67/wreq-util> | 3.0.0-rc.14 | none (vendored so the pair is updated together) |
 
 Only `src/`, `Cargo.toml`, `LICENSE` and `README.md` are kept; tests, examples and lockfiles
@@ -65,6 +65,21 @@ were dropped.
    the client's resolver) before the proxy is dialled. `SocksError::source` returns the wrapped error, so a
    destination-policy refusal raised by the client's DNS resolver (`DnsResolveFailure`) is still
    found by walking the error chain. File: `src/conn/proxy/socks.rs`.
+
+Local patch without a number (named so it cannot collide with another branch's numbering):
+
+- **Connect gate** (named, not numbered, because another branch also numbers its vendored wreq patch "8"). `wreq::ConnectGate`
+  (an `Arc<dyn Fn(Option<SocketAddr>, bool) -> Result<(), BoxError>>`) set with
+  `RequestBuilder::connect_gate`. It runs in `try_send_request` right after the connection is
+  obtained (a fresh dial or a pooled one) and before any request byte is sent, with the transport's
+  remote address and whether the connection goes through any proxy (`Connected::through_proxy`:
+  an HTTP proxy, a CONNECT tunnel or SOCKS; the address is then the proxy's). An `Err` fails that
+  request, unsent, with the given error in the source chain; the connection goes back to the pool.
+  `Connected::is_proxied` keeps its meaning (HTTP-proxy forwarding, which changes the request
+  form); tunnelled and SOCKS connections carry a separate `tunnelled` flag, set in
+  `tunnel_conn_from_stream`. Argus uses the gate to judge `$ipaddress` rules on the address
+  actually connected to, and skips proxied connections. Files: `src/ext.rs`, `src/lib.rs`,
+  `src/client/request.rs`, `src/client/layer/client.rs`, `src/conn.rs`, `src/conn/connector.rs`.
 
 ## Updating
 

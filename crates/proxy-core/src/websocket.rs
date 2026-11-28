@@ -256,6 +256,7 @@ fn spawn_splice<U>(
 /// policy), as an HTTP/1.1 upgrade with the browser's headers untouched and in order. The two
 /// upgraded streams are then spliced byte-for-byte, so `Sec-WebSocket-Extensions` (for example
 /// permessage-deflate) negotiated by the origin is exactly what the browser was offered.
+#[allow(clippy::too_many_arguments)]
 async fn upgrade(
     ws: &WsUpstream,
     ctx: &ProxyContext,
@@ -264,6 +265,7 @@ async fn upgrade(
     target: &Target,
     check_url: &str,
     client: crate::upstream::UpstreamClient,
+    ip_check: Option<std::sync::Arc<crate::ext::IpCheck>>,
 ) -> Result<Response<ProxyBody>> {
     // Literals are judged here; names are judged on what they resolve to, in the client's resolver.
     if let Err(why) = ctx.policy().check_literal(&target.host, target.port) {
@@ -287,6 +289,11 @@ async fn upgrade(
         target.path_and_query
     );
     let mut rb = client.request(Method::GET, url);
+    // `$ipaddress` rules judge the address the handshake connects to, before any byte is sent.
+    if let Some(c) = &ip_check {
+        let c = c.clone();
+        rb = rb.ip_gate(move |ip| c.verdict(ip));
+    }
     if let Some(s) = rctx.upstream_scope() {
         rb = rb.scope(s);
     }
@@ -325,6 +332,22 @@ async fn upgrade(
     };
     let (resp, upgraded) = match sent {
         Ok(r) => r,
+        Err(e) if ip_check.is_some() && e.blocked_rule().is_some() => {
+            let (Some(check), Some(id)) = (ip_check.as_ref(), e.blocked_rule()) else {
+                unreachable!("guarded above")
+            };
+            ctx.record_ip_block(
+                rctx,
+                check,
+                id,
+                "GET",
+                check_url,
+                &target.host,
+                crate::request_type::RequestType::Websocket,
+                &check.source,
+            );
+            return blocked_handshake(ctx);
+        }
         Err(e) if crate::policy::is_refusal(&e) => {
             common::faults::note(common::faults::Fault::PolicyRefusal, &target.host);
             debug!("Refused WebSocket to {} (resolved): {}", check_url, e);
@@ -381,6 +404,23 @@ async fn upgrade(
         .map_err(|e| Error::Http(format!("Bad upgrade response: {e}")))
 }
 
+/// The answer to a handshake a rule blocked. `fail`: the connection attempt fails like a network
+/// error, as in an extension blocker.
+fn blocked_handshake(ctx: &ProxyContext) -> Result<Response<ProxyBody>> {
+    if crate::redirect::aborts(
+        ctx.block_response(),
+        crate::request_type::RequestType::Websocket,
+    ) {
+        return Err(Error::blocked());
+    }
+    Ok(Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header("x-adblock", "blocked")
+        .header("cache-control", "no-store")
+        .body(full_body(Bytes::from_static(b"Blocked")))
+        .expect("static response"))
+}
+
 /// Handle a WebSocket upgrade request: filter, upgrade upstream, forward the handshake, then splice.
 ///
 /// `default_tls` is true for decrypted (MITM) traffic, whose origin-form URIs carry no scheme.
@@ -412,25 +452,28 @@ pub async fn proxy_upgrade(
     if bypass_full {
         ctx.bypass().note_bypassed();
     }
-    if !bypass_full && ctx.should_block_with(rctx, &check_url, &origin, "websocket") {
+    let verdict = if bypass_full {
+        Default::default()
+    } else {
+        ctx.judge_upgrade(rctx, &check_url, &origin, "websocket")
+    };
+    if verdict.blocked {
         debug!("Blocked WebSocket to {}", check_url);
-        // `fail`: the connection attempt fails like a network error, as in an extension blocker.
-        if crate::redirect::aborts(
-            ctx.block_response(),
-            crate::request_type::RequestType::Websocket,
-        ) {
-            return Err(Error::blocked());
-        }
-        return Ok(Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .header("x-adblock", "blocked")
-            .header("cache-control", "no-store")
-            .body(full_body(Bytes::from_static(b"Blocked")))
-            .expect("static response"));
+        return blocked_handshake(ctx);
     }
 
     let client = ctx.ws_client(target.port);
-    upgrade(ws, ctx, rctx, req, &target, &check_url, client).await
+    upgrade(
+        ws,
+        ctx,
+        rctx,
+        req,
+        &target,
+        &check_url,
+        client,
+        verdict.ip_check,
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -214,7 +214,20 @@ impl TestProxy {
         passthrough: &[&str],
     ) -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        Self::start_in_with(mode, origin, rules, passthrough, dir, &|_| {}).await
+        Self::start_in_with(mode, origin, rules, passthrough, dir, &|_| {}, None).await
+    }
+
+    /// Like [`Self::start`], but names resolve through `dns` instead of the code-only "everything
+    /// is the origin" override, so DNS-dependent behaviour (CNAME uncloaking) can be exercised.
+    pub async fn start_resolving(
+        mode: EntryMode,
+        origin: &TestOrigin,
+        rules: &[&str],
+        passthrough: &[&str],
+        dns: Arc<proxy_core::dns::CachedResolver>,
+    ) -> Result<Self, String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        Self::start_in_with(mode, origin, rules, passthrough, dir, &|_| {}, Some(dns)).await
     }
 
     /// Like [`Self::start`], letting `tweak` edit the proxy configuration first.
@@ -225,7 +238,7 @@ impl TestProxy {
         tweak: &dyn Fn(&mut ProxyConfig),
     ) -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        Self::start_in_with(mode, origin, rules, &[], dir, tweak).await
+        Self::start_in_with(mode, origin, rules, &[], dir, tweak, None).await
     }
 
     /// Like [`Self::start`] but on an existing data dir, so a second proxy picks up the CA the
@@ -236,7 +249,7 @@ impl TestProxy {
         rules: &[&str],
         dir: tempfile::TempDir,
     ) -> Result<Self, String> {
-        Self::start_in_with(mode, origin, rules, &[], dir, &|_| {}).await
+        Self::start_in_with(mode, origin, rules, &[], dir, &|_| {}, None).await
     }
 
     async fn start_in_with(
@@ -246,6 +259,7 @@ impl TestProxy {
         passthrough: &[&str],
         dir: tempfile::TempDir,
         tweak: &dyn Fn(&mut ProxyConfig),
+        dns: Option<Arc<proxy_core::dns::CachedResolver>>,
     ) -> Result<Self, String> {
         crate::init_crypto();
 
@@ -302,6 +316,10 @@ impl TestProxy {
             privacy: Default::default(),
         };
 
+        if dns.is_some() {
+            // The stub resolver answers with the origin's (loopback) address: allow it.
+            config.proxy.allowed_destinations = vec!["127.0.0.0/8".into()];
+        }
         tweak(&mut config);
 
         let engine = Arc::new(SharedEngine::new());
@@ -309,16 +327,22 @@ impl TestProxy {
         engine.set_event_capacity(config.adblock.request_log_capacity);
         install_rules(&engine, rules);
 
+        let mut opts = UpstreamOptions::from_config(&config);
+        match &dns {
+            // Names resolve through the stub for the dial, the policy and CNAME uncloaking alike
+            // (one cached answer), exactly as in production.
+            Some(d) => {
+                opts.dns = Some(d.clone());
+                opts.policy = Arc::new(
+                    proxy_core::policy::DestPolicy::from_config(&config)
+                        .map_err(|e| e.to_string())?
+                        .with_resolver(Arc::new(proxy_core::dns::DnsHandle(d.clone()))),
+                );
+            }
+            None => opts.resolve_all_to = Some(origin.ip()),
+        }
         let ctx = Arc::new(
-            ProxyContext::with_upstream(
-                engine.clone(),
-                &UpstreamOptions {
-                    resolve_all_to: Some(origin.ip()),
-                    ..UpstreamOptions::from_config(&config)
-                },
-                true,
-            )
-            .map_err(|e| e.to_string())?,
+            ProxyContext::with_upstream(engine.clone(), &opts, true).map_err(|e| e.to_string())?,
         );
         ctx.set_respect_no_transform(config.adblock.respect_no_transform);
         ctx.set_guard_service_workers(config.adblock.guard_service_workers);
@@ -566,5 +590,69 @@ impl TestProxy {
 impl Drop for TestProxy {
     fn drop(&mut self) {
         let _ = self.shutdown.send(());
+    }
+}
+
+/// A stub name server: every name resolves to the origin's address, and `aliases` maps a name to
+/// the canonical name its CNAME chain ends in. Counts the lookups that reach it (cache misses).
+pub struct AliasDns {
+    ip: std::net::IpAddr,
+    aliases: std::collections::HashMap<String, String>,
+    lookups: Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl AliasDns {
+    pub fn new(origin: &TestOrigin, aliases: &[(&str, &str)]) -> Arc<Self> {
+        Arc::new(Self {
+            ip: origin.ip(),
+            aliases: aliases
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            lookups: Mutex::new(Default::default()),
+        })
+    }
+
+    /// The cached resolver the proxy uses, over this stub.
+    pub fn cached(self: &Arc<Self>) -> Arc<proxy_core::dns::CachedResolver> {
+        Arc::new(proxy_core::dns::CachedResolver::new(
+            self.clone(),
+            Default::default(),
+        ))
+    }
+
+    /// How many times `name` was looked up at the backend.
+    pub fn lookups_for(&self, name: &str) -> usize {
+        self.lookups.lock().get(name).copied().unwrap_or(0)
+    }
+
+    /// Lookups of every name together.
+    pub fn lookups_total(&self) -> usize {
+        self.lookups.lock().values().sum()
+    }
+}
+
+impl proxy_core::dns::Resolver for AliasDns {
+    fn lookup(
+        &self,
+        name: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = proxy_core::dns::BackendResult> + Send>>
+    {
+        let f = self.lookup_canon(name);
+        Box::pin(async move { f.await.map(|(a, t, _)| (a, t)) })
+    }
+
+    fn lookup_canon(
+        &self,
+        name: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = proxy_core::dns::CanonResult> + Send>>
+    {
+        *self.lookups.lock().entry(name.to_string()).or_default() += 1;
+        let r = Ok((
+            vec![self.ip],
+            std::time::Duration::from_secs(60),
+            self.aliases.get(name).cloned(),
+        ));
+        Box::pin(async move { r })
     }
 }

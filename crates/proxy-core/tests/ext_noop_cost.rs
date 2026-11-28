@@ -1,0 +1,172 @@
+//! No-op cost of the proxy's extended-rule hooks on the production lists (ignored):
+//! `MEASURE_MANIFEST=<json> cargo nextest run -p proxy-core --run-ignored only ext_noop_cost --no-capture`.
+//! Nanoseconds per request no extended rule matches: `ext::request_decision` alone (what the
+//! proxy ran before) and with the checks added for enforcement (urlskip, redirect, ipaddress).
+use std::sync::Arc;
+use std::time::Instant;
+
+use ext_rules::{ExtIndex, ResourceType};
+use filter_engine::pipeline::{build_set, ListInput};
+use proxy_core::ext;
+use proxy_core::request_type::RequestType;
+
+fn urls() -> Vec<(String, RequestType)> {
+    let hosts = [
+        "www.example.org",
+        "cdn.static-assets.net",
+        "images.news-site.com",
+        "api.shop.example",
+        "fonts.gstatic.com",
+        "assets.cdn-provider.io",
+        "video.stream-host.tv",
+        "m.social-app.com",
+        "static.blog-platform.net",
+        "img.forum-host.org",
+        "www.wikipedia.org",
+        "docs.rust-lang.org",
+    ];
+    let paths = [
+        ("/", RequestType::Document),
+        (
+            "/article/2026/11/a-story-about-things",
+            RequestType::Document,
+        ),
+        ("/static/js/app.3f9a1c.js", RequestType::Script),
+        ("/static/css/main.88aa.css", RequestType::Stylesheet),
+        ("/img/photos/cover-1200x800.jpg", RequestType::Image),
+        ("/fonts/inter-var.woff2", RequestType::Font),
+        ("/api/v2/items?page=3&limit=50", RequestType::Xhr),
+        ("/media/clip-720p.mp4", RequestType::Media),
+        ("/widgets/embed/frame.html", RequestType::Subdocument),
+        ("/search?q=rust+async+runtime&hl=en", RequestType::Document),
+    ];
+    let mut v = Vec::new();
+    for h in hosts {
+        for (p, t) in paths {
+            v.push((format!("https://{h}{p}"), t));
+        }
+    }
+    v
+}
+
+#[test]
+#[ignore]
+fn ext_noop_cost() {
+    let Ok(path) = std::env::var("MEASURE_MANIFEST") else {
+        return;
+    };
+    let man: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let inputs: Vec<ListInput> = man
+        .iter()
+        .map(|m| ListInput {
+            id: m["id"].as_str().unwrap().into(),
+            content: std::fs::read_to_string(m["path"].as_str().unwrap()).unwrap(),
+            trusted: m["trusted"].as_bool().unwrap(),
+            ..Default::default()
+        })
+        .collect();
+    let built = build_set(&inputs);
+    let mut ext_rules_v = built.ext.clone();
+    for r in &mut ext_rules_v {
+        r.trusted = inputs.iter().any(|i| i.id == r.list && i.trusted);
+    }
+    let index = Arc::new(ExtIndex::build(&ext_rules_v));
+    let engine = filter_engine::SharedEngine::new();
+    engine.set_enabled(true);
+    let live = filter_engine::build_engine(&built.blob, &engine.resources());
+    engine.install_set_with(
+        Arc::new(built.blob),
+        live,
+        Some(index.clone()),
+        Arc::new(ext_rules_v),
+        Arc::new(built.ip),
+        Arc::new(built.domains),
+        Arc::new(built.origins),
+    );
+    let generation = engine.generation();
+    let idx: &ExtIndex = generation.aux::<ExtIndex>().expect("index");
+    println!(
+        "INDEX request_rules={} urlskip={} redirect={} ip={} cname={}",
+        idx.has_request_rules(),
+        idx.has_urlskip_rules(),
+        idx.has_redirect_rules(),
+        idx.has_ip_rules(),
+        idx.has_cname_rules()
+    );
+    let headers = hyper::HeaderMap::new();
+    let src = "https://news.example/";
+    let all = urls();
+    let noop: Vec<_> = all
+        .iter()
+        .filter(|(u, t)| {
+            let s = if *t == RequestType::Document { "" } else { src };
+            ext::request_decision(idx, u, "GET", s, *t, &headers, ext::DecisionCtx::default())
+                .is_none()
+                && !idx.ip_candidate(&ext_rules::RequestInfo::new(u, "GET", ResourceType::Other))
+        })
+        .collect();
+    assert!(
+        noop.len() * 2 > all.len(),
+        "{} of {}",
+        noop.len(),
+        all.len()
+    );
+    let reps = 400;
+    for round in 0..4 {
+        let t0 = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..reps {
+            for (u, t) in &noop {
+                let s = if *t == RequestType::Document { "" } else { src };
+                let d = ext::request_decision(
+                    idx,
+                    u,
+                    "GET",
+                    s,
+                    *t,
+                    &headers,
+                    ext::DecisionCtx::default(),
+                );
+                sink += usize::from(d.is_some());
+            }
+        }
+        let a = t0.elapsed().as_nanos() as f64 / (reps * noop.len()) as f64;
+
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            for (u, t) in &noop {
+                let s = if *t == RequestType::Document { "" } else { src };
+                let d = ext::request_decision(
+                    idx,
+                    u,
+                    "GET",
+                    s,
+                    *t,
+                    &headers,
+                    ext::DecisionCtx::default(),
+                );
+                sink += usize::from(d.is_some());
+                // The checks the enforcement adds on the same request.
+                let nav = *t == RequestType::Document;
+                if nav && idx.has_urlskip_rules() {
+                    sink += usize::from(ext::skip_target(idx, u, "GET", false).is_some());
+                }
+                if idx.has_redirect_rules() {
+                    sink += usize::from(
+                        d.as_ref()
+                            .is_some_and(|d| ext::best_redirect(idx, d, true).is_some()),
+                    );
+                }
+                sink +=
+                    usize::from(ext::IpCheck::arm(&generation, u, "GET", s, *t, false).is_some());
+            }
+        }
+        let b = t0.elapsed().as_nanos() as f64 / (reps * noop.len()) as f64;
+        println!(
+            "NOOP round {round}: request_decision {a:.0} ns; with the new checks {b:.0} ns; delta {:.0} ns ({} urls, sink {sink})",
+            b - a,
+            noop.len()
+        );
+    }
+}
