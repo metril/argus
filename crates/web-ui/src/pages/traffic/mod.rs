@@ -959,7 +959,8 @@ fn TrafficBody() -> impl IntoView {
         </Show>
 
         <div class="card trcard" node_ref=card
-            on:mouseenter=move |_| hover.set(true) on:mouseleave=move |_| hover.set(false)>
+            on:pointerenter=move |ev: web_sys::PointerEvent| hover.set(ev.pointer_type() != "touch")
+            on:pointerleave=move |_| hover.set(false)>
             <Show when=move || error.get().is_some()>
                 <div class="empty trerr">
                     <span class="fmsg bad" role="alert">{move || format!("Could not load traffic: {}.", error.get().unwrap_or_default().trim_end_matches('.'))}</span>
