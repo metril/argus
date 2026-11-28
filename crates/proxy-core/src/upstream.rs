@@ -670,7 +670,21 @@ pub struct UpstreamRequest {
     bad_header: Option<String>,
     body: Option<UpstreamBody>,
     scope: Option<UpstreamScope>,
+    gate: Option<wreq::ConnectGate>,
 }
+
+/// A connect gate refused the connection: the address actually connected to matched an
+/// `$ipaddress` rule (carries the rule). The request was not sent.
+#[derive(Debug)]
+pub struct ConnectBlocked(pub ext_rules::RuleId);
+
+impl std::fmt::Display for ConnectBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "blocked by an ipaddress rule ({})", self.0)
+    }
+}
+
+impl std::error::Error for ConnectBlocked {}
 
 enum UpstreamBody {
     Bytes(bytes::Bytes),
@@ -687,6 +701,7 @@ impl UpstreamClient {
             bad_header: None,
             body: None,
             scope: None,
+            gate: None,
         }
     }
 
@@ -735,6 +750,26 @@ impl UpstreamRequest {
         self
     }
 
+    /// Judge the address the request's connection actually uses (a fresh dial or a pooled
+    /// connection's remote address) before anything is sent on it: `check` returns the rule that
+    /// blocks it. Skipped when the connection goes through a proxy of any kind (HTTP, CONNECT
+    /// tunnel or SOCKS: the address is the proxy's) or reports no address. A refusal surfaces as [`UpstreamError::blocked_rule`].
+    pub fn ip_gate(
+        mut self,
+        check: impl Fn(IpAddr) -> Option<ext_rules::RuleId> + Send + Sync + 'static,
+    ) -> Self {
+        self.gate = Some(wreq::ConnectGate(Arc::new(move |remote, proxied| {
+            if proxied {
+                return Ok(());
+            }
+            match remote.and_then(|a| check(a.ip())) {
+                Some(id) => Err(Box::new(ConnectBlocked(id))),
+                None => Ok(()),
+            }
+        })));
+        self
+    }
+
     pub fn body(mut self, body: impl Into<bytes::Bytes>) -> Self {
         self.body = Some(UpstreamBody::Bytes(body.into()));
         self
@@ -765,6 +800,7 @@ impl UpstreamRequest {
             headers,
             body,
             scope,
+            gate,
             ..
         } = self;
         // Replayable: no body, or one fully buffered (and small); never a stream. Being
@@ -784,6 +820,7 @@ impl UpstreamRequest {
             body,
             scope.as_ref(),
             "",
+            gate.as_ref(),
             ta.plain_first,
         )
         .await;
@@ -800,6 +837,7 @@ impl UpstreamRequest {
                     body.clone().map(UpstreamBody::Bytes),
                     scope.as_ref(),
                     "",
+                    gate.as_ref(),
                     true,
                 )
                 .await;
@@ -829,6 +867,7 @@ impl UpstreamRequest {
                     body.map(UpstreamBody::Bytes),
                     scope.as_ref(),
                     &suffix,
+                    gate.as_ref(),
                     ta.plain_first,
                 )
                 .await;
@@ -865,6 +904,7 @@ impl UpstreamRequest {
             &self.url,
             self.headers.clone(),
             self.scope.as_ref(),
+            self.gate.as_ref(),
             ta.plain_first,
         )
         .await;
@@ -878,6 +918,7 @@ impl UpstreamRequest {
                         &self.url,
                         self.headers,
                         self.scope.as_ref(),
+                        self.gate.as_ref(),
                         true,
                     )
                     .await,
@@ -895,6 +936,7 @@ async fn upgrade_once(
     url: &str,
     headers: hyper::HeaderMap,
     scope: Option<&UpstreamScope>,
+    gate: Option<&wreq::ConnectGate>,
     plain: bool,
 ) -> std::result::Result<(UpstreamResponse, Option<wreq::Upgraded>), UpstreamError> {
     use futures_util::StreamExt;
@@ -903,6 +945,9 @@ async fn upgrade_once(
     let profile = crate::browser_profile::BrowserProfile::classify(&headers);
     let orig = crate::browser_profile::orig_headers(&profile, headers.keys());
     let mut rb = c.request(method.clone(), url);
+    if let Some(g) = gate {
+        rb = rb.connect_gate(g.clone());
+    }
     if let Some(s) = scope {
         rb = rb.group(s.group(""));
     }
@@ -1062,6 +1107,7 @@ async fn send_once(
     body: Option<UpstreamBody>,
     scope: Option<&UpstreamScope>,
     suffix: &str,
+    gate: Option<&wreq::ConnectGate>,
     plain: bool,
 ) -> std::result::Result<UpstreamResponse, UpstreamError> {
     use futures_util::StreamExt;
@@ -1074,6 +1120,9 @@ async fn send_once(
             let profile = crate::browser_profile::BrowserProfile::classify(&headers);
             let orig = crate::browser_profile::orig_headers(&profile, headers.keys());
             let mut rb = c.request(method.clone(), url);
+            if let Some(g) = gate {
+                rb = rb.connect_gate(g.clone());
+            }
             match scope {
                 Some(s) => rb = rb.group(s.group(suffix)),
                 None if !suffix.is_empty() => rb = rb.group(wreq::Group::new(suffix.to_string())),
@@ -1112,6 +1161,19 @@ async fn send_once(
 }
 
 impl UpstreamError {
+    /// The `$ipaddress` rule that refused the connection, if that is why this request failed.
+    pub fn blocked_rule(&self) -> Option<ext_rules::RuleId> {
+        let Self::Wreq(e) = self else { return None };
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+        while let Some(err) = cur {
+            if let Some(b) = err.downcast_ref::<ConnectBlocked>() {
+                return Some(b.0);
+            }
+            cur = err.source();
+        }
+        None
+    }
+
     /// Whether the request provably never ran at the origin: the stream was refused
     /// (REFUSED_STREAM), so any method may be sent again. A reset, EOF or GOAWAY says nothing
     /// about whether the origin processed the request; those only justify a retry of an

@@ -35,6 +35,9 @@ impl ProxyHandle {
     }
 
     pub fn store(&self, ep: Option<Arc<ProxyEndpoint>>) {
+        // Behind an upstream proxy the origin's address is not Argus's to see: `$ipaddress` rules
+        // report themselves as not enforced (see `ext_rules::set_origin_ip_unknown`).
+        ext_rules::set_origin_ip_unknown(ep.is_some());
         self.0.store(ep);
     }
 }

@@ -37,7 +37,7 @@ hash in `crates.sha256` (the hash is the one in `Cargo.lock` of a registry build
 
 | Crate | Upstream | Version | Local patches |
 |---|---|---|---|
-| `wreq` | <https://github.com/0x676e67/wreq> | 6.0.0-rc.31 | 1, 2, 3, 4, 5, 6, 7 |
+| `wreq` | <https://github.com/0x676e67/wreq> | 6.0.0-rc.31 | 1, 2, 3, 4, 5, 6, 7, 8, connect gate |
 | `wreq-util` | <https://github.com/0x676e67/wreq-util> | 3.0.0-rc.14 | A (Chrome 151, 153 and 156 profiles) |
 | `btls-sys` | <https://github.com/0x676e67/btls> | 0.5.6 | B (BoringSSL: ML-DSA signature algorithms, GREASE signature algorithm, `server_padding`) |
 
@@ -117,6 +117,21 @@ B. **BoringSSL ClientHello patch (btls-sys).** `patches/argus-chrome-tls.patch`,
    `deps/boringssl`, apply the older patches in `build/main.rs` order with `patch -p1`, edit a second
    copy, and `diff -ruN a b` the two. The workspace `Cargo.toml` points `[patch.crates-io] btls-sys`
    at this directory; the `wreq-patches` CI job passes the same through `--config`.
+
+Local patch without a number (named so it cannot collide with another branch's numbering):
+
+- **Connect gate** (named, not numbered, because another branch also numbers its vendored wreq patch "8"). `wreq::ConnectGate`
+  (an `Arc<dyn Fn(Option<SocketAddr>, bool) -> Result<(), BoxError>>`) set with
+  `RequestBuilder::connect_gate`. It runs in `try_send_request` right after the connection is
+  obtained (a fresh dial or a pooled one) and before any request byte is sent, with the transport's
+  remote address and whether the connection goes through any proxy (`Connected::through_proxy`:
+  an HTTP proxy, a CONNECT tunnel or SOCKS; the address is then the proxy's). An `Err` fails that
+  request, unsent, with the given error in the source chain; the connection goes back to the pool.
+  `Connected::is_proxied` keeps its meaning (HTTP-proxy forwarding, which changes the request
+  form); tunnelled and SOCKS connections carry a separate `tunnelled` flag, set in
+  `tunnel_conn_from_stream`. Argus uses the gate to judge `$ipaddress` rules on the address
+  actually connected to, and skips proxied connections. Files: `src/ext.rs`, `src/lib.rs`,
+  `src/client/request.rs`, `src/client/layer/client.rs`, `src/conn.rs`, `src/conn/connector.rs`.
 
 ## Updating
 

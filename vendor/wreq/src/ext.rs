@@ -1,3 +1,4 @@
+// Modified by Argus: `ConnectGate` (connect gate).
 //! Extension utilities.
 
 use bytes::Bytes;
@@ -5,6 +6,29 @@ use http::uri::{Authority, Scheme, Uri};
 use percent_encoding::{AsciiSet, CONTROLS};
 
 use crate::Body;
+
+
+
+/// Per-request check run on the connection a request is about to use, after it is connected (or
+/// taken from the pool) and before any request byte is sent. It gets the remote address of the
+/// transport (`None` when the connector did not report one) and whether the connection goes
+/// through a proxy (then the address is the proxy's, not the origin's). An `Err` fails the request
+/// with that error, unsent; a pooled connection stays pooled. Set with
+/// [`RequestBuilder::connect_gate`](crate::RequestBuilder::connect_gate).
+#[derive(Clone)]
+pub struct ConnectGate(
+    pub std::sync::Arc<
+        dyn Fn(Option<std::net::SocketAddr>, bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+            + Send
+            + Sync,
+    >,
+);
+
+impl std::fmt::Debug for ConnectGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectGate")
+    }
+}
 
 /// See: <https://url.spec.whatwg.org/#fragment-percent-encode-set>
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');

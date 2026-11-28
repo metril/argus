@@ -283,6 +283,16 @@ pub fn rewrite_redirect(new_url: &str) -> Response<ProxyBody> {
         .expect("rewrite redirect")
 }
 
+/// 307 to the destination a `$urlskip` rule extracted from a navigation (`x-adblock: skipped`).
+pub fn skip_redirect(target: &str) -> Response<ProxyBody> {
+    let mut r = rewrite_redirect(target);
+    r.headers_mut().insert(
+        "x-adblock",
+        hyper::header::HeaderValue::from_static("skipped"),
+    );
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

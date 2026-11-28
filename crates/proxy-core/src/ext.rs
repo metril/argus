@@ -16,6 +16,35 @@
 //! * The engine's `$removeparam` rewrite is applied first, then `$urltransform` sees the
 //!   rewritten URL.
 //! * The master switch (`SharedEngine::is_enabled`) turns ext rules off with the engine.
+//!
+//! # Behaviours the proxy enforces for the index's matchers
+//!
+//! (uBlock Origin wiki, "Static filter syntax": `redirect` / `redirect-rule`, `urlskip`,
+//! `ipaddress`, `cname`, `generichide`.)
+//!
+//! * `$redirect` / `$redirect-rule`: the named resource is served exactly as the engine's own
+//!   `$redirect` (same table, `SharedEngine::redirect_uri`); a missing resource leaves a plain
+//!   block with one warning. `redirect` blocks by itself, `redirect-rule` only answers a request
+//!   something else (the engine or an ext rule) blocks; the highest `:priority` wins.
+//! * `$urlskip`: only for top-level GET / HEAD navigations, and only from a *trusted* list (uBO:
+//!   "Can only be used in a trusted-source origin"; the rule is otherwise an open redirect on the
+//!   user's behalf). The destination must be an absolute http(s) URL; chained skips are followed
+//!   here (at most [`MAX_SKIPS`], never revisiting a URL) so the browser gets one 307 and no loop
+//!   can form. A blocked navigation is skipped only by a `-blocked` rule.
+//! * `$ipaddress`: judged on the address the request's connection really uses (fresh or pooled),
+//!   before anything is sent, through a connect gate in the vendored client; plain requests and
+//!   WebSocket handshakes alike. A connection through an upstream proxy (HTTP, CONNECT tunnel or
+//!   SOCKS) is never judged, whatever the rule: its address is the proxy's, and the gate itself
+//!   skips it, so a request armed just before the proxy is switched on cannot be judged on the
+//!   proxy's address either. Such rules report `not_enforced` while a proxy is set (see
+//!   `ext_rules::set_origin_ip_unknown`). Argus never speaks HTTP/3 upstream (the client has no
+//!   QUIC transport, and `Alt-Svc` is stripped so browsers stay on TCP), so there is no QUIC
+//!   path to gate.
+//! * `$cname`: judged on the canonical name the resolver already returned for the dial (no extra
+//!   lookup), only while CNAME uncloaking is on; `@@...$cname` exempts the request even from the
+//!   network engine's block of the uncloaked name.
+//! * `$generichide`: the engine's generic hides (and the class / id observer) are switched off
+//!   for the page. `$genericblock` is not enforced (uBO does not support it either).
 
 use crate::request_type::RequestType;
 use crate::rewrite::{
@@ -126,8 +155,152 @@ pub fn request_decision(
         {
             d.block = None;
         }
+        // A `$redirect` rule blocks on its own; an exception covers it the same way.
+        if d.redirect
+            .as_ref()
+            .and_then(|(_, id)| idx.rule(*id))
+            .is_some_and(|r| !r.important)
+        {
+            d.redirect = None;
+        }
     }
     (!d.is_noop()).then_some(d)
+}
+
+/// The redirect resource that answers a request judged blocked, with the rule that named it:
+/// `$redirect` and (because the request is blocked) `$redirect-rule`, the higher priority first
+/// and `$redirect` on a tie. `blocked` says something else blocks the request; without it only a
+/// `$redirect` rule can apply (it blocks by itself; `$redirect-rule` never does).
+pub fn best_redirect(
+    idx: &ExtIndex,
+    d: &RequestDecision,
+    blocked: bool,
+) -> Option<(String, RuleId)> {
+    let prio = |id: RuleId| match idx.rule(id).map(|r| &r.action) {
+        Some(ext_rules::Action::Redirect { priority, .. }) => *priority,
+        _ => 0,
+    };
+    let rule_redirect = if blocked {
+        d.redirect_rule.as_ref()
+    } else {
+        None
+    };
+    match (&d.redirect, rule_redirect) {
+        (Some(a), Some(b)) => Some(if prio(b.1) > prio(a.1) {
+            b.clone()
+        } else {
+            a.clone()
+        }),
+        (Some(a), None) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    }
+}
+
+/// How many `$urlskip` hops are followed internally before giving up.
+const MAX_SKIPS: usize = 8;
+
+/// The final destination of a navigation to `url` that `$urlskip` rules skip, with the rule of
+/// the first hop. `blocked`: something else blocks the request (only `-blocked` rules apply to the
+/// first hop). Skips chain (a destination may itself be a redirector) and are followed here, so
+/// the browser gets one redirect: a chain longer than [`MAX_SKIPS`], one that revisits a URL, or a
+/// destination that is not a valid absolute `http(s)` URL yields no skip at all (the page loads
+/// as it would without the rule), so no sequence of rules can loop.
+pub fn skip_target(
+    idx: &ExtIndex,
+    url: &str,
+    method: &str,
+    blocked: bool,
+) -> Option<(String, RuleId)> {
+    let hop = |u: &str, blocked: bool| {
+        let u = rule_url(u);
+        let info = RequestInfo::new(&u, method, ResourceType::Document);
+        idx.urlskip_target(&info, blocked)
+    };
+    let (mut cur, id) = hop(url, blocked)?;
+    let mut seen = vec![url.to_string()];
+    for _ in 0..MAX_SKIPS {
+        let valid = url::Url::parse(&cur)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+        if !valid || seen.contains(&cur) {
+            return None;
+        }
+        seen.push(cur.clone());
+        match hop(&cur, false) {
+            None => return Some((cur, id)),
+            Some((next, _)) => cur = next,
+        }
+    }
+    None
+}
+
+/// `$cname` verdict for `url` whose host resolves to `cname` (see [`ExtIndex::cname_decision`]).
+pub fn cname_decision(
+    idx: &ExtIndex,
+    url: &str,
+    method: &str,
+    source: &str,
+    rtype: RequestType,
+    cname: &str,
+) -> ext_rules::CnameDecision {
+    if !idx.has_cname_rules() {
+        return Default::default();
+    }
+    let url = rule_url(url);
+    let mut info = RequestInfo::new(&url, method, resource_type(rtype));
+    info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
+    idx.cname_decision(&info, cname)
+}
+
+/// What the connect-time `$ipaddress` check needs, owned so it can outlive the request borrow.
+pub struct IpCheck {
+    pub generation: Arc<filter_engine::Generation>,
+    pub url: String,
+    pub method: String,
+    pub source: String,
+    pub rtype: RequestType,
+    /// The network engine's `@@` exception matched the request: ext blocks are suppressed.
+    pub exception: bool,
+}
+
+impl IpCheck {
+    /// Arm a check when a live `$ipaddress` rule can apply to this request at all; `None` (and
+    /// nothing allocated) otherwise.
+    pub fn arm(
+        generation: &Arc<filter_engine::Generation>,
+        url: &str,
+        method: &str,
+        source: &str,
+        rtype: RequestType,
+        exception: bool,
+    ) -> Option<Self> {
+        let idx = generation.aux::<ExtIndex>().filter(|i| i.has_ip_rules())?;
+        let u = rule_url(url);
+        let mut info = RequestInfo::new(&u, method, resource_type(rtype));
+        info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
+        idx.ip_candidate(&info).then(|| Self {
+            generation: generation.clone(),
+            url: url.to_string(),
+            method: method.to_string(),
+            source: source.to_string(),
+            rtype,
+            exception,
+        })
+    }
+
+    /// The rule that blocks the request when it connects to `ip`.
+    pub fn verdict(&self, ip: std::net::IpAddr) -> Option<RuleId> {
+        let idx = self.generation.aux::<ExtIndex>()?;
+        let u = rule_url(&self.url);
+        let mut info = RequestInfo::new(&u, &self.method, resource_type(self.rtype));
+        info.source_url = (self.rtype != RequestType::Document && !self.source.is_empty())
+            .then_some(&*self.source);
+        let id = idx.ip_decision(&info, ip)?;
+        if self.exception && idx.rule(id).is_some_and(|r| !r.important) {
+            return None;
+        }
+        Some(id)
+    }
 }
 
 /// Re-admit parameters the engine's `$removeparam` dropped but an ext `@@$removeparam`
@@ -504,5 +677,177 @@ mod tests {
         assert_eq!(rule_url("https://[::1]:443/s"), "https://[::1]/s");
         assert_eq!(rule_url("http://a.test:443/x"), "http://a.test:443/x");
         assert_eq!(rule_url("https://a.test/x:443/"), "https://a.test/x:443/");
+    }
+}
+
+#[cfg(test)]
+mod enforce_tests {
+    use super::*;
+    use ext_rules::{ExtKind, ExtRule};
+
+    fn idx(rules: &[&str], trusted: bool) -> ExtIndex {
+        let rs: Vec<ExtRule> = rules
+            .iter()
+            .map(|r| {
+                let mut x = ExtRule::new(ExtKind::Other, r);
+                x.trusted = trusted;
+                x.list = "L".into();
+                x
+            })
+            .collect();
+        ExtIndex::build(&rs)
+    }
+
+    fn enc(u: &str) -> String {
+        url::form_urlencoded::byte_serialize(u.as_bytes()).collect()
+    }
+
+    #[test]
+    fn skips_chain_to_the_final_destination_and_cap_the_depth() {
+        let i = idx(&["||r.test/s?$doc,urlskip=?u"], true);
+        let mut u = "https://dest.example/end".to_string();
+        for _ in 0..3 {
+            u = format!("https://r.test/s?u={}", enc(&u));
+        }
+        let (t, _) = skip_target(&i, &u, "GET", false).unwrap();
+        assert_eq!(t, "https://dest.example/end", "three hops, one redirect");
+        let mut deep = "https://dest.example/end".to_string();
+        for _ in 0..(MAX_SKIPS + 2) {
+            deep = format!("https://r.test/s?u={}", enc(&deep));
+        }
+        assert!(skip_target(&i, &deep, "GET", false).is_none(), "cap");
+        assert!(skip_target(&i, "https://r.test/s?u=ftp%3A%2F%2Fx", "GET", false).is_none());
+        assert!(skip_target(&i, "https://r.test/s?u=nothing", "GET", false).is_none());
+    }
+
+    #[test]
+    fn untrusted_urlskip_is_inert() {
+        let i = idx(&["||r.test/s?$doc,urlskip=?u"], false);
+        assert!(skip_target(
+            &i,
+            "https://r.test/s?u=https%3A%2F%2Fd.example%2F",
+            "GET",
+            false
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_better_redirect_wins_and_rule_only_needs_a_block() {
+        let i = idx(
+            &[
+                "*$script,redirect=noopjs:1,to=a.example",
+                "*$script,redirect-rule=nooptext:5,to=a.example",
+            ],
+            false,
+        );
+        let decide = |exc: bool| {
+            request_decision(
+                &i,
+                "https://a.example/x.js",
+                "GET",
+                "",
+                RequestType::Script,
+                &HeaderMap::new(),
+                DecisionCtx {
+                    engine_exception: exc,
+                    ..Default::default()
+                },
+            )
+        };
+        let d = decide(false).unwrap();
+        assert_eq!(
+            best_redirect(&i, &d, true).map(|r| r.0).as_deref(),
+            Some("nooptext")
+        );
+        assert_eq!(
+            best_redirect(&i, &d, false).map(|r| r.0).as_deref(),
+            Some("noopjs")
+        );
+        // An engine `@@` exception covers a `$redirect` rule like any ext block.
+        assert!(decide(true).is_none_or(|d| d.redirect.is_none() && d.block.is_none()));
+    }
+
+    #[test]
+    fn ip_check_arms_only_for_requests_a_rule_can_match() {
+        let index = Arc::new(idx(&["||a.example/x^$ipaddress=10.0.0.1"], false));
+        let eng = filter_engine::SharedEngine::new();
+        eng.install_set_with(
+            Arc::new(Vec::new()),
+            filter_engine::build_engine(&[], &[]),
+            Some(index),
+            Arc::new(Vec::new()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let g = eng.generation();
+        let arm = |u: &str, exc| IpCheck::arm(&g, u, "GET", "", RequestType::Script, exc);
+        assert!(arm("https://b.example/y", false).is_none());
+        let c = arm("https://a.example/x", false).unwrap();
+        assert!(c.verdict("10.0.0.1".parse().unwrap()).is_some());
+        assert!(c.verdict("::ffff:10.0.0.1".parse().unwrap()).is_some());
+        assert!(c.verdict("10.0.0.2".parse().unwrap()).is_none());
+        let c = arm("https://a.example/x", true).unwrap();
+        assert!(
+            c.verdict("10.0.0.1".parse().unwrap()).is_none(),
+            "engine exception"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cname_wiring_tests {
+    use super::*;
+    use ext_rules::{ExtKind, ExtRule};
+
+    fn idx(rules: &[&str]) -> ExtIndex {
+        let rs: Vec<ExtRule> = rules
+            .iter()
+            .map(|r| {
+                let mut x = ExtRule::new(ExtKind::Other, r);
+                x.trusted = false;
+                x.list = "L".into();
+                x
+            })
+            .collect();
+        ExtIndex::build(&rs)
+    }
+
+    #[test]
+    fn cname_rules_judge_the_uncloaked_name_and_exceptions_exempt_it() {
+        let i = idx(&[
+            "||tracker.example^$cname",
+            "@@||crackle.example^$cname",
+            "||crackle.example^$cname",
+        ]);
+        let d = |cn: &str| {
+            cname_decision(
+                &i,
+                "https://metrics.site.example/p.js",
+                "GET",
+                "https://site.example/",
+                RequestType::Script,
+                cn,
+            )
+        };
+        assert!(d("tracker.example").block.is_some());
+        assert!(d("tracker.example").exempt.is_none());
+        assert!(d("crackle.example").exempt.is_some());
+        assert!(d("crackle.example").block.is_none(), "the exception wins");
+        assert_eq!(d("other.example"), Default::default());
+        // No `$cname` rule at all: nothing is evaluated.
+        let none = idx(&["||x.example^"]);
+        assert_eq!(
+            cname_decision(
+                &none,
+                "https://a.example/",
+                "GET",
+                "",
+                RequestType::Other,
+                "x.example"
+            ),
+            Default::default()
+        );
     }
 }

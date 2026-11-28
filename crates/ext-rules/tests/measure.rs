@@ -45,6 +45,35 @@ fn measure() {
                 .or_default() += 1;
         }
     }
+    // Per family (by rule text), the state the index gives it.
+    let mut fam: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    for (i, r) in ext.iter().enumerate() {
+        let raw = r.raw.as_str();
+        let tags = [
+            ("urlskip", raw.contains("urlskip")),
+            (
+                "redirect",
+                raw.contains("redirect=") || raw.contains("redirect-rule"),
+            ),
+            ("ipaddress", raw.contains("ipaddress=")),
+            ("cname", raw.contains(",cname") || raw.contains("$cname")),
+            (
+                "genericblock",
+                raw.contains("genericblock") || raw.contains("gblock"),
+            ),
+            (
+                "generichide",
+                raw.contains("generichide") || raw.contains("ghide"),
+            ),
+        ];
+        for (name, hit) in tags {
+            if hit && r.kind != ExtKind::CosmeticLocation {
+                let st = idx.state_of(i).unwrap();
+                *fam.entry((name, st.as_str().into())).or_default() += 1;
+            }
+        }
+    }
+    println!("FAMILIES {fam:#?}");
     println!("TOTAL {}", ext.len());
     println!("BY_STATE {by_state:#?}");
     println!("BY_KIND {by_kind:#?}");
