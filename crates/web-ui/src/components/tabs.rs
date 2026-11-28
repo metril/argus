@@ -3,6 +3,35 @@
 use leptos::prelude::*;
 use wasm_bindgen::{closure::Closure, JsCast};
 
+thread_local! {
+    static LAST: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The address (path, query and hash) the page last knew it was at: set by tab changes and by
+/// whoever watches Back and Forward, so a guard never works from a stale one.
+pub fn last_location() -> Option<(String, String)> {
+    LAST.with(|l| l.borrow().clone())
+}
+
+pub fn remember_location(path: String, rest: String) {
+    LAST.with(|l| *l.borrow_mut() = Some((path, rest)));
+}
+
+/// Split an address into its path and the rest (query and hash).
+pub fn split_address(url: &str) -> (String, String) {
+    match url.find(['?', '#']) {
+        Some(i) => (url[..i].to_string(), url[i..].to_string()),
+        None => (url.to_string(), String::new()),
+    }
+}
+
+/// Remember an address set with `replaceState` (a query or hash change on the same entry), so
+/// that a blocked Back puts back this address and not an older one.
+pub fn remember_url(url: &str) {
+    let (p, q) = split_address(url);
+    remember_location(p, q);
+}
+
 /// Record a tab change in the history (`?tab=id`, or no query for the default tab) so Back works.
 pub fn push_tab(id: &str, is_default: bool) {
     if let Some(w) = web_sys::window() {
@@ -13,6 +42,7 @@ pub fn push_tab(id: &str, is_default: bool) {
                 format!("{path}?tab={id}")
             };
             let _ = h.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
+            remember_url(&url);
         }
     }
 }
@@ -104,5 +134,42 @@ pub fn Tabs(
                 }
             }).collect_view()}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_split_into_path_and_rest() {
+        assert_eq!(split_address("/filters"), ("/filters".into(), "".into()));
+        assert_eq!(
+            split_address("/filters?tab=rules"),
+            ("/filters".into(), "?tab=rules".into())
+        );
+        assert_eq!(
+            split_address("/filters/x?f=dup&q=a#L7"),
+            ("/filters/x".into(), "?f=dup&q=a#L7".into())
+        );
+        assert_eq!(
+            split_address("/filters/x#L7"),
+            ("/filters/x".into(), "#L7".into())
+        );
+    }
+
+    #[test]
+    fn a_replace_state_change_updates_the_remembered_address() {
+        remember_url("/filters?tab=lists");
+        remember_url("/filters?tab=lists&fa=on&fm=x");
+        assert_eq!(
+            last_location(),
+            Some(("/filters".into(), "?tab=lists&fa=on&fm=x".into()))
+        );
+        remember_url("/filters/a?f=dup&q=ad&c=1#L9");
+        assert_eq!(
+            last_location(),
+            Some(("/filters/a".into(), "?f=dup&q=ad&c=1#L9".into()))
+        );
     }
 }

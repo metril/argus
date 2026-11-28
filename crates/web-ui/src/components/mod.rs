@@ -16,6 +16,7 @@ pub mod pill;
 pub mod profile_selector;
 pub mod sidebar;
 pub mod tabs;
+pub mod tip;
 pub mod toast;
 
 pub use button::Button;
@@ -34,4 +35,5 @@ pub use pill::Pill;
 pub use profile_selector::ProfileSelector;
 pub use sidebar::Sidebar;
 pub use tabs::{push_tab, Tabs};
+pub use tip::{Tip, TipLabel};
 pub use toast::ToastContainer;

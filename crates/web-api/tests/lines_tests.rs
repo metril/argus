@@ -475,3 +475,255 @@ async fn the_cursor_names_the_generation_the_page_was_judged_under() {
     r.assert_status(StatusCode::CONFLICT);
     assert_eq!(r.json::<Value>()["error"]["code"], "lines_changed");
 }
+
+async fn page(s: &Sess, path: &str) -> Value {
+    let r = s.get(path).await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{path}: {}", r.text());
+    r.json()
+}
+
+fn lines_of(v: &Value) -> Vec<(u64, String)> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["line"].as_u64().unwrap(),
+                l["rule"].as_str().unwrap().into(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_seek_pages_both_ways_and_returns_every_record_once() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    let text: String = (1..=60).map(|i| format!("||r{i}.test^\n")).collect();
+    add(&ctx, "big", &text, true).await;
+    ctx.state.list_service.reload_now().await;
+    let base = "/api/v1/lists/big/lines";
+    let everything = lines_of(&page(&admin, &format!("{base}?limit=500")).await);
+    assert_eq!(everything.len(), 60);
+
+    for (from, limit) in [(1, 7), (23, 7), (23, 10), (60, 4), (61, 4)] {
+        let first = page(&admin, &format!("{base}?from_line={from}&limit={limit}")).await;
+        assert_eq!(first["total"], 60);
+        let off = first["offset"].as_u64().unwrap() as usize;
+        assert_eq!(
+            off,
+            (from - 1).min(60),
+            "offset is the position of the line"
+        );
+        let items = lines_of(&first);
+        if from <= 60 {
+            assert_eq!(
+                items[0].0, from as u64,
+                "starts at the first record at or after the line"
+            );
+        } else {
+            assert!(items.is_empty(), "past the end");
+        }
+        // Forward.
+        let mut fwd = items.clone();
+        let mut cur = first["next_cursor"].as_str().map(str::to_string);
+        while let Some(c) = cur {
+            let p = page(&admin, &format!("{base}?limit={limit}&cursor={c}")).await;
+            fwd.extend(lines_of(&p));
+            cur = p["next_cursor"].as_str().map(str::to_string);
+        }
+        assert_eq!(fwd, everything[off..], "from {from} limit {limit}: forward");
+        // Backward.
+        let mut back: Vec<(u64, String)> = Vec::new();
+        let mut cur = first["prev_cursor"].as_str().map(str::to_string);
+        assert_eq!(
+            cur.is_some(),
+            off > 0,
+            "a prev cursor exactly when there is a before"
+        );
+        while let Some(c) = cur {
+            let p = page(&admin, &format!("{base}?limit={limit}&cursor={c}")).await;
+            let mut chunk = lines_of(&p);
+            chunk.extend(back);
+            back = chunk;
+            cur = p["prev_cursor"].as_str().map(str::to_string);
+        }
+        assert_eq!(
+            back,
+            everything[..off],
+            "from {from} limit {limit}: backward"
+        );
+    }
+
+    // A filter applies to the seek, and offset seeks by position.
+    let f = page(&admin, &format!("{base}?q=r3&from_line=31&limit=3")).await;
+    assert_eq!(f["total"], 11, "r3, r30..r39 and r3x");
+    assert_eq!(lines_of(&f)[0].0, 31);
+    assert_eq!(f["offset"], 2, "r3 and r30 come before line 31");
+    let o = page(&admin, &format!("{base}?offset=40&limit=5")).await;
+    assert_eq!(lines_of(&o)[0].0, 41);
+    // One seek at a time; the custom rules take the same parameters.
+    admin
+        .get(&format!("{base}?from_line=3&offset=2"))
+        .await
+        .assert_status_bad_request();
+    admin
+        .get(&format!("{base}?from_line=0"))
+        .await
+        .assert_status_bad_request();
+    ctx.state
+        .filter_store
+        .set_custom_rules("||c1.test^\n||c2.test^\n||c3.test^\n")
+        .unwrap();
+    ctx.state.list_service.reload_now().await;
+    let c = page(&admin, "/api/v1/rules/custom/lines?from_line=2&limit=1").await;
+    assert_eq!((lines_of(&c)[0].0, c["offset"].as_u64()), (2, Some(1)));
+    assert!(c["prev_cursor"].is_string() && c["next_cursor"].is_string());
+}
+
+#[tokio::test]
+async fn a_duplicate_inside_its_list_names_the_first_copy() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    add(&ctx, "m", MIXED, true).await;
+    ctx.state.list_service.reload_now().await;
+    let v = page(&admin, "/api/v1/lists/m/lines?status=duplicate&limit=50").await;
+    let dup = &v["items"][0];
+    assert_eq!(
+        (dup["line"].as_u64(), dup["list"].as_str()),
+        (Some(7), Some("m"))
+    );
+    assert_eq!(
+        dup["of_line"], 3,
+        "the first copy of ||ads.test^ is on line 3"
+    );
+}
+
+#[tokio::test]
+async fn list_rows_carry_invalid_and_needs_trust_counts_from_the_stored_report() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    add(&ctx, "m", MIXED, true).await;
+    ctx.state.list_service.reload_now().await;
+    let rep: Value = admin.get("/api/v1/lists/m/report").await.json();
+    let want_invalid = rep["conversion_errors"].as_u64().unwrap()
+        + rep["rejected"].as_u64().unwrap()
+        + rep["ext_invalid"].as_u64().unwrap();
+    assert!(want_invalid > 0, "the sample has a bad rule");
+    let row: Value = admin.get("/api/v1/lists/m").await.json();
+    assert_eq!(row["invalid_count"].as_u64().unwrap(), want_invalid);
+    assert_eq!(row["needs_trust_count"], rep["ext_needs_trust"]);
+    assert!(
+        rep["ext_needs_trust"].as_u64().unwrap() > 0,
+        "$replace needs Trusted"
+    );
+    let page: Value = admin.get("/api/v1/lists?limit=10").await.json();
+    assert_eq!(
+        page["items"][0]["invalid_count"].as_u64().unwrap(),
+        want_invalid
+    );
+}
+
+#[tokio::test]
+async fn url_test_sees_domain_lists_and_names_the_list() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    add(
+        &ctx,
+        "dc",
+        "||doubleclick.net^\n||ads.example.com^$third-party\n",
+        true,
+    )
+    .await;
+    ctx.state.list_service.reload_now().await;
+    let t: Value = admin
+        .post("/api/v1/rules/test")
+        .json(&json!({"url": "https://doubleclick.net/ads.js", "resource_type": "script"}))
+        .await
+        .json();
+    assert_eq!(
+        t["blocked"], true,
+        "a pure domain rule lives in the domain set: {t}"
+    );
+    assert_eq!(
+        (t["list_id"].as_str(), t["list_name"].as_str()),
+        (Some("dc"), Some("dc"))
+    );
+    // An engine rule names its list too, and its third-party option needs a page.
+    let own: Value = admin
+        .post("/api/v1/rules/test")
+        .json(&json!({"url": "https://ads.example.com/a.js"}))
+        .await
+        .json();
+    assert_eq!(own["blocked"], false, "first-party when no page is given");
+    let from_page: Value = admin
+        .post("/api/v1/rules/test")
+        .json(&json!({"url": "https://ads.example.com/a.js", "source_url": "https://site.test/"}))
+        .await
+        .json();
+    assert_eq!(from_page["blocked"], true);
+    assert_eq!(from_page["list_id"], "dc");
+    assert_eq!(ctx.state.filter_stats.snapshot().total_requests, 0);
+}
+
+#[tokio::test]
+async fn adding_a_trusted_list_is_audited_like_turning_trust_on() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    for (id, trusted) in [("t1", true), ("u1", false)] {
+        admin
+            .post("/api/v1/lists")
+            .json(&json!({"id": id, "name": id, "url": "https://example.com/x.txt", "trusted": trusted}))
+            .await
+            .assert_status(StatusCode::CREATED);
+    }
+    let log: Value = admin.get("/api/v1/audit?limit=100").await.json();
+    let trust: Vec<_> = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["route"]
+                .as_str()
+                .is_some_and(|r| r.ends_with("#trusted=true"))
+        })
+        .collect();
+    assert_eq!(trust.len(), 1, "{log}");
+    assert_eq!(trust[0]["target"], "t1");
+}
+
+#[tokio::test]
+async fn url_test_names_the_list_only_for_lists_read_and_reports_protection_off() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    add(&ctx, "dc", "||doubleclick.net^\n", true).await;
+    ctx.state.list_service.reload_now().await;
+    let body = json!({"url": "https://doubleclick.net/ads.js", "resource_type": "script"});
+    let narrow = ctx.token(&admin, &["rules:read"]).await;
+    let t: Value = ctx
+        .bearer("POST", "/api/v1/rules/test", &narrow)
+        .json(&body)
+        .await
+        .json();
+    assert_eq!(t["blocked"], true);
+    assert!(
+        t["list_id"].is_null() && t["list_name"].is_null(),
+        "no lists:read, no list: {t}"
+    );
+    assert_eq!(t["protection_off"], false);
+    let wide = ctx.token(&admin, &["rules:read", "lists:read"]).await;
+    let t: Value = ctx
+        .bearer("POST", "/api/v1/rules/test", &wide)
+        .json(&body)
+        .await
+        .json();
+    assert_eq!(t["list_id"], "dc");
+    // Protection off: nothing is blocked, and the answer says why.
+    ctx.state.shared_engine.set_enabled(false);
+    let t: Value = admin.post("/api/v1/rules/test").json(&body).await.json();
+    assert_eq!(
+        (t["blocked"].clone(), t["protection_off"].clone()),
+        (false.into(), true.into())
+    );
+}

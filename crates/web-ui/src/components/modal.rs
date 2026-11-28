@@ -3,6 +3,8 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use super::icon::Icon;
+
 const FOCUSABLE: &str = "a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])";
 
 /// Visible, enabled focusable descendants of `dialog`.
@@ -49,6 +51,9 @@ pub fn Modal(
     open: RwSignal<bool>,
     #[prop(optional)] on_close: Option<Callback<()>>,
     #[prop(into, optional)] class: String,
+    /// Shown after the title (e.g. a status pill).
+    #[prop(optional)]
+    badge: Option<std::sync::Arc<dyn Fn() -> AnyView + Send + Sync>>,
     children: Children,
 ) -> impl IntoView {
     let class_value = format!("modal {}", class);
@@ -121,6 +126,7 @@ pub fn Modal(
             >
                 <div class="modal-header">
                     <h2 class="modal-title">{title.clone()}</h2>
+                    {badge.map(|b| b())}
                     <button
                         type="button"
                         class="modal-close"
@@ -132,7 +138,7 @@ pub fn Modal(
                             }
                         }
                     >
-                        "x"
+                        <Icon name="x" />
                     </button>
                 </div>
                 <div class="modal-body">

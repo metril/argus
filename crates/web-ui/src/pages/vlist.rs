@@ -16,6 +16,31 @@ pub type FetchFut<T> = Pin<Box<dyn Future<Output = FetchResult<T>>>>;
 /// `fetch(cursor, from)`.
 pub type Fetcher<T> = Rc<dyn Fn(Option<String>, Option<String>) -> FetchFut<T>>;
 
+/// The fetch that last failed, so Retry repeats that one and not a different one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failed {
+    /// A restart (optionally seeking to `from`).
+    Reload(Option<String>),
+    /// The next page.
+    More,
+}
+
+/// What Retry does: repeat the failed fetch; with no record of one, restart an empty list and
+/// fetch the next page of a loaded one.
+pub fn retry_plan(failed: Option<Failed>, has_items: bool) -> Failed {
+    failed.unwrap_or(if has_items {
+        Failed::More
+    } else {
+        Failed::Reload(None)
+    })
+}
+
+/// Whether the next page may be fetched now: there is a cursor, nothing is in flight and the
+/// last fetch did not fail (a failed one resumes through Retry, not in a hot loop).
+pub fn may_fetch_more(has_cursor: bool, loading: bool, failed: bool) -> bool {
+    has_cursor && !loading && !failed
+}
+
 /// Loaded rows plus paging state.
 pub struct Feed<T: Send + Sync + 'static> {
     pub items: RwSignal<Vec<T>>,
@@ -27,6 +52,7 @@ pub struct Feed<T: Send + Sync + 'static> {
     /// Bumped when the list restarts so the scroller jumps to the top.
     pub tok: RwSignal<u32>,
     gen: RwSignal<u64>,
+    failed: RwSignal<Option<Failed>>,
     fetch: StoredValue<Fetcher<T>, LocalStorage>,
 }
 impl<T: Send + Sync + 'static> Clone for Feed<T> {
@@ -46,6 +72,7 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
             error: RwSignal::new(None),
             tok: RwSignal::new(0),
             gen: RwSignal::new(0),
+            failed: RwSignal::new(None),
             fetch: StoredValue::new_local(fetch),
         }
     }
@@ -62,7 +89,7 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
         let g = me.gen.get_untracked() + 1;
         me.gen.set(g);
         me.loading.set(true);
-        let fut = (me.fetch.get_value())(None, from);
+        let fut = (me.fetch.get_value())(None, from.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let r = fut.await;
             if me.gen.get_untracked() != g {
@@ -71,9 +98,11 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
             me.loading.set(false);
             if let Err(e) = &r {
                 me.error.set(Some(e.to_string()));
+                me.failed.set(Some(Failed::Reload(from)));
             }
             if let Ok((items, next, total)) = r {
                 me.error.set(None);
+                me.failed.set(None);
                 let n = items.len();
                 if n == 0 && keep_if_empty {
                     if let Some(cb) = on_done {
@@ -95,13 +124,14 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
     /// Retry after a failed fetch: restart when nothing is loaded, else fetch the next page.
     pub fn retry(&self) {
         let had_items = self.items.with_untracked(|v| !v.is_empty());
+        let plan = retry_plan(self.failed.get_untracked(), had_items);
         self.error.set(None);
+        self.failed.set(None);
         // A superseded in-flight fetch must not leave `loading` stuck and block the retry.
         self.loading.set(false);
-        if had_items {
-            self.more();
-        } else {
-            self.reload(None, false, None);
+        match plan {
+            Failed::More => self.more(),
+            Failed::Reload(from) => self.reload(from, false, None),
         }
     }
 
@@ -112,7 +142,11 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
             return;
         };
         // After a failure, paging resumes only through `retry` (no hot loop on a dead endpoint).
-        if me.loading.get_untracked() || me.error.get_untracked().is_some() {
+        if !may_fetch_more(
+            true,
+            me.loading.get_untracked(),
+            me.error.get_untracked().is_some(),
+        ) {
             return;
         }
         let g = me.gen.get_untracked();
@@ -126,9 +160,11 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
             me.loading.set(false);
             if let Err(e) = &r {
                 me.error.set(Some(e.to_string()));
+                me.failed.set(Some(Failed::More));
             }
             if let Ok((items, next, total)) = r {
                 me.error.set(None);
+                me.failed.set(None);
                 me.items.update(|v| v.extend(items));
                 me.next.set(next);
                 me.total.set(total);
@@ -191,6 +227,34 @@ where
             .with(|v| find_by_id(v, &id, id_of).cloned())
             .unwrap_or_else(|| initial.clone())
     })
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    #[test]
+    fn retry_repeats_the_fetch_that_failed() {
+        assert_eq!(
+            retry_plan(Some(Failed::Reload(Some("e".into()))), true),
+            Failed::Reload(Some("e".into())),
+            "a failed restart is not turned into a next-page fetch of stale rows"
+        );
+        assert_eq!(retry_plan(Some(Failed::More), true), Failed::More);
+        assert_eq!(retry_plan(None, true), Failed::More);
+        assert_eq!(retry_plan(None, false), Failed::Reload(None));
+    }
+
+    #[test]
+    fn paging_resumes_after_a_retry_but_not_in_a_hot_loop() {
+        assert!(may_fetch_more(true, false, false));
+        assert!(!may_fetch_more(true, false, true), "failed: wait for Retry");
+        assert!(!may_fetch_more(true, true, false), "one fetch at a time");
+        assert!(
+            !may_fetch_more(false, false, false),
+            "no cursor, end of list"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -325,17 +389,25 @@ where
     });
 
     let rows = move || {
-        let (s, e) = range.get();
-        items.with(|v| v[s..e].to_vec())
+        let Some((s, e)) = range.try_get() else {
+            return Vec::new();
+        };
+        items
+            .try_with(|v| v[s.min(v.len())..e.min(v.len())].to_vec())
+            .unwrap_or_default()
     };
     let pad = move || {
-        let (s, e) = range.get();
-        let n = items.with(|v| v.len());
-        let rh = row_h.get();
+        let (Some((s, e)), Some(n), Some(rh)) = (
+            range.try_get(),
+            items.try_with(|v| v.len()),
+            row_h.try_get(),
+        ) else {
+            return String::new();
+        };
         format!(
             "padding-top:{}px;padding-bottom:{}px",
             s as f64 * rh,
-            (n - e) as f64 * rh
+            n.saturating_sub(e) as f64 * rh
         )
     };
     let body = move || {
@@ -383,6 +455,15 @@ where
 pub fn Scroller<T>(
     feed: Feed<T>,
     #[prop(optional)] class: &'static str,
+    /// Element id of the scroll box.
+    #[prop(optional)]
+    id: &'static str,
+    /// Accessible name of the scroll box (makes it a labelled region).
+    #[prop(optional)]
+    label: &'static str,
+    /// Hide the loaded-count footer (the page shows its own).
+    #[prop(optional)]
+    no_foot: bool,
     children: ChildrenFn,
 ) -> impl IntoView
 where
@@ -417,13 +498,17 @@ where
                 <button type="button" class="btn sm" on:click=move |_| feed.retry()>"Retry"</button>
             </div>
         })}
-        <div class=format!("scrollbox {class}") node_ref=node tabindex="0" on:scroll=move |_| check_end()>
+        <div class=format!("scrollbox {class}") id=(!id.is_empty()).then_some(id) node_ref=node tabindex="0"
+            role=(!label.is_empty()).then_some("region") aria-label=(!label.is_empty()).then_some(label)
+            on:scroll=move |_| check_end()>
             {children()}
         </div>
-        <div class="vfoot" aria-live="polite">
-            <span>{move || if feed.loading.get() { "Loading...".to_string() } else { format!("{} loaded", feed.items.with(|v| v.len())) }}</span>
-            <span>{move || if feed.next.get().is_some() { "scroll for more" } else { "end of list" }}</span>
-        </div>
+        {(!no_foot).then(|| view! {
+            <div class="vfoot" aria-live="polite">
+                <span>{move || if feed.loading.get() { "Loading...".to_string() } else { format!("{} loaded", feed.items.with(|v| v.len())) }}</span>
+                <span>{move || if feed.next.get().is_some() { "scroll for more" } else { "end of list" }}</span>
+            </div>
+        })}
     }
 }
 
@@ -487,6 +572,8 @@ pub fn query_set(pairs: &[(&str, Option<String>)]) {
     };
     if let Ok(h) = w.history() {
         let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
+        // A leave guard restores this address after a blocked Back, not an older one.
+        crate::components::tabs::remember_url(&url);
     }
 }
 

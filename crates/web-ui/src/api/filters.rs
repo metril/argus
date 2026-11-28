@@ -7,10 +7,24 @@ use super::client::{ApiClient, ApiError};
 // Aliases preserve the names the UI pages already use.
 pub use api_types::FilterListResponse as FilterList;
 pub use api_types::{
-    AddFilterListRequest, BlockedEntry, BuildState, BuildSummary, CatalogueEntryResponse,
-    CatalogueResponse, CustomRulesResponse, ListReport, RecentBlockedResponse,
-    UpdateCustomRulesRequest, UpdateFilterListRequest,
+    AddFilterListRequest, ApplyCollectionRequest, ApplyCollectionResponse, BlockedEntry,
+    BuildState, BuildSummary, CatalogueEntryResponse, CatalogueResponse, CatalogueStatus,
+    CollectionResponse, CustomRulesResponse, DisableCollectionResponse, ListLinesPage, ListReport,
+    RecentBlockedResponse, UpdateCustomRulesRequest, UpdateFilterListRequest, ValidateRulesRequest,
+    ValidateRulesResponse,
 };
+/// Where a page of lines starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineSeek {
+    First,
+    /// A `next_cursor` or `prev_cursor`.
+    Cursor(String),
+    /// The first matching line at or after this source line.
+    FromLine(usize),
+    /// This position among the matching lines.
+    Offset(usize),
+}
+
 pub type FilterListsResponse = api_types::Page<FilterList>;
 
 /// Filter blocking statistics.
@@ -34,24 +48,6 @@ pub fn ago_rfc3339(ts: Option<&str>) -> String {
 }
 
 impl ApiClient {
-    /// A page of the rules the network engine handed off (cosmetic, scriptlet, replace, ...),
-    /// optionally of one list and filtered by text.
-    pub async fn list_ext_rules(
-        &self,
-        list: &str,
-        q: &str,
-        cursor: Option<&str>,
-    ) -> Result<api_types::Page<api_types::ExtRuleResponse>, ApiError> {
-        let enc = |s: &str| String::from(js_sys::encode_uri_component(s));
-        self.get(&format!(
-            "/rules/ext?limit=100&list={}&q={}{}",
-            enc(list),
-            enc(q.trim()),
-            super::admin::cur(cursor)
-        ))
-        .await
-    }
-
     /// List filter lists with pagination
     pub async fn list_filter_lists(
         &self,
@@ -103,14 +99,19 @@ impl ApiClient {
         self.post("/lists/refresh", &()).await
     }
 
-    /// Which rule decides a URL.
-    pub async fn test_url(&self, url: &str) -> Result<TestUrlResponse, ApiError> {
+    /// Which rule decides a URL, for a request of this resource type (`""` = other).
+    pub async fn test_url(
+        &self,
+        url: &str,
+        source_url: &str,
+        resource_type: &str,
+    ) -> Result<TestUrlResponse, ApiError> {
         self.post(
             "/rules/test",
             &TestUrlRequest {
                 url: url.to_string(),
-                source_url: None,
-                resource_type: None,
+                source_url: Some(source_url.trim().to_string()).filter(|s| !s.is_empty()),
+                resource_type: Some(resource_type.to_string()).filter(|t| !t.is_empty()),
             },
         )
         .await
@@ -218,11 +219,6 @@ impl ApiClient {
         self.update_filter_list(id, &req).await
     }
 
-    /// What the last build made of a list
-    pub async fn get_list_report(&self, id: &str) -> Result<ListReport, ApiError> {
-        self.get(&format!("/lists/{}/report", id)).await
-    }
-
     /// Build state and totals of the installed engine
     pub async fn get_build_summary(&self) -> Result<BuildSummary, ApiError> {
         self.get("/engine/build").await
@@ -253,5 +249,73 @@ impl ApiClient {
             }
         }
         self.get(&path).await
+    }
+
+    /// A page of a list's source lines with the build's verdict on each (`status` is the
+    /// comma-separated filter, `q` a substring of the rule), from `seek`.
+    pub async fn list_lines(
+        &self,
+        id: &str,
+        status: &str,
+        q: &str,
+        seek: &LineSeek,
+        limit: u32,
+    ) -> Result<ListLinesPage, ApiError> {
+        let enc = |s: &str| String::from(js_sys::encode_uri_component(s));
+        let mut path = format!("/lists/{}/lines?limit={limit}", enc(id));
+        if !status.is_empty() {
+            path.push_str(&format!("&status={}", enc(status)));
+        }
+        if !q.trim().is_empty() {
+            path.push_str(&format!("&q={}", enc(q.trim())));
+        }
+        match seek {
+            LineSeek::First => {}
+            LineSeek::Cursor(c) => path.push_str(&format!("&cursor={}", enc(c))),
+            LineSeek::FromLine(n) => path.push_str(&format!("&from_line={n}")),
+            LineSeek::Offset(n) => path.push_str(&format!("&offset={n}")),
+        }
+        self.get(&path).await
+    }
+
+    /// What a build would make of each line of `rules`, judged as the user's own (trusted) rules.
+    pub async fn validate_my_rules(&self, rules: &str) -> Result<ValidateRulesResponse, ApiError> {
+        self.post(
+            "/rules/validate",
+            &ValidateRulesRequest {
+                rules: rules.to_string(),
+                format: None,
+                allowlist: None,
+                trusted: Some(true),
+            },
+        )
+        .await
+    }
+
+    /// Check the argus-lists catalogue now.
+    pub async fn refresh_catalogue(&self) -> Result<CatalogueStatus, ApiError> {
+        self.post("/lists/catalogue/refresh", &()).await
+    }
+
+    /// What applying (or only previewing) a collection does.
+    pub async fn apply_collection(
+        &self,
+        id: &str,
+        dry_run: bool,
+    ) -> Result<ApplyCollectionResponse, ApiError> {
+        self.post(
+            &format!("/lists/catalogue/collections/{id}/apply"),
+            &ApplyCollectionRequest { dry_run },
+        )
+        .await
+    }
+
+    /// Turn every list of a collection off (they stay installed).
+    pub async fn disable_collection(
+        &self,
+        id: &str,
+    ) -> Result<DisableCollectionResponse, ApiError> {
+        self.post(&format!("/lists/catalogue/collections/{id}/disable"), &())
+            .await
     }
 }
