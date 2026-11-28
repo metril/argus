@@ -633,7 +633,7 @@ fn Wizard(init: Init) -> impl IntoView {
             {head(if is_edit { "Edit token" } else { "New token" })}
             {steps}
             {dead.then(|| view! {
-                <div class="banner err" role="alert">
+                <div class="banner err" role="status">
                     <Icon name="alert" />
                     <span class="bt">{if status == Status::Revoked {
                         "This token was revoked and can't be changed."
@@ -706,7 +706,7 @@ fn Wizard(init: Init) -> impl IntoView {
                                 {move || match (err_for(Field::Expiry)(), resolved.get()) {
                                     (Some(e), _) => e.into_any(),
                                     (None, Expiry::Never) => view! {
-                                        <div class="banner warn">
+                                        <div class="banner warn" role="status">
                                             <Icon name="alert" />
                                             <span class="bt">"Tokens that never expire stay valid if leaked."</span>
                                         </div>
@@ -737,7 +737,7 @@ fn Wizard(init: Init) -> impl IntoView {
                         </div>
                         <div class="sec-t">"Permissions"</div>
                         {permissions_note(hidden_row_count(&held_sv.get_value()), dropped).map(|n| view! {
-                            <div class="banner info"><Icon name="info" /><span class="bt">{n}</span></div>
+                            <div class="banner info" role="status"><Icon name="info" /><span class="bt">{n}</span></div>
                         })}
                         {err_for(Field::Access)}
                         <div class="tk-tw">
@@ -787,13 +787,13 @@ fn Wizard(init: Init) -> impl IntoView {
                         }
                     }
                     {move || (resolved.get() == Expiry::Never).then(|| view! {
-                        <div class="banner warn">
+                        <div class="banner warn" role="status">
                             <Icon name="alert" />
                             <span class="bt">"Tokens that never expire stay valid if leaked."</span>
                         </div>
                     })}
                     {move || (mode_all.get() && base.get_value().is_some_and(|b| b.profiles.is_some())).then(|| view! {
-                        <div class="banner warn">
+                        <div class="banner warn" role="status">
                             <Icon name="alert" />
                             <span class="bt">"Now applies to all profiles."</span>
                         </div>

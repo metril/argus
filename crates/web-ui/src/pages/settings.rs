@@ -1176,7 +1176,7 @@ fn build_request(all: &[F]) -> UpdateProxyConfigRequest {
 
 #[component]
 pub fn SettingsPage() -> impl IntoView {
-    view! { <Layout class="settings-screen"><RequireAdmin><SettingsInner /></RequireAdmin></Layout> }
+    view! { <Layout class="settings-screen"><h1 class="sr-only">"Settings"</h1><RequireAdmin><SettingsInner /></RequireAdmin></Layout> }
 }
 
 #[component]
@@ -1468,7 +1468,7 @@ fn SettingsInner() -> impl IntoView {
     view! {
         <div class="set-intro">
             <p class="muted">"Every setting lives here. Changes apply live when you save, with no restart and no config file to edit."</p>
-            <nav class="chips" aria-label="Settings sections">
+            <nav class="chips scroll" aria-label="Settings sections">
                 {SECTIONS.iter().map(|s| { let id = s.id; view! {
                     <a class="chip link" href=format!("#set-{id}") on:click=move |ev| { ev.prevent_default(); jump(id); }>{s.title}</a>
                 } }).collect_view()}

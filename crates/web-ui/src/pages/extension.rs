@@ -307,7 +307,7 @@ pub fn ExtensionPage() -> impl IntoView {
                                                     </span>
                                                 </div>
                                             </div>
-                                            <ConfirmButton
+                                            <ConfirmButton no_icon=true
                                                 label="Sign out"
                                                 on_confirm=Callback::new(move |()| revoke(id.clone()))
                                             />
@@ -342,11 +342,13 @@ pub fn ExtensionBanner() -> impl IntoView {
             <div class="extbanner" role="status">
                 <Icon name="download" />
                 <b>"Set up the browser extension"</b>
-                <a class="btn sm primary" href="/extension">"Set up"</a>
-                <button class="btn sm ghost" type="button" aria-label="Dismiss" on:click=move |_| {
-                    let _ = gloo_storage::LocalStorage::set(BANNER_KEY, true);
-                    dismissed.set(true);
-                }>"Dismiss"</button>
+                <div class="acts">
+                    <a class="btn sm primary" href="/extension">"Set up"</a>
+                    <button class="btn sm ghost" type="button" aria-label="Dismiss" on:click=move |_| {
+                        let _ = gloo_storage::LocalStorage::set(BANNER_KEY, true);
+                        dismissed.set(true);
+                    }>"Dismiss"</button>
+                </div>
             </div>
         </Show>
     }

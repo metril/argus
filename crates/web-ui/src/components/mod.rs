@@ -24,7 +24,7 @@ pub use card::{Card, Tile};
 pub use cert_panel::CertPanel;
 pub use confirm::ConfirmButton;
 pub use drawer::Drawer;
-pub use form::{ChipSelect, Input, Segmented, Switch, TagInput};
+pub use form::{uid, ChipSelect, Input, Segmented, Switch, TagInput};
 pub use icon::Icon;
 pub use layout::{AuthLayout, Layout, Protected, RequireAdmin};
 pub use menu::{Menu, MenuDivider, MenuItem};

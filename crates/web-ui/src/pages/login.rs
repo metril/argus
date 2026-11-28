@@ -45,7 +45,7 @@ pub fn LoginPage() -> impl IntoView {
 
     view! {
         <AuthLayout>
-            <h2>"Sign in"</h2>
+            <h1>"Sign in"</h1>
             <form class="reg-card" style="width:auto" on:submit=on_submit novalidate>
                 <div class="field">
                     <label for="lUser">"Username"</label>

@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use super::model::*;
 use crate::api::userscripts::{UpdateDiffDto, Userscript, UserscriptPlanResponse};
 use crate::api::ApiClient;
-use crate::components::{Drawer, Icon};
+use crate::components::{Drawer, Icon, Switch};
 use crate::state::use_app_state;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -499,16 +499,16 @@ pub fn PlanDrawer(
                 (ReviewKind::Install(pid), _) => c
                     .confirm_userscript_plan(
                         pid,
-                        r.wants_any && allow.get_untracked(),
-                        r.wants_browser && allow_browser.get_untracked(),
+                        granted(r.wants_any, allow.get_untracked()),
+                        granted(r.wants_browser, allow_browser.get_untracked()),
                     )
                     .await
                     .map(|_| "Userscript installed"),
                 (ReviewKind::Update(id), false) => c
                     .approve_userscript_update(
                         id,
-                        r.wants_any && allow.get_untracked(),
-                        r.wants_browser && allow_browser.get_untracked(),
+                        granted(r.wants_any, allow.get_untracked()),
+                        granted(r.wants_browser, allow_browser.get_untracked()),
                     )
                     .await
                     .map(|_| "Update applied"),
@@ -519,8 +519,8 @@ pub fn PlanDrawer(
                 (ReviewKind::Approve(id), _) => c
                     .approve_userscript(
                         id,
-                        r.wants_any && allow.get_untracked(),
-                        r.wants_browser && allow_browser.get_untracked(),
+                        granted(r.wants_any, allow.get_untracked()),
+                        granted(r.wants_browser, allow_browser.get_untracked()),
                     )
                     .await
                     .map(|_| "Script approved and enabled"),
@@ -551,25 +551,35 @@ pub fn PlanDrawer(
                     ReviewKind::Approve(_) => "approved",
                 };
                 view! {
-                    <label class="ask">
-                        <input type="checkbox" prop:checked=move || allow.get()
-                            on:change=move |ev| allow.set(event_target_checked(&ev)) />
+                    <div class="ask">
+                        <Switch
+                            id="sw-allow-any"
+                            described_by="swh-allow-any"
+                            checked=allow
+                            label="Allow contacting any site"
+                            on_change=Callback::new(move |v: bool| allow.set(v))
+                        />
                         <span>
-                            <b>"Allow contacting any site"</b>
-                            <span class="muted">{format!(" This script declares @connect *. Off: it is {verb}, but its requests to other sites are blocked.")}</span>
+                            <label for="sw-allow-any"><b>"Allow contacting any site"</b></label>
+                            <span class="muted" id="swh-allow-any">{format!(" This script declares @connect *. Off: it is {verb}, but its requests to other sites are blocked.")}</span>
                         </span>
-                    </label>
+                    </div>
                 }
             })}
             {move || review.get().filter(|r| r.wants_browser).map(|_| view! {
-                <label class="ask">
-                    <input type="checkbox" prop:checked=move || allow_browser.get()
-                        on:change=move |ev| allow_browser.set(event_target_checked(&ev)) />
+                <div class="ask">
+                    <Switch
+                        id="sw-allow-browser"
+                        described_by="swh-allow-browser"
+                        checked=allow_browser
+                        label="Use my browser's logins"
+                        on_change=Callback::new(move |v: bool| allow_browser.set(v))
+                    />
                     <span>
-                        <b>"Use my browser's logins"</b>
-                        <span class="muted">" With the Argus extension connected, this script's requests and cookie calls go through your browser, with your real logins, instead of its private cookie jar. Off: it keeps using its own jar."</span>
+                        <label for="sw-allow-browser"><b>"Use my browser's logins"</b></label>
+                        <span class="muted" id="swh-allow-browser">" With the Argus extension connected, this script's requests and cookie calls go through your browser, with your real logins, instead of its private cookie jar. Off: it keeps using its own jar."</span>
                     </span>
-                </label>
+                </div>
             })}
             <button type="button" class="btn ghost" on:click=move |_| open.set(false)>"Cancel"</button>
             {move || matches!(review.get().map(|r| r.kind), Some(ReviewKind::Update(_))).then(|| view! {
@@ -684,9 +694,22 @@ pub fn PlanDrawer(
     }
 }
 
+/// What the user approved: a permission counts only when the script asked for it and the switch is on.
+fn granted(wants: bool, switch_on: bool) -> bool {
+    wants && switch_on
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permissions_stay_off_unless_asked_and_switched_on() {
+        // The switches start off (`RwSignal::new(false)`), so a fresh review grants nothing.
+        assert!(!granted(true, false));
+        assert!(!granted(false, true));
+        assert!(granted(true, true));
+    }
 
     fn script(
         grants: &[&str],

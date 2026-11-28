@@ -613,6 +613,7 @@ pub fn LogsPage() -> impl IntoView {
 
     view! {
         <Layout class="logs-screen">
+            <h1 class="sr-only">"Logs"</h1>
             <div class="logbar" role="search">
                 <div class="search">
                     <Icon name="search" />

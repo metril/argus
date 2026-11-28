@@ -169,8 +169,8 @@ pub fn TokensPage() -> impl IntoView {
             let live = status != Status::Revoked;
             let can_edit = live && status != Status::Expired;
             view! {
-                <tr class="clk" on:click=move |_| { drawer_id.set(id.clone()); drawer_open.set(true); }>
-                    <td class="n">
+                <tr role="row" class="clk" on:click=move |_| { drawer_id.set(id.clone()); drawer_open.set(true); }>
+                    <td role="cell" class="n">
                         <button type="button" class="lnk nm" on:click=move |ev| {
                             ev.stop_propagation();
                             drawer_id.set(id2.clone());
@@ -182,9 +182,9 @@ pub fn TokensPage() -> impl IntoView {
                             <span class="tk-tag acc">{purpose_title(t.purpose)}</span>
                         </div>
                     </td>
-                    <td class="muted ac"><div class="clamp" title=full>{short}</div></td>
-                    <td class="num lu">{ago}{addr.map(|a| view! { <div class="dim">"from "{a}</div> })}</td>
-                    <td class="num r ex">
+                    <td role="cell" class="muted ac"><div class="clamp" title=full>{short}</div></td>
+                    <td role="cell" class="num lu" data-label="Last used">{ago}{addr.map(|a| view! { <div class="dim">"from "{a}</div> })}</td>
+                    <td role="cell" class="num r ex" data-label="Expires">
                         {if status == Status::Expiring {
                             view! { <Pill kind="warn" text=cell /> }.into_any()
                         } else {
@@ -192,12 +192,12 @@ pub fn TokensPage() -> impl IntoView {
                         }}
                         {live.then(|| exp_date.map(|d| view! { <div class="dim">{d}</div> })).flatten()}
                     </td>
-                    <td class="act" on:click=|ev| ev.stop_propagation()>
+                    <td role="cell" class="act" on:click=|ev| ev.stop_propagation()>
                         <div class="aw">
                             <span class="rv">
                                 {live.then(|| {
                                     let id = t.id.clone();
-                                    view! { <ConfirmButton label="Revoke" confirm_label="Revoke?" cancel=true
+                                    view! { <ConfirmButton no_icon=true label="Revoke" confirm_label="Revoke?" cancel=true
                                         on_confirm=Callback::new(move |_| revoke.run(id.clone())) /> }
                                 })}
                             </span>
@@ -230,9 +230,9 @@ pub fn TokensPage() -> impl IntoView {
                 <RevealPanel reveal=r on_done=Callback::new(move |_| { reveal.set(None); reload.run(()); }) />
             })}
             <Show when=move || reveal.get().is_none()>
+                <h1 class="sr-only">"API tokens"</h1>
                 <div class="ph">
                     <div class="t">
-                        <h1>"API tokens"</h1>
                         <p class="muted">"Tokens let scripts and the browser extension talk to Argus."</p>
                     </div>
                 </div>
@@ -274,18 +274,18 @@ pub fn TokensPage() -> impl IntoView {
                 })}
                 <div class="tk-list">
                     <div class="tk-tw">
-                        <table class="tk-t tk">
-                            <thead><tr>
-                                <th class="cn">"Name"</th><th>"Access"</th><th class="clu">"Last used"</th><th class="r cex">"Expires"</th><th class="acth">"Actions"</th>
+                        <table class="tk-t tk" role="table">
+                            <thead role="rowgroup"><tr role="row">
+                                <th role="columnheader" class="cn">"Name"</th><th role="columnheader">"Access"</th><th role="columnheader" class="clu">"Last used"</th><th role="columnheader" class="r cex">"Expires"</th><th role="columnheader" class="acth">"Actions"</th>
                             </tr></thead>
-                            <tbody>
+                            <tbody role="rowgroup">
                                 <For each=move || shown.get() key=|t| format!("{}{}{}{}", t.id, t.revoked, t.last_used_at.clone().unwrap_or_default(), t.updated_at.clone().unwrap_or_default()) children=row_view />
                                 {move || (loaded.get() && shown.with(|v| v.is_empty())).then(|| view! {
-                                    <tr class="em"><td colspan="5" class="muted tk-empty">
+                                    <tr role="row" class="em"><td role="cell" colspan="5" class="muted tk-empty">
                                         {empty_text(filter.get(), tokens.with(|t| !t.is_empty()))}
                                     </td></tr>
                                 })}
-                                {move || (!loaded.get()).then(|| view! { <tr class="em"><td colspan="5" class="muted tk-empty">"Loading…"</td></tr> })}
+                                {move || (!loaded.get()).then(|| view! { <tr role="row" class="em"><td role="cell" colspan="5" class="muted tk-empty">"Loading…"</td></tr> })}
                             </tbody>
                         </table>
                     </div>
@@ -305,7 +305,7 @@ pub fn TokensPage() -> impl IntoView {
                     let (id1, id2, id3, id4) = (t.id.clone(), t.id.clone(), t.id.clone(), t.id.clone());
                     view! {
                         {live.then(|| view! {
-                            <span class="tk-fl"><ConfirmButton large=true label="Revoke" confirm_label="Revoke?" cancel=true
+                            <span class="tk-fl"><ConfirmButton no_icon=true large=true label="Revoke" confirm_label="Revoke?" cancel=true
                                 on_confirm=Callback::new(move |_| { drawer_open.set(false); revoke.run(id1.clone()); }) /></span>
                         })}
                         <button type="button" class="btn" on:click=move |_| go_a.run(format!("/tokens/new?from={id2}"))>"Duplicate"</button>
@@ -341,7 +341,7 @@ pub fn TokensPage() -> impl IntoView {
                             <dt>"Last used"</dt><dd>{ago}{addr.map(|a| format!(" from {a}"))}</dd>
                             <dt>"Profiles"</dt><dd>{profile_label(&t)}</dd>
                         </dl>
-                        {grace.map(|g| view! { <div class="banner info"><Icon name="info" /><span class="bt">{g}</span></div> })}
+                        {grace.map(|g| view! { <div class="banner info" role="status"><Icon name="info" /><span class="bt">{g}</span></div> })}
                         <div class="sec-t">"Permissions"</div>
                         <p>{summary_sentence(&t.scopes)}</p>
                         <GrantedList scopes=t.scopes.clone() unknown=t.unknown_scopes.clone() />

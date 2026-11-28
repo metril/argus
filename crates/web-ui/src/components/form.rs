@@ -42,8 +42,13 @@ pub fn Input(
     }
 }
 
+/// A unique DOM id with the given prefix, for `label for` / `aria-describedby` pairs.
+pub fn uid(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
 /// On/off toggle: `<button role="switch" aria-checked>`; Space and Enter flip it.
-/// `label` is the accessible name; `text` (optional) is shown beside the track.
+/// `label` is the accessible name (pair it with a `<label for=id>` so the text toggles too); `text` (optional) is shown beside the track.
 #[component]
 pub fn Switch(
     #[prop(into)] checked: Signal<bool>,
@@ -51,11 +56,19 @@ pub fn Switch(
     #[prop(into)] label: String,
     #[prop(into, optional)] disabled: Signal<bool>,
     #[prop(into, optional)] text: Option<Signal<String>>,
+    /// DOM id, so a `<label for>` beside the switch can toggle it.
+    #[prop(into, optional)]
+    id: Option<String>,
+    /// Id of the element holding the hint text (`aria-describedby`).
+    #[prop(into, optional)]
+    described_by: Option<String>,
 ) -> impl IntoView {
     view! {
         <button
             type="button"
             class="sw"
+            id=id
+            aria-describedby=described_by
             role="switch"
             aria-checked=move || checked.get().to_string()
             aria-label=label
@@ -176,7 +189,6 @@ pub fn ChipSelect(
             aria-pressed=move || pressed.get().to_string()
             on:click=move |_| on_toggle.run(!pressed.get_untracked())
         >
-            <span class="ck"><Icon name="check" /></span>
             {(!dot.is_empty()).then(|| view! { <i class="sw8" style=format!("background:{dot}")></i> })}
             {children()}
         </button>
