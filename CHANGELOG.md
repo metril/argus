@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Upstream TLS fingerprint: new Chrome 151, 153 and 156 emulation profiles, captured from real browsers. Chrome 151 sends the ML-DSA signature algorithms, 153 a GREASE signature algorithm and the `trust_anchors` extension, 156 a new trust anchor list. Until now Argus sent the Chrome 149 handshake for every newer Chrome (a different JA4 than the browser behind it, next to its real User-Agent). A browser version between two profiles uses the profile below it; newer than all uses 156. The BoringSSL bindings are vendored with a patch for this (`vendor/btls-sys`, see `vendor/README.md`); how to add a profile for a new Chrome is in `docs/UPSTREAM-TLS.md`.
+- Upstream TLS: a handshake that fails certificate verification while the Chrome 153+ `trust_anchors` extension was sent is retried once without it (Chrome's behaviour; the retry verifies in full again), the host is dialled without the extension for an hour, and the retry is counted in `faults.trust_anchor_retries` of the proxy stats and logged. A host whose plain handshake fails too is not retried for five minutes. Edge 151 and newer use the Chrome 151, 153 and 156 handshakes. The vendored `btls-sys`, `wreq` and `wreq-util` are checked against the crates.io releases in CI (`scripts/verify-vendor.sh`). The image carries the licences of the linked vendored code in `/app/licenses/`.
+
 ## 0.13.0 — 2026-11-28
 
 - Userscripts now have a master switch. Injection was off by default with no control anywhere, so installed and enabled scripts never ran. "Inject userscripts" is on the Userscripts page and in Settings (`userscripts_enabled` in `GET`/`PUT /config`), applies live, and a warning shows when scripts are enabled but injection is off. It stays off until you turn it on.
