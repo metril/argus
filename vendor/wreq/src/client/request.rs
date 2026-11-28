@@ -1,3 +1,4 @@
+// Modified by Argus: `RequestBuilder::connect_gate` (connect gate).
 use std::{
     convert::TryFrom,
     fmt,
@@ -789,6 +790,15 @@ impl RequestBuilder {
                 .get_or_insert_default()
                 .group
                 .request(group);
+        }
+        self
+    }
+
+    /// Check the connection this request is about to use before anything is sent on it: see
+    /// [`ConnectGate`](crate::ConnectGate).
+    pub fn connect_gate(mut self, gate: crate::ConnectGate) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.extensions_mut().insert(gate);
         }
         self
     }

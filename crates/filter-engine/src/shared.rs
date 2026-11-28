@@ -95,6 +95,10 @@ pub struct SharedEngine {
     resources: ArcSwap<Vec<Resource>>,
     /// What the last [`Self::set_resources_from_json`] kept and dropped.
     resource_report: ArcSwap<ResourceReport>,
+    /// The redirect resources (user library plus built-ins) as the engine serves them, for
+    /// `$redirect` rules the extended index matches; built on first use, together with the library
+    /// it was built from so a stale build can never be served (see [`Self::redirect_store`]).
+    redirect_store: ArcSwap<Option<RedirectStore>>,
     /// Generated scriptlet code per call (empty when the library has no such scriptlet); cleared
     /// whenever the library changes. See [`Self::scriptlet_script`].
     scriptlet_cache: Mutex<std::collections::HashMap<String, Arc<str>>>,
@@ -172,7 +176,7 @@ pub fn try_build_engine(
     Ok(apply_resources(engine, user_resources))
 }
 
-fn apply_resources(mut engine: AdblockEngine, user_resources: &[Resource]) -> Arc<AdblockEngine> {
+fn merged_resources(user_resources: &[Resource]) -> Vec<Resource> {
     let mut all: Vec<Resource> = user_resources.to_vec();
     for mut b in builtin_redirect_resources() {
         // The library wins by name and alias; a built-in only loses the aliases it clashes
@@ -184,7 +188,11 @@ fn apply_resources(mut engine: AdblockEngine, user_resources: &[Resource]) -> Ar
         b.aliases.retain(|a| !taken(a));
         all.push(b);
     }
-    engine.use_resources(all);
+    all
+}
+
+fn apply_resources(mut engine: AdblockEngine, user_resources: &[Resource]) -> Arc<AdblockEngine> {
+    engine.use_resources(merged_resources(user_resources));
     Arc::new(engine)
 }
 
@@ -247,6 +255,9 @@ fn overlay_with(
     Ok(Some(Arc::new(engine)))
 }
 
+/// A built redirect table and the exact library (by identity) it was built from.
+type RedirectStore = (Arc<Vec<Resource>>, Arc<adblock::resources::ResourceStorage>);
+
 /// URL probed by [`SharedEngine::site_off`]; the sentinel rule `||adblock.invalid^` blocks it.
 pub const SITE_OFF_PROBE: &str = "https://adblock.invalid/__site_off__";
 
@@ -286,6 +297,7 @@ impl SharedEngine {
             enabled,
             resources: ArcSwap::new(Arc::new(Vec::new())),
             resource_report: ArcSwap::new(Arc::new(ResourceReport::default())),
+            redirect_store: ArcSwap::new(Arc::new(None)),
             scriptlet_cache: Mutex::default(),
             write_lock: Mutex::new(()),
             stats,
@@ -334,6 +346,61 @@ impl SharedEngine {
         })));
         info!("Loaded {n} scriptlet/redirect resources");
         Ok(n)
+    }
+
+    /// The `$redirect-rule` resource this engine would answer `q` with if something else blocked
+    /// it, as a `data:` URI (`None`: no such rule, an exception covers the request, or the
+    /// resource is missing or a scriptlet). The engine itself reports it only inside a verdict it
+    /// blocked; this asks for it as if another filter (here: an extended rule it cannot see) had
+    /// matched.
+    pub fn redirect_rule_uri(&self, q: &Query<'_>) -> Option<String> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let request = q.request()?;
+        let r = self
+            .engine
+            .load()
+            .engine
+            .check_network_request_subset(request, true, true);
+        if r.exception.is_some() {
+            return None;
+        }
+        let uri = r.redirect?;
+        let res = crate::MatchResult::redirect(uri.clone(), "").redirect_resource()?;
+        (!crate::ubo_redirects::looks_like_scriptlet(&res.body)).then_some(uri)
+    }
+
+    /// The `$redirect` resource `name` (or an alias of it) as a `data:` URI, exactly as the engine
+    /// serves it for a rule it matches itself: same library, same built-ins, same content type.
+    /// `None` when no such resource exists, or the name resolves to a scriptlet (never served as
+    /// a stub).
+    pub fn redirect_uri(&self, name: &str) -> Option<String> {
+        let store = self.redirect_store(self.resources.load_full());
+        let uri = store.get_redirect_resource(name)?;
+        let res = crate::MatchResult::redirect(uri.clone(), name).redirect_resource()?;
+        (!crate::ubo_redirects::looks_like_scriptlet(&res.body)).then_some(uri)
+    }
+
+    /// The redirect table for `library`: the cached one when it was built from this very library
+    /// (`Arc::ptr_eq`), else a fresh build that replaces the cache. A caller holding a library
+    /// that was replaced meanwhile only caches its own build under its own tag, so the next caller
+    /// with the current library rebuilds: stale resources are never served.
+    fn redirect_store(
+        &self,
+        library: Arc<Vec<Resource>>,
+    ) -> Arc<adblock::resources::ResourceStorage> {
+        if let Some((built_from, store)) = &**self.redirect_store.load() {
+            if Arc::ptr_eq(built_from, &library) {
+                return store.clone();
+            }
+        }
+        let store = Arc::new(adblock::resources::ResourceStorage::from_backend(
+            adblock::resources::InMemoryResourceStorage::from_resources(merged_resources(&library)),
+        ));
+        self.redirect_store
+            .store(Arc::new(Some((library, store.clone()))));
+        store
     }
 
     /// JavaScript for one scriptlet call (`name` and its arguments, uBO spelling) from the loaded
@@ -1553,5 +1620,97 @@ mod tests {
         shared.set_enabled(false);
         let r = shared.check("https://ad.example.com/x", "https://example.com", "image");
         assert!(!r.blocked);
+    }
+
+    fn library(name: &str, body: &str) -> String {
+        use base64::Engine as _;
+        serde_json::json!([{
+            "name": name, "aliases": [], "kind": {"mime": "text/plain"},
+            "content": base64::engine::general_purpose::STANDARD.encode(body),
+        }])
+        .to_string()
+    }
+
+    fn served(s: &SharedEngine, name: &str) -> Option<String> {
+        use base64::Engine as _;
+        let uri = s.redirect_uri(name)?;
+        let b64 = uri.split_once("base64,")?.1;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    #[test]
+    fn a_library_update_replaces_the_served_redirect_resources() {
+        let s = SharedEngine::new();
+        s.set_resources_from_json(&library("stub.txt", "one"))
+            .unwrap();
+        assert_eq!(served(&s, "stub.txt").as_deref(), Some("one"));
+        s.set_resources_from_json(&library("stub.txt", "two"))
+            .unwrap();
+        assert_eq!(served(&s, "stub.txt").as_deref(), Some("two"));
+    }
+
+    /// A caller that read the old library and finishes building after the update must not leave
+    /// its table behind as the current one.
+    #[test]
+    fn a_stale_build_finishing_after_an_update_is_not_served() {
+        let s = SharedEngine::new();
+        s.set_resources_from_json(&library("stub.txt", "one"))
+            .unwrap();
+        let old = s.resources.load_full();
+        s.set_resources_from_json(&library("stub.txt", "two"))
+            .unwrap();
+        // The straggler stores its build of the old library last.
+        let _ = s.redirect_store(old);
+        assert_eq!(served(&s, "stub.txt").as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn concurrent_updates_never_leave_a_stale_table() {
+        let s = Arc::new(SharedEngine::new());
+        s.set_resources_from_json(&library("stub.txt", "v0"))
+            .unwrap();
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        assert!(served(&s, "stub.txt").is_some());
+                    }
+                })
+            })
+            .collect();
+        for i in 1..=20 {
+            s.set_resources_from_json(&library("stub.txt", &format!("v{i}")))
+                .unwrap();
+        }
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(served(&s, "stub.txt").as_deref(), Some("v20"));
+    }
+
+    #[test]
+    fn redirect_rule_uri_answers_for_a_request_the_engine_did_not_block() {
+        let s = SharedEngine::new();
+        s.install(compile_engine(&[
+            "/a.js$script,redirect-rule=noopjs\n@@/b.js$script\n/b.js$script,redirect-rule=noopjs\n"
+                .to_string(),
+        ]));
+        let uri = |u: &str| s.redirect_rule_uri(&Query::new(u, "https://p.test/", "script"));
+        // Not blocked by the engine (a `redirect-rule` never blocks), yet the resource is known.
+        assert!(
+            !s.check("https://x.test/a.js", "https://p.test/", "script")
+                .blocked
+        );
+        assert!(uri("https://x.test/a.js")
+            .is_some_and(|u| u.starts_with("data:application/javascript")));
+        assert!(uri("https://x.test/other.js").is_none());
+        assert!(
+            uri("https://x.test/b.js").is_none(),
+            "an exception covers it"
+        );
+        s.set_enabled(false);
+        assert!(uri("https://x.test/a.js").is_none());
     }
 }

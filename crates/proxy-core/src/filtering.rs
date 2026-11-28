@@ -195,13 +195,17 @@ pub(crate) fn mask_cosmetics(
     disabled: u32,
     generic: impl FnOnce() -> Vec<String>,
 ) {
-    use ext_rules::target::{JS, PCSS, SCRIPTLET, SNIPPET, SPECIFICHIDE};
+    use ext_rules::target::{GENERICHIDE, JS, PCSS, SCRIPTLET, SNIPPET, SPECIFICHIDE};
+    let ghide = disabled & GENERICHIDE != 0;
     if disabled & PCSS != 0 {
+        // `$elemhide`: nothing is hidden.
         cos.hide_selectors.clear();
         cos.procedural_actions.clear();
         cos.generichide = true;
     } else if disabled & SPECIFICHIDE != 0 {
-        cos.hide_selectors = if cos.generichide {
+        // `$specifichide` keeps the generic hides; together with `$generichide` (which is what
+        // `$elemhide` means) nothing is left.
+        cos.hide_selectors = if ghide || cos.generichide {
             Vec::new()
         } else {
             let mut g = generic();
@@ -210,6 +214,12 @@ pub(crate) fn mask_cosmetics(
             g
         };
         cos.procedural_actions.clear();
+        cos.generichide |= ghide;
+    } else if ghide {
+        // The engine's generic hides go, the page's own stay; no class / id observer either.
+        let generic = generic();
+        cos.hide_selectors.retain(|s| !generic.contains(s));
+        cos.generichide = true;
     }
     if disabled & (JS | SCRIPTLET | SNIPPET) != 0 {
         cos.injected_script.clear();
@@ -228,6 +238,35 @@ fn generic_hides(
         merge_cosmetics(&mut c, ov.cosmetic_for(NO_RULES));
     }
     c.hide_selectors
+}
+
+/// What the engines decided about a request that goes on to a connection of its own.
+#[derive(Default)]
+pub struct UpgradeVerdict {
+    pub blocked: bool,
+    /// The `$ipaddress` check to run on the connected address, when a rule can apply.
+    pub ip_check: Option<Arc<ext::IpCheck>>,
+}
+
+/// Is filtering off for the page at `url` in either of the profile's engines: the per-site
+/// switch, or an `@@...$document` exception? `$urlskip` then does nothing (as in uBO).
+fn urlskip_suppressed(profile: &Profile, url: &str) -> bool {
+    let probe = SharedEngine::site_probe(url);
+    profile.engine.site_off_with(&probe)
+        || document_excepted(&profile.engine, url)
+        || profile.overlay.as_ref().is_some_and(|o| {
+            o.site_off_with(&probe) || (o.is_enabled() && document_excepted(o, url))
+        })
+}
+
+/// Can the request be shown to be a top-level navigation? Only Fetch Metadata says so reliably
+/// (`Sec-Fetch-Dest: document`): `Upgrade-Insecure-Requests` and `Accept` are sent for frames
+/// too. Clients without Fetch Metadata (non-browsers, very old browsers) are never skipped.
+fn is_top_level_navigation(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|d| d.eq_ignore_ascii_case("document"))
 }
 
 fn document_excepted(engine: &filter_engine::SharedEngine, url: &str) -> bool {
@@ -259,6 +298,14 @@ pub(crate) fn dynamic_selectors(
     classes: &[String],
     ids: &[String],
 ) -> Vec<String> {
+    if profile
+        .engine
+        .generation()
+        .aux::<ext_rules::ExtIndex>()
+        .is_some_and(|i| i.generichide(url))
+    {
+        return Vec::new();
+    }
     let mut out = profile.engine.dynamic_hide_selectors(url, classes, ids);
     let Some(ov) = &profile.overlay else {
         return out;
@@ -568,6 +615,7 @@ impl ProxyContext {
         source: &str,
         excepted: bool,
         headers: &HeaderMap,
+        generation: Option<&Arc<filter_engine::Generation>>,
     ) -> Option<Result<Response<ProxyBody>>> {
         if excepted && self.cname.ignores_exceptions() {
             return None;
@@ -580,7 +628,19 @@ impl ProxyContext {
         let profile = rctx.profile.load();
         let q = filter_engine::Query::new(&replay, source, rtype.as_str());
         let (verdict, _) = profile.engine.check_gen_deferred_q(&q);
-        let verdict = apply_overlay(&profile, verdict, &q);
+        let mut verdict = apply_overlay(&profile, verdict, &q);
+        // Extended `$cname` rules: an `@@...$cname` exception exempts the uncloaked request (even
+        // from the network engine's own block); a `$cname` block rule judges the canonical name.
+        if let Some(idx) = generation.and_then(|g| g.aux::<ext_rules::ExtIndex>()) {
+            let cd = ext::cname_decision(idx, url, method.as_str(), source, rtype, &cn);
+            if cd.exempt.is_some() {
+                return None;
+            }
+            if let (false, Some(r)) = (verdict.blocked, cd.block.and_then(|id| idx.rule(id))) {
+                verdict = filter_engine::MatchResult::blocked(r.raw.clone());
+                verdict.list_id = (!r.list.is_empty()).then(|| r.list.clone());
+            }
+        }
         if !verdict.blocked {
             return None;
         }
@@ -623,6 +683,50 @@ impl ProxyContext {
             return Some(Ok(redirect_response(res, origin)));
         }
         Some(block_outcome(block_mode, rtype, &logged, url).into_result())
+    }
+
+    /// A top-level navigation that a `$urlskip` rule matches is answered with a redirect straight
+    /// to the destination the rule extracts (see [`ext::skip_target`]); logged as
+    /// `skipped to <host>` with the rule and its list. `blocked`: something else blocks the
+    /// request (only `-blocked` rules then apply).
+    fn urlskip_answer(
+        &self,
+        rctx: &RequestCtx,
+        profile: &Profile,
+        idx: &ext_rules::ExtIndex,
+        method: &hyper::Method,
+        url: &str,
+        blocked: bool,
+    ) -> Option<Response<ProxyBody>> {
+        let (target, id) = ext::skip_target(idx, url, method.as_str(), blocked)?;
+        // Where filtering is off for the page (the per-site switch, or an `@@...$document`
+        // exception) nothing is skipped.
+        if urlskip_suppressed(profile, url) {
+            return None;
+        }
+        let parsed = idx.rule(id);
+        let note = format!(
+            "skipped to {}: {}",
+            filter_engine::RequestMatcher::host_of(&target),
+            parsed.map_or("", |r| r.raw.as_str())
+        );
+        profile.engine.record_request(&filter_engine::EventRef {
+            action: filter_engine::EventAction::Allowed,
+            method: method.as_str(),
+            url,
+            source_host: "",
+            request_type: RequestType::Document.as_str(),
+            rule: &note,
+            list_id: parsed.map(|r| r.list.as_str()).filter(|l| !l.is_empty()),
+            client: Some(profile.label.as_ref()),
+            status: Some(307),
+            mode: event_mode(rctx),
+            error_kind: None,
+            cert_fp: None,
+            outcome: None,
+            session: rctx.ext,
+        });
+        Some(crate::redirect::skip_redirect(&target))
     }
 
     /// How blocked requests are answered right now.
@@ -1086,7 +1190,7 @@ impl ProxyContext {
     }
 
     /// Whether a request should be blocked by the profile in `rctx` (respects the engine's
-    /// master toggle, records stats). Shared by the WebSocket and HTTP/3 paths.
+    /// master toggle, records stats). Used by the WebSocket path.
     pub fn should_block_with(
         &self,
         rctx: &RequestCtx,
@@ -1094,28 +1198,107 @@ impl ProxyContext {
         source_url: &str,
         resource_type: &str,
     ) -> bool {
+        self.judge_upgrade(rctx, url, source_url, resource_type)
+            .blocked
+    }
+
+    /// [`Self::should_block_with`] for a request that goes on to a connection of its own (a
+    /// WebSocket handshake): besides the verdict, the connect-time `$ipaddress` check to run on
+    /// the address the handshake connects to (before any byte is sent), when a rule can apply.
+    pub fn judge_upgrade(
+        &self,
+        rctx: &RequestCtx,
+        url: &str,
+        source_url: &str,
+        resource_type: &str,
+    ) -> UpgradeVerdict {
         let profile = rctx.profile.load();
-        profile.engine.is_enabled() && rctx.adblock_on() && {
-            // One adblock request serves the base engine and the overlay.
-            let q = filter_engine::Query::new(url, source_url, resource_type);
-            let base = profile.engine.check_deferred_q(&q);
-            let v = apply_overlay(&profile, base, &q);
-            let outcome = Some(log_outcome(self.block_response(), RequestType::Websocket));
-            profile
-                .engine
-                .record_verdict_meta(
-                    v,
-                    url,
-                    source_url,
-                    resource_type,
-                    &profile.label,
-                    "",
-                    filter_engine::EventMode::Explicit,
-                    outcome,
-                    None,
-                )
-                .blocked
+        if !(profile.engine.is_enabled() && rctx.adblock_on()) {
+            return UpgradeVerdict::default();
         }
+        // One adblock request serves the base engine and the overlay.
+        let q = filter_engine::Query::new(url, source_url, resource_type);
+        let (base, generation) = profile.engine.check_gen_deferred_q(&q);
+        let v = apply_overlay(&profile, base, &q);
+        let excepted = v.exception_rule.is_some();
+        let outcome = Some(log_outcome(self.block_response(), RequestType::Websocket));
+        let blocked = profile
+            .engine
+            .record_verdict_meta(
+                v,
+                url,
+                source_url,
+                resource_type,
+                &profile.label,
+                "",
+                filter_engine::EventMode::Explicit,
+                outcome,
+                None,
+            )
+            .blocked;
+        let ip_check = (!blocked)
+            .then(|| {
+                ext::IpCheck::arm(
+                    &generation,
+                    url,
+                    "GET",
+                    source_url,
+                    RequestType::Websocket,
+                    excepted,
+                )
+            })
+            .flatten()
+            .map(Arc::new);
+        UpgradeVerdict { blocked, ip_check }
+    }
+
+    /// Count and log a request an `$ipaddress` rule refused on its connected address (nothing was
+    /// sent). Returns the rule's text.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_ip_block(
+        &self,
+        rctx: &RequestCtx,
+        check: &ext::IpCheck,
+        id: ext_rules::RuleId,
+        method: &str,
+        url: &str,
+        host: &str,
+        rtype: RequestType,
+        source: &str,
+    ) -> String {
+        let profile = rctx.profile.load();
+        let parsed = check
+            .generation
+            .aux::<ext_rules::ExtIndex>()
+            .and_then(|i| i.rule(id));
+        let rule = parsed.map(|r| r.raw.clone()).unwrap_or_default();
+        debug!("Blocked {url} by extended rule {rule} (connected address)");
+        if let Some(sc) = &profile.script_control {
+            count_page_block(sc, source);
+        }
+        profile.engine.stats_handle().record_blocked_by(
+            rtype.as_str(),
+            host,
+            parsed.map(|r| r.list.as_str()),
+            Some(&rule),
+        );
+        profile.engine.record_request(&filter_engine::EventRef {
+            action: filter_engine::EventAction::Blocked,
+            method,
+            url,
+            source_host: "",
+            request_type: rtype.as_str(),
+            rule: &rule,
+            list_id: parsed.map(|r| r.list.as_str()),
+            client: Some(profile.label.as_ref()),
+            status: None,
+            mode: event_mode(rctx),
+            error_kind: None,
+            cert_fp: None,
+            outcome: Some(log_outcome(self.block_response(), rtype)),
+            session: rctx.ext,
+        });
+        rule
     }
 
     /// Forward a proxied request upstream, filtering it first with the profile in `rctx`.
@@ -1379,6 +1562,8 @@ impl ProxyContext {
         // Set when the request passed the engine and may still be judged by its canonical name:
         // the page it belongs to, and whether an exception matched it.
         let mut cname_probe: Option<(String, bool)> = None;
+        // `$ipaddress` rules that can apply to this request, judged on the connected address.
+        let mut ip_check: Option<Arc<ext::IpCheck>> = None;
         let mut defer_allowed = false;
         {
             let profile = rctx.profile.load();
@@ -1393,6 +1578,51 @@ impl ProxyContext {
                     let sq = filter_engine::Query::new(&url, source, RequestType::Script.as_str());
                     let (sv, _) = engine.check_gen_deferred_q(&sq);
                     verdict = verdict.with_sibling_stub(&url, &apply_overlay(&profile, sv, &sq));
+                }
+                let is_nav_get =
+                    rtype == RequestType::Document && (method == hyper::Method::GET || is_head);
+                // `$urlskip` applies to top-level navigations only, and only when the request can
+                // be shown to be one (see `is_top_level_navigation`).
+                let skip_nav = is_nav_get && is_top_level_navigation(&headers);
+                if verdict.blocked {
+                    if let Some(idx) = gen_.aux::<ext_rules::ExtIndex>() {
+                        let src = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
+                        // A top-level navigation a `$urlskip` rule matches goes straight to its
+                        // destination, blocked or not (`-blocked` rules only).
+                        if skip_nav && idx.has_urlskip_rules() {
+                            if let Some(r) =
+                                self.urlskip_answer(rctx, &profile, idx, &method, &url, true)
+                            {
+                                return Ok(r);
+                            }
+                        }
+                        // Extended `$redirect` / `$redirect-rule` rules (the engine cannot hold
+                        // them): the blocked request is answered with the resource instead.
+                        if verdict.redirect.is_none() && idx.has_redirect_rules() {
+                            if let Some(d) = ext::request_decision(
+                                idx,
+                                &url,
+                                method.as_str(),
+                                src,
+                                rtype,
+                                &headers,
+                                ext::DecisionCtx::default(),
+                            ) {
+                                if let Some((name, id)) = ext::best_redirect(idx, &d, true) {
+                                    if let Some(uri) =
+                                        ext_redirect_uri(&profile.engine, idx, &name, id)
+                                    {
+                                        if let Some(r) = idx.rule(id) {
+                                            verdict.matched_rule = Some(r.raw.clone());
+                                            verdict.list_id =
+                                                (!r.list.is_empty()).then(|| r.list.clone());
+                                        }
+                                        verdict.redirect = Some(uri);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 let block_mode = self.block_response();
                 let abort_redirect = verdict.redirect_resource().is_some()
@@ -1458,8 +1688,7 @@ impl ProxyContext {
                             .as_ref()
                             .is_some_and(|o| o.site_off_with(&probe))
                 };
-                let navigation =
-                    rtype == RequestType::Document && (method == hyper::Method::GET || is_head);
+                let navigation = is_nav_get;
                 let ext_idx = generation
                     .as_ref()
                     .and_then(|g| g.aux::<ext_rules::ExtIndex>());
@@ -1501,7 +1730,7 @@ impl ProxyContext {
                 // Extended rules run after the engine verdict (see `crate::ext` for precedence).
                 if let Some(idx) = ext_idx {
                     let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
-                    if let Some(d) = ext::request_decision(
+                    let decision = ext::request_decision(
                         idx,
                         &url,
                         method.as_str(),
@@ -1514,8 +1743,46 @@ impl ProxyContext {
                             cookie_drops: rctx.ext.is_some()
                                 && self.cookie_provenance.load(Ordering::Relaxed),
                         },
-                    ) {
-                        if let Some(id) = d.block {
+                    );
+                    // `$urlskip`: a navigation goes to the URL the rule extracts, unless it is
+                    // blocked and the rule lacks `-blocked`.
+                    if skip_nav && idx.has_urlskip_rules() {
+                        let blocked = decision
+                            .as_ref()
+                            .is_some_and(|d| d.block.is_some() || d.redirect.is_some());
+                        if let Some(r) =
+                            self.urlskip_answer(rctx, &profile, idx, &method, &url, blocked)
+                        {
+                            return Ok(r);
+                        }
+                    }
+                    if let Some(d) = decision {
+                        let blocking = d.block.or_else(|| d.redirect.as_ref().map(|(_, id)| *id));
+                        if let Some(block_id) = blocking {
+                            // `$redirect` / `$redirect-rule` name a resource to serve in place
+                            // of the block; a missing resource leaves the plain block.
+                            let served = ext::best_redirect(idx, &d, true)
+                                .and_then(|(name, rid)| {
+                                    ext_redirect_uri(&profile.engine, idx, &name, rid)
+                                        .map(|u| (u, rid))
+                                })
+                                // Else a `$redirect-rule` the network engine holds (it cannot see
+                                // this block, so it is asked as if it had matched); the blocking
+                                // extended rule is the one logged.
+                                .or_else(|| {
+                                    let q = filter_engine::Query::new(&url, source, rtype.as_str());
+                                    profile
+                                        .engine
+                                        .redirect_rule_uri(&q)
+                                        .or_else(|| {
+                                            profile
+                                                .overlay
+                                                .as_ref()
+                                                .and_then(|o| o.redirect_rule_uri(&q))
+                                        })
+                                        .map(|u| (u, block_id))
+                                });
+                            let id = served.as_ref().map_or(block_id, |(_, rid)| *rid);
                             let parsed = idx.rule(id);
                             let rule = parsed.map(|r| r.raw.clone()).unwrap_or_default();
                             if tracing::enabled!(tracing::Level::DEBUG) {
@@ -1533,6 +1800,20 @@ impl ProxyContext {
                                 parsed.map(|r| r.list.as_str()),
                                 Some(&rule),
                             );
+                            let block_mode = self.block_response();
+                            let stub = served.as_ref().and_then(|(uri, _)| {
+                                filter_engine::MatchResult::redirect(uri.clone(), "")
+                                    .redirect_resource()
+                            });
+                            let abort_stub = stub.is_some()
+                                && crate::redirect::aborts_redirect(block_mode, &headers);
+                            let outcome = if abort_stub {
+                                filter_engine::EventOutcome::Aborted
+                            } else if stub.is_some() {
+                                filter_engine::EventOutcome::Redirected
+                            } else {
+                                log_outcome(block_mode, rtype)
+                            };
                             // Borrowed straight into the ring: no event struct, no clock read here.
                             engine.record_request(&filter_engine::EventRef {
                                 action: filter_engine::EventAction::Blocked,
@@ -1547,12 +1828,20 @@ impl ProxyContext {
                                 mode: event_mode(rctx),
                                 error_kind: None,
                                 cert_fp: None,
-                                outcome: Some(log_outcome(self.block_response(), rtype)),
+                                outcome: Some(outcome),
                                 session: rctx.ext,
                             });
+                            if abort_stub {
+                                return Err(Error::blocked());
+                            }
+                            if let Some(res) = stub {
+                                let origin = headers
+                                    .get(hyper::header::ORIGIN)
+                                    .and_then(|v| v.to_str().ok());
+                                return Ok(redirect_response(res, origin));
+                            }
                             let v = filter_engine::MatchResult::blocked(rule);
-                            return block_outcome(self.block_response(), rtype, &v, &url)
-                                .into_result();
+                            return block_outcome(block_mode, rtype, &v, &url).into_result();
                         }
                         // `$removeparam` is idempotent: a navigation is redirected to the cleaned
                         // URL (never to a no-op target, so it cannot loop).
@@ -1597,6 +1886,19 @@ impl ProxyContext {
                         }
                         request_edits = d.header_edits;
                     }
+                }
+                if let Some(g) = &generation {
+                    ip_check = ext::IpCheck::arm(
+                        g,
+                        &url,
+                        method.as_str(),
+                        source_url_hinted(&headers, &url, rtype, page_hint.as_deref()),
+                        rtype,
+                        verdict.exception_rule.is_some(),
+                    )
+                    // Behind an upstream proxy the connected address is the proxy's: the connect
+                    // gate itself skips such connections (`UpstreamRequest::ip_gate`).
+                    .map(Arc::new);
                 }
                 if rtype.is_frame() {
                     csp = engine.csp_for(
@@ -1643,7 +1945,15 @@ impl ProxyContext {
         if let Some((source, excepted)) = cname_probe {
             if let Some(r) = self
                 .cname_blocked(
-                    rctx, &method, &url, &host, rtype, &source, excepted, &headers,
+                    rctx,
+                    &method,
+                    &url,
+                    &host,
+                    rtype,
+                    &source,
+                    excepted,
+                    &headers,
+                    generation.as_ref(),
                 )
                 .await
             {
@@ -1792,6 +2102,10 @@ impl ProxyContext {
             }
         }
         let mut rb = client.request(method.clone(), &dial_url);
+        if let Some(c) = &ip_check {
+            let c = c.clone();
+            rb = rb.ip_gate(move |ip| c.verdict(ip));
+        }
         if let Some(s) = rctx.upstream_scope() {
             rb = rb.scope(s);
         }
@@ -1920,6 +2234,24 @@ impl ProxyContext {
         };
         let resp = match sent {
             Ok(r) => r,
+            Err(e) if ip_check.is_some() && e.blocked_rule().is_some() => {
+                // The connection's address matched an `$ipaddress` rule: nothing was sent.
+                let (Some(check), Some(id)) = (ip_check.as_ref(), e.blocked_rule()) else {
+                    unreachable!("guarded above")
+                };
+                let rule = self.record_ip_block(
+                    rctx,
+                    check,
+                    id,
+                    method.as_str(),
+                    &url,
+                    &host,
+                    rtype,
+                    source_url_hinted(&headers, &url, rtype, page_hint.as_deref()),
+                );
+                let v = filter_engine::MatchResult::blocked(rule);
+                return block_outcome(self.block_response(), rtype, &v, &url).into_result();
+            }
             Err(e) if is_refusal(&e) => {
                 common::faults::note(common::faults::Fault::PolicyRefusal, &host);
                 debug!("Refused destination {host}:{port} (resolved): {e}");
@@ -3119,6 +3451,30 @@ mod cosmetic_merge_tests {
     }
 }
 
+/// The data URI of the redirect resource an extended rule names. A name with no resource (or one
+/// that is a scriptlet) leaves the plain block, with one warning per name (as the engine's own
+/// `$redirect` does for a missing resource).
+fn ext_redirect_uri(
+    engine: &SharedEngine,
+    idx: &ext_rules::ExtIndex,
+    name: &str,
+    id: ext_rules::RuleId,
+) -> Option<String> {
+    let uri = engine.redirect_uri(name);
+    if uri.is_none() {
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 256 && !seen.iter().any(|n| n == name) {
+            seen.push(name.to_string());
+            warn!(
+                "Extended rule `{}` names the unknown redirect resource `{name}`: blocking instead",
+                idx.rule(id).map_or("", |r| r.raw.as_str())
+            );
+        }
+    }
+    uri
+}
+
 fn event_mode(rctx: &RequestCtx) -> filter_engine::EventMode {
     if rctx.transparent {
         filter_engine::EventMode::Transparent
@@ -3391,5 +3747,65 @@ mod bundle_cache_tests {
             v(&["private, max-age=600"]).as_deref(),
             Some("private, no-cache")
         );
+    }
+}
+
+#[cfg(test)]
+mod generichide_tests {
+    use super::mask_cosmetics;
+    use ext_rules::target::{GENERICHIDE, SPECIFICHIDE};
+    use filter_engine::Cosmetics;
+
+    fn cos() -> Cosmetics {
+        Cosmetics {
+            hide_selectors: vec![".generic".into(), ".own".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn generichide_drops_the_engines_generic_hides_and_the_observer_only() {
+        let mut c = cos();
+        mask_cosmetics(&mut c, GENERICHIDE, || vec![".generic".into()]);
+        assert_eq!(c.hide_selectors, [".own"]);
+        assert!(c.generichide);
+        // Without the exception nothing changes (and the generic list is never computed).
+        let mut n = cos();
+        mask_cosmetics(&mut n, 0, || panic!("not needed"));
+        assert_eq!(n.hide_selectors.len(), 2);
+        assert!(!n.generichide);
+        // Alongside `$specifichide` (what `$elemhide` means) nothing is left.
+        let mut b = cos();
+        mask_cosmetics(&mut b, GENERICHIDE | SPECIFICHIDE, || {
+            vec![".generic".into()]
+        });
+        assert!(b.hide_selectors.is_empty() && b.generichide);
+    }
+
+    /// The five combinations against the real engine's cosmetics for a page with one generic and
+    /// one site-specific hide.
+    #[test]
+    fn the_hide_exceptions_combine_like_elemhide() {
+        use super::generic_hides;
+        use ext_rules::target::PCSS;
+        use filter_engine::{compile_engine, SharedEngine};
+        let e = SharedEngine::new();
+        e.install(compile_engine(&[
+            "##[data-g]\nexample.com##.specific\n".to_string()
+        ]));
+        let url = "https://example.com/";
+        let run = |bits: u32| {
+            let mut c = e.cosmetic_for(url);
+            mask_cosmetics(&mut c, bits, || generic_hides(&e, None));
+            let mut h = c.hide_selectors.clone();
+            h.sort();
+            (h, c.generichide)
+        };
+        let all = vec![".specific".to_string(), "[data-g]".to_string()];
+        assert_eq!(run(0), (all.clone(), false));
+        assert_eq!(run(GENERICHIDE), (vec![".specific".to_string()], true));
+        assert_eq!(run(SPECIFICHIDE), (vec!["[data-g]".to_string()], false));
+        assert_eq!(run(GENERICHIDE | SPECIFICHIDE), (Vec::new(), true));
+        assert_eq!(run(PCSS | SPECIFICHIDE), (Vec::new(), true));
     }
 }

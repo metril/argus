@@ -324,6 +324,9 @@ pub enum Action {
     Redirect {
         resource: String,
         rule_only: bool,
+        /// `name:priority` (default 0): among competing redirects the highest wins, the first
+        /// of equals (as uBO and adblock-rust order them).
+        priority: i32,
     },
     /// `$urlskip=`: navigate to the URL extracted from the matching URL.
     UrlSkip(UrlSkip),
@@ -873,13 +876,20 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                     "redirect" | "redirect-rule" => {
                         need_val()?;
                         // `name:priority`: the priority only orders competing redirects.
-                        let resource = v.split(':').next().unwrap_or("").trim().to_string();
+                        let (resource, priority) = match v.rsplit_once(':') {
+                            Some((n, p)) => match p.trim().parse::<i32>() {
+                                Ok(p) => (n.trim().to_string(), p),
+                                Err(_) => (v.trim().to_string(), 0),
+                            },
+                            None => (v.trim().to_string(), 0),
+                        };
                         if resource.is_empty() || resource.contains(['/', ' ']) {
                             return inv("bad $redirect resource name");
                         }
                         Action::Redirect {
                             resource,
                             rule_only: name == "redirect-rule",
+                            priority,
                         }
                     }
                     "urlskip" => {

@@ -148,10 +148,13 @@ fn needs_trust(r: &ParsedRule) -> bool {
     }
     // Scriptlets are gated where they are resolved, by the resource's own trust requirement
     // (the rule's `trusted` flag travels with the injection); never by name, aliases exist.
+    // `$urlskip` turns a list rule into a redirect of the user's navigations: uBO accepts it only
+    // from a trusted source ("Can only be used in a trusted-source origin", Static filter syntax).
     !r.exception
         && matches!(
             r.action,
             Action::Replace(_)
+                | Action::UrlSkip(_)
                 | Action::UrlTransform(_)
                 | Action::Inject(Injection::Script(_) | Injection::Snippet(_))
         )
@@ -160,26 +163,42 @@ fn needs_trust(r: &ParsedRule) -> bool {
 /// Why a parsed rule is matched here but not yet applied by the proxy (`None`: enforced). One
 /// place to flip when the proxy hook for a feature lands.
 fn not_enforced(r: &ParsedRule) -> Option<&'static str> {
-    let mask = r.target_mask();
-    if mask & target::URLSKIP != 0 {
-        return Some("urlskip is matched (ExtIndex::urlskip_target) but the proxy does not redirect navigations yet");
-    }
-    if mask & target::REDIRECT != 0 {
-        return Some("redirect is matched (RequestDecision::redirect) but the proxy does not serve redirect resources for extended rules yet");
-    }
-    if r.net.as_ref().is_some_and(|n| n.ip.is_some()) {
-        return Some("ipaddress is matched (ExtIndex::ip_decision) but the proxy does not check the resolved upstream address yet");
-    }
-    if r.net.as_ref().is_some_and(|n| n.cname) {
-        return Some("cname is matched (ExtIndex::cname_decision) but the proxy does not resolve CNAME chains for extended rules yet");
-    }
-    if r.exception && mask & target::GENERICBLOCK != 0 {
-        return Some("$genericblock has no effect yet; the main engine's generic network rules are not switched off");
-    }
-    if r.exception && mask & target::GENERICHIDE != 0 {
-        return Some("$generichide: only extended generic cosmetics are suppressed; the main engine's generic hiding is not affected yet");
+    // Enforced by the proxy: `$redirect` / `$redirect-rule` (resource served), `$urlskip`
+    // (navigation redirect), `$ipaddress` (checked on the connected address, see
+    // `ExtIndex::state_of` for upstream-proxy mode), `$cname` (uncloaked name) and `$generichide`
+    // (the main engine's generic hides are masked). `$genericblock` is the one family left.
+    if r.exception && r.target_mask() & target::GENERICBLOCK != 0 {
+        return Some(GENERICBLOCK_WHY);
     }
     None
+}
+
+const GENERICBLOCK_WHY: &str = "$genericblock is not enforced: uBlock Origin does not support it, and adblock-rust cannot say whether the rule that blocked a request was generic, so generic network rules cannot be switched off per page";
+
+/// Why `$ipaddress=` rules cannot be judged while an upstream proxy carries the traffic.
+pub const IP_BLIND_WHY: &str = "ipaddress cannot be enforced while an upstream proxy is configured: the origin's address is unknown to Argus (the proxy resolves and connects)";
+
+static ORIGIN_IP_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tell the index that the origin's IP is not visible (an upstream proxy is configured), so
+/// `$ipaddress=` rules report [`RuleState::NotEnforced`] with [`IP_BLIND_WHY`]. Process-wide: the
+/// proxy sets it whenever its upstream proxy changes.
+pub fn set_origin_ip_unknown(on: bool) {
+    ORIGIN_IP_UNKNOWN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Does exception `e` name the same value as rule `r`? A redirect's value is `name[:priority]`;
+/// an exception names the resource only (`@@...$redirect-rule=noopjs`).
+fn same_value(e: &ParsedRule, r: &ParsedRule) -> bool {
+    if e.value == r.value {
+        return true;
+    }
+    if r.target_mask() & target::REDIRECT != 0 {
+        if let Action::Redirect { resource, .. } = &r.action {
+            return e.value == *resource;
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -264,6 +283,8 @@ struct Ctx<'a> {
     ip: Option<IpAddr>,
     /// Evaluating a CNAME-uncloaked request: only `$cname` rules apply (and only then).
     cname: bool,
+    /// Candidate test for `$ipaddress` rules: the address condition is assumed to hold.
+    ip_any: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -287,6 +308,7 @@ impl<'a> Ctx<'a> {
             third: Cell::new(r.third_party),
             ip: None,
             cname: false,
+            ip_any: false,
         })
     }
 
@@ -313,7 +335,7 @@ impl<'a> Ctx<'a> {
             && n.cname == self.cname
             && n.ip
                 .as_ref()
-                .is_none_or(|c| self.ip.is_some_and(|ip| c.matches(ip)))
+                .is_none_or(|c| self.ip_any || self.ip.is_some_and(|ip| c.matches(ip)))
             && (!n.popup || self.popup)
             && n.method_ok(self.method)
             && n.pat.matches(self.url, self.hr)
@@ -352,6 +374,10 @@ pub struct ExtIndex {
     stats: ExtStats,
     /// Fate of every input rule, in input order.
     states: Vec<RuleState>,
+    /// Indices (as handed to `build_with`) of the active `$ipaddress` blocking rules; they read
+    /// as not enforced while the origin address is unknown (see [`set_origin_ip_unknown`]).
+    ip_ids: Vec<usize>,
+    ip_blind: RuleState,
 }
 
 impl std::fmt::Debug for ExtIndex {
@@ -437,6 +463,8 @@ impl ExtIndex {
             needs_req_headers: false,
             stats: ExtStats::default(),
             states: Vec::new(),
+            ip_ids: Vec::new(),
+            ip_blind: RuleState::NotEnforced(IP_BLIND_WHY.to_string()),
         };
         for (ri, p) in parsed {
             let k = stats
@@ -466,6 +494,11 @@ impl ExtIndex {
                 states[ri] = RuleState::NotEnforced(why.to_string());
             } else {
                 k.active += 1;
+                if matches!(p.action, Action::Block)
+                    && p.net.as_ref().is_some_and(|n| n.ip.is_some())
+                {
+                    idx.ip_ids.push(ri);
+                }
             }
             let mut p = p;
             if let Action::Cookie(c) = &mut p.action {
@@ -536,7 +569,71 @@ impl ExtIndex {
     }
     /// Fate of the `i`-th rule handed to [`Self::build_with`].
     pub fn state_of(&self, i: usize) -> Option<&RuleState> {
+        if !self.ip_ids.is_empty()
+            && ORIGIN_IP_UNKNOWN.load(std::sync::atomic::Ordering::Relaxed)
+            && self.ip_ids.binary_search(&i).is_ok()
+        {
+            return Some(&self.ip_blind);
+        }
         self.states.get(i)
+    }
+    /// Any live `$ipaddress` blocking rule? (The proxy then checks connected addresses.)
+    pub fn has_ip_rules(&self) -> bool {
+        self.ip_rules > 0
+    }
+    /// Any `$cname` rule?
+    pub fn has_cname_rules(&self) -> bool {
+        self.cname_rules > 0
+    }
+    /// Any `$redirect` / `$redirect-rule` rule?
+    pub fn has_redirect_rules(&self) -> bool {
+        self.present & target::REDIRECT != 0
+    }
+    /// Any `$urlskip` rule?
+    pub fn has_urlskip_rules(&self) -> bool {
+        self.present & target::URLSKIP != 0
+    }
+    /// Could a live `$ipaddress` blocking rule apply to `req` once its address is known? A
+    /// superset test (the address is not looked at), so the proxy only arms its connect-time
+    /// check for requests that can possibly be judged.
+    pub fn ip_candidate(&self, req: &RequestInfo<'_>) -> bool {
+        if self.ip_rules == 0 {
+            return false;
+        }
+        let Some(mut ctx) = Ctx::new(req) else {
+            return false;
+        };
+        ctx.ip_any = true;
+        let mut hit = false;
+        self.req.candidates(&ctx, |i| {
+            if !hit {
+                let r = &self.rules[i as usize];
+                hit = matches!(r.action, Action::Block)
+                    && !r.exception
+                    && r.net
+                        .as_ref()
+                        .is_some_and(|n| n.ip.is_some() && ctx.matches(n));
+            }
+        });
+        hit
+    }
+    /// Does a `$generichide` exception cover the page at `url` (`$domain=` judged against the
+    /// page itself)? What the response plan reports in `disabled`, for callers without a response.
+    pub fn generichide(&self, url: &str) -> bool {
+        if self.present & target::GENERICHIDE == 0 {
+            return false;
+        }
+        let info = RequestInfo::new(url, "GET", ResourceType::Document);
+        let Some(ctx) = Ctx::new(&info) else {
+            return false;
+        };
+        self.net_ids(&self.resp, &ctx).into_iter().any(|i| {
+            let r = &self.rules[i as usize];
+            r.exception
+                && r.value.is_empty()
+                && r.target_mask() & target::GENERICHIDE != 0
+                && matches!(r.action, Action::Disable { .. })
+        })
     }
     pub fn stats(&self) -> &ExtStats {
         &self.stats
@@ -596,7 +693,7 @@ impl ExtIndex {
                     let e = &self.rules[j as usize];
                     e.exception
                         && e.target_mask() & r.target_mask() != 0
-                        && (e.value.is_empty() || e.value == r.value)
+                        && (e.value.is_empty() || same_value(e, r))
                         && (!r.important || e.important)
                 })
             })
@@ -668,13 +765,21 @@ impl ExtIndex {
                 Action::Redirect {
                     resource,
                     rule_only,
+                    priority,
                 } => {
                     let slot = if *rule_only {
                         &mut d.redirect_rule
                     } else {
                         &mut d.redirect
                     };
-                    slot.get_or_insert((resource.clone(), id));
+                    // The highest priority wins, the first of equals.
+                    let better = slot.as_ref().is_none_or(|(_, cur)| {
+                        matches!(&self.rules[*cur as usize].action,
+                            Action::Redirect { priority: p, .. } if priority > p)
+                    });
+                    if better {
+                        *slot = Some((resource.clone(), id));
+                    }
                 }
                 Action::UrlTransform(spec) => {
                     if let Some(n) = transform_url(&cur, spec) {
