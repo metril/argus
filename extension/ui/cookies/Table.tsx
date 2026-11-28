@@ -74,7 +74,7 @@ function Flags({ r, page }: { r: Row; page: string }) {
   const shown = keep ? pills.filter((p) => keep.has(p)) : pills;
   const more = pills.length - shown.length;
   return (
-    <td class="flg" title={pills.map((p) => p.label).join(', ')}>
+    <td class="flg" data-label="Flags" title={pills.map((p) => p.label).join(', ')}>
       <span class="fl">
         {shown.map((p) => <Pill key={p.label} kind={p.kind}>{p.label}</Pill>)}
         {more > 0 && <Pill>+{more}</Pill>}
@@ -92,8 +92,12 @@ export function CookieTable({ rows, page, showSource, selected, revealed, scroll
   const showSize = useMedia('(min-width:1100px)');
   // The real height of a row (zoom, fonts); everything else is arithmetic on it.
   useLayoutEffect(() => {
-    const tr = body.current?.querySelector<HTMLElement>('tr[data-row]');
-    const h = tr?.getBoundingClientRect().height;
+    // The mean of every rendered row, so one taller or shorter row cannot skew the spacers.
+    const trs = body.current?.querySelectorAll<HTMLElement>('tr[data-row]');
+    if (!trs?.length) return;
+    let sum = 0;
+    trs.forEach((t) => { sum += t.getBoundingClientRect().height; });
+    const h = sum / trs.length;
     if (h && Math.abs(h - rowH) > 0.4) setRowH(h);
   });
   const sel = rows.filter((r) => !r.stripped);
@@ -122,27 +126,26 @@ export function CookieTable({ rows, page, showSource, selected, revealed, scroll
           return (
             <tr key={r.key} data-row={start + i} class={`clk${r.stripped ? ' strip-r' : ''}`} aria-rowindex={start + i + 2} aria-selected={r.stripped ? undefined : selected.has(r.key)} onClick={(e) => { if (!(e.target as HTMLElement).closest('.cbx,.val')) onOpen(r); }}>
               <td class="stk1"><Tick checked={selected.has(r.key)} label={`Select ${c.name}`} disabled={!!r.stripped} onChange={(on) => onToggle(r.key, on)} /></td>
-              <td class="nm stk2">
+              <td class="nm stk2" data-label="Name">
                 <button type="button" class="lnk mono" title={c.name} onClick={() => onOpen(r)}>{c.name}</button>
                 {c.isProtected && <span class="dim prot" title="Protected from delete and auto-delete" aria-label="Protected"><Icon n="lock" size={13} /></span>}
               </td>
               {showVal && (
-                <td class="val">
+                <td class="val" data-label="Value">
                   {r.stripped ? <span class="dim">never stored</span>
                     : <button type="button" class={`vbtn${rv ? ' rev' : ''}`} aria-label={`${rv ? 'Hide' : 'Reveal'} value of ${c.name}`} {...(rv ? { title: c.value } : {})} onClick={() => onReveal(r.key)}>{rv ? c.value || '(empty)' : '••••••'}</button>}
                 </td>
               )}
-              <td class="mono dom" title={c.partitionKey ? `${c.domain} (top-level site: ${c.partitionKey.topLevelSite.replace(/^https?:\/\//, '')})` : c.domain}>{c.domain}</td>
-              {showSource && <td class="src" title={srcTitle}><span class="srct">{src}</span></td>}
-              {showPath && <td class="mono" title={c.path}>{c.path}</td>}
-              <td class="num">{r.stripped ? 'Never stored' : expiresText(c)}</td>
+              <td class="mono dom" data-label="Domain" title={c.partitionKey ? `${c.domain} (top-level site: ${c.partitionKey.topLevelSite.replace(/^https?:\/\//, '')})` : c.domain}>{c.domain}</td>
+              {showSource && <td class="src" data-label="Source" title={srcTitle}><span class="srct">{src}</span></td>}
+              {showPath && <td class="mono" data-label="Path" title={c.path}>{c.path}</td>}
+              <td class="num" data-label="Expires">{r.stripped ? 'Never stored' : expiresText(c)}</td>
               <Flags r={r} page={page} />
-              {showSize && <td class="r num">{r.stripped ? '–' : sizeText(c)}</td>}
+              {showSize && <td class="r num" data-label="Size">{r.stripped ? '–' : sizeText(c)}</td>}
             </tr>
           );
         })}
         {end < rows.length && <tr class="spacer" aria-hidden="true" style={`height:${(rows.length - end) * rowH}px`}><td colSpan={cols} /></tr>}
-        {rows.length === 0 && <tr><td colSpan={cols} class="empty muted">No cookies match.</td></tr>}
       </tbody>
     </table>
   );

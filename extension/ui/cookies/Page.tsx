@@ -33,8 +33,8 @@ function StaleNotice() {
   useEffect(() => client.onDead(() => setDead(true)), [client]);
   if (!dead) return null;
   return (
-    <div class="banner warn" role="alert" data-testid="stale-notice">
-      <Icon n="warn" size={16} /><span class="bt">Argus was updated. Reload this page.</span>
+    <div class="banner it md warn" role="alert" data-testid="stale-notice">
+      <Icon n="warn" size={16} /><span class="bt"><b>Argus was updated.</b> Reload this page.</span>
       <span class="ba"><button type="button" class="btn" onClick={() => location.reload()}>Reload</button></span>
     </div>
   );

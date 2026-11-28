@@ -73,8 +73,10 @@ type Tone = 'info' | 'warn';
 function Note({ tone, testid, title, children, action }: { tone: Tone; testid: string; title?: string | undefined; children: ComponentChildren; action?: ComponentChildren }) {
   return (
     <div class={`banner ${tone === 'warn' ? 't-warn' : 't-pass'} sbr`} data-testid={testid} title={title}>
-      <Icon n={tone === 'warn' ? 'warn' : 'info'} size={16} />
-      <span class="sbt" role="status">{children}</span>
+      <div class="it">
+        <Icon n={tone === 'warn' ? 'warn' : 'info'} size={14} />
+        <span class="sbt" role={tone === 'warn' ? 'alert' : 'status'}>{children}</span>
+      </div>
       {action}
     </div>
   );
@@ -83,32 +85,32 @@ function Note({ tone, testid, title, children, action }: { tone: Tone; testid: s
 const WHY = 'Argus stops inspecting and filtering this site.';
 
 /** The row under the popup's action grid. Each state keeps to the row's reserved height. */
-export function SiteBypassRow({ st, reload, onSignIn }: { st: SiteBypassState; reload: () => void; onSignIn: () => void }) {
+export function SiteBypassRow({ st, reload, onSignIn, reloadElsewhere }: { st: SiteBypassState; reload: () => void; onSignIn: () => void; reloadElsewhere?: boolean }) {
   const { view, busy, changed, note } = st;
   const doReload = () => { reload(); st.reloaded(); };
   const err = note && <div class="note" role="status" data-testid="bypass-note">{note}</div>;
   let body;
   if (view.k === 'loading') body = <div class="sbp-sk" aria-hidden="true" data-testid="bypass-loading" />;
   else if (view.k === 'error') {
-    body = <Note tone="warn" testid="bypass-error" action={<button type="button" class="btn" onClick={st.retry}>Retry</button>}>Could not check this site.</Note>;
+    body = <Note tone="warn" testid="bypass-error" action={<button type="button" class="btn" onClick={st.retry}>Retry</button>}><b>Could not check this site.</b></Note>;
   } else if (view.k === 'restricted') {
-    body = <Note tone="info" testid="bypass-restricted">Your profile doesn't allow this.</Note>;
+    body = <Note tone="info" testid="bypass-restricted"><b>Your profile doesn't allow this.</b></Note>;
   } else if (view.k === 'scope') {
-    body = <Note tone="warn" testid="bypass-scope" action={<button type="button" class="btn" onClick={onSignIn}>Sign in</button>}>Sign in again to use this.</Note>;
+    body = <Note tone="warn" testid="bypass-scope" action={<button type="button" class="btn" onClick={onSignIn}>Sign in</button>}><b>Sign in again</b> to use this.</Note>;
   } else {
     const s = view.s;
     const ext = s.source === 'extension' && s.removable;
     if (ext) {
       body = (
         <Note tone="info" testid="bypass-ext" action={<button type="button" class="btn" data-testid="bypass-undo" disabled={busy} onClick={st.undo}>Undo</button>}>
-          Not decrypted. Argus passes this site through unfiltered.{changed && <> <button type="button" class="lnk" data-testid="bypass-reload" onClick={doReload}>Reload tab</button> to apply.</>}
+          <b>Not decrypted.</b> Argus passes this site through unfiltered.{changed && !reloadElsewhere && <> <button type="button" class="lnk" data-testid="bypass-reload" onClick={doReload}>Reload this page</button> to apply.</>}
         </Note>
       );
     } else if (s.bypassed) {
-      body = <Note tone="info" testid="bypass-other" title={s.name ?? undefined}>Not decrypted: {reasonOf(s)}</Note>;
+      body = <Note tone="info" testid="bypass-other" title={s.name ?? undefined}><b>Not decrypted:</b> {reasonOf(s)}</Note>;
     } else if (changed) {
       body = (
-        <Note tone="info" testid="bypass-undone">Decrypting again. <button type="button" class="lnk" data-testid="bypass-reload" onClick={doReload}>Reload tab</button> to apply.</Note>
+        <Note tone="info" testid="bypass-undone"><b>Decrypting again.</b>{!reloadElsewhere && <> <button type="button" class="lnk" data-testid="bypass-reload" onClick={doReload}>Reload this page</button> to apply.</>}</Note>
       );
     } else {
       body = (

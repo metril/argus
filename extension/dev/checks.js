@@ -257,7 +257,7 @@
   const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
   function contrast() {
     const out = [], root = layer(), tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); let n; const seen = new Set();
-    const disabledTone = parse(getComputedStyle(document.documentElement).getPropertyValue('--text-3').trim() ? (() => { const d = document.createElement('i'); d.style.color = getComputedStyle(document.documentElement).getPropertyValue('--text-3'); document.body.append(d); const c = getComputedStyle(d).color; d.remove(); return c; })() : 'rgb(0,0,0)');
+    const disabledTone = parse(getComputedStyle(document.documentElement).getPropertyValue('--text-off').trim() ? (() => { const d = document.createElement('i'); d.style.color = getComputedStyle(document.documentElement).getPropertyValue('--text-off'); document.body.append(d); const c = getComputedStyle(d).color; d.remove(); return c; })() : 'rgb(0,0,0)');
     while ((n = tw.nextNode())) {
       if (!n.nodeValue.trim()) continue;
       const p = n.parentElement;

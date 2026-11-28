@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { Select } from '../select';
 import { CODECS, FORMAT_IDS, snippet, SNIPPETS, type FormatId, type SnippetId } from '../../lib/cookiejar/codecs';
 import { hostOfCookie, type Cookie } from '../../lib/cookiejar/model';
 import { Icon } from '../icons';
@@ -88,16 +89,10 @@ export function ExportDialog({ selected, site, onClose }: { selected: Cookie[]; 
       <div class="mb">
         <div class="two">
           <Field label="Format" id="exf">
-            <select class="select" id="exf" value={fmt} onChange={(e) => setFmt(targetValue(e))}>
-              {FORMAT_OPTIONS.map((o) => <option key={o.v} value={o.v}>{o.l}</option>)}
-            </select>
+            <Select id="exf" label="Format" value={fmt} onChange={setFmt} options={FORMAT_OPTIONS.map((o) => ({ v: o.v, l: o.l }))} />
           </Field>
           <Field label="Scope" id="exs">
-            <select class="select" id="exs" value={scope} onChange={(e) => setScope(targetValue(e) as Scope)}>
-              <option value="sel" disabled={!selected.length}>Selected ({selected.length})</option>
-              <option value="site" disabled={!site}>This site</option>
-              <option value="all">All sites</option>
-            </select>
+            <Select id="exs" label="Scope" value={scope} onChange={(v) => setScope(v as Scope)} options={[{ v: 'sel', l: `Selected (${selected.length})`, disabled: !selected.length }, { v: 'site', l: 'This site', disabled: !site }, { v: 'all', l: 'All sites' }]} />
           </Field>
         </div>
         <SwRow on={enc && !isSnippet} label="Encrypt with a passphrase" disabled={isSnippet} onChange={setEnc} id="exe" />
@@ -108,7 +103,7 @@ export function ExportDialog({ selected, site, onClose }: { selected: Cookie[]; 
           </div>
         )}
         {isSnippet && <div class="hint">Commands cannot be encrypted. Anyone who sees one can use the cookie values in it.</div>}
-        <div class="banner warn"><Icon n="warn" size={16} /><span class="bt">This file is equivalent to being logged in. Anyone who has it can use your sessions.</span></div>
+        <div class="banner it md warn" role="alert"><Icon n="warn" size={16} /><span class="bt"><b>This file is equivalent to being logged in.</b> Anyone who has it can use your sessions.</span></div>
         <div class="rw"><span class="sec-t">Preview</span><span class="dim" id="excnt">{rows.length} cookie{rows.length === 1 ? '' : 's'}</span></div>
         <pre class="pv" id="exprev" tabIndex={0} aria-label="Export preview" data-testid="export-preview">{clipped}</pre>
         {err && <div class="hint err-h" role="alert">{err}</div>}

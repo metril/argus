@@ -15,7 +15,7 @@ beforeEach(() => {
 afterEach(() => { page?.unmount(); page = undefined; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 const mount: typeof mountPage = async (o) => (page = await mountPage(o));
 const preview = (p: Page) => p.q('[data-testid=export-preview]').textContent ?? '';
-const sel = (p: Page, id: string) => p.q<HTMLSelectElement>(id);
+const sel = (p: Page, id: string) => p.q<HTMLElement>(id);
 
 describe('export dialog', () => {
   it('previews exactly what will be written, per format', async () => {
@@ -38,7 +38,7 @@ describe('export dialog', () => {
     const p = await mount();
     await p.click(p.q('button[aria-label="Select _ga"]'));
     await p.click(p.button('Export selected'));
-    expect(sel(p, '#exs').value).toBe('sel');
+    expect(sel(p, '#exs').textContent).toBe('Selected (1)');
     expect(p.text('#excnt')).toBe('1 cookie');
     await p.select(sel(p, '#exs'), 'all');
     await p.waitFor(() => preview(p).includes('session_id'), 'all sites');
@@ -157,7 +157,7 @@ describe('snapshots', () => {
     // change the live jar, then compare the snapshot with it
     await p.w.client.call({ op: 'remove', cookies: [(await p.w.client.call({ op: 'list', site: 'stackoverflow.com' })).find((c) => c.name === 'acct')!] });
     await p.w.client.call({ op: 'create', cookie: { ...(await p.w.client.call({ op: 'list', site: 'stackoverflow.com' })).find((c) => c.name === 'prefs')!, value: 'changed' } });
-    await p.select(p.q('select[aria-label="Second snapshot or live cookies"]'), 'live');
+    await p.select(p.q('[role=combobox][aria-label="Second snapshot or live cookies"]'), 'live');
     await p.waitFor(() => p.text('[data-testid=snapshot-diff]').includes('Removed'), 'diff');
     expect(p.text('[data-testid=snapshot-diff]')).toMatch(/Removed.*acct/);
     expect(p.text('[data-testid=snapshot-diff]')).toMatch(/Changed.*prefs.*value differs/);
@@ -174,7 +174,7 @@ describe('snapshots', () => {
     await p.click(del);
     expect(del.textContent).toBe('Delete?');
     await p.click(del);
-    await p.waitFor(() => p.text('[data-testid=snapshot-list]').includes('No snapshots yet'), 'deleted');
+    await p.waitFor(() => p.text("[data-testid=snapshots-empty]").includes("No snapshots yet"), 'deleted');
   });
 
   it('compares two snapshots', async () => {
@@ -195,7 +195,7 @@ describe('activity', () => {
   it('streams browser changes live; Pause stops the stream and Resume catches up', async () => {
     const p = await mount();
     await p.tab('Activity');
-    expect(p.text('[data-testid=activity-table]')).toContain('No cookie activity yet');
+    expect(p.text("[data-testid=activity-empty]")).toContain("No cookie activity yet");
     expect(p.text('.lgd')).toBe('A live record of cookies being set, changed, removed or expiring in this browser.');
     const set = (name: string) => p.w.br.cookies.set({ url: 'https://news.example.org/', name, value: 'v' });
     await set('one');
@@ -217,7 +217,7 @@ describe('activity', () => {
     await p.w.br.cookies.set({ url: 'https://www.stackoverflow.com/', name: 'b', value: '1' });
     await p.waitFor(() => p.text('[data-testid=activity-table]').includes('stackoverflow.com') && p.text('[data-testid=activity-table]').includes('example.org'), 'two rows');
     expect(p.text('[data-testid=activity-table]')).toContain('Not seen in transit');
-    await p.select(p.q('select[aria-label="Filter by site"]'), 'stackoverflow.com');
+    await p.select(p.q('[role=combobox][aria-label="Filter by site"]'), 'stackoverflow.com');
     expect(p.qa('[data-testid=activity-table] tbody tr')).toHaveLength(1);
     page!.unmount();
     const q = await mount({ prov: 'off' });
@@ -232,9 +232,12 @@ describe('rules tab', () => {
   it('writes auto-delete as a sentence with inline controls, and edits the lists', async () => {
     const p = await mount();
     await p.tab('Rules');
-    expect(p.text('.srow')).toBe('Delete cookies for sites not on the keep list 30 seconds1 minute10 minutes1 hour after the last tab closes');
+    expect(p.text('.srow')).toMatch(/^Delete cookies for sites not on the keep list .+ after the last tab closes$/);
+    await p.click(p.q('[role=combobox][aria-label="Wait"]'));
+    expect(p.qa('[role=option]').map((o) => o.textContent)).toEqual(['30 seconds', '1 minute', '10 minutes', '1 hour']);
+    await p.click(p.q('[role=combobox][aria-label="Wait"]'));
     await p.click(p.q('button[aria-label="Auto-delete"]'));
-    await p.select(p.q('select[aria-label="Wait"]'), '10');
+    await p.select(p.q('[role=combobox][aria-label="Wait"]'), '10');
     await p.waitFor(async () => true);
     const r = await p.w.client.call({ op: 'rules.get' });
     expect(r.autoDelete).toEqual({ enabled: true, delayMinutes: 10 });
