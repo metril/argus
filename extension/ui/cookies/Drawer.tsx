@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { Select } from '../select';
 import type { BulkResult, StoreInfo } from '../../lib/cookiejar/api';
 import type { Cookie } from '../../lib/cookiejar/model';
 import { HISTORY_NOTE, NOT_SEEN_HINT, OFF_LINE, changeText, changesByRule, ruleUrl, whenText, type Provenance, type ProvenanceRecord, type RuleRef } from '../../lib/cookiejar/provenance';
@@ -81,7 +82,7 @@ export function Drawer({ row, stores, defaultStore, site, prov, onClose, onChang
   return (
     <Modal drawer onEscape={cancel} title={isNew ? 'Add cookie' : d.name || base?.name || ''} onClose={onClose} badges={badges} footer={footer} testid="cookie-drawer">
       <div class="mb" id="detf">
-        {ro && <div class="banner info"><Icon n="info" size={16} /><span class="bt">This cookie never reached the browser, so it cannot be edited. It is shown from provenance only.</span></div>}
+        {ro && <div class="banner it md info" role="status"><Icon n="info" size={16} /><span class="bt"><b>This cookie never reached the browser, so it cannot be edited.</b> It is shown from provenance only.</span></div>}
         <Field label="Name" id="dn"><input class="input mono" id="dn" value={d.name} disabled={dis} spellcheck={false} onInput={(e) => set({ name: targetValue(e) })} /></Field>
         <Field label="Value" id="dv"><textarea class="input mono" id="dv" rows={2} value={d.value} disabled={dis} spellcheck={false} onInput={(e) => set({ value: targetValue(e) })} /></Field>
         <div class="two">
@@ -93,14 +94,10 @@ export function Drawer({ row, stores, defaultStore, site, prov, onClose, onChang
         <Field label="Expires" id="dexp" hidden={d.session}><input class="input" type="date" id="dexp" value={d.expires} disabled={dis} onInput={(e) => set({ expires: targetValue(e) })} /></Field>
         <div class="two">
           <Field label="SameSite" id="dss">
-            <select class="select" id="dss" value={d.sameSite} disabled={dis} onChange={(e) => set({ sameSite: targetValue(e) as Draft['sameSite'] })}>
-              {SAME_SITE_LABELS.map((o) => <option key={o.v} value={o.v}>{o.l}</option>)}
-            </select>
+            <Select id="dss" label="SameSite" value={d.sameSite} disabled={dis} onChange={(v) => set({ sameSite: v as Draft['sameSite'] })} options={SAME_SITE_LABELS.map((o) => ({ v: o.v, l: o.l }))} />
           </Field>
           <Field label="Store" id="dstore">
-            <select class="select" id="dstore" value={d.storeId} disabled={dis || !isNew} onChange={(e) => set({ storeId: targetValue(e) })}>
-              {stores.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
-            </select>
+            <Select id="dstore" label="Store" value={d.storeId} disabled={dis || !isNew} onChange={(v) => set({ storeId: v })} options={stores.map((s) => ({ v: s.id, l: s.label }))} />
           </Field>
         </div>
         <div class="flags">
@@ -111,10 +108,10 @@ export function Drawer({ row, stores, defaultStore, site, prov, onClose, onChang
         <Field label="Top-level site (partition)" id="dps" hidden={!d.partitioned}><input class="input mono" id="dps" value={d.topSite} disabled={dis} placeholder="https://example.com" onInput={(e) => set({ topSite: targetValue(e) })} /></Field>
         {!ro && (
           <div class="vmsg" id="vmsg" aria-live="polite">
-            {issues && issues.length > 0 && issues.map((i) => <div key={i.field + i.reason} class="bad-m"><Icon n="warn" size={14} /><span>{i.reason}</span></div>)}
-            {issues && issues.length === 0 && d.name.trim() && <div class="okm"><Icon n="check" size={14} /><span>Looks valid.</span></div>}
-            {!d.name.trim() && issues && issues.length === 0 && <div class="bad-m"><Icon n="warn" size={14} /><span>The cookie needs a name.</span></div>}
-            {fail && <div class="bad-m"><Icon n="warn" size={14} /><span>{fail}</span></div>}
+            {issues && issues.length > 0 && issues.map((i) => <div key={i.field + i.reason} class="bad-m it"><Icon n="warn" size={14} /><span>{i.reason}</span></div>)}
+            {issues && issues.length === 0 && d.name.trim() && <div class="okm it"><Icon n="check" size={14} /><span>Looks valid.</span></div>}
+            {!d.name.trim() && issues && issues.length === 0 && <div class="bad-m it"><Icon n="warn" size={14} /><span>The cookie needs a name.</span></div>}
+            {fail && <div class="bad-m it"><Icon n="warn" size={14} /><span>{fail}</span></div>}
           </div>
         )}
         {!isNew && !ro && stores.length > 1 && <Transfer cookie={base!} stores={stores} onDone={() => { onChanged(); onClose(); }} />}
@@ -153,16 +150,14 @@ function Transfer({ cookie, stores, onDone }: { cookie: Cookie; stores: StoreInf
     <>
       <div class="sec-t">Copy or move to another store</div>
       <div class="rw">
-        <select class="select grow" aria-label="Target store" value={to} onChange={(e) => { setTo(targetValue(e)); setAsk(null); }}>
-          {others.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
-        </select>
+        <Select cls="grow" label="Target store" value={to} onChange={(v) => { setTo(v); setAsk(null); }} options={others.map((s) => ({ v: s.id, l: s.label }))} />
         <button type="button" class="btn" onClick={() => void run(false, 'ask')}>Copy</button>
         <button type="button" class="btn" onClick={() => void run(true, 'ask')}>Move</button>
       </div>
       {ask && (
-        <div class="banner warn" role="alert">
+        <div class="banner it md warn" role="alert">
           <Icon n="warn" size={16} />
-          <span class="bt">{storeLabel(stores, to)} already has this cookie. Overwrite it or skip?</span>
+          <span class="bt"><b>{storeLabel(stores, to)} already has this cookie.</b> Overwrite it or skip?</span>
           <span class="ba">
             <button type="button" class="btn" onClick={() => void run(ask.move, 'overwrite')}>Overwrite</button>
             <button type="button" class="btn" onClick={() => void run(ask.move, 'skip')}>Skip</button>

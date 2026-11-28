@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { Select } from '../select';
 import type { ChangeEntry, ChangeKind } from '../../lib/cookiejar/changelog';
 import { hostOfCookie, siteOfCookie } from '../../lib/cookiejar/model';
 import { activitySource, type Provenance } from '../../lib/cookiejar/provenance';
@@ -47,20 +48,17 @@ export function ActivityTab({ prov }: { prov: Provenance | undefined }) {
   return (
     <>
       <div class="toolbar">
-        <select class="select" aria-label="Filter by site" value={site} onChange={(e) => setSite(targetValue(e))}>
-          <option value="all">All sites</option>
-          {sites.map((s) => <option key={s} value={s}>{s}</option>)}
-        </select>
+        <Select label="Filter by site" value={site} onChange={setSite} options={[{ v: 'all', l: 'All sites' }, ...sites.map((s) => ({ v: s, l: s }))]} />
         <span class="muted lgd">A live record of cookies being set, changed, removed or expiring in this browser.</span>
         <span class="tbr">
           <span class="dim" role="status" data-testid="activity-state">{paused ? 'Paused' : 'Live'}</span>
           <button type="button" class="btn" aria-pressed={paused} onClick={() => (paused ? resume() : setPaused(true))}>{paused ? 'Resume' : 'Pause'}</button>
         </span>
       </div>
-      {err && <div class="banner err" role="alert"><span class="bt">{err}</span></div>}
+      {err && <div class="banner it md err" role="alert"><span class="bt">{err}</span></div>}
       <div class="cm-body tbl">
-        <div class="tw">
-          <table class="t actv" data-testid="activity-table" aria-label="Cookie activity">
+        <div class="tw" hidden={shown.length === 0}>
+          <table class="t actv cd" data-testid="activity-table" aria-label="Cookie activity">
             <colgroup><col style="width:96px" /><col style="width:110px" /><col style="width:22%" /><col style="width:22%" /><col /></colgroup>
             <thead><tr><th>Time</th><th>Change</th><th>Cookie</th><th>Site</th><th>Source</th></tr></thead>
             <tbody>
@@ -68,18 +66,18 @@ export function ActivityTab({ prov }: { prov: Provenance | undefined }) {
                 const src = provOn ? activitySource(e.kind, e.cookie.name, hostOfCookie(e.cookie), e.at, records) : '';
                 return (
                   <tr key={e.id}>
-                    <td class="mono">{clock(e.at)}</td>
-                    <td><Pill kind={KIND[e.kind].kind}>{KIND[e.kind].l}</Pill></td>
-                    <td class="mono" title={e.cookie.name}>{e.cookie.name}</td>
-                    <td title={siteOfCookie(e.cookie)}>{siteOfCookie(e.cookie)}</td>
-                    <td {...(provOn ? { title: src } : {})}>{provOn ? src : <span class="dim" title="Turn on cookie provenance to see sources">Provenance off</span>}</td>
+                    <td class="mono" data-label="Time">{clock(e.at)}</td>
+                    <td data-label="Change"><Pill kind={KIND[e.kind].kind}>{KIND[e.kind].l}</Pill></td>
+                    <td class="mono nm" data-label="Cookie" title={e.cookie.name}>{e.cookie.name}</td>
+                    <td data-label="Site" title={siteOfCookie(e.cookie)}>{siteOfCookie(e.cookie)}</td>
+                    <td data-label="Source" {...(provOn ? { title: src } : {})}>{provOn ? src : <span class="dim" title="Turn on cookie provenance to see sources">Provenance off</span>}</td>
                   </tr>
                 );
               })}
-              {shown.length === 0 && <tr><td colSpan={5} class="empty muted">No cookie activity yet. Browse a site and changes will appear here.</td></tr>}
             </tbody>
           </table>
         </div>
+        {shown.length === 0 && <div class="empty-b muted" role="status" data-testid="activity-empty">No cookie activity yet. Browse a site and changes will appear here.</div>}
       </div>
     </>
   );

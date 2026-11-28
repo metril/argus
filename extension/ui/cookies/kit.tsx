@@ -11,7 +11,7 @@ export function Pill({ kind = '', mono, title, children }: { kind?: PillKind; mo
 
 /** A text-with-icon info line: `Icon` then text. */
 export function Hint({ children }: { children: ComponentChildren }) {
-  return <div class="hint hint-i"><Icon n="info" size={14} /><span>{children}</span></div>;
+  return <div class="hint it"><Icon n="info" size={14} /><span>{children}</span></div>;
 }
 
 // -- segmented control (radiogroup) --------------------------------------------------------------
@@ -172,14 +172,31 @@ let toastId = 0;
 /** A short confirmation. It is announced through the live region and shown for a few seconds. */
 export function toast(text: string, undo?: () => void): void {
   const id = ++toastId;
-  toasts.value = [...toasts.value, { id, text, ...(undo ? { undo } : {}) }];
+  // The same text replaces the one on screen instead of stacking a copy.
+  // Never when either one carries an Undo: each Undo restores its own change.
+  toasts.value = [...toasts.value.filter((t) => undo || t.undo || t.text !== text), { id, text, ...(undo ? { undo } : {}) }];
   setTimeout(() => { toasts.value = toasts.value.filter((t) => t.id !== id); }, undo ? 6000 : 2800);
 }
 export const clearToasts = () => { toasts.value = []; };
 
 export function ToastHost() {
+  const host = useRef<HTMLDivElement>(null);
+  // While a drawer or dialog is open its footer buttons sit at the bottom: lift the toasts above the real footer.
+  useEffect(() => {
+    let raf = 0;
+    const lift = () => {
+      raf = 0;
+      const mf = [...document.querySelectorAll<HTMLElement>('.dwr>.mf,.modal>.mf')].pop();
+      host.current?.style.setProperty('--footer-h', `${mf ? mf.offsetHeight : 0}px`);
+    };
+    lift();
+    // a drawer or dialog can open or close while a toast is on screen
+    const mo = typeof MutationObserver === 'function' ? new MutationObserver(() => { if (!raf) raf = requestAnimationFrame(lift); }) : undefined;
+    mo?.observe(document.body, { childList: true, subtree: true });
+    return () => { mo?.disconnect(); if (raf) cancelAnimationFrame(raf); };
+  }, []);
   return (
-    <div id="toasts" role="status" aria-live="polite" aria-atomic="false">
+    <div id="toasts" ref={host} role="status" aria-live="polite" aria-atomic="false">
       {toasts.value.map((t) => (
         <div class="toast" key={t.id}>
           <span>{t.text}</span>

@@ -1,4 +1,5 @@
 import { Fragment } from 'preact';
+import { Select } from '../select';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { whenText } from '../../lib/cookiejar/provenance';
 import type { CookieDiff, SnapshotMeta } from '../../lib/cookiejar/snapshots';
@@ -77,7 +78,7 @@ export function SnapshotsTab({ site }: { site: string }) {
 
   return (
     <>
-      <div class="banner info"><Icon n="lock" size={16} /><span class="bt">Stored encrypted in this browser. Snapshots never leave it.</span></div>
+      <div class="banner it md info" role="status"><Icon n="lock" size={16} /><span class="bt"><b>Stored encrypted in this browser.</b> Snapshots never leave it.</span></div>
       <div class="toolbar">
         <div class="attach srch">
           <input class="input" placeholder="Snapshot name" aria-label="Snapshot name" value={name} onInput={(e) => setName(targetValue(e))} onKeyDown={(e) => { if (e.key === 'Enter') void save(); }} />
@@ -85,9 +86,9 @@ export function SnapshotsTab({ site }: { site: string }) {
         </div>
         <span class="dim">{count === null ? '' : `Saves the ${count} cookie${count === 1 ? '' : 's'} for ${site || 'all sites'}`}</span>
       </div>
-      {err && <div class="banner err" role="alert"><Icon n="warn" size={16} /><span class="bt">{err}</span></div>}
+      {err && <div class="banner it md err" role="alert"><Icon n="warn" size={16} /><span class="bt">{err}</span></div>}
       <div class="cm-body">
-        <div class="tw">
+        <div class="tw" hidden={loaded && snaps.length === 0}>
           <table class="t sn" data-testid="snapshot-list" aria-label="Snapshots">
             <thead><tr><th>Snapshot</th><th>Saved</th><th class="r">Cookies</th><th class="acth">Actions</th></tr></thead>
             <tbody>
@@ -95,8 +96,8 @@ export function SnapshotsTab({ site }: { site: string }) {
                 <Fragment key={s.id}>
                 <tr class={warn?.id === s.id ? 'armed-row' : ''}>
                   <td class="n"><b>{s.name}</b></td>
-                  <td class="muted sv">{when(s.createdAt)}</td>
-                  <td class="r num ct">{s.count}</td>
+                  <td class="muted sv" data-label="Saved">{when(s.createdAt)}</td>
+                  <td class="r num ct" data-label="Cookies">{s.count}</td>
                   <td class="act"><div class="aw">
                     <Confirm label="Restore" sm neutral aria={`Restore ${s.name}`} onArm={() => void explain(s)} onDisarm={() => setWarn(null)} onConfirm={() => void restore(s)} />
                     <Confirm label="Delete" sm left aria={`Delete ${s.name}`} onConfirm={() => void del(s)} />
@@ -105,33 +106,31 @@ export function SnapshotsTab({ site }: { site: string }) {
                 {!narrow && warn?.id === s.id && <tr class="warnrow"><td colSpan={4}><div class="rwarn" role="status">{warn.text}</div></td></tr>}
                 </Fragment>
               ))}
-              {loaded && snaps.length === 0 && <tr><td colSpan={4} class="empty muted">No snapshots yet. Save one before you change cookies, and compare or restore it later.</td></tr>}
             </tbody>
           </table>
         </div>
+        {loaded && snaps.length === 0 && <div class="empty-b muted" role="status" data-testid="snapshots-empty">No snapshots yet. Save one before you change cookies, and compare or restore it later.</div>}
         {snaps.length > 0 && (
           <>
             <div class="sec-t">Compare</div>
             <div class="toolbar">
-              <select class="select" aria-label="First snapshot" value={a} onChange={(e) => setA(targetValue(e))}>{snaps.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
+              <Select label="First snapshot" value={a} onChange={setA} options={snaps.map((s) => ({ v: s.id, l: s.name }))} />
               <span class="dim">vs</span>
-              <select class="select" aria-label="Second snapshot or live cookies" value={b} onChange={(e) => setB(targetValue(e))}>
-                {snaps.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                <option value={LIVE}>Live cookies</option>
-              </select>
+              <Select label="Second snapshot or live cookies" value={b} onChange={setB} options={[...snaps.map((s) => ({ v: s.id, l: s.name })), { v: LIVE, l: 'Live cookies' }]} />
             </div>
-            <div class="tw">
-              <table class="t" data-testid="snapshot-diff" aria-label="Differences">
+            {(() => {
+              const msg = a === b ? 'Pick two different snapshots.' : !diff ? 'Comparing…' : diff.added.length + diff.removed.length + diff.changed.length === 0 ? 'No differences.' : '';
+              return msg ? <div class="empty-b muted" role="status" data-testid="snapshot-diff-empty">{msg}</div> : null;
+            })()}
+            <div class="tw" hidden={a === b || !diff || diff.added.length + diff.removed.length + diff.changed.length === 0}>
+              <table class="t cd" data-testid="snapshot-diff" aria-label="Differences">
                 <thead><tr><th>Change</th><th>Name</th><th>Domain</th><th>Detail</th></tr></thead>
                 <tbody>
-                  {a === b ? <tr><td colSpan={4} class="empty muted">Pick two different snapshots.</td></tr>
-                    : !diff ? <tr><td colSpan={4} class="empty muted">Comparing…</td></tr>
-                    : diff.added.length + diff.removed.length + diff.changed.length === 0 ? <tr><td colSpan={4} class="empty muted">No differences.</td></tr>
-                    : <>
-                      {diff.added.map((c, i) => <tr key={`a${i}`}><td><Pill kind="ok">Added</Pill></td><td class="mono">{c.name}</td><td class="mono">{c.domain}</td><td class="mono muted">only in {nameOf(b)}</td></tr>)}
-                      {diff.removed.map((c, i) => <tr key={`r${i}`}><td><Pill kind="err">Removed</Pill></td><td class="mono">{c.name}</td><td class="mono">{c.domain}</td><td class="mono muted">only in {nameOf(a)}</td></tr>)}
-                      {diff.changed.map((x, i) => <tr key={`c${i}`}><td><Pill kind="warn">Changed</Pill></td><td class="mono">{x.after.name}</td><td class="mono">{x.after.domain}</td><td class="mono muted">{x.fields.map((f) => (f === 'value' ? 'value differs' : f)).join(', ')}</td></tr>)}
-                    </>}
+                  {diff && a !== b && <>
+                    {diff.added.map((c, i) => <tr key={`a${i}`}><td data-label="Change"><Pill kind="ok">Added</Pill></td><td class="mono nm" data-label="Name">{c.name}</td><td class="mono" data-label="Domain">{c.domain}</td><td class="mono muted" data-label="Detail">only in {nameOf(b)}</td></tr>)}
+                    {diff.removed.map((c, i) => <tr key={`r${i}`}><td data-label="Change"><Pill kind="err">Removed</Pill></td><td class="mono nm" data-label="Name">{c.name}</td><td class="mono" data-label="Domain">{c.domain}</td><td class="mono muted" data-label="Detail">only in {nameOf(a)}</td></tr>)}
+                    {diff.changed.map((x, i) => <tr key={`c${i}`}><td data-label="Change"><Pill kind="warn">Changed</Pill></td><td class="mono nm" data-label="Name">{x.after.name}</td><td class="mono" data-label="Domain">{x.after.domain}</td><td class="mono muted" data-label="Detail">{x.fields.map((f) => (f === 'value' ? 'value differs' : f)).join(', ')}</td></tr>)}
+                  </>}
                 </tbody>
               </table>
             </div>

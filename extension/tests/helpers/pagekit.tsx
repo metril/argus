@@ -47,7 +47,7 @@ export async function mountPage(o: MountOpts = {}): Promise<Page> {
     qa: (sel) => [...root.querySelectorAll(sel)] as never,
     click: async (el) => { if (!el) throw new Error('click: no element'); await act(async () => { (el as HTMLElement).click(); }); await settle(); },
     type: async (el, v) => { if (!el) throw new Error('type: no element'); await act(async () => { (el as HTMLInputElement).value = v; el.dispatchEvent(new Event('input', { bubbles: true })); }); await settle(30); },
-    select: async (el, v) => { if (!el) throw new Error('select: no element'); await act(async () => { (el as HTMLSelectElement).value = v; el.dispatchEvent(new Event('change', { bubbles: true })); }); await settle(); },
+    select: async (el, v) => { if (!el) throw new Error('select: no element'); await act(async () => { (el as HTMLElement).click(); }); const o = el.parentElement!.querySelector<HTMLElement>(`[role=option][data-value="${v}"]`); if (!o) throw new Error(`select: no option ${v}`); await act(async () => { o.click(); }); await settle(); },
     key: async (el, key, init = {}) => { await act(async () => { (el ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })); }); await settle(); },
     text: (sel) => (sel ? p.q(sel).textContent ?? '' : root.textContent ?? ''),
     button: (label, within = root) => {

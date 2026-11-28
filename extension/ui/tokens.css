@@ -11,12 +11,12 @@
   color-scheme: dark;
   --bg:#0c0f13; --bg-sunk:#080a0d; --surface:#12161c; --surface-2:#181d25; --surface-3:#1f2530;
   --line:#232a34; --line-strong:#323b48; --ctl:#6b7686;
-  /* three text tones: primary, secondary, disabled (contrast-audited, see tests/contrast.test.ts) */
-  --text:#e2e7ee; --text-2:#b8c1ce; --text-3:#7f8998;
+  /* text: primary and secondary (text-3 equals text-2); text-off only for disabled controls and carets (see tests/contrast.test.ts) */
+  --text:#e2e7ee; --text-2:#b8c1ce; --text-3:#b8c1ce; --text-off:#7f8998;
   --accent:#8f9dff; --accent-ink:#0c0f13; --accent-soft:rgba(143,157,255,.14);
   --allow:#4fc48d; --block:#ff857c; --pass:#4cc2d9; --error:#e6a94c;
   --allow-soft:rgba(79,196,141,.13); --block-soft:rgba(255,133,124,.14); --pass-soft:rgba(76,194,217,.13); --error-soft:rgba(230,169,76,.14);
-  --focus:#b7c0ff; --scrim:rgba(4,6,9,.62); --shadow:0 12px 40px rgba(0,0,0,.5);
+  --hover-pct:6%; --focus:#b7c0ff; --scrim:rgba(4,6,9,.62); --shadow:0 12px 40px rgba(0,0,0,.5);
   /* type */
   --font-ui:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
   --font-head:"IBM Plex Sans Condensed","IBM Plex Sans",system-ui,sans-serif;
@@ -32,31 +32,39 @@
   color-scheme: light;
   --bg:#f3f5f8; --bg-sunk:#e9edf2; --surface:#ffffff; --surface-2:#f6f8fb; --surface-3:#eceff4;
   --line:#dce1e8; --line-strong:#c5ccd6; --ctl:#6f7a89;
-  --text:#131922; --text-2:#3d4757; --text-3:#6f7a8a;
+  --text:#131922; --text-2:#3d4757; --text-3:#3d4757; --text-off:#6f7a8a;
   --accent:#3a49bf; --accent-ink:#ffffff; --accent-soft:rgba(58,73,191,.1);
   --allow:#126b41; --block:#a82a21; --pass:#0a6679; --error:#855000;
   --allow-soft:rgba(18,107,65,.1); --block-soft:rgba(168,42,33,.09); --pass-soft:rgba(10,102,121,.1); --error-soft:rgba(133,80,0,.1);
-  --focus:#3a49bf; --scrim:rgba(20,26,34,.38); --shadow:0 12px 40px rgba(20,30,50,.16);
+  --hover-pct:6%; --focus:#3a49bf; --scrim:rgba(20,26,34,.38); --shadow:0 12px 40px rgba(20,30,50,.16);
   }
 }
 :root[data-theme="light"]{
   color-scheme: light;
   --bg:#f3f5f8; --bg-sunk:#e9edf2; --surface:#ffffff; --surface-2:#f6f8fb; --surface-3:#eceff4;
   --line:#dce1e8; --line-strong:#c5ccd6; --ctl:#6f7a89;
-  --text:#131922; --text-2:#3d4757; --text-3:#6f7a8a;
+  --text:#131922; --text-2:#3d4757; --text-3:#3d4757; --text-off:#6f7a8a;
   --accent:#3a49bf; --accent-ink:#ffffff; --accent-soft:rgba(58,73,191,.1);
   --allow:#126b41; --block:#a82a21; --pass:#0a6679; --error:#855000;
   --allow-soft:rgba(18,107,65,.1); --block-soft:rgba(168,42,33,.09); --pass-soft:rgba(10,102,121,.1); --error-soft:rgba(133,80,0,.1);
-  --focus:#3a49bf; --scrim:rgba(20,26,34,.38); --shadow:0 12px 40px rgba(20,30,50,.16);
+  --hover-pct:6%; --focus:#3a49bf; --scrim:rgba(20,26,34,.38); --shadow:0 12px 40px rgba(20,30,50,.16);
 }
 :root[data-theme="dark"]{
   color-scheme: dark;
   --bg:#0c0f13; --bg-sunk:#080a0d; --surface:#12161c; --surface-2:#181d25; --surface-3:#1f2530;
   --line:#232a34; --line-strong:#323b48; --ctl:#6b7686;
-  /* three text tones: primary, secondary, disabled (contrast-audited, see tests/contrast.test.ts) */
-  --text:#e2e7ee; --text-2:#b8c1ce; --text-3:#7f8998;
+  /* text: primary and secondary (text-3 equals text-2); text-off only for disabled controls and carets (see tests/contrast.test.ts) */
+  --text:#e2e7ee; --text-2:#b8c1ce; --text-3:#b8c1ce; --text-off:#7f8998;
   --accent:#8f9dff; --accent-ink:#0c0f13; --accent-soft:rgba(143,157,255,.14);
   --allow:#4fc48d; --block:#ff857c; --pass:#4cc2d9; --error:#e6a94c;
   --allow-soft:rgba(79,196,141,.13); --block-soft:rgba(255,133,124,.14); --pass-soft:rgba(76,194,217,.13); --error-soft:rgba(230,169,76,.14);
-  --focus:#b7c0ff; --scrim:rgba(4,6,9,.62); --shadow:0 12px 40px rgba(0,0,0,.5);
+  --hover-pct:6%; --focus:#b7c0ff; --scrim:rgba(4,6,9,.62); --shadow:0 12px 40px rgba(0,0,0,.5);
 }
+/* Icon + text unit (one rule for every icon beside text; `.it` for 12px text with a 14px icon, `.it.md` for 13-15px text with a 16px icon,
+   `.it.tr` when the icon trails a label). Top-aligned, so a wrapped row keeps its icon on the first line. */
+.it{display:flex;align-items:flex-start;gap:6px;line-height:1.45}
+.it>svg{flex:none;width:14px;height:14px;margin-top:2px}
+.it.md{gap:8px}
+.it.md>svg{width:16px;height:16px;margin-top:1px}
+.it.tr{gap:4px}
+::placeholder{color:var(--text-2);opacity:1}

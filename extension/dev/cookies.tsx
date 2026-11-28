@@ -7,7 +7,7 @@ import { settings } from '../ui/store';
 import { cookieWorld } from '../tests/helpers/cookiepage';
 import { FIXTURE_URL, provenanceFetch, seedFixture } from '../tests/helpers/cookiefixture';
 
-// Dev-only: the real page on a fake browser. ?theme=dark|light &prov=on|off|404 &tab=cookies|snaps|log|rules &n=extra cookies &live=1
+// Dev-only: the real page on a fake browser. ?theme=dark|light &prov=on|off|404 &tab=cookies|snaps|log|rules &n=extra cookies &live=1 &stale=1 (the "extension updated" notice)
 const q = new URLSearchParams(location.search);
 document.documentElement.dataset.theme = q.get('theme') ?? 'light';
 const prov = (q.get('prov') ?? 'on') as 'on' | 'off' | '404';
@@ -48,6 +48,7 @@ async function history() {
 }
 void history().then(() => {
   render(<CookiesPage client={w.client} tab={(q.get('tab') ?? 'cookies') as CmTab} />, document.getElementById('app')!);
+  if (q.get('stale')) setTimeout(() => (w.client as any).markDead(), 300);
   (window as any).__ready = true;
 });
 (window as any).__world = w;
