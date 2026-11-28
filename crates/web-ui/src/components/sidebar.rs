@@ -30,6 +30,13 @@ pub const OVERVIEW: &[NavItem] = &[
         sub: "Live request stream",
         scope: Some("logs:read"),
     },
+    NavItem {
+        path: "/traffic",
+        label: "Traffic",
+        icon: "bolt",
+        sub: "Bytes and speed per device and host",
+        scope: Some("stats:read"),
+    },
 ];
 pub const PROTECTION: &[NavItem] = &[
     NavItem {

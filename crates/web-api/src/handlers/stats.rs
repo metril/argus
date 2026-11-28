@@ -806,6 +806,11 @@ pub async fn get_traffic(
             totals.down += d.row.down;
         }
     }
+    // Rates over every visible device, before `limit` cuts the rows.
+    for d in &visible {
+        totals.up_rate += d.row.up_rate;
+        totals.down_rate += d.row.down_rate;
+    }
 
     let mut rows: Vec<api_types::TrafficRowDto> = Vec::new();
     if group == "device" {
@@ -834,6 +839,11 @@ pub async fn get_traffic(
                     up_rate: h.row.up_rate,
                     down_rate: h.row.down_rate,
                     other: false,
+                    handling: api_types::TrafficHandling {
+                        decrypted: h.row.handling.decrypted,
+                        tunnelled: h.row.handling.tunnelled,
+                        plain: h.row.handling.plain,
+                    },
                 })
                 .collect();
             rows.push(r);
@@ -888,6 +898,8 @@ pub async fn get_traffic(
         group: group.into(),
         at: to_ms_rfc3339(snap.at_ms),
         at_ms: snap.at_ms,
+        since: to_ms_rfc3339(snap.since_ms),
+        since_ms: snap.since_ms,
         interval_ms: snap.interval_ms,
         hosts_visible,
         totals,

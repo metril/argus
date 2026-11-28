@@ -699,6 +699,8 @@ pub struct Traffic {
     table: Mutex<Table>,
     up_total: AtomicU64,
     down_total: AtomicU64,
+    /// Unix ms of the start or the last reset (read by the handler, never on the hot path).
+    since_ms: AtomicU64,
     last_tick: Mutex<Instant>,
     folder_started: AtomicBool,
 }
@@ -710,6 +712,7 @@ impl Default for Traffic {
             table: Mutex::new(Table::default()),
             up_total: AtomicU64::new(0),
             down_total: AtomicU64::new(0),
+            since_ms: AtomicU64::new(now_ms()),
             last_tick: Mutex::new(Instant::now()),
             folder_started: AtomicBool::new(false),
         }
@@ -843,13 +846,16 @@ impl Traffic {
         let mut t = self.table.lock();
         for c in &live {
             c.take_delta();
-            // Counted again (as active) by the next fold, in the fresh table.
+            // Counted again (as active, and as opened) by the next fold, in the fresh table,
+            // so an entry's total never reads below its active count.
+            c.counted.store(false, Relaxed);
             c.unbind();
         }
         t.devices.values().for_each(DeviceAgg::mark_gone);
         *t = Table::default();
         self.up_total.store(0, Relaxed);
         self.down_total.store(0, Relaxed);
+        self.since_ms.store(now_ms(), Relaxed);
         drop(t);
         drop(live);
     }
@@ -880,6 +886,7 @@ impl Traffic {
             interval_ms: FOLD_INTERVAL.as_millis() as u64,
             up_total: self.up_total.load(Relaxed),
             down_total: self.down_total.load(Relaxed),
+            since_ms: self.since_ms.load(Relaxed),
             devices,
         }
     }
@@ -1316,6 +1323,16 @@ mod tests {
     }
 
     #[test]
+    fn since_starts_at_creation_and_moves_on_reset() {
+        let hub = Traffic::new();
+        let a = hub.snapshot().since_ms;
+        assert!(a > 0 && a <= now_ms());
+        std::thread::sleep(Duration::from_millis(5));
+        hub.reset();
+        assert!(hub.snapshot().since_ms > a);
+    }
+
+    #[test]
     fn reset_clears_everything_including_pending_bytes() {
         let hub = Traffic::new();
         let ct = hub.register(addr("10.0.0.7:1"));
@@ -1334,6 +1351,45 @@ mod tests {
         hub.fold_with(1.0, 3_000);
         assert_eq!(dev(&hub.snapshot(), "i:10.0.0.7").row.down, 5);
         assert_eq!(hub.totals(), (0, 5));
+    }
+
+    #[test]
+    fn after_reset_total_connections_is_never_below_active() {
+        let hub = Traffic::new();
+        let a = hub.register(addr("10.0.0.7:1"));
+        a.set_host("h1");
+        let b = hub.register(addr("10.0.0.7:2"));
+        b.set_host("h2");
+        hub.fold_with(1.0, 1_000);
+        hub.reset();
+        // Nothing is listed until the next fold; then both live connections survive, counted.
+        assert!(hub.snapshot().devices.is_empty());
+        hub.fold_with(1.0, 2_000);
+        let s = hub.snapshot();
+        let dv = dev(&s, "i:10.0.0.7");
+        assert_eq!(
+            (dv.row.connections_active, dv.row.connections_total),
+            (2, 2)
+        );
+        assert_eq!(dv.hosts.len(), 2);
+        for h in &dv.hosts {
+            assert!(
+                h.row.connections_total >= u64::from(h.row.connections_active),
+                "{}",
+                h.host
+            );
+            assert_eq!(h.row.connections_total, 1);
+        }
+        // A connection opened later adds to total and active alike; closing keeps total.
+        let c = hub.register(addr("10.0.0.7:3"));
+        c.set_host("h1");
+        hub.fold_with(1.0, 3_000);
+        drop(a);
+        let dv = dev(&hub.snapshot(), "i:10.0.0.7");
+        assert_eq!(
+            (dv.row.connections_active, dv.row.connections_total),
+            (2, 3)
+        );
     }
 
     #[test]
