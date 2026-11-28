@@ -49,6 +49,7 @@ pub mod self_route;
 pub mod server;
 pub mod stealth;
 pub mod tls;
+pub mod traffic;
 pub mod transparent;
 pub mod trust_anchor_retry;
 pub mod upstream;
