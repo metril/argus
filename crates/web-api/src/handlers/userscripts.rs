@@ -93,6 +93,7 @@ fn userscript_response(
         enabled: script.enabled,
         execution_count: script.execution_count,
         last_executed: script.last_executed.map(|dt| dt.to_rfc3339()),
+        last_error: script.last_error.clone(),
         match_patterns: script.metadata.matches.clone(),
         updated_at: script.updated_at.to_rfc3339(),
         error: !m.unsupported().is_empty(),
@@ -1181,6 +1182,7 @@ pub async fn import_userscripts(
             script.installed_at = old.installed_at;
             script.execution_count = old.execution_count;
             script.last_executed = old.last_executed;
+            script.last_error = old.last_error.clone();
             mgr.replace_script(&profile.name, script)
                 .map(|_| "replaced")
         } else {

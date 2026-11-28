@@ -17,6 +17,8 @@ use crate::state::use_app_state;
 use crate::utils::format_number;
 
 type Sc = RwSignal<Option<Userscript>>;
+/// Run count, last run (RFC 3339) and last error: the cells the poll keeps fresh.
+type RunCells = (u64, Option<String>, Option<String>);
 
 const SECTIONS: [(&str, &str); 5] = [
     ("overview", "Overview"),
@@ -73,7 +75,23 @@ fn Section(id: &'static str, title: &'static str, children: Children) -> impl In
 }
 
 #[component]
-fn OverviewSec(sc: Sc) -> impl IntoView {
+fn OverviewSec(sc: Sc, runs: RwSignal<Option<RunCells>>) -> impl IntoView {
+    // The three live cells: the polled values once there are any, else what the script loaded with.
+    let cells = move || {
+        runs.get().unwrap_or_else(|| {
+            sc.with(|s| {
+                s.as_ref()
+                    .map(|s| {
+                        (
+                            s.execution_count,
+                            s.last_executed.clone(),
+                            s.last_error.clone(),
+                        )
+                    })
+                    .unwrap_or_default()
+            })
+        })
+    };
     view! {
         <Section id="overview" title="Overview">
             {move || sc.get().map(|s| {
@@ -90,15 +108,19 @@ fn OverviewSec(sc: Sc) -> impl IntoView {
                         <dt>"Run at"</dt><dd class="mono">{s.run_at.as_deref().map(run_at_label).unwrap_or_else(|| "document-idle".into())}</dd>
                         <dt>"Frames"</dt><dd>{if s.noframes { "Top frame only" } else { "Top frame and iframes" }}</dd>
                         <dt>"Runs on"</dt><dd>{if every { "Every site".to_string() } else { format!("{} site{}", sites.len(), if sites.len() == 1 { "" } else { "s" }) }}</dd>
-                        <dt>"Executions"</dt><dd>{format_number(s.execution_count)}" in total"</dd>
+                        <dt>"Executions"</dt><dd>{move || format!("{} in total", format_number(cells().0))}</dd>
                         <dt>"Last run"</dt>
-                        <dd>{match s.last_executed.clone() {
+                        <dd>{move || match cells().1 {
                             Some(t) => view! { <span title=fmt_abs(&t)>{rel_time(&t)}</span> }.into_any(),
                             None => view! { "Never" }.into_any(),
                         }}</dd>
-                        {s.error.then(|| view! {
+                        {move || cells().2.map(|e| view! {
                             <dt>"Last error"</dt>
-                            <dd class="bad">{s.unsupported.first().cloned().unwrap_or_else(|| "The last run failed".into())}</dd>
+                            <dd><span class="pill p-error">"Error"</span>" "<span class="bad mono">{e}</span></dd>
+                        })}
+                        {s.error.then(|| view! {
+                            <dt>"Unsupported features"</dt>
+                            <dd class="bad">{if s.unsupported.is_empty() { "Uses features the proxy cannot run".to_string() } else { s.unsupported.join("; ") }}</dd>
                         })}
                     </dl>
                     {(!s.warnings.is_empty()).then(|| view! {
@@ -528,6 +550,12 @@ pub fn UserscriptDetailPage() -> impl IntoView {
         }
     });
     let sc: Sc = RwSignal::new(None);
+    let runs: RwSignal<Option<RunCells>> = RwSignal::new(None);
+    let current = id;
+    Effect::new(move |_| {
+        id.track();
+        runs.set(None);
+    });
     let loading = RwSignal::new(true);
     let missing = RwSignal::new(false);
     let load_err = RwSignal::new(Option::<String>::None);
@@ -563,6 +591,29 @@ pub fn UserscriptDetailPage() -> impl IntoView {
             loading.set(false);
         });
     });
+    // Run counts move while pages load: refresh them in place (and nothing else) every few
+    // seconds, paused in a background tab.
+    {
+        let alive = StoredValue::new(true);
+        on_cleanup(move || alive.set_value(false));
+        wasm_bindgen_futures::spawn_local(async move {
+            while alive.get_value() {
+                gloo_timers::future::TimeoutFuture::new(RUNS_POLL_MS).await;
+                if !alive.get_value() || tab_hidden() || sc.with_untracked(|s| s.is_none()) {
+                    continue;
+                }
+                let id = id.get_untracked();
+                if let Ok(n) = ApiClient::new().get_userscript(&id).await {
+                    if id == current.get_untracked() {
+                        let cells = (n.execution_count, n.last_executed, n.last_error);
+                        if runs.get_untracked().as_ref() != Some(&cells) {
+                            runs.set(Some(cells));
+                        }
+                    }
+                }
+            }
+        });
+    }
     // Section highlight, lazy source, and the #hash jump once the sections exist.
     Effect::new(move |_| {
         let ready = sc.with(|s| s.is_some());
@@ -735,7 +786,7 @@ pub fn UserscriptDetailPage() -> impl IntoView {
                 </header>
                 <div class="us-page">
                     <div class="us-secs">
-                        <OverviewSec sc=sc />
+                        <OverviewSec sc=sc runs=runs />
                         <PermsSec sc=sc />
                         <UpdatesSec sc=sc busy=check_busy msg=check_msg check=Callback::new(do_check) review=review show_review=show_review />
                         <StorageSec id=id sc=sc />

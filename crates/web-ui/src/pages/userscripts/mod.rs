@@ -122,6 +122,26 @@ pub fn UserscriptsPage() -> impl IntoView {
         });
     });
 
+    // Run counts move while pages load: re-read the total every few seconds (the list refreshes
+    // itself when it changes), paused in a background tab.
+    {
+        let alive = StoredValue::new(true);
+        on_cleanup(move || alive.set_value(false));
+        wasm_bindgen_futures::spawn_local(async move {
+            while alive.get_value() {
+                gloo_timers::future::TimeoutFuture::new(RUNS_POLL_MS).await;
+                if !alive.get_value() || tab_hidden() {
+                    continue;
+                }
+                if let Ok(st) = ApiClient::new().get_userscript_stats().await {
+                    if st.total_executions != ctx.runs.get_untracked() {
+                        ctx.runs.set(st.total_executions);
+                    }
+                }
+            }
+        });
+    }
+
     // Master switch: whether the proxy injects userscripts at all (live setting).
     let inject = RwSignal::new(Option::<bool>::None);
     let inject_err = RwSignal::new(Option::<String>::None);

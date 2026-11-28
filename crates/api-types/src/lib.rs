@@ -806,6 +806,10 @@ pub struct FaultStats {
     pub dns_failures: u64,
     /// Connections refused by the destination policy.
     pub destination_refusals: u64,
+    /// Handshakes that failed certificate verification with the `trust_anchors` extension and
+    /// were retried once without it.
+    #[serde(default)]
+    pub trust_anchor_retries: u64,
 }
 
 /// Proxy statistics response.
@@ -1052,8 +1056,13 @@ pub struct UserscriptResponse {
     pub description: Option<String>,
     pub author: Option<String>,
     pub enabled: bool,
+    /// Runs reported by the page's runtime (the script body actually started).
     pub execution_count: u64,
+    /// When the most recent run was reported (RFC 3339).
     pub last_executed: Option<String>,
+    /// What the script threw on its most recent run; cleared by a clean run.
+    #[serde(default)]
+    pub last_error: Option<String>,
     pub match_patterns: Vec<String>,
     /// A found update awaiting approval.
     #[serde(default)]

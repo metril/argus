@@ -103,6 +103,9 @@ pub struct Userscript {
     /// When an update check last completed for this script.
     #[serde(default)]
     pub last_update_check: Option<DateTime<Utc>>,
+    /// Message of the error the script threw on its most recent run (cleared by a clean run).
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 impl Userscript {
@@ -128,6 +131,7 @@ impl Userscript {
             pending_approval: false,
             pending_update: None,
             last_update_check: None,
+            last_error: None,
         })
     }
 
@@ -153,6 +157,12 @@ impl Userscript {
     pub fn record_execution(&mut self) {
         self.last_executed = Some(Utc::now());
         self.execution_count += 1;
+    }
+
+    /// Record one run and whether it threw (`error` is the thrown message, truncated).
+    pub fn record_run(&mut self, error: Option<String>) {
+        self.record_execution();
+        self.last_error = error;
     }
 
     /// Check if script should run on a given URL
