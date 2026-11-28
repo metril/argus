@@ -162,6 +162,7 @@ kbd{font:500 var(--fs-11)/1 var(--font-mono);padding:3px 5px;border:1px solid va
 .sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 .input:disabled,.select:disabled,textarea:disabled{color:var(--text-off);border-color:var(--line-strong);cursor:not-allowed}
+/* placeholder tones: an input whose placeholder is its only label (searches, filters) gets --text-2 (4.5:1); an example inside an input that has a visible label (.field, .irow, .form-group, .form-field) or a textarea of sample content gets --text-off (3:1) */
 .input::placeholder,.select::placeholder{color:var(--text-2);opacity:1}
 .field .input::placeholder,.irow .input::placeholder,.form-group .input::placeholder,.form-field .form-input::placeholder,textarea.input::placeholder{color:var(--text-off);opacity:1}
 
@@ -1344,3 +1345,5 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
   .scrollbox.tbl-wrap:has(.tbl.rc){max-height:none;overflow:visible}
 }
 .seg button:disabled{cursor:not-allowed}
+.card-footer .fnote{margin:0 auto 0 0;flex:1 1 260px;min-width:0}
+.bt-err{display:block;color:var(--text-2);overflow-wrap:anywhere;margin-top:2px}

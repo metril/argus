@@ -221,15 +221,21 @@ pub fn HttpsCard() -> impl IntoView {
             </div>
 
                 <Show when=move || mode.get() == "argus_ca">
-                    <div class="card-b">
-                        <TagInput
-                            tags=sans
-                            label="Names in the certificate"
-                            placeholder="host name or IP, then Enter"
-                            error=san_err
-                        />
-                        <small class="hint">"Prefilled with the address you opened this page with. Add every name or IP address clients use."</small>
-                        {move || san_err.get().map(|e| view! { <span class="fmsg bad" role="alert">{e}</span> })}
+                    <div class="frow">
+                        <div class="fl">
+                            <span class="lname">"Host names"</span>
+                            <small>"Prefilled with the address you opened this page with. Add every name or IP address clients use."</small>
+                        </div>
+                        <div class="fc">
+                            <TagInput
+                                tags=sans
+                                label="Host names in the certificate"
+                                placeholder="host name or IP, then Enter"
+                                error=san_err
+                            />
+                            {move || san_err.get().map(|e| view! { <span class="fmsg bad" role="alert">{e}</span> })}
+                        </div>
+                        <div></div>
                     </div>
                 </Show>
 
@@ -285,13 +291,6 @@ pub fn HttpsCard() -> impl IntoView {
                 }))}
                 {move || status.get().and_then(|s| s.error).map(|e| view! { <p class="fmsg bad" role="alert">{e}</p> })}
 
-                <Show when=move || moves()>
-                    <p class="hint" role="note" style="margin-bottom:var(--s2)">
-                        "Saving moves this page to the other address (https:// or http://). Browsers must trust the Argus CA before https:// opens without a warning: "
-                        <a href=ca_url.clone() download="argus-ca.crt" style="color:var(--accent)">"download the CA certificate"</a>
-                        ", install it, then apply. The CA stays downloadable over http:// on this port."
-                    </p>
-                </Show>
                 <Show when=move || logs_out()>
                     <p class="fmsg bad" role="note" style="margin-bottom:var(--s2)">
                         "Turning HTTPS off moves this page to http:// and signs you out: session cookies are marked Secure and are not sent over http. Log in again afterwards."
@@ -299,6 +298,13 @@ pub fn HttpsCard() -> impl IntoView {
                 </Show>
                 </div>
                 <div class="card-footer">
+                <Show when=move || moves()>
+                    <p class="hint fnote" role="note">
+                        "Saving moves this page to the other address (https:// or http://). Browsers must trust the Argus CA before https:// opens without a warning: "
+                        <a href=ca_url.clone() download="argus-ca.crt" style="color:var(--accent)">"download the CA certificate"</a>
+                        ", install it, then apply. The CA stays downloadable over http:// on this port."
+                    </p>
+                </Show>
                     <Show when=move || moves() fallback=move || view! {
                         <button class="btn primary" type="button" disabled=move || busy.get() on:click=move |_| apply()>"Apply HTTPS settings"</button>
                     }>
@@ -306,6 +312,7 @@ pub fn HttpsCard() -> impl IntoView {
                             label="Apply and move this page"
                             confirm_label="Confirm: move this page"
                             large=true
+                            no_icon=true
                             disabled=Signal::derive(move || busy.get())
                             on_confirm=Callback::new(move |_| apply())
                         />

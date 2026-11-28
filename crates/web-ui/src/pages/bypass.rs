@@ -300,6 +300,25 @@ pub fn BypassPage() -> impl IntoView {
                 <p class="bpcnt" aria-live="polite"><b>{move || format_number(total_hosts() as u64)}</b>" hosts bypassed"</p>
             </div>
 
+            <Show when=move || failsafe().active>
+                <div class="banner warn" role="status">
+                    <Icon name="alert" />
+                    <span class="bt">
+                        <b>"Decryption is paused."</b>
+                        " Bypass lists haven't loaded yet, so Argus is tunnelling all HTTPS. Hostname blocking still works."
+                        {move || failsafe().reason.map(|r| view! { <span class="form-help bt-err">{r}</span> })}
+                    </span>
+                    <span class="ba">
+                        <button class="btn sm" type="button" on:click=move |_| check_now()>"Retry now"</button>
+                        <ConfirmButton
+                            label="Decrypt anyway"
+                            confirm_label="Decrypt anyway?"
+                            on_confirm=Callback::new(move |()| set_setting(UpdateBypassSettings { decrypt_without_lists: Some(true), ..Default::default() }, "Decryption enabled without bypass lists"))
+                        />
+                    </span>
+                </div>
+            </Show>
+
             <div class="card">
                 <div class="card-h">
                     <h3>"Argus lists"</h3>
@@ -397,22 +416,6 @@ pub fn BypassPage() -> impl IntoView {
                 </div>
                 <div class="cardnote form-help">"Downloaded from the metril/argus-lists repo and checked against Argus's signing key. Nothing is bundled. Until these lists first load, Argus decrypts nothing (hostname blocking still works)."</div>
             </div>
-
-            <Show when=move || failsafe().active>
-                <div class="suggest" role="note">
-                    <span>
-                        <b>"Decryption is paused."</b>
-                        " Bypass lists haven't loaded yet, so Argus is tunnelling all HTTPS. Hostname blocking still works."
-                        {move || failsafe().reason.map(|r| view! { <span class="dim">" "{r}</span> })}
-                    </span>
-                    <button class="btn sm" type="button" on:click=move |_| check_now()>"Retry now"</button>
-                    <ConfirmButton
-                        label="Decrypt anyway"
-                        confirm_label="Decrypt anyway?"
-                        on_confirm=Callback::new(move |()| set_setting(UpdateBypassSettings { decrypt_without_lists: Some(true), ..Default::default() }, "Decryption enabled without bypass lists"))
-                    />
-                </div>
-            </Show>
 
             <div class="card">
                 <div class="card-h">
