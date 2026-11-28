@@ -142,7 +142,24 @@ All map 1:1 onto `GmBackend` methods; "grant" = any of the listed canonical gran
 | `token/refresh` | `{}` | `{"token": "...", "exp": n}` (mint a new token for the verified script) | none beyond a valid token |
 | `cookie` | `{"op":"list","url","name"?}` / `{"op":"set","url","cookie":{...}}` / `{"op":"delete","url","name"}` | list: `[Cookie]`, else `null` | cookie (+ `@connect` on the URL) |
 | `resource?name=N&t=TOKEN` | (GET) | raw bytes, `Content-Type` = stored MIME | getResourceText / getResourceURL |
+| `report` | `{"doc": "<document id>", "runs": [{"id": "<script id>", "err"?: "<thrown message, 200 chars>"}]}` | `{"counted": n}` | none: bound to the document instead of a token (see below) |
 | `xhr` | framed, see 5.1 | framed stream | xmlhttpRequest (`op:"xhr"`) / download (`op:"download"`) |
+
+`report` is how execution counts become real. The runtime batches which of the document's scripts
+ran (and the message a script threw) and sends one same-origin `fetch` (keepalive, no cookies) about
+1.5 s after the last script ran, or when the page is hidden. The proxy checks `Origin`/fetch
+metadata, the host and profile the document was planned for, and that each id was planned for that
+document. Each script counts once per document (a replay adds nothing) for up to 10 minutes after the
+page was served. An error report can still follow a clean one for the same script and document (a rejection after the
+first flush) and is recorded without a recount; a clean report never removes an error recorded for that document.
+A script's last error is cleared only by a clean run from a later document. Error text is cut to 200 characters, with
+control, bidi and other invisible format characters removed and whitespace collapsed. At most 240 accepted reports per
+profile per minute; invalid reports (unknown document, wrong host or profile, malformed) are charged to the sending host
+only (60 per minute, then refused unread) and never to the profile; one host keeps at most 256 pending documents (it
+evicts its own oldest). Runs in sandboxed frames are not reported: their `Origin` is `null`, the proxy refuses it, and the
+runtime sends nothing there. Counts are kept in memory and written to the database in one batch 5 s after the first
+unsaved run and at shutdown (a crash loses at most those 5 s). The route is off with the injection switch like every
+other `gm/v1` route.
 
 Values are JSON. Quotas (`Quotas`, per call to `values/set`, all-or-nothing): per value,
 per script, per profile; exceeding any gives `quota_exceeded`. Storage is namespaced by

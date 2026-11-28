@@ -676,3 +676,40 @@ async fn block_response_applies_live_persists_and_rejects_unknown_values() {
         "fail"
     );
 }
+
+/// A config without optional ports (no `transparent_port`) must not rebind anything when an
+/// unrelated setting changes. Only a listener that is down (it never bound, e.g. its port was
+/// taken at startup) is retried by a save, on purpose, so the save reports the real bind error.
+#[tokio::test]
+async fn unrelated_changes_do_not_rebind_and_a_down_listener_is_retried() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    assert_eq!(
+        ctx.state.proxy_state.config.read().proxy.transparent_port,
+        None,
+        "the config omits the optional port"
+    );
+    let fake = Arc::new(Fake::default());
+    assert!(ctx.state.runtime.set(fake.clone()).is_ok());
+
+    put(&admin, json!({"request_timeout_secs": 77}))
+        .await
+        .assert_status_ok();
+    put(&admin, json!({"userscripts_enabled": true}))
+        .await
+        .assert_status_ok();
+    assert!(
+        fake.calls.lock().unwrap().is_empty(),
+        "no listener setting changed: no rebind"
+    );
+
+    fake.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    put(&admin, json!({"request_timeout_secs": 78}))
+        .await
+        .assert_status_ok();
+    assert_eq!(
+        fake.calls.lock().unwrap().len(),
+        1,
+        "a down listener is retried"
+    );
+}

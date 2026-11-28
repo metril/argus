@@ -1052,8 +1052,13 @@ pub struct UserscriptResponse {
     pub description: Option<String>,
     pub author: Option<String>,
     pub enabled: bool,
+    /// Runs reported by the page's runtime (the script body actually started).
     pub execution_count: u64,
+    /// When the most recent run was reported (RFC 3339).
     pub last_executed: Option<String>,
+    /// What the script threw on its most recent run; cleared by a clean run.
+    #[serde(default)]
+    pub last_error: Option<String>,
     pub match_patterns: Vec<String>,
     /// A found update awaiting approval.
     #[serde(default)]

@@ -1372,3 +1372,229 @@ e2e_test!(
         assert_eq!(r.status(), 403);
     }
 );
+
+// ---- run reports: execution counts are real ------------------------------------------------
+
+/// The document id the bundle was planned under, read from a script URL.
+fn doc_of(src: &str) -> String {
+    let f = src.rsplit('/').next().unwrap();
+    f.rsplit_once('.')
+        .unwrap()
+        .0
+        .rsplit_once('.')
+        .unwrap()
+        .0
+        .to_string()
+}
+
+/// What the page's runtime sends: `POST /__adblock__/gm/v1/report`, same origin, no token.
+async fn report(env: &TestEnv, c: &TestClient, host: &str, body: Value) -> u16 {
+    gm(
+        env,
+        c,
+        host,
+        "report",
+        None,
+        Some(&origin_of(env, host)),
+        body,
+    )
+    .await
+    .0
+}
+
+async fn listed(api: &e2e::TestApi, name: &str) -> Value {
+    let v: Value = api.get("/userscripts").await.json();
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not listed: {v}"))
+        .clone()
+}
+
+e2e_test!(
+    reported_runs_become_execution_counts_with_errors_and_stay_bound_to_the_document,
+    rules = [],
+    |env| {
+        env.proxy
+            .install_userscript(&script("okrun", "// @grant none"));
+        env.proxy
+            .install_userscript(&script("badrun", "// @grant none"));
+        let api = env.proxy.api().await;
+        env.proxy.profiles().sync().await;
+        let c = env.client();
+        // Before anything ran: installed is not run.
+        assert_eq!(listed(&api, "okrun").await["execution_count"], 0);
+        assert!(listed(&api, "okrun").await["last_executed"].is_null());
+
+        let html = load_page(&env, &c, "app.test", "/r1").await;
+        let s = srcs(&html);
+        assert_eq!(s.len(), 2, "{html}");
+        let doc = doc_of(&s[0]);
+        let bundle = fetch_bundle(&env, &c, "app.test", &s[0])
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            bundle.contains(&format!("\"doc\":\"{doc}\"")),
+            "the runtime knows its document"
+        );
+        assert_eq!(
+            listed(&api, "okrun").await["execution_count"],
+            0,
+            "serving a bundle is not a run"
+        );
+        let mgr = env.proxy.userscripts();
+        let id_of = |n: &str| {
+            mgr.get_all_in("default")
+                .into_iter()
+                .find(|s| s.metadata.name == n)
+                .unwrap()
+                .id
+        };
+        let (ok, bad) = (id_of("okrun"), id_of("badrun"));
+
+        // Bound to the document: wrong host, made-up document.
+        assert_eq!(
+            report(
+                &env,
+                &c,
+                "other.test",
+                json!({"doc": doc, "runs": [{"id": ok}]})
+            )
+            .await,
+            404
+        );
+        assert_eq!(
+            report(
+                &env,
+                &c,
+                "app.test",
+                json!({"doc": "nope", "runs": [{"id": ok}]})
+            )
+            .await,
+            404
+        );
+        assert_eq!(listed(&api, "okrun").await["execution_count"], 0);
+
+        // The real report: both ran, one threw; an id that was not planned is ignored.
+        let body = json!({"doc": doc, "runs": [{"id": ok}, {"id": bad, "err": "ReferenceError: boom"}, {"id": "not-planned"}]});
+        assert_eq!(report(&env, &c, "app.test", body.clone()).await, 200);
+        let (a, b) = (listed(&api, "okrun").await, listed(&api, "badrun").await);
+        assert_eq!(a["execution_count"], 1);
+        assert!(a["last_executed"].is_string());
+        assert!(a["last_error"].is_null());
+        assert_eq!(b["execution_count"], 1);
+        assert_eq!(b["last_error"], "ReferenceError: boom");
+        let st: Value = api.get("/userscripts/stats").await.json();
+        assert_eq!(st["total_executions"], 2);
+
+        // Replaying the report is accepted but does not count again.
+        assert_eq!(report(&env, &c, "app.test", body).await, 200);
+        assert_eq!(listed(&api, "okrun").await["execution_count"], 1);
+
+        // A second page view counts a second run; a clean run clears the error.
+        let html = load_page(&env, &c, "app.test", "/r2").await;
+        let doc2 = doc_of(&srcs(&html)[0]);
+        assert_eq!(
+            report(
+                &env,
+                &c,
+                "app.test",
+                json!({"doc": doc2, "runs": [{"id": bad}]})
+            )
+            .await,
+            200
+        );
+        let b = listed(&api, "badrun").await;
+        assert_eq!(b["execution_count"], 2);
+        assert!(b["last_error"].is_null());
+
+        // A page no script matches gets no document: a report for it (or with another page's
+        // document) changes nothing.
+        let html = load_page(&env, &c, "plain.test", "/none").await;
+        assert!(srcs(&html).is_empty());
+        assert_eq!(
+            report(
+                &env,
+                &c,
+                "plain.test",
+                json!({"doc": doc2, "runs": [{"id": ok}]})
+            )
+            .await,
+            404
+        );
+        assert_eq!(listed(&api, "okrun").await["execution_count"], 1);
+
+        // Injection switched off: reports are refused and nothing changes.
+        let html = load_page(&env, &c, "app.test", "/r3").await;
+        let doc3 = doc_of(&srcs(&html)[0]);
+        env.proxy.ctx.set_userscripts_enabled(false);
+        assert_eq!(
+            report(
+                &env,
+                &c,
+                "app.test",
+                json!({"doc": doc3, "runs": [{"id": ok}]})
+            )
+            .await,
+            404
+        );
+        assert_eq!(listed(&api, "okrun").await["execution_count"], 1);
+        env.proxy.ctx.set_userscripts_enabled(true);
+        assert_eq!(
+            report(
+                &env,
+                &c,
+                "app.test",
+                json!({"doc": doc3, "runs": [{"id": ok}]})
+            )
+            .await,
+            200
+        );
+        assert_eq!(listed(&api, "okrun").await["execution_count"], 2);
+    }
+);
+
+e2e_test!(
+    a_connect_src_none_page_gets_only_the_backend_path_allowed,
+    rules = [],
+    |env| {
+        env.proxy
+            .install_userscript(&script("cspc", "// @grant none"));
+        env.origin.route(
+            "/c",
+            MockResponse::html(PAGE).header(
+                "content-security-policy",
+                "script-src 'nonce-N0'; connect-src 'none'",
+            ),
+        );
+        let c = env.client();
+        let r = c
+            .request(
+                reqwest::Method::GET,
+                &env.origin.https_url("app.test", "/c"),
+            )
+            .header("sec-fetch-dest", "document")
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        let csp = r.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let want = format!("connect-src {}/__adblock__/", origin_of(&env, "app.test"));
+        assert!(csp.contains(&want), "{csp}");
+        assert!(!csp.contains("connect-src 'none'"), "{csp}");
+        // Exactly the backend path of this origin: no host wildcard, no 'self'.
+        let dir: Vec<&str> = csp
+            .split(';')
+            .map(str::trim)
+            .filter(|d| d.starts_with("connect-src"))
+            .collect();
+        assert_eq!(dir, [want.as_str()], "{csp}");
+    }
+);
