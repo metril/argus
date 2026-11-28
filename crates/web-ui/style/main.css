@@ -1279,7 +1279,7 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 /* ===== Traffic page (.trp) ===== */
 .trp .ph .acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto}
 .trp .streamstate .live-dot{margin-left:0}
-.trp .streamstate{min-width:96px}
+.trp .streamstate{min-width:19ch;box-sizing:content-box}
 .trp .trtiles .v{white-space:nowrap}
 .trp .trtiles .v.sp2{display:flex;flex-wrap:wrap;gap:0 14px;font-size:17px;line-height:1.3}
 .trp .trtiles .v.sp2 span{white-space:nowrap}
@@ -1314,7 +1314,7 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 .trp .thsort:focus-visible,.trp .rowbtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .trp .rate{display:inline-flex;justify-content:flex-end;gap:4px;white-space:nowrap}
 .trp .rv{display:inline-block;min-width:4.2ch;text-align:right;font-variant-numeric:tabular-nums}
-.trp .ru{display:inline-block;width:4.2ch;text-align:right;color:var(--text-2);font-size:var(--fs-12)}
+.trp .ru{display:inline-block;width:4.2ch;text-align:left;color:var(--text-2);font-size:var(--fs-12)}
 .trp .ru.b{width:3ch}
 .trp .rate .idle{min-width:calc(7.8ch + 4px);text-align:right;color:var(--text-3)}
 .trp .c-down .bar{margin-left:auto;margin-top:5px}
@@ -1363,7 +1363,7 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 .trp .trspark .spark{height:168px}
 
 /* Traffic fix round */
-.trp .rstslot{display:inline-flex;align-items:center;gap:8px;justify-content:flex-end;min-width:216px}
+.trp .rstslot{display:inline-flex;align-items:center;gap:8px}
 .trp .chip{max-width:100%}
 .trp .chip .chiptx{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .trp .nologs .seg button{cursor:not-allowed}
@@ -1375,11 +1375,11 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
   .trp .trtbl.dev,.trp .trtbl.hst{min-width:0}
   .trp .trtbl td.c-up{display:none}
   .trp .trtbl td.c-dn .mu{display:inline-flex}
+  .trp .tops.e{display:none}
   .trp .trsk td{display:none}
   .trp .trsk td.sk1{display:flex}
   .trp .trsk{min-height:76px}
-  .trp .ph .acts .streamstate{margin-right:auto}
-  .trp .rstslot{min-width:0}
+  .trp .ph .acts .streamstate{margin-right:auto;min-width:0}
   .trp .trtbl td.c-dn{justify-content:flex-start}
   .trp .trtbl td.c-dn::before{margin-right:auto}
   .trp .trtbl td.c-dn .mu{margin-left:4px}

@@ -846,7 +846,9 @@ impl Traffic {
         let mut t = self.table.lock();
         for c in &live {
             c.take_delta();
-            // Counted again (as active) by the next fold, in the fresh table.
+            // Counted again (as active, and as opened) by the next fold, in the fresh table,
+            // so an entry's total never reads below its active count.
+            c.counted.store(false, Relaxed);
             c.unbind();
         }
         t.devices.values().for_each(DeviceAgg::mark_gone);
@@ -1349,6 +1351,45 @@ mod tests {
         hub.fold_with(1.0, 3_000);
         assert_eq!(dev(&hub.snapshot(), "i:10.0.0.7").row.down, 5);
         assert_eq!(hub.totals(), (0, 5));
+    }
+
+    #[test]
+    fn after_reset_total_connections_is_never_below_active() {
+        let hub = Traffic::new();
+        let a = hub.register(addr("10.0.0.7:1"));
+        a.set_host("h1");
+        let b = hub.register(addr("10.0.0.7:2"));
+        b.set_host("h2");
+        hub.fold_with(1.0, 1_000);
+        hub.reset();
+        // Nothing is listed until the next fold; then both live connections survive, counted.
+        assert!(hub.snapshot().devices.is_empty());
+        hub.fold_with(1.0, 2_000);
+        let s = hub.snapshot();
+        let dv = dev(&s, "i:10.0.0.7");
+        assert_eq!(
+            (dv.row.connections_active, dv.row.connections_total),
+            (2, 2)
+        );
+        assert_eq!(dv.hosts.len(), 2);
+        for h in &dv.hosts {
+            assert!(
+                h.row.connections_total >= u64::from(h.row.connections_active),
+                "{}",
+                h.host
+            );
+            assert_eq!(h.row.connections_total, 1);
+        }
+        // A connection opened later adds to total and active alike; closing keeps total.
+        let c = hub.register(addr("10.0.0.7:3"));
+        c.set_host("h1");
+        hub.fold_with(1.0, 3_000);
+        drop(a);
+        let dv = dev(&hub.snapshot(), "i:10.0.0.7");
+        assert_eq!(
+            (dv.row.connections_active, dv.row.connections_total),
+            (2, 3)
+        );
     }
 
     #[test]

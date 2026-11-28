@@ -270,11 +270,7 @@ fn DeviceRow(row: RwSignal<TrafficRowDto>, cx: Cx) -> impl IntoView {
                 .collect::<Vec<_>>()
                 .join(" \u{b7} ")
         });
-        Some(if t.is_empty() {
-            "\u{a0}".to_string()
-        } else {
-            t
-        })
+        Some(t)
     };
     view! {
         <tr class=move || format!("trr{}{}", if idle() { " idle" } else { "" }, if cx.can_drill { " drill" } else { "" })
@@ -288,7 +284,7 @@ fn DeviceRow(row: RwSignal<TrafficRowDto>, cx: Cx) -> impl IntoView {
                     }}
                     <small class="dim">{move || kind_of(&id())}</small>
                 </div>
-                {move || tops().map(|t| view! { <div class="tops">{t}</div> })}
+                {move || tops().map(|t| if t.is_empty() { view! { <div class="tops e">"\u{a0}"</div> }.into_any() } else { view! { <div class="tops">{t}</div> }.into_any() })}
             </td>
             <td class="num r c-down" data-label="Speed \u{2193}">
                 <span class="rate">{move || row.with(|r| rate_cell(r.down_rate).into_any())}</span>
