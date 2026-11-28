@@ -46,6 +46,8 @@ pub const RUN_TTL: Duration = Duration::from_secs(600);
 pub const RUN_DOC_CAP: usize = 8192;
 /// Cap on a run report body.
 const REPORT_CAP: usize = 64 * 1024;
+/// A report body (a few hundred bytes in practice) must arrive within this long.
+const REPORT_READ: Duration = Duration::from_secs(5);
 /// Run reports accepted per profile per [`REPORT_WINDOW`].
 pub const REPORTS_PER_WINDOW: u32 = 240;
 pub const REPORT_WINDOW: Duration = Duration::from_secs(60);
@@ -1238,13 +1240,31 @@ impl GmHost {
         if self.junk_gate.blocked(c.host) {
             return gm_err(&GmError::new(ErrorCode::QuotaExceeded, "too many reports"));
         }
-        let body = match Limited::new(req.into_body(), REPORT_CAP).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(_) => return gm_err(&GmError::new(ErrorCode::BadRequest, "body read failed")),
+        let body = match self.read_report_body(req.into_body(), REPORT_READ).await {
+            Ok(b) => b,
+            Err(e) => return gm_err(&e),
         };
         match self.report_inner(c, &body) {
             Ok(n) => gm_json(200, json!({"ok": true, "result": {"counted": n}})),
             Err(e) => gm_err(&e),
+        }
+    }
+
+    /// Read a report body: the worst case ([`REPORT_CAP`]) is reserved from the global body
+    /// budget first (refused unread when it is exhausted) and released when the read ends; the
+    /// whole read must finish within `limit`.
+    async fn read_report_body<B>(&self, body: B, limit: Duration) -> GmResult<Bytes>
+    where
+        B: hyper::body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let Some(_held) = self.reserve(REPORT_CAP) else {
+            return Err(GmError::new(ErrorCode::QuotaExceeded, "too many requests"));
+        };
+        match tokio::time::timeout(limit, Limited::new(body, REPORT_CAP).collect()).await {
+            Ok(Ok(b)) => Ok(b.to_bytes()),
+            Ok(Err(_)) => Err(GmError::new(ErrorCode::BadRequest, "body read failed")),
+            Err(_) => Err(GmError::new(ErrorCode::BadRequest, "body read timed out")),
         }
     }
 
@@ -2570,6 +2590,51 @@ mod tests {
         r.report(&d3, None).unwrap();
         let s = r.script();
         assert_eq!((s.execution_count, s.last_error), (3, None));
+    }
+
+    #[tokio::test]
+    async fn report_body_reads_reserve_the_budget_and_time_out() {
+        use http_body_util::{Full, StreamBody};
+        let r = Rig::new();
+        // Budget exhausted: refused without reading (a body that would fail the test if polled).
+        let all = r.host.reserve(BODY_BUDGET).expect("whole budget");
+        let never = StreamBody::new(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+                panic!("body read despite an exhausted budget")
+            },
+        ));
+        let e = r
+            .host
+            .read_report_body(Box::pin(never), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(e.code, ErrorCode::QuotaExceeded), "{e:?}");
+        drop(all);
+        // A normal body reads, and its reservation is released afterwards.
+        let b = r
+            .host
+            .read_report_body(Full::new(Bytes::from_static(b"{}")), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(&b[..], b"{}");
+        assert!(
+            r.host.reserve(BODY_BUDGET).is_some(),
+            "released after the read"
+        );
+        // A stalled body times out and releases its reservation too.
+        let stalled = StreamBody::new(futures_util::stream::pending::<
+            Result<Frame<Bytes>, std::io::Error>,
+        >());
+        let e = r
+            .host
+            .read_report_body(Box::pin(stalled), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(e.code, ErrorCode::BadRequest), "{e:?}");
+        assert!(
+            r.host.reserve(BODY_BUDGET).is_some(),
+            "released after the timeout"
+        );
     }
 
     #[test]

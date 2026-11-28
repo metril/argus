@@ -152,7 +152,7 @@ metadata, the host and profile the document was planned for, and that each id wa
 document. Each script counts once per document (a replay adds nothing) for up to 10 minutes after the
 page was served. An error report can still follow a clean one for the same script and document (a rejection after the
 first flush) and is recorded without a recount; a clean report never removes an error recorded for that document.
-A script's last error is cleared only by a clean run from a later document. Error text is cut to 200 characters, with
+A script's last error is cleared only by a clean run from a later document, so a page that reloads can clear its own script's error (accepted: that is indistinguishable from a fixed script). Error text is cut to 200 characters, with
 control, bidi and other invisible format characters removed and whitespace collapsed. At most 240 accepted reports per
 profile per minute; invalid reports (unknown document, wrong host or profile, malformed) are charged to the sending host
 only (60 per minute, then refused unread) and never to the profile; one host keeps at most 256 pending documents (it

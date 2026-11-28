@@ -1598,3 +1598,49 @@ e2e_test!(
         assert_eq!(dir, [want.as_str()], "{csp}");
     }
 );
+
+e2e_test!(
+    a_challenge_page_gets_no_runtime_bundle_or_csp_change_and_no_report_is_accepted,
+    rules = [],
+    |env| {
+        env.proxy
+            .install_userscript(&script("chl", "// @grant none"));
+        let csp = "script-src 'nonce-N0'; connect-src 'none'";
+        env.origin.route(
+            "/chl",
+            MockResponse::new(403, PAGE)
+                .header("content-type", "text/html; charset=UTF-8")
+                .header("cf-mitigated", "challenge")
+                .header("content-security-policy", csp),
+        );
+        let c = env.client();
+        let r = c
+            .request(
+                reqwest::Method::GET,
+                &env.origin.https_url("app.test", "/chl"),
+            )
+            .header("sec-fetch-dest", "document")
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(r.headers()["content-security-policy"], csp);
+        let body = r.text().await.unwrap();
+        assert_eq!(body, PAGE, "relayed untouched");
+        assert!(!body.contains("/__adblock__/"), "{body}");
+        assert!(srcs(&body).is_empty());
+        // No document was planned, so a report for any document id is refused.
+        let mgr = env.proxy.userscripts();
+        let id = mgr.get_all_in("default")[0].id.clone();
+        let st = report(
+            &env,
+            &c,
+            "app.test",
+            json!({"doc": "0123456789abcdef", "runs": [{"id": id}]}),
+        )
+        .await;
+        assert_eq!(st, 404);
+        assert_eq!(mgr.get_all_in("default")[0].execution_count, 0);
+    }
+);
