@@ -1,3 +1,15 @@
+--- a/src/emulate.rs
++++ b/src/emulate.rs
+@@ -60,6 +60,9 @@
+     Chrome147 => ("chrome_147", v147::emulation),
+     Chrome148 => ("chrome_148", v148::emulation),
+     Chrome149 => ("chrome_149", v149::emulation),
++    Chrome151 => ("chrome_151", v151::emulation),
++    Chrome153 => ("chrome_153", v153::emulation),
++    Chrome156 => ("chrome_156", v156::emulation),
+ 
+     // Edge versions
+     Edge101 => ("edge_101", edge101::emulation),
 --- a/src/emulate/profile/chrome.rs
 +++ b/src/emulate/profile/chrome.rs
 @@ -1795,6 +1795,111 @@
@@ -253,15 +265,3 @@
              .aes_hw_override(true)
              .certificate_compressors(CERTIFICATE_COMPRESSORS)
              .build()
---- a/src/emulate.rs
-+++ b/src/emulate.rs
-@@ -60,6 +60,9 @@
-     Chrome147 => ("chrome_147", v147::emulation),
-     Chrome148 => ("chrome_148", v148::emulation),
-     Chrome149 => ("chrome_149", v149::emulation),
-+    Chrome151 => ("chrome_151", v151::emulation),
-+    Chrome153 => ("chrome_153", v153::emulation),
-+    Chrome156 => ("chrome_156", v156::emulation),
- 
-     // Edge versions
-     Edge101 => ("edge_101", edge101::emulation),

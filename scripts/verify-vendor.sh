@@ -14,6 +14,8 @@
 # and the content differences of the common files (plus the added files, as new-file diffs) must equal the committed vendor/pristine/<crate>.diff
 # (the reviewed patch). Anything else fails and the offending paths are printed.
 set -euo pipefail
+# Byte-order sorting everywhere: the file order of the generated diff must not depend on the locale.
+export LC_ALL=C
 cd "$(dirname "$0")/.."
 
 offline=0 update=0 crates=()

@@ -10,242 +10,6 @@
  [dependencies.bytes]
  version = "1.11.1"
  
---- a/src/client/layer/client/pool.rs
-+++ b/src/client/layer/client/pool.rs
-@@ -1,3 +1,4 @@
-+// Modified by Argus: `Pool::evict_where` (evict one downstream connection's upstream connections, patch 4).
- use std::{
-     collections::{HashMap, HashSet, VecDeque},
-     convert::Infallible,
-@@ -80,6 +81,9 @@
-     // state, waiting to receive a new Request to send on the socket.
-     idle: LruCache<K, Vec<Idle<T>>>,
-     max_idle_per_host: usize,
-+    // Bound on idle connections over all keys (Argus: counts connections, not keys; the
-+    // oldest idle connection of the least recently used key goes first).
-+    max_total_idle: Option<usize>,
-     // These are outstanding Checkouts that are waiting for a socket to be
-     // able to send a Request one. This is used when "racing" for a new
-     // connection.
-@@ -120,9 +124,8 @@
-         let inner = if config.is_enabled() {
-             Some(Arc::new(Mutex::new(PoolInner {
-                 connecting: HashSet::default(),
--                idle: config
--                    .max_pool_size
--                    .map_or_else(LruCache::unbounded, LruCache::new),
-+                idle: LruCache::unbounded(),
-+                max_total_idle: config.max_pool_size.map(NonZeroUsize::get),
-                 idle_interval_ref: None,
-                 max_idle_per_host: config.max_idle_per_host,
-                 waiters: HashMap::default(),
-@@ -143,6 +146,26 @@
- }
- 
- impl<T: Poolable, K: Key> Pool<T, K> {
-+    /// Drop every idle connection (and parked waiter) whose key `matches`.
-+    pub fn evict_where(&self, matches: impl Fn(&K) -> bool) {
-+        let Some(ref enabled) = self.inner else {
-+            return;
-+        };
-+        let mut inner = enabled.lock();
-+        let keys: Vec<K> = inner
-+            .idle
-+            .iter()
-+            .map(|(k, _)| k)
-+            .filter(|k| matches(k))
-+            .cloned()
-+            .collect();
-+        let evicted: Vec<_> = keys.iter().filter_map(|k| inner.idle.pop(k)).collect();
-+        inner.waiters.retain(|k, _| !matches(k));
-+        // Dropped outside the lock: closing a connection can run arbitrary drop code.
-+        drop(inner);
-+        drop(evicted);
-+    }
-+
-     /// Returns a `Checkout` which is a future that resolves if an idle
-     /// connection becomes available.
-     pub fn checkout(&self, key: K) -> Checkout<T, K> {
-@@ -362,6 +385,7 @@
-                     idle_at: now,
-                 });
-             }
-+            self.trim_idle();
- 
-             self.spawn_idle_interval(__pool_ref);
-         } else {
-@@ -369,6 +393,30 @@
-         }
-     }
- 
-+    /// Drop idle connections (oldest of the least recently used key first) until at most
-+    /// `max_total_idle` remain.
-+    fn trim_idle(&mut self) {
-+        let Some(max) = self.max_total_idle else {
-+            return;
-+        };
-+        let mut total: usize = self.idle.iter().map(|(_, v)| v.len()).sum();
-+        while total > max {
-+            let Some(key) = self.idle.peek_lru().map(|(k, _)| k.clone()) else {
-+                break;
-+            };
-+            if let Some(list) = self.idle.peek_mut(&key) {
-+                if !list.is_empty() {
-+                    drop(list.remove(0));
-+                    total -= 1;
-+                }
-+                if !list.is_empty() {
-+                    continue;
-+                }
-+            }
-+            self.idle.pop(&key);
-+        }
-+    }
-+
-     /// A `Connecting` task is complete. Not necessarily successfully,
-     /// but the lock is going away, so clean up.
-     fn connected(&mut self, key: &K) {
-@@ -1107,4 +1155,26 @@
-         assert!(pool.locked().idle.get(&key2).is_some());
-         assert!(pool.locked().idle.get(&key3).is_some());
-     }
-+
-+    /// Argus patch 6: the re-send of an unstarted request must not take an idle connection.
-+    #[tokio::test]
-+    async fn an_idle_connection_is_not_handed_to_the_resend_key() {
-+        use crate::conn::descriptor::{resend_descriptor, tests::descriptor};
-+
-+        let original = descriptor();
-+        let (key, resend_key) = (original.id(), resend_descriptor(&original).id());
-+        let pool = pool_no_timer();
-+        drop(pool.pooled(c(key.clone()), Uniq(7)));
-+
-+        let mut resend = pool.checkout(resend_key);
-+        assert!(
-+            PollOnce(&mut resend).await.is_none(),
-+            "the re-send took an idle connection"
-+        );
-+        // The idle connection is still there for ordinary requests.
-+        match pool.checkout(key).await {
-+            Ok(pooled) => assert_eq!(*pooled, Uniq(7)),
-+            Err(_) => panic!("not ready"),
-+        }
-+    }
- }
---- a/src/client/layer/client.rs
-+++ b/src/client/layer/client.rs
-@@ -1,3 +1,4 @@
-+// Modified by Argus: `HttpClient::group_evictor` (patch 4); one internal re-send of unstarted requests, flagged (patch 5), on a fresh connection (patch 6).
- //! Much of this codebase is adapted and refined from [hyper](https://github.com/hyperium/hyper-util),
- 
- mod lazy;
-@@ -43,7 +44,7 @@
-     config::RequestConfig,
-     conn::{
-         Connected, Connection,
--        descriptor::{ConnectionDescriptor, ConnectionId},
-+        descriptor::{ConnectionDescriptor, ConnectionId, resend_descriptor},
-         proxy,
-     },
-     error::ProxyConnect,
-@@ -79,6 +80,8 @@
-     source: Option<BoxError>,
-     #[allow(unused)]
-     connect_info: Option<Connected>,
-+    /// Returned after the one internal re-send of an unstarted request.
-+    retried: bool,
- }
- 
- #[derive(Debug)]
-@@ -114,6 +117,7 @@
-             kind: ErrorKind::$kind,
-             source: None,
-             connect_info: None,
-+            retried: false,
-         }
-     };
-     ($kind:ident, $src:expr) => {
-@@ -121,12 +125,24 @@
-             kind: ErrorKind::$kind,
-             source: Some($src.into()),
-             connect_info: None,
-+            retried: false,
-         }
-     };
- }
- 
- // ===== impl HttpClient =====
- 
-+impl<C, B> HttpClient<C, B>
-+where
-+    B: Send + 'static,
-+{
-+    /// A handle that drops the idle pooled connections opened for one request group.
-+    pub(crate) fn group_evictor(&self) -> std::sync::Arc<dyn Fn(&crate::group::Group) + Send + Sync> {
-+        let pool = self.pool.clone();
-+        std::sync::Arc::new(move |g| pool.evict_where(|k: &ConnectionId| k.in_request_group(g)))
-+    }
-+}
-+
- impl HttpClient<(), ()> {
-     /// Create a builder to configure a new [`HttpClient`].
-     #[inline]
-@@ -206,20 +222,26 @@
-     ) -> Result<Response<Incoming>, Error> {
-         let uri = req.uri().clone();
- 
-+        let mut retried = false;
-+        let mut descriptor = descriptor;
-         loop {
-             req = match self.try_send_request(req, descriptor.clone()).await {
-                 Ok(resp) => return Ok(resp),
--                Err(TrySendError::Nope(err)) => return Err(err),
-+                Err(TrySendError::Nope(err)) => return Err(err.retried(retried)),
-                 Err(TrySendError::Retryable {
-                     mut req,
-                     error,
-                     connection_reused,
-                 }) => {
--                    if !self.config.retry_canceled_requests || !connection_reused {
-+                    if !self.config.retry_canceled_requests || !connection_reused || retried {
-                         // if client disabled, don't retry
-                         // a fresh connection means we definitely can't retry
--                        return Err(error);
-+                        // (Argus: and one re-send at most)
-+                        return Err(error.retried(retried));
-                     }
-+                    retried = true;
-+                    // Argus: the re-send takes a fresh connection, never another idle one.
-+                    descriptor = resend_descriptor(&descriptor);
- 
-                     trace!(
-                         "unstarted request canceled, trying again (reason={:?})",
-@@ -1006,6 +1028,7 @@
-             kind,
-             source: Some(error),
-             connect_info: None,
-+            retried: false,
-         }
-     }
- 
-@@ -1022,6 +1045,17 @@
-     }
- 
-     #[inline]
-+    fn retried(self, retried: bool) -> Self {
-+        Self { retried, ..self }
-+    }
-+
-+    /// Whether this error came after the one internal re-send.
-+    #[inline]
-+    pub(crate) fn is_retried(&self) -> bool {
-+        self.retried
-+    }
-+
-+    #[inline]
-     fn with_connect_info(self, connect_info: Connected) -> Self {
-         Self {
-             connect_info: Some(connect_info),
 --- a/src/client.rs
 +++ b/src/client.rs
 @@ -1,3 +1,4 @@
@@ -375,6 +139,242 @@
      /// Configures the use of hostname verification when connecting.
      ///
      /// Defaults to `true`.
+--- a/src/client/layer/client.rs
++++ b/src/client/layer/client.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: `HttpClient::group_evictor` (patch 4); one internal re-send of unstarted requests, flagged (patch 5), on a fresh connection (patch 6).
+ //! Much of this codebase is adapted and refined from [hyper](https://github.com/hyperium/hyper-util),
+ 
+ mod lazy;
+@@ -43,7 +44,7 @@
+     config::RequestConfig,
+     conn::{
+         Connected, Connection,
+-        descriptor::{ConnectionDescriptor, ConnectionId},
++        descriptor::{ConnectionDescriptor, ConnectionId, resend_descriptor},
+         proxy,
+     },
+     error::ProxyConnect,
+@@ -79,6 +80,8 @@
+     source: Option<BoxError>,
+     #[allow(unused)]
+     connect_info: Option<Connected>,
++    /// Returned after the one internal re-send of an unstarted request.
++    retried: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -114,6 +117,7 @@
+             kind: ErrorKind::$kind,
+             source: None,
+             connect_info: None,
++            retried: false,
+         }
+     };
+     ($kind:ident, $src:expr) => {
+@@ -121,12 +125,24 @@
+             kind: ErrorKind::$kind,
+             source: Some($src.into()),
+             connect_info: None,
++            retried: false,
+         }
+     };
+ }
+ 
+ // ===== impl HttpClient =====
+ 
++impl<C, B> HttpClient<C, B>
++where
++    B: Send + 'static,
++{
++    /// A handle that drops the idle pooled connections opened for one request group.
++    pub(crate) fn group_evictor(&self) -> std::sync::Arc<dyn Fn(&crate::group::Group) + Send + Sync> {
++        let pool = self.pool.clone();
++        std::sync::Arc::new(move |g| pool.evict_where(|k: &ConnectionId| k.in_request_group(g)))
++    }
++}
++
+ impl HttpClient<(), ()> {
+     /// Create a builder to configure a new [`HttpClient`].
+     #[inline]
+@@ -206,20 +222,26 @@
+     ) -> Result<Response<Incoming>, Error> {
+         let uri = req.uri().clone();
+ 
++        let mut retried = false;
++        let mut descriptor = descriptor;
+         loop {
+             req = match self.try_send_request(req, descriptor.clone()).await {
+                 Ok(resp) => return Ok(resp),
+-                Err(TrySendError::Nope(err)) => return Err(err),
++                Err(TrySendError::Nope(err)) => return Err(err.retried(retried)),
+                 Err(TrySendError::Retryable {
+                     mut req,
+                     error,
+                     connection_reused,
+                 }) => {
+-                    if !self.config.retry_canceled_requests || !connection_reused {
++                    if !self.config.retry_canceled_requests || !connection_reused || retried {
+                         // if client disabled, don't retry
+                         // a fresh connection means we definitely can't retry
+-                        return Err(error);
++                        // (Argus: and one re-send at most)
++                        return Err(error.retried(retried));
+                     }
++                    retried = true;
++                    // Argus: the re-send takes a fresh connection, never another idle one.
++                    descriptor = resend_descriptor(&descriptor);
+ 
+                     trace!(
+                         "unstarted request canceled, trying again (reason={:?})",
+@@ -1006,6 +1028,7 @@
+             kind,
+             source: Some(error),
+             connect_info: None,
++            retried: false,
+         }
+     }
+ 
+@@ -1022,6 +1045,17 @@
+     }
+ 
+     #[inline]
++    fn retried(self, retried: bool) -> Self {
++        Self { retried, ..self }
++    }
++
++    /// Whether this error came after the one internal re-send.
++    #[inline]
++    pub(crate) fn is_retried(&self) -> bool {
++        self.retried
++    }
++
++    #[inline]
+     fn with_connect_info(self, connect_info: Connected) -> Self {
+         Self {
+             connect_info: Some(connect_info),
+--- a/src/client/layer/client/pool.rs
++++ b/src/client/layer/client/pool.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: `Pool::evict_where` (evict one downstream connection's upstream connections, patch 4).
+ use std::{
+     collections::{HashMap, HashSet, VecDeque},
+     convert::Infallible,
+@@ -80,6 +81,9 @@
+     // state, waiting to receive a new Request to send on the socket.
+     idle: LruCache<K, Vec<Idle<T>>>,
+     max_idle_per_host: usize,
++    // Bound on idle connections over all keys (Argus: counts connections, not keys; the
++    // oldest idle connection of the least recently used key goes first).
++    max_total_idle: Option<usize>,
+     // These are outstanding Checkouts that are waiting for a socket to be
+     // able to send a Request one. This is used when "racing" for a new
+     // connection.
+@@ -120,9 +124,8 @@
+         let inner = if config.is_enabled() {
+             Some(Arc::new(Mutex::new(PoolInner {
+                 connecting: HashSet::default(),
+-                idle: config
+-                    .max_pool_size
+-                    .map_or_else(LruCache::unbounded, LruCache::new),
++                idle: LruCache::unbounded(),
++                max_total_idle: config.max_pool_size.map(NonZeroUsize::get),
+                 idle_interval_ref: None,
+                 max_idle_per_host: config.max_idle_per_host,
+                 waiters: HashMap::default(),
+@@ -143,6 +146,26 @@
+ }
+ 
+ impl<T: Poolable, K: Key> Pool<T, K> {
++    /// Drop every idle connection (and parked waiter) whose key `matches`.
++    pub fn evict_where(&self, matches: impl Fn(&K) -> bool) {
++        let Some(ref enabled) = self.inner else {
++            return;
++        };
++        let mut inner = enabled.lock();
++        let keys: Vec<K> = inner
++            .idle
++            .iter()
++            .map(|(k, _)| k)
++            .filter(|k| matches(k))
++            .cloned()
++            .collect();
++        let evicted: Vec<_> = keys.iter().filter_map(|k| inner.idle.pop(k)).collect();
++        inner.waiters.retain(|k, _| !matches(k));
++        // Dropped outside the lock: closing a connection can run arbitrary drop code.
++        drop(inner);
++        drop(evicted);
++    }
++
+     /// Returns a `Checkout` which is a future that resolves if an idle
+     /// connection becomes available.
+     pub fn checkout(&self, key: K) -> Checkout<T, K> {
+@@ -362,6 +385,7 @@
+                     idle_at: now,
+                 });
+             }
++            self.trim_idle();
+ 
+             self.spawn_idle_interval(__pool_ref);
+         } else {
+@@ -369,6 +393,30 @@
+         }
+     }
+ 
++    /// Drop idle connections (oldest of the least recently used key first) until at most
++    /// `max_total_idle` remain.
++    fn trim_idle(&mut self) {
++        let Some(max) = self.max_total_idle else {
++            return;
++        };
++        let mut total: usize = self.idle.iter().map(|(_, v)| v.len()).sum();
++        while total > max {
++            let Some(key) = self.idle.peek_lru().map(|(k, _)| k.clone()) else {
++                break;
++            };
++            if let Some(list) = self.idle.peek_mut(&key) {
++                if !list.is_empty() {
++                    drop(list.remove(0));
++                    total -= 1;
++                }
++                if !list.is_empty() {
++                    continue;
++                }
++            }
++            self.idle.pop(&key);
++        }
++    }
++
+     /// A `Connecting` task is complete. Not necessarily successfully,
+     /// but the lock is going away, so clean up.
+     fn connected(&mut self, key: &K) {
+@@ -1107,4 +1155,26 @@
+         assert!(pool.locked().idle.get(&key2).is_some());
+         assert!(pool.locked().idle.get(&key3).is_some());
+     }
++
++    /// Argus patch 6: the re-send of an unstarted request must not take an idle connection.
++    #[tokio::test]
++    async fn an_idle_connection_is_not_handed_to_the_resend_key() {
++        use crate::conn::descriptor::{resend_descriptor, tests::descriptor};
++
++        let original = descriptor();
++        let (key, resend_key) = (original.id(), resend_descriptor(&original).id());
++        let pool = pool_no_timer();
++        drop(pool.pooled(c(key.clone()), Uniq(7)));
++
++        let mut resend = pool.checkout(resend_key);
++        assert!(
++            PollOnce(&mut resend).await.is_none(),
++            "the re-send took an idle connection"
++        );
++        // The idle connection is still there for ordinary requests.
++        match pool.checkout(key).await {
++            Ok(pooled) => assert_eq!(*pooled, Uniq(7)),
++            Err(_) => panic!("not ready"),
++        }
++    }
+ }
 --- a/src/conn/connector.rs
 +++ b/src/conn/connector.rs
 @@ -1,12 +1,15 @@
@@ -786,25 +786,6 @@
      /// Groups the request by a specific target [`Uri`].
      #[inline]
      pub(crate) fn uri(&mut self, uri: Uri) -> &mut Self {
---- a/src/proxy/matcher.rs
-+++ b/src/proxy/matcher.rs
-@@ -1,3 +1,4 @@
-+// Modified by Argus: expose `Intercept::resolve_locally` (patch 2).
- //! Proxy matchers
- //!
- //! This module contains different matchers to configure rules for when a proxy
-@@ -161,6 +162,11 @@
-     }
- 
-     #[inline]
-+    pub(crate) fn resolve_locally(&self) -> bool {
-+        self.extra.resolve_locally
-+    }
-+
-+    #[inline]
-     pub(crate) fn custom_headers(&self) -> Option<&HeaderMap> {
-         self.extra.misc.as_ref()
-     }
 --- a/src/proxy.rs
 +++ b/src/proxy.rs
 @@ -1,3 +1,4 @@
@@ -854,6 +835,123 @@
          if let Some(ref misc) = self.misc {
              for (k, v) in misc.iter() {
                  k.as_str().hash(state);
+--- a/src/proxy/matcher.rs
++++ b/src/proxy/matcher.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: expose `Intercept::resolve_locally` (patch 2).
+ //! Proxy matchers
+ //!
+ //! This module contains different matchers to configure rules for when a proxy
+@@ -161,6 +162,11 @@
+     }
+ 
+     #[inline]
++    pub(crate) fn resolve_locally(&self) -> bool {
++        self.extra.resolve_locally
++    }
++
++    #[inline]
+     pub(crate) fn custom_headers(&self) -> Option<&HeaderMap> {
+         self.extra.misc.as_ref()
+     }
+--- a/src/tls.rs
++++ b/src/tls.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: add the `CustomVerify` in-handshake certificate verification hook type (patch 1).
+ //!  TLS options configuration
+ //!
+ //! - Various parts of TLS can also be configured or even disabled on the `ClientBuilder`.
+@@ -12,7 +13,18 @@
+ use std::borrow::Cow;
+ 
+ /// Re-exports of TLS-related types from `btls` for public use.
+-pub use btls::ssl::{ExtensionType, KeyShare};
++pub use btls::ssl::{ExtensionType, KeyShare, NameType, SslAlert, SslRef};
++
++/// In-handshake certificate verification hook (see `ClientBuilder::tls_custom_verify`).
++///
++/// Receives the connection's `SslRef` (peer chain via `peer_cert_chain()`) and the normalized
++/// expected host (DNS name or IP literal, without IPv6 brackets) the connection was made for.
++/// The expected host is always set, unlike the SNI (absent for IP literals and with
++/// `tls_sni(false)`), so the hook **must** check the peer certificate against it.
++/// `Err(alert)` aborts the handshake with that alert; a panic is mapped to `INTERNAL_ERROR`.
++/// Runs on resumed sessions too.
++pub type CustomVerify =
++    std::sync::Arc<dyn Fn(&mut SslRef, &str) -> Result<(), SslAlert> + Send + Sync>;
+ use bytes::{BufMut, Bytes, BytesMut};
+ use compress::CertificateCompressor;
+ 
+@@ -199,6 +211,26 @@
+     /// **Default:** `None` (implementation default)
+     pub permute_extensions: Option<bool>,
+ 
++    /// Sends a GREASE value first in the `signature_algorithms` extension (Chrome 153+), when
++    /// GREASE is enabled. Modified by Argus (patch 8, needs the patched BoringSSL of `btls-sys`).
++    ///
++    /// **Default:** `false`
++    pub grease_signature_algorithm: bool,
++
++    /// Sends the `server_padding` extension (0x12e0) requesting this many bytes of padding in
++    /// the server's EncryptedExtensions. Chrome sends `0` only while its field trial is on, so no
++    /// Argus profile enables it; the option exists to emulate such a build. Modified by Argus (patch 8).
++    ///
++    /// **Default:** `None` (extension not sent)
++    pub server_padding_request: Option<u16>,
++
++    /// Trust anchor identifiers for the `trust_anchors` extension (0xca34), in wire format (a
++    /// series of 8-bit length-prefixed strings). `Some(&[])` sends the extension with an empty
++    /// list. Modified by Argus (patch 8).
++    ///
++    /// **Default:** `None` (extension not sent)
++    pub requested_trust_anchors: Option<Cow<'static, [u8]>>,
++
+     /// Controls whether GREASE extensions ([RFC 8701](https://datatracker.ietf.org/doc/html/rfc8701))
+     /// are enabled in general.
+     ///
+@@ -359,6 +391,33 @@
+         self
+     }
+ 
++    /// Sends a GREASE signature algorithm first in `signature_algorithms`. Modified by Argus.
++    #[inline]
++    pub fn grease_signature_algorithm(mut self, enabled: bool) -> Self {
++        self.config.grease_signature_algorithm = enabled;
++        self
++    }
++
++    /// Sends the `server_padding` extension requesting `bytes` of padding. Modified by Argus.
++    #[inline]
++    pub fn server_padding_request<T>(mut self, bytes: T) -> Self
++    where
++        T: Into<Option<u16>>,
++    {
++        self.config.server_padding_request = bytes.into();
++        self
++    }
++
++    /// Sends the `trust_anchors` extension with this wire-format list. Modified by Argus.
++    #[inline]
++    pub fn requested_trust_anchors<T>(mut self, ids: T) -> Self
++    where
++        T: Into<Option<Cow<'static, [u8]>>>,
++    {
++        self.config.requested_trust_anchors = ids.into();
++        self
++    }
++
+     /// Sets whether to permute ClientHello extensions.
+     #[inline]
+     pub fn permute_extensions<T>(mut self, permute: T) -> Self
+@@ -557,6 +616,9 @@
+             pre_shared_key: false,
+             enable_ech_grease: false,
+             permute_extensions: None,
++            grease_signature_algorithm: false,
++            server_padding_request: None,
++            requested_trust_anchors: None,
+             grease_enabled: None,
+             enable_ocsp_stapling: false,
+             enable_signed_cert_timestamps: false,
 --- a/src/tls/conn.rs
 +++ b/src/tls/conn.rs
 @@ -1,3 +1,4 @@
@@ -1039,101 +1137,3 @@
              key_shares: opts.key_shares.clone(),
              random_aes_hw_override: opts.random_aes_hw_override,
          };
---- a/src/tls.rs
-+++ b/src/tls.rs
-@@ -1,3 +1,4 @@
-+// Modified by Argus: add the `CustomVerify` in-handshake certificate verification hook type (patch 1).
- //!  TLS options configuration
- //!
- //! - Various parts of TLS can also be configured or even disabled on the `ClientBuilder`.
-@@ -12,7 +13,18 @@
- use std::borrow::Cow;
- 
- /// Re-exports of TLS-related types from `btls` for public use.
--pub use btls::ssl::{ExtensionType, KeyShare};
-+pub use btls::ssl::{ExtensionType, KeyShare, NameType, SslAlert, SslRef};
-+
-+/// In-handshake certificate verification hook (see `ClientBuilder::tls_custom_verify`).
-+///
-+/// Receives the connection's `SslRef` (peer chain via `peer_cert_chain()`) and the normalized
-+/// expected host (DNS name or IP literal, without IPv6 brackets) the connection was made for.
-+/// The expected host is always set, unlike the SNI (absent for IP literals and with
-+/// `tls_sni(false)`), so the hook **must** check the peer certificate against it.
-+/// `Err(alert)` aborts the handshake with that alert; a panic is mapped to `INTERNAL_ERROR`.
-+/// Runs on resumed sessions too.
-+pub type CustomVerify =
-+    std::sync::Arc<dyn Fn(&mut SslRef, &str) -> Result<(), SslAlert> + Send + Sync>;
- use bytes::{BufMut, Bytes, BytesMut};
- use compress::CertificateCompressor;
- 
-@@ -199,6 +211,26 @@
-     /// **Default:** `None` (implementation default)
-     pub permute_extensions: Option<bool>,
- 
-+    /// Sends a GREASE value first in the `signature_algorithms` extension (Chrome 153+), when
-+    /// GREASE is enabled. Modified by Argus (patch 8, needs the patched BoringSSL of `btls-sys`).
-+    ///
-+    /// **Default:** `false`
-+    pub grease_signature_algorithm: bool,
-+
-+    /// Sends the `server_padding` extension (0x12e0) requesting this many bytes of padding in
-+    /// the server's EncryptedExtensions. Chrome sends `0` only while its field trial is on, so no
-+    /// Argus profile enables it; the option exists to emulate such a build. Modified by Argus (patch 8).
-+    ///
-+    /// **Default:** `None` (extension not sent)
-+    pub server_padding_request: Option<u16>,
-+
-+    /// Trust anchor identifiers for the `trust_anchors` extension (0xca34), in wire format (a
-+    /// series of 8-bit length-prefixed strings). `Some(&[])` sends the extension with an empty
-+    /// list. Modified by Argus (patch 8).
-+    ///
-+    /// **Default:** `None` (extension not sent)
-+    pub requested_trust_anchors: Option<Cow<'static, [u8]>>,
-+
-     /// Controls whether GREASE extensions ([RFC 8701](https://datatracker.ietf.org/doc/html/rfc8701))
-     /// are enabled in general.
-     ///
-@@ -359,6 +391,33 @@
-         self
-     }
- 
-+    /// Sends a GREASE signature algorithm first in `signature_algorithms`. Modified by Argus.
-+    #[inline]
-+    pub fn grease_signature_algorithm(mut self, enabled: bool) -> Self {
-+        self.config.grease_signature_algorithm = enabled;
-+        self
-+    }
-+
-+    /// Sends the `server_padding` extension requesting `bytes` of padding. Modified by Argus.
-+    #[inline]
-+    pub fn server_padding_request<T>(mut self, bytes: T) -> Self
-+    where
-+        T: Into<Option<u16>>,
-+    {
-+        self.config.server_padding_request = bytes.into();
-+        self
-+    }
-+
-+    /// Sends the `trust_anchors` extension with this wire-format list. Modified by Argus.
-+    #[inline]
-+    pub fn requested_trust_anchors<T>(mut self, ids: T) -> Self
-+    where
-+        T: Into<Option<Cow<'static, [u8]>>>,
-+    {
-+        self.config.requested_trust_anchors = ids.into();
-+        self
-+    }
-+
-     /// Sets whether to permute ClientHello extensions.
-     #[inline]
-     pub fn permute_extensions<T>(mut self, permute: T) -> Self
-@@ -557,6 +616,9 @@
-             pre_shared_key: false,
-             enable_ech_grease: false,
-             permute_extensions: None,
-+            grease_signature_algorithm: false,
-+            server_padding_request: None,
-+            requested_trust_anchors: None,
-             grease_enabled: None,
-             enable_ocsp_stapling: false,
-             enable_signed_cert_timestamps: false,
