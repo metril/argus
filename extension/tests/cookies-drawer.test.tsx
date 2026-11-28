@@ -68,11 +68,11 @@ describe('detail drawer', () => {
   it('copies to another store and asks what to do when it already exists there', async () => {
     const p = await mount();
     await open(p, 'prefs');
-    await p.select(p.q('select[aria-label="Target store"]'), '1');
+    await p.select(p.q('[role=combobox][aria-label="Target store"]'), '1');
     await p.click(p.button('Copy'));
     await p.waitFor(() => p.w.fb.all().some((c) => c.name === 'prefs' && c.storeId === '1'), 'copied');
     await open(p, 'prefs');
-    await p.select(p.q('select[aria-label="Target store"]'), '1');
+    await p.select(p.q('[role=combobox][aria-label="Target store"]'), '1');
     await p.click(p.button('Copy'));
     await p.waitFor(() => p.root.textContent!.includes('already has this cookie'), 'conflict asked');
     await p.click(p.button('Skip'));

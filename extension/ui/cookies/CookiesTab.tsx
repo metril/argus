@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from 'preact/hooks';
+import { Select } from '../select';
 import { HISTORY_NOTE, type Provenance } from '../../lib/cookiejar/provenance';
 import { Icon } from '../icons';
 import { errText, useClient, type ListedCookie } from './client';
@@ -78,10 +79,7 @@ export function CookiesTab({ site, scope, onScope, filters, onFilters, prov }: {
       <div class="toolbar stk">
         <input class="input srch" type="search" placeholder="Search name, domain or value" aria-label="Search cookies" value={filters.q} onInput={(e) => onFilters({ ...filters, q: (e.target as HTMLInputElement).value })} />
         <Segmented<Scope> label="Scope" value={scope} onChange={onScope} options={[{ v: 'site', l: 'This site' }, { v: 'all', l: 'All sites' }]} />
-        <select class="select" id="cstore" aria-label="Cookie store" value={filters.store} onChange={(e) => onFilters({ ...filters, store: (e.target as HTMLSelectElement).value })}>
-          <option value="all">All stores</option>
-          {stores.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
-        </select>
+        <Select id="cstore" label="Cookie store" value={filters.store} onChange={(v) => onFilters({ ...filters, store: v })} options={[{ v: 'all', l: 'All stores' }, ...stores.map((s) => ({ v: s.id, l: s.label }))]} />
         <span class="tbr">
           <button type="button" class="btn" onClick={() => setDialog('import')}>Import</button>
           <button type="button" class="btn" onClick={() => exportFrom(false)}>Export</button>
@@ -104,11 +102,12 @@ export function CookiesTab({ site, scope, onScope, filters, onFilters, prov }: {
         </div>
       </div>
       {provOn && <Hint note={filters.chips.has('stripped') ? `${HISTORY_NOTE} Stripped cookies never reached the browser, so they are read-only.` : HISTORY_NOTE} />}
-      {data.error && <div class="banner err" role="alert"><Icon n="warn" size={16} /><span class="bt">{data.error}</span><span class="ba"><button type="button" class="btn" onClick={() => void data.reload()}>Retry</button></span></div>}
+      {data.error && <div class="banner it md err" role="alert"><Icon n="warn" size={16} /><span class="bt">{data.error}</span><span class="ba"><button type="button" class="btn" onClick={() => void data.reload()}>Retry</button></span></div>}
       <div class="cm-body tbl">
-        <div class="tw" ref={scroller} tabIndex={-1} data-focus-fallback="">
+        <div class="tw" ref={scroller} tabIndex={-1} data-focus-fallback="" hidden={rows.length === 0}>
           <CookieTable rows={rows} page={site} showSource={provOn} selected={selected} revealed={revealed} scroller={scroller} onOpen={(r) => setOpen({ row: r })} onToggle={toggle} onToggleAll={toggleAll} onReveal={reveal} />
         </div>
+        {rows.length === 0 && !(data.loading && base.length === 0) && <div class="empty-b muted" role="status" data-testid="cookies-empty">No cookies match.</div>}
         {data.loading && base.length === 0 && <div class="muted center" role="status">Loading cookies…</div>}
       </div>
       {open && (
@@ -124,5 +123,5 @@ export function CookiesTab({ site, scope, onScope, filters, onFilters, prov }: {
 }
 
 function Hint({ note }: { note: string }) {
-  return <div class="hint hint-i"><Icon n="info" size={14} /><span>{note}</span></div>;
+  return <div class="hint it"><Icon n="info" size={14} /><span>{note}</span></div>;
 }

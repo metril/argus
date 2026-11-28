@@ -27,13 +27,23 @@ const lum = ([r, g, b]: number[]) => { const f = (v: number) => { v /= 255; retu
 const ratio = (a: ReturnType<typeof rgb>, b: ReturnType<typeof rgb>) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
 const SURFACES = ['bg', 'surface', 'surface-2', 'surface-3'];
 
-describe.each([['dark', dark], ['light', light]] as const)('%s palette: three text tones and control borders', (_name, t) => {
+describe.each([['dark', dark], ['light', light]] as const)('%s palette: text tones and control borders', (_name, t) => {
   const c = (k: string) => rgb(t[k]!);
-  it('primary and secondary text reach 4.5:1 on every surface', () => {
-    for (const s of SURFACES) for (const k of ['text', 'text-2']) expect(ratio(c(k), c(s)), `${k} on ${s}`).toBeGreaterThanOrEqual(4.5);
+  it('every informational text token (text, text-2, text-3) reaches 4.5:1 on every surface', () => {
+    for (const s of SURFACES) for (const k of ['text', 'text-2', 'text-3']) expect(ratio(c(k), c(s)), `${k} on ${s}`).toBeGreaterThanOrEqual(4.5);
   });
-  it('disabled text and control borders reach 3:1 on every surface', () => {
-    for (const s of SURFACES) for (const k of ['text-3', 'ctl']) expect(ratio(c(k), c(s)), `${k} on ${s}`).toBeGreaterThanOrEqual(3);
+  it('text and text-2 stay at 4.5:1 on the hover background of buttons, selects (over surface) and segments (over surface-2)', () => {
+    const pct = Number(/--hover-pct:\s*([\d.]+)%/.exec(css)![1]) / 100;
+    for (const base of ['surface', 'surface-2'] as const) {
+      const hov = over([...c('text').slice(0, 3), pct] as never, c(base));
+      for (const k of ['text', 'text-2']) expect(ratio(c(k), hov), `${k} on hover over ${base}`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+  it('text-3 is the same colour as text-2', () => {
+    expect(t['text-3']).toBe(t['text-2']);
+  });
+  it('the off token (disabled controls, placeholders, carets) and control borders reach 3:1 on every surface', () => {
+    for (const s of SURFACES) for (const k of ['text-off', 'ctl']) expect(ratio(c(k), c(s)), `${k} on ${s}`).toBeGreaterThanOrEqual(3);
   });
   it('status colours reach 4.5:1 as text on their tinted fills', () => {
     for (const k of ['allow', 'block', 'pass', 'error', 'accent']) {
@@ -48,7 +58,27 @@ describe.each([['dark', dark], ['light', light]] as const)('%s palette: three te
 
 describe('audited values', () => {
   it('match the audited tokens', () => {
-    expect([light.text, light['text-2'], light['text-3'], light.ctl]).toEqual(['#131922', '#3d4757', '#6f7a8a', '#6f7a89']);
-    expect([dark.text, dark['text-2'], dark['text-3'], dark.ctl]).toEqual(['#e2e7ee', '#b8c1ce', '#7f8998', '#6b7686']);
+    expect([light.text, light['text-2'], light['text-3'], light['text-off'], light.ctl]).toEqual(['#131922', '#3d4757', '#3d4757', '#6f7a8a', '#6f7a89']);
+    expect([dark.text, dark['text-2'], dark['text-3'], dark['text-off'], dark.ctl]).toEqual(['#e2e7ee', '#b8c1ce', '#b8c1ce', '#7f8998', '#6b7686']);
+  });
+});
+
+describe('every theme block of tokens.css agrees', () => {
+  it('the light block under prefers-color-scheme and the data-theme blocks carry the same text tokens', () => {
+    const tokens = (k: string) => [...css.matchAll(new RegExp(`--${k}:\\s*([^;]+);`, 'g'))].map((m) => m[1]!.trim());
+    expect(tokens('text-3').sort()).toEqual([dark['text-2'], dark['text-2'], light['text-2'], light['text-2']].sort());
+    expect(tokens('text-off').sort()).toEqual([dark['text-off'], dark['text-off'], light['text-off'], light['text-off']].sort());
+  });
+});
+
+describe('the icon + text unit', () => {
+  it('is one shared rule with the fixed sizes, gaps and offsets', () => {
+    const rule = (sel: string) => { const i = css.indexOf(sel + '{'); expect(i, sel).toBeGreaterThan(-1); return css.slice(i + sel.length + 1, css.indexOf('}', i)); };
+    expect(rule('.it')).toContain('align-items:flex-start');
+    expect(rule('.it')).toContain('line-height:1.45');
+    expect(rule('.it>svg')).toMatch(/width:14px;height:14px;margin-top:2px/);
+    expect(rule('.it.md>svg')).toMatch(/width:16px;height:16px;margin-top:1px/);
+    expect(rule('.it.md')).toContain('gap:8px');
+    expect(rule('.it.tr')).toContain('gap:4px');
   });
 });

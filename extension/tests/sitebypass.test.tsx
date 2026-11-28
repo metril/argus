@@ -63,24 +63,34 @@ describe('Don\'t decrypt this site row', () => {
     expect(calls).toEqual(['GET www.a.example']);
   });
 
-  it('PUTs the active tab\'s host, shows the not-decrypted banner with Reload tab and Undo, and live status text', async () => {
+  it('PUTs the active tab\'s host, shows the not-decrypted banner with Reload this page and Undo, and live status text', async () => {
     await mount();
     await click('bypass-add');
     expect(calls).toEqual(['GET www.a.example', 'PUT www.a.example']);
     expect(q('bypass-ext')).not.toBeNull();
     expect(row()).toContain('Not decrypted. Argus passes this site through unfiltered.');
-    expect(row()).toContain('Reload tab to apply.');
+    expect(row()).toContain('Reload this page to apply.');
     expect(q('bypass-ext')!.querySelector('[role=status]')).not.toBeNull();
     expect(q('bypass-add')).toBeNull();
   });
 
-  it('Reload tab reloads the active tab and drops the reload hint but keeps the banner', async () => {
+  it('Reload this page reloads the active tab and drops the reload hint but keeps the banner', async () => {
     await mount(); await click('bypass-add');
     await click('bypass-reload');
     expect((fakeBrowser.tabs as any).reload).toHaveBeenCalledWith(7);
     expect(q('bypass-ext')).not.toBeNull();
     expect(q('bypass-reload')).toBeNull();
     expect(row()).toContain('unfiltered.');
+  });
+
+  it('only one reload link is shown when the site switch and the bypass both changed', async () => {
+    await mount(); await click('bypass-add');
+    expect([...root.querySelectorAll('button')].filter((b) => /^Reload/.test(b.textContent ?? '')).length).toBe(1);
+    await act(async () => { root.querySelector<HTMLElement>('[data-testid=site-switch] [role=switch]')!.click(); }); await tick(); await tick();
+    const links = [...root.querySelectorAll('button')].filter((b) => /^Reload/.test(b.textContent ?? ''));
+    expect(links.length).toBe(1);
+    expect(links[0]!.getAttribute('data-testid')).toBeNull();
+    expect(q('bypass-reload')).toBeNull();
   });
 
   it('Undo removes the entry; the same reload hint applies, then the button is back after a reload', async () => {

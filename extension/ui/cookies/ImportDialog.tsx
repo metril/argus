@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { Select } from '../select';
 import type { StoreInfo } from '../../lib/cookiejar/api';
 import { CODECS } from '../../lib/cookiejar/codecs';
 import { isEncrypted } from '../../lib/cookiejar/crypto';
@@ -105,7 +106,7 @@ export function ImportDialog({ stores, defaultStore, site, onClose, onDone }: { 
         )}
         {stores.length > 1 && (
           <Field label="Import into" id="imstore">
-            <select class="select" id="imstore" value={store} onChange={(e) => setStore(targetValue(e))}>{stores.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select>
+            <Select id="imstore" label="Import into" value={store} onChange={setStore} options={stores.map((s) => ({ v: s.id, l: s.label }))} />
           </Field>
         )}
         <Segmented<ImportMode> label="Import mode" cls="wide" value={mode} onChange={setMode} options={[{ v: 'merge', l: 'Merge with existing' }, { v: 'replace', l: 'Replace cookies for these sites' }]} />

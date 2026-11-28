@@ -33,7 +33,7 @@ export function Banner({ tone = 'warn', title, body, action, onAction, slim }: {
   tone?: Tone; title: string; body?: string; action?: string; onAction?: () => void; slim?: boolean;
 }) {
   return (
-    <div role="alert" class={`banner t-${tone}${slim ? ' slim' : ''}`}>
+    <div role={tone === 'warn' || tone === 'block' ? 'alert' : 'status'} class={`banner it md bar t-${tone}${slim ? ' slim' : ''}`}>
       <Icon n={slim ? 'plug' : 'warn'} size={16} />
       <div style="flex:1;min-width:0">
         <div class="bt">{title}</div>
@@ -228,10 +228,15 @@ export function BrowserCard({ sub, inline }: { sub?: string; inline?: boolean })
   return (
     <>
       {/* `inline` (the popup) puts a short status on the switch's own row; a long one still gets a line below. */}
-      <div class="sw-row">
-        <span>Use Argus{sub && <div class="muted" style="font-size:12px">{sub}</div>}</span>
-        {inline && (kind === 'on' || kind === 'off' || kind === 'connecting') && <span class="muted sw-st" role="status" aria-live="polite">{line}</span>}
+      <div class={`sw-row${sub ? ' two' : ''}`}>
         <Switch on={st.enabled} label="Use Argus in this browser" onChange={(v) => void save({ ...st, enabled: v })} />
+        <div class="sw-col">
+          <div class="sw-top">
+            <span class="sw-lbl">Use Argus</span>
+            {inline && (kind === 'on' || kind === 'off' || kind === 'connecting') && <span class="muted sw-st" role="status" aria-live="polite">{line}</span>}
+          </div>
+          {sub && <div class="muted sw-sub">{sub}</div>}
+        </div>
       </div>
       {!(inline && (kind === 'on' || kind === 'off' || kind === 'connecting')) && (
         <div class="note" role="status" aria-live="polite">
@@ -244,10 +249,10 @@ export function BrowserCard({ sub, inline }: { sub?: string; inline?: boolean })
         <details class="cont">
           <summary>Containers</summary>
           {names.map((c) => (
-            <label key={c.id}>
-              <input type="checkbox" checked={st.stores[c.id] !== false} onChange={(e) => void save({ ...st, stores: { ...st.stores, [c.id]: (e.target as HTMLInputElement).checked } })} />
-              {c.name}
-            </label>
+            <div key={c.id} class="sw-row sm">
+              <Switch on={st.stores[c.id] !== false} label={c.name} onChange={(v) => void save({ ...st, stores: { ...st.stores, [c.id]: v } })} />
+              <span class="sw-lbl" aria-hidden="true" onClick={() => void save({ ...st, stores: { ...st.stores, [c.id]: st.stores[c.id] === false } })}>{c.name}</span>
+            </div>
           ))}
         </details>
       )}
