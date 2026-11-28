@@ -910,10 +910,12 @@ pub struct FilterListResponse {
     pub url: String,
     pub enabled: bool,
     pub last_updated: Option<String>,
+    /// Rules of this list in effect: network, cosmetic and enforced extended rules (the list
+    /// page's Applied count).
     pub rule_count: usize,
-    /// Rules of this list dropped as duplicates of an earlier list (or of itself) at the last
-    /// build of its current download; `rule_count + duplicate_count` is the list's total.
-    /// Absent until a build has seen the current download.
+    /// Duplicates in this list at the last build of its current download: rules repeated in an
+    /// earlier list (or itself) and rules a shorter rule already covers (the list page's
+    /// Duplicates count). Absent until a build has seen the current download.
     #[serde(default)]
     pub duplicate_count: Option<usize>,
     /// Error from the most recent fetch attempt, if it failed (cached content is still used).

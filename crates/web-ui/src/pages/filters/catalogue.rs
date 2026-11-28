@@ -228,13 +228,15 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
                             .get_untracked()
                             .map(|c| super::logic::collection_title(&c))
                             .unwrap_or_default();
-                        app.success(applied_toast(&title, &r));
-                        // What really happened, set against what the preview promised.
+                        // What really happened, set against what the preview promised; the
+                        // toast counts the same rows.
                         let names = name_map(store);
                         let name_of =
                             |i: &str| names.get(i).cloned().unwrap_or_else(|| i.to_string());
                         let was = previewed.get_value().unwrap_or_else(|| r.clone());
-                        outcome.set(Some(apply_outcome(&was, &r, &name_of)));
+                        let o = apply_outcome(&was, &r, &name_of);
+                        app.success(applied_toast(&title, &o));
+                        outcome.set(Some(o));
                         previewed.set_value(None);
                         preview.set(None);
                         nudge_build_poll();
@@ -310,7 +312,7 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
                                 <span class="cat-line">
                                     <span class="muted">{r.head}": "</span>
                                     {r.items.iter().enumerate().map(|(i, it)| view! {
-                                        {(i > 0).then_some(", ")}{it.name.clone()}{it.extra.then(|| view! { <span class="muted">" (not in preview)"</span> })}
+                                        {(i > 0).then_some(", ")}{it.name.clone()}{it.trusted.then(|| view! { <span class="muted">" (trusted)"</span> })}{it.extra.then(|| view! { <span class="muted">" (not in preview)"</span> })}
                                     }).collect_view()}
                                 </span>
                             }).collect_view()}
@@ -482,9 +484,9 @@ pub fn CatalogueModal(
                                     <div class="cent-t">
                                         <div class="row">
                                             <b>{e.name.clone()}</b>
-                                            {e.default_enabled.then(|| view! { <span class="badge" title="Recommended: on in a fresh install">"recommended"</span> })}
-                                            {e.trusted.then(|| view! { <span class="badge" title="Can rewrite pages and run scripts">"trusted"</span> })}
-                                            {e.noncommercial.then(|| view! { <span class="badge" title=tip.clone()>"non-commercial"</span> })}
+                                            {e.default_enabled.then(|| view! { <span class="badge" title="Recommended: on in a fresh install">"Recommended"</span> })}
+                                            {e.trusted.then(|| view! { <span class="badge" title="Can rewrite pages and run scripts">"Trusted"</span> })}
+                                            {e.noncommercial.then(|| view! { <span class="badge" title=tip.clone()>"Non-commercial"</span> })}
                                         </div>
                                         <div class="dim url">
                                             {e.format.clone()}

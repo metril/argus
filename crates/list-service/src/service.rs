@@ -329,6 +329,15 @@ pub(crate) async fn read_capped(
 
 /// Approximate rule count: non-empty, non-comment lines (replaced by the build report once the
 /// list is compiled).
+/// What a list row shows: rules applied, and duplicates (repeats plus rules a shorter rule
+/// covers). These are the page's own "Applied" and "Duplicates" counts for the same list.
+pub(crate) fn list_counts(report: &filter_engine::ListReport) -> (usize, usize) {
+    (
+        report.network + report.cosmetic + report.ext_enforced,
+        report.duplicates + report.compressed,
+    )
+}
+
 fn count_rules(content: &str) -> usize {
     content
         .lines()
@@ -894,10 +903,7 @@ impl ListService {
                 warn!("Failed to persist report for {id}: {e}");
             }
             if id != CUSTOM_REPORT_ID {
-                let (rc, dc) = (
-                    report.network + report.cosmetic + report.ext + report.compressed,
-                    report.duplicates,
-                );
+                let (rc, dc) = list_counts(report);
                 let (attention, redundant) = (report.attention, report.redundant);
                 let invalid = report.error_count + report.rejected + report.ext_invalid;
                 let needs_trust = report.ext_needs_trust;
@@ -1480,6 +1486,23 @@ pub(crate) fn rate_limit_wait(h: &reqwest::header::HeaderMap) -> Option<Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_counts_match_the_line_groups_of_the_page() {
+        // Taken from a real list: 463,718 network + 778 cosmetic + 12 extended (11 enforced, 1 not
+        // yet) with 976 duplicates and 539 covered lines. The page shows Applied 464,507 and
+        // Duplicates 1,515 (976 + 539).
+        let r = filter_engine::ListReport {
+            network: 463_718,
+            cosmetic: 778,
+            ext: 12,
+            ext_enforced: 11,
+            duplicates: 976,
+            compressed: 539,
+            ..Default::default()
+        };
+        assert_eq!(list_counts(&r), (464_507, 1_515));
+    }
 
     #[test]
     fn count_rules_counts_cosmetic_and_skips_comments() {

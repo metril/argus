@@ -56,8 +56,8 @@ impl AuthState {
                 self.user.set(Some(user));
             }
             // `me()` already tried a (single-flight) refresh before giving up.
+            // Unsaved text stays: it is keyed to its user, and only an explicit logout clears it.
             Err(ApiError::Unauthorized | ApiError::Forbidden(_)) => {
-                super::draft::clear_all();
                 self.user.set(None);
             }
             Err(e) => {

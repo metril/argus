@@ -572,6 +572,8 @@ pub fn query_set(pairs: &[(&str, Option<String>)]) {
     };
     if let Ok(h) = w.history() {
         let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
+        // A leave guard restores this address after a blocked Back, not an older one.
+        crate::components::tabs::remember_url(&url);
     }
 }
 

@@ -148,7 +148,7 @@ pub fn Segmented(
                         }
                     >
                         {l}
-                        {counts.map(|c| view! { {move || c.get().get(idx).map(|n| view! { <span class="n">{crate::utils::format_number(*n as u64)}</span> })} })}
+                        {counts.map(|c| view! { <span class="n">{move || c.with(|c| if c.is_empty() { "\u{2013}".to_string() } else { c.get(idx).map(|n| crate::utils::format_number(*n as u64)).unwrap_or_default() })}</span> })}
                     </button>
                 }
             }).collect_view()}

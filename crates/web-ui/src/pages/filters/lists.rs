@@ -11,7 +11,9 @@ use uuid::Uuid;
 use super::build::{nudge_build_poll, BuildIndicator, BuildWatch};
 use super::catalogue::{CatalogueModal, CatalogueStore, CatalogueStrip};
 use super::guard::NavGuard;
-use super::logic::{count_text, fetch_error_text, remove_effect, removed_toast, RowStatus};
+use super::logic::{
+    count_noun, count_text, fetch_error_text, remove_effect, removed_toast, RowStatus,
+};
 use crate::api::filters::{ago_rfc3339, FilterList, FilterListCounts};
 use crate::api::ApiClient;
 use crate::components::{
@@ -19,7 +21,7 @@ use crate::components::{
 };
 use crate::pages::vlist::*;
 use crate::state::{use_app_state, Toast};
-use crate::utils::{copy_text, format_number};
+use crate::utils::copy_text;
 
 const PAGE_SIZE: u32 = 40;
 /// The A-Z rail shows only for more lists than this (and never when the rows stack).
@@ -240,7 +242,7 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                 <a class="lnk flr-nm" href=format!("/filters/{href_id}") title=move || r.with(|f| f.name.clone())
                     on:click=move |_| remember_open(&id)>{move || r.with(|f| f.name.clone())}</a>
                 {move || r.with(|f| f.trusted).then(|| view! { <Tip badge="Trusted" text="Can rewrite pages and run scripts." /> })}
-                {move || r.with(|f| f.allowlist).then(|| view! { <span class="badge">"allowlist"</span> })}
+                {move || r.with(|f| f.allowlist).then(|| view! { <span class="badge">"Allowlist"</span> })}
             </div>
             <div class="flr-s">
                 {move || { let s = r.with(RowStatus::of); view! { <Pill kind=s.kind() text=s.text() /> } }}
@@ -650,8 +652,8 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
                 </Show>
                 <div class="vfoot" aria-live="polite">
                     <span>{move || {
-                        let n = format_number(feed.total.get() as u64);
-                        if !q.get().is_empty() || !mode.get().is_empty() { format!("{n} matches") } else { format!("{n} lists") }
+                        let t = feed.total.get();
+                        if !q.get().is_empty() || !mode.get().is_empty() { count_noun(t, "match", "matches") } else { count_noun(t, "list", "lists") }
                     }}</span>
                     <BuildIndicator watch=watch />
                 </div>

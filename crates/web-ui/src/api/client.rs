@@ -440,8 +440,6 @@ impl ApiClient {
         REFRESH_ERR.with(|e| *e.borrow_mut() = result.clone().err());
         // Only a real auth rejection is cached; outages must stay retryable.
         if matches!(result, Err(ApiError::Unauthorized)) {
-            // The session is over: unsaved text kept in this tab must not outlive it.
-            crate::state::draft::clear_all();
             REFRESH_FAILED_AT.with(|c| c.set(js_sys::Date::now()));
         }
         REFRESH_IN_FLIGHT.with(|f| f.set(false));

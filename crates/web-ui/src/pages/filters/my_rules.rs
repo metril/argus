@@ -4,7 +4,7 @@ use super::build::nudge_build_poll;
 use super::logic::{editor_status, is_problem, line_from_validate, pill_kind, rule_count, verdict};
 use crate::api::ApiClient;
 use crate::components::{ConfirmButton, Icon, Pill, Segmented};
-use crate::state::draft::{self, Draft, Restore};
+use crate::state::draft::{self, Restore};
 use crate::state::{use_app_state, use_auth_state};
 use api_types::ValidateRulesResponse;
 use gloo_timers::callback::Timeout;
@@ -37,6 +37,8 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
     let picked = RwSignal::new(false);
     let restored = RwSignal::new(false);
     let draft_t = StoredValue::new_local(None::<Timeout>);
+    // The base the text was typed on, while the editor is in conflict.
+    let held_base = StoredValue::new(None::<draft::Base>);
     let ta: NodeRef<leptos::html::Textarea> = NodeRef::new();
     let debounce = StoredValue::new_local(None::<Timeout>);
     let seq = StoredValue::new(0u32);
@@ -45,22 +47,22 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
     // Whatever is typed is kept for this tab, so a reload or a stray click never loses it.
     Effect::new(move |_| {
         let (t, s, tag, ok) = (text.get(), saved.get(), etag.get(), loaded.get());
-        // While the saved rules and the draft disagree, the draft keeps the base it was typed on.
-        if !ok || conflict.get() || uid.with_value(String::is_empty) {
+        let in_conflict = conflict.get();
+        if !ok || uid.with_value(String::is_empty) {
             return;
         }
         let user = uid.get_value();
+        // In a conflict the text is still kept, on the base it was typed over; what it was typed
+        // over travels with it, so a later restore can tell.
+        let held = if in_conflict {
+            held_base.get_value()
+        } else {
+            None
+        };
         draft_t.set_value(Some(Timeout::new(250, move || {
-            if t == s {
-                draft::clear(&user);
-            } else {
-                // What it was typed over travels with it, so a later restore can tell.
-                draft::save(&Draft {
-                    user,
-                    base_etag: tag,
-                    base_hash: draft::hash_text(&s),
-                    text: t,
-                });
+            match draft::next_draft(&user, &t, &s, &tag, held.as_ref()) {
+                Some(d) => draft::save(&d),
+                None => draft::clear(&user),
             }
         })));
     });
@@ -102,6 +104,10 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
                     // Text typed before a reload or a close comes back, with a notice. When the
                     // saved rules changed since it was typed, the user chooses instead.
                     let mine = (!user.is_empty()).then(|| draft::load(&user)).flatten();
+                    held_base.set_value(
+                        mine.as_ref()
+                            .map(|d| (d.base_etag.clone(), d.base_hash.clone())),
+                    );
                     let (shown, was_restored, was_stale) =
                         match draft::judge(mine, &tag, &resp.rules) {
                             Restore::Nothing => (resp.rules.clone(), false, false),
@@ -149,7 +155,14 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
                         nudge_build_poll();
                         app.success("Rules saved, engine recompiling");
                     }
-                    Err(crate::api::ApiError::Conflict(_)) => conflict.set(true),
+                    Err(crate::api::ApiError::Conflict(_)) => {
+                        // The text was typed over the rules and ETag held until now.
+                        held_base.set_value(Some((
+                            etag.get_untracked(),
+                            draft::hash_text(&saved.get_untracked()),
+                        )));
+                        conflict.set(true);
+                    }
                     Err(e) => {
                         save_err.set(Some(format!("The rules could not be saved: {}", e.text())))
                     }
@@ -275,7 +288,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
             })}
             {move || save_err.get().map(|e| view! { <div class="banner err" role="alert"><Icon name="alert" /><span class="bt">{e}</span></div> })}
             <div class="card-footer">
-                <span class="dim" aria-live="polite">{move || editor_status(rule_count(&text.get()), report.with(|r| r.as_ref().map(|_| problems.get())), dirty.get())}</span>
+                <span class="dim" aria-live="polite">{move || editor_status(rule_count(&text.get()), report.with(|r| r.as_ref().map(|_| problems.get())), dirty.get(), conflict.get())}</span>
                 <button type="button" class="btn primary" disabled=move || saving.get() || conflict.get() || !dirty.get() || !loaded.get() on:click=save>
                     {move || if saving.get() { "Saving…" } else { "Save" }}
                 </button>

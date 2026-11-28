@@ -2,8 +2,8 @@
 //!
 //! A draft belongs to one account (its key ends with the user id) and remembers what it was
 //! typed over: the `ETag` and a hash of the saved rules at that time. Restoring it later is only
-//! silent while the saved rules are still those; otherwise the user chooses. Every draft is
-//! dropped when the session ends.
+//! silent while the saved rules are still those; otherwise the user chooses. Drafts are dropped
+//! only by an explicit logout: an expired session keeps its user's text.
 
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,33 @@ pub fn judge(draft: Option<Draft>, server_etag: &Option<String>, server_text: &s
     } else {
         Restore::Stale(d.text)
     }
+}
+
+/// What a draft was typed over: the ETag and the hash of the saved text.
+pub type Base = (Option<String>, String);
+
+/// What to keep for the editor now. `None` clears. While the editor is in conflict `held` is the
+/// base the text was typed on, and it stays the base; otherwise the current saved rules are.
+pub fn next_draft(
+    user: &str,
+    text: &str,
+    saved: &str,
+    etag: &Option<String>,
+    held: Option<&Base>,
+) -> Option<Draft> {
+    if text == saved {
+        return None;
+    }
+    let (base_etag, base_hash) = match held {
+        Some((e, h)) => (e.clone(), h.clone()),
+        None => (etag.clone(), hash_text(saved)),
+    };
+    Some(Draft {
+        user: user.to_string(),
+        base_etag,
+        base_hash,
+        text: text.to_string(),
+    })
 }
 
 fn store() -> Option<web_sys::Storage> {
@@ -162,6 +189,23 @@ mod tests {
         assert_eq!(decode("not json", "u1"), None);
         // The old unkeyed value (plain text) is never read as a draft.
         assert_eq!(decode("||ads^", "u1"), None);
+    }
+
+    #[test]
+    fn a_draft_kept_during_a_conflict_keeps_its_old_base() {
+        let old: Base = (Some("\"1\"".into()), hash_text("old"));
+        // The server moved on (saved "new", tag 2) but the text was typed over "old".
+        let d = next_draft("u1", "typed", "new", &Some("\"2\"".into()), Some(&old)).unwrap();
+        assert_eq!(d.base_etag, Some("\"1\"".into()));
+        assert_eq!(d.base_hash, hash_text("old"));
+        assert!(matches!(
+            judge(Some(d), &Some("\"2\"".into()), "new"),
+            Restore::Stale(_)
+        ));
+        // Without a conflict the current saved rules are the base.
+        let d = next_draft("u1", "typed", "new", &Some("\"2\"".into()), None).unwrap();
+        assert_eq!(d.base_hash, hash_text("new"));
+        assert_eq!(next_draft("u1", "same", "same", &None, Some(&old)), None);
     }
 
     #[test]

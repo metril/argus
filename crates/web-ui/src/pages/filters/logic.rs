@@ -105,15 +105,15 @@ pub fn count_text(f: &FilterList) -> CountText {
             format!("{} when on", count_noun(active, "rule", "rules"))
         }
     } else if f.redundant && active == 0 {
-        "0 active \u{b7} all rules are duplicates".to_string()
+        "0 applied \u{b7} all rules are duplicates".to_string()
     } else if also > 0 {
         format!(
-            "{} active \u{b7} {} duplicates",
+            "{} applied \u{b7} {} duplicates",
             format_number(active as u64),
             format_number(also as u64)
         )
     } else {
-        format!("{} active", format_number(active as u64))
+        format!("{} applied", format_number(active as u64))
     };
     CountText {
         main,
@@ -1049,14 +1049,16 @@ pub fn preview_vm(r: &ApplyCollectionResponse, name_of: &dyn Fn(&str) -> String)
     }
 }
 
-/// One name in a result row; `extra` when the preview did not show it.
+/// One name in a result row; `extra` when the preview did not show it, `trusted` when the apply
+/// also made it trusted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutcomeItem {
     pub name: String,
     pub extra: bool,
+    pub trusted: bool,
 }
 
-/// "Added", "Turned on", "Made trusted" or "Left alone", with the lists it names (each once).
+/// "Added", "Turned on" or "Left alone", with the lists it names. A list is in exactly one row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutcomeRow {
     pub head: &'static str,
@@ -1066,10 +1068,27 @@ pub struct OutcomeRow {
 /// What applying a collection actually did, compared with the preview the user saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutcomeVm {
-    /// One row per kind of change; trust changes and lists left alone are always named.
+    /// One row per kind of change; lists left alone are always named.
     pub rows: Vec<OutcomeRow>,
     /// True when something happened that the preview did not show.
     pub surprised: bool,
+}
+
+impl OutcomeVm {
+    fn row_len(&self, head: &str) -> usize {
+        self.rows
+            .iter()
+            .find(|r| r.head == head)
+            .map_or(0, |r| r.items.len())
+    }
+    /// Lists made trusted (marked on their rows).
+    pub fn trusted(&self) -> usize {
+        self.rows
+            .iter()
+            .flat_map(|r| &r.items)
+            .filter(|i| i.trusted)
+            .count()
+    }
 }
 
 pub fn apply_outcome(
@@ -1077,41 +1096,39 @@ pub fn apply_outcome(
     actual: &ApplyCollectionResponse,
     name_of: &dyn Fn(&str) -> String,
 ) -> OutcomeVm {
-    // Each list once per row, whatever the response holds.
-    fn uniq(ids: &[String]) -> Vec<&String> {
-        let mut seen: Vec<&String> = Vec::new();
-        for i in ids {
-            if !seen.contains(&i) {
-                seen.push(i);
-            }
+    // Left alone wins; then Added; a list is never in two rows, nor twice in one.
+    let mut taken: Vec<&str> = Vec::new();
+    let mut left: Vec<OutcomeItem> = Vec::new();
+    for c in &actual.conflict {
+        if taken.contains(&c.id.as_str()) {
+            continue;
         }
-        seen
+        taken.push(&c.id);
+        left.push(OutcomeItem {
+            name: conflict_text(&name_of(&c.id), &c.reason),
+            extra: !preview.conflict.iter().any(|p| p.id == c.id),
+            trusted: false,
+        });
     }
     let mut rows = Vec::new();
     for (head, now, was) in [
         ("Added", &actual.add, &preview.add),
         ("Turned on", &actual.enable, &preview.enable),
-        ("Made trusted", &actual.trust, &preview.trust),
     ] {
-        let items: Vec<OutcomeItem> = uniq(now)
-            .into_iter()
-            .map(|i| OutcomeItem {
+        let mut items = Vec::new();
+        for i in now {
+            if taken.contains(&i.as_str()) {
+                continue;
+            }
+            taken.push(i);
+            items.push(OutcomeItem {
                 name: name_of(i),
                 extra: !was.contains(i),
-            })
-            .collect();
+                trusted: actual.trust.contains(i),
+            });
+        }
         if !items.is_empty() {
             rows.push(OutcomeRow { head, items });
-        }
-    }
-    let mut left: Vec<OutcomeItem> = Vec::new();
-    for c in &actual.conflict {
-        let item = OutcomeItem {
-            name: conflict_text(&name_of(&c.id), &c.reason),
-            extra: !preview.conflict.iter().any(|p| p.id == c.id),
-        };
-        if !left.contains(&item) {
-            left.push(item);
         }
     }
     if !left.is_empty() {
@@ -1124,17 +1141,24 @@ pub fn apply_outcome(
     OutcomeVm { rows, surprised }
 }
 
-/// Toast after applying a collection: what changed, with trust changes and lists left alone named.
-pub fn applied_toast(title: &str, r: &ApplyCollectionResponse) -> String {
-    let n = r.add.len() + r.enable.len();
-    let mut s = format!("{title}: {} turned on", count_noun(n, "list", "lists"));
-    if !r.trust.is_empty() {
-        s.push_str(&format!(", {} made trusted", r.trust.len()));
+/// Toast after applying a collection, counting exactly what the result rows list.
+pub fn applied_toast(title: &str, o: &OutcomeVm) -> String {
+    let mut parts = Vec::new();
+    for (n, what) in [
+        (o.row_len("Added"), "added"),
+        (o.row_len("Turned on"), "turned on"),
+        (o.trusted(), "made trusted"),
+        (o.row_len("Left alone"), "left alone"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {what}"));
+        }
     }
-    if !r.conflict.is_empty() {
-        s.push_str(&format!(", {} left alone", r.conflict.len()));
+    if parts.is_empty() {
+        format!("{title}: nothing changed")
+    } else {
+        format!("{title}: {}", parts.join(", "))
     }
-    s
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1168,7 +1192,12 @@ pub fn digits_only(s: &str) -> String {
 }
 
 /// The editor footer's left side.
-pub fn editor_status(rules: usize, problems: Option<usize>, unsaved: bool) -> String {
+pub fn editor_status(
+    rules: usize,
+    problems: Option<usize>,
+    unsaved: bool,
+    conflict: bool,
+) -> String {
     let mut s = count_noun(rules, "rule", "rules");
     match problems {
         Some(0) | None => {}
@@ -1179,6 +1208,9 @@ pub fn editor_status(rules: usize, problems: Option<usize>, unsaved: bool) -> St
     } else {
         " \u{b7} no changes to save"
     });
+    if conflict {
+        s.push_str(" \u{b7} choose an option above to save");
+    }
     s
 }
 
@@ -1231,15 +1263,15 @@ mod tests {
     #[test]
     fn count_texts_use_separators_and_the_agreed_wording() {
         let mut f = list("a");
-        assert_eq!(count_text(&f).plain(), "61,204 active");
+        assert_eq!(count_text(&f).plain(), "61,204 applied");
         f.rule_count = 3;
         f.duplicate_count = Some(13929);
-        assert_eq!(count_text(&f).plain(), "3 active \u{b7} 13,929 duplicates");
+        assert_eq!(count_text(&f).plain(), "3 applied \u{b7} 13,929 duplicates");
         f.rule_count = 0;
         f.redundant = true;
         assert_eq!(
             count_text(&f).main,
-            "0 active \u{b7} all rules are duplicates"
+            "0 applied \u{b7} all rules are duplicates"
         );
         let mut b = list("b");
         b.invalid_count = 24;
@@ -1249,7 +1281,7 @@ mod tests {
         assert_eq!(t.needs_trust.as_deref(), Some("1 need Trusted"));
         assert_eq!(
             t.plain(),
-            "61,204 active \u{b7} 24 invalid \u{b7} 1 need Trusted"
+            "61,204 applied \u{b7} 24 invalid \u{b7} 1 need Trusted"
         );
         let mut off = list("c");
         off.enabled = false;
@@ -1862,16 +1894,20 @@ mod tests {
         // Offsets count UTF-16 units, as the textarea does.
         assert_eq!(line_span("\u{1F600}x\nb", 2), Some((4, 5)));
         assert_eq!(
-            editor_status(1, Some(0), false),
+            editor_status(1, Some(0), false, false),
             "1 rule \u{b7} no changes to save"
         );
         assert_eq!(
-            editor_status(1200, Some(2), true),
+            editor_status(1200, Some(2), true, false),
             "1,200 rules \u{b7} 2 need attention \u{b7} unsaved changes"
         );
         assert_eq!(
-            editor_status(3, None, true),
+            editor_status(3, None, true, false),
             "3 rules \u{b7} unsaved changes"
+        );
+        assert_eq!(
+            editor_status(3, None, true, true),
+            "3 rules \u{b7} unsaved changes \u{b7} choose an option above to save"
         );
     }
 
@@ -1992,9 +2028,10 @@ mod tests {
             ..r.clone()
         };
         assert!(!preview_vm(&only, &|i| i.into()).can_apply);
+        let name = |i: &str| i.to_uppercase();
         assert_eq!(
-            applied_toast("Recommended (13)", &r),
-            "Recommended (13): 3 lists turned on, 1 made trusted, 1 left alone"
+            applied_toast("Recommended (13)", &apply_outcome(&r, &r, &name)),
+            "Recommended (13): 2 added, 1 turned on, 1 made trusted, 1 left alone"
         );
     }
 
@@ -2087,11 +2124,8 @@ mod tests {
             row(&out, "Turned on"),
             Some(vec![("B".into(), false), ("D".into(), true)])
         );
-        assert_eq!(
-            row(&out, "Made trusted"),
-            Some(vec![("C".into(), true)]),
-            "trust is always named"
-        );
+        assert_eq!(out.trusted(), 1, "trust is named on its row");
+        assert!(out.rows[0].items[1].trusted);
         assert_eq!(
             row(&out, "Left alone"),
             Some(vec![("E is installed from a different URL".into(), true)]),
@@ -2114,7 +2148,42 @@ mod tests {
         let out = apply_outcome(&dup, &dup.clone(), &name);
         let added: Vec<_> = out.rows[0].items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(added, ["X", "Y"]);
-        assert_eq!(out.rows[1].items.len(), 1);
+        assert_eq!(out.trusted(), 1);
+    }
+
+    #[test]
+    fn toast_and_rows_come_from_one_outcome() {
+        // The case from the screenshot: "social" is both added and left alone, and "old" is turned
+        // on, not added.
+        let name = |i: &str| i.to_uppercase();
+        let r = resp(
+            &["a", "b", "social"],
+            &["old"],
+            &["a", "old"],
+            &[("social", "another URL is installed")],
+        );
+        let o = apply_outcome(&r, &r, &name);
+        let all: Vec<&str> = o
+            .rows
+            .iter()
+            .flat_map(|r| r.items.iter().map(|i| i.name.as_str()))
+            .collect();
+        assert_eq!(all.len(), 4, "each list is in exactly one row: {all:?}");
+        assert_eq!(
+            all.iter().filter(|n| n.starts_with("SOCIAL")).count(),
+            1,
+            "left alone wins"
+        );
+        let heads: Vec<_> = o.rows.iter().map(|r| (r.head, r.items.len())).collect();
+        assert_eq!(heads, [("Added", 2), ("Turned on", 1), ("Left alone", 1)]);
+        assert_eq!(
+            applied_toast("Rec", &o),
+            "Rec: 2 added, 1 turned on, 2 made trusted, 1 left alone"
+        );
+        assert_eq!(
+            applied_toast("Rec", &apply_outcome(&r, &resp(&[], &[], &[], &[]), &name)),
+            "Rec: nothing changed"
+        );
     }
 
     #[test]

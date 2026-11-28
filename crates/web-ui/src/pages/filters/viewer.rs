@@ -165,6 +165,7 @@ fn set_hash(n: Option<usize>) {
     };
     if let Ok(h) = w.history() {
         let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
+        crate::components::tabs::remember_url(&url);
     }
 }
 
@@ -472,7 +473,8 @@ fn ListPage(id: String) -> impl IntoView {
     let measure = move || {
         if let Some(b) = box_ref.get_untracked() {
             let b: web_sys::HtmlElement = b.into();
-            narrow.set(b.client_width() < NARROW_PX);
+            // The box sits inside a 1px border; the container query sees the width without it.
+            narrow.set(b.client_width() + 2 <= NARROW_PX);
         }
         cap_h.set(window_cap());
     };
@@ -917,6 +919,7 @@ fn ListPage(id: String) -> impl IntoView {
                     </div>
                 })}
             </div>
+            {move || err.with(|e| e.is_none()).then(|| view! {
             <div class="vfoot fl-vfoot" aria-live="polite">
                 <span>{move || {
                     let total = win.with(|w| w.total);
@@ -930,6 +933,7 @@ fn ListPage(id: String) -> impl IntoView {
                     if total > 0 && end { "End of list" } else if total > 0 { "Scroll for more" } else { "" }
                 }}</span>
             </div>
+            })}
         </div>
         </div>
     }
