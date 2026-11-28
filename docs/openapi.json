@@ -3625,6 +3625,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "trust_anchor_retries": {
+            "description": "Handshakes that failed certificate verification with the `trust_anchors` extension and\nwere retried once without it.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "upstream_errors": {
             "format": "int64",
             "minimum": 0,
@@ -8949,6 +8955,7 @@
             "type": "boolean"
           },
           "execution_count": {
+            "description": "Runs reported by the page's runtime (the script body actually started).",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -8968,7 +8975,15 @@
           "id": {
             "type": "string"
           },
+          "last_error": {
+            "description": "What the script threw on its most recent run; cleared by a clean run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_executed": {
+            "description": "When the most recent run was reported (RFC 3339).",
             "type": [
               "string",
               "null"

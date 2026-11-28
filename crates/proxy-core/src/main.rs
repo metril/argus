@@ -184,6 +184,8 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    // Counted runs not yet written are queued for the database before it is synced at exit.
+    let flush_runs_at_exit = userscript_manager.clone();
     ctx.set_service_worker_policy(config.userscripts.service_worker_policy);
     // Always attached; the live switch decides whether anything is injected.
     ctx.set_userscripts(userscript_manager.clone());
@@ -307,6 +309,9 @@ async fn main() -> Result<()> {
     // Commit queued background writes and fsync before exiting; do not rely on the drop order
     // of `Arc`s held by aborted tasks.
     ctx.internal().gm.ext().persist_now();
+    if let Some(m) = &flush_runs_at_exit {
+        m.flush_runs();
+    }
     common::db::Db::sync_all();
 
     proxy_result.map_err(|e| {

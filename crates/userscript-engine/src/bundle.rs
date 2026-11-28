@@ -105,6 +105,9 @@ pub struct BundleOptions<'a> {
     /// Public id of the document, set only when the document is bound to a live browser
     /// extension session (menu commands sync to it).
     pub mdoc: Option<&'a str>,
+    /// Id of the document the bundle was planned for: the in-page runtime reports which scripts
+    /// ran against it (`POST /v1/report`).
+    pub doc: Option<&'a str>,
 }
 
 impl<'a> BundleOptions<'a> {
@@ -128,6 +131,7 @@ impl<'a> BundleOptions<'a> {
             inline_resource_limit: 256 * 1024,
             shared_runtime: false,
             mdoc: None,
+            doc: None,
         }
     }
 }
@@ -384,7 +388,10 @@ pub fn generate(scripts: &[&CompiledScript], opts: &BundleOptions<'_>) -> Bundle
             counts,
         };
     }
-    let cfg = json!({"base": opts.base_path, "top": opts.is_top_frame, "handler": "Argus Userscripts", "handlerVersion": env!("CARGO_PKG_VERSION")});
+    let mut cfg = json!({"base": opts.base_path, "top": opts.is_top_frame, "handler": "Argus Userscripts", "handlerVersion": env!("CARGO_PKG_VERSION")});
+    if let Some(doc) = opts.doc {
+        cfg["doc"] = json!(doc);
+    }
     let entries: Vec<&str> = chunks.iter().map(|c| c.js.as_str()).collect();
     let call = format!(
         "(function(r){{if(r)r({},[{}]);}})(window[Symbol.for(\"{RUNTIME_HOOK}\")]);\n",
