@@ -421,6 +421,16 @@ pub fn rel_from_secs(d: i64) -> String {
 }
 
 /// Relative age of an RFC 3339 time.
+/// True while the page is in a background tab (polling pauses).
+pub fn tab_hidden() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|d| d.hidden())
+}
+
+/// How often the open page re-reads run counts.
+pub const RUNS_POLL_MS: u32 = 8000;
+
 pub fn rel_time(iso: &str) -> String {
     let t = js_sys::Date::parse(iso);
     if t.is_nan() {

@@ -1,4 +1,4 @@
-// Modified by Argus: `HttpClient::group_evictor` (patch 4); one internal re-send of unstarted requests, flagged (patch 5), on a fresh connection (patch 6).
+// Modified by Argus: `ConnectGate` check before sending (connect gate); `HttpClient::group_evictor` (patch 4); one internal re-send of unstarted requests, flagged (patch 5), on a fresh connection (patch 6).
 //! Much of this codebase is adapted and refined from [hyper](https://github.com/hyperium/hyper-util),
 
 mod lazy;
@@ -266,6 +266,21 @@ where
             // `connection_for` already retries checkout errors, so if
             // it returns an error, there's not much else to retry
             .map_err(TrySendError::Nope)?;
+
+        // Argus (connect gate): the per-request gate sees the connection's remote address before
+        // anything is sent on it.
+        if let Some(gate) = req.extensions().get::<crate::ConnectGate>() {
+            let mut extras = http::Extensions::new();
+            pooled.conn_info.set_extras(&mut extras);
+            let remote = extras
+                .get::<crate::conn::http::HttpInfo>()
+                .map(crate::conn::http::HttpInfo::remote_addr);
+            if let Err(e) = (gate.0)(remote, pooled.conn_info.through_proxy()) {
+                return Err(TrySendError::Nope(
+                    Error::new(ErrorKind::Canceled, e).with_connect_info(pooled.conn_info.clone()),
+                ));
+            }
+        }
 
         let uri = req.uri().clone();
 

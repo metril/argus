@@ -51,6 +51,7 @@ pub mod stealth;
 pub mod tls;
 pub mod traffic;
 pub mod transparent;
+pub mod trust_anchor_retry;
 pub mod upstream;
 pub mod upstream_proxy;
 pub mod upstream_wreq;

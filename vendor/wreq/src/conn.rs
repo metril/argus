@@ -1,3 +1,4 @@
+// Modified by Argus: `Connected::through_proxy` and the tunnelled flag on connections made through a CONNECT tunnel or SOCKS (connect gate).
 mod tls_info;
 mod verbose;
 
@@ -80,6 +81,7 @@ pin_project! {
     pub struct Conn {
         tls_info: bool,
         proxy: Option<Intercept>,
+        tunnelled: bool,
         #[pin]
         stream: Box<dyn AsyncConnWithInfo>,
     }
@@ -139,6 +141,9 @@ struct ExtraChain<T>(Box<dyn ExtraInner>, T);
 #[derive(Debug, Default, Clone)]
 struct ProxyIdentity {
     is_proxied: bool,
+    /// Reached through a CONNECT tunnel or a SOCKS proxy (`is_proxied` is only the HTTP-proxy
+    /// forwarding case, which changes the request form).
+    tunnelled: bool,
     auth: Option<HeaderValue>,
     headers: Option<HeaderMap>,
 }
@@ -163,6 +168,9 @@ impl Connection for Conn {
 
         if let Some(proxy) = &self.proxy {
             connected = connected.proxy(proxy.clone());
+        }
+        if self.tunnelled {
+            connected.proxy.tunnelled = true;
         }
 
         if self.tls_info {
@@ -372,6 +380,13 @@ impl Connected {
     #[inline]
     pub fn is_proxied(&self) -> bool {
         self.proxy.is_proxied
+    }
+
+    /// Whether the transport goes through any proxy: an HTTP proxy ([`Self::is_proxied`]), a
+    /// CONNECT tunnel or SOCKS. Its remote address is then the proxy's, not the origin's.
+    #[inline]
+    pub fn through_proxy(&self) -> bool {
+        self.proxy.is_proxied || self.proxy.tunnelled
     }
 
     /// Get the proxy identity information for the connected transport.

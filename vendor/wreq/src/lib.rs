@@ -1,3 +1,4 @@
+// Modified by Argus: export `ConnectGate` (connect gate).
 #![deny(unused)]
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -335,7 +336,7 @@ pub use self::{
         upgrade::Upgraded,
     },
     error::{Error, Result},
-    ext::{ResponseBuilderExt, ResponseExt},
+    ext::{ConnectGate, ResponseBuilderExt, ResponseExt},
     group::Group,
     into_uri::IntoUri,
     proxy::{NoProxy, Proxy},

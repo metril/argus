@@ -326,9 +326,28 @@ impl ConnectionHandler {
             return false;
         }
         let url = format!("https://{cn}/");
-        let verdict = profile
+        let mut verdict = profile
             .engine
             .check_deferred_q(&filter_engine::Query::new(&url, "", "other"));
+        // Extended `$cname` rules judge the tunnel's canonical name too.
+        let generation = profile.engine.generation();
+        if let Some(idx) = generation.aux::<ext_rules::ExtIndex>() {
+            let cd = crate::ext::cname_decision(
+                idx,
+                &probe,
+                "GET",
+                "",
+                crate::request_type::RequestType::Other,
+                &cn,
+            );
+            if cd.exempt.is_some() {
+                return false;
+            }
+            if let (false, Some(r)) = (verdict.blocked, cd.block.and_then(|id| idx.rule(id))) {
+                verdict = filter_engine::MatchResult::blocked(r.raw.clone());
+                verdict.list_id = (!r.list.is_empty()).then(|| r.list.clone());
+            }
+        }
         if !verdict.blocked {
             return false;
         }

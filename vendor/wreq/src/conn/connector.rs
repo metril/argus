@@ -1,4 +1,4 @@
-// Modified by Argus: tunnel via HTTP CONNECT to a locally resolved IP when `Proxy::resolve_locally` is set (patch 2).
+// Modified by Argus: connections through a CONNECT tunnel or SOCKS are flagged as tunnelled (connect gate); tunnel via HTTP CONNECT to a locally resolved IP when `Proxy::resolve_locally` is set (patch 2).
 use std::{
     borrow::Cow,
     future::Future,
@@ -292,11 +292,13 @@ impl ConnectorService {
                 stream: self.config.verbose.wrap(stream),
                 tls_info: false,
                 proxy: None,
+                tunnelled: true,
             },
             MaybeHttpsStream::Https(stream) => Conn {
                 stream: self.config.verbose.wrap(TlsConn { stream }),
                 tls_info: self.config.tls_info,
                 proxy: None,
+                tunnelled: true,
             },
         };
 
@@ -319,6 +321,7 @@ impl ConnectorService {
             stream: conn,
             tls_info: self.config.tls_info,
             proxy: proxy.into(),
+            tunnelled: false,
         })
     }
 

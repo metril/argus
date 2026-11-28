@@ -351,7 +351,7 @@ fn redirect_with_denyallow_to_method() {
         "*$script,redirect=noopjs,to=a.com",
         "||x^$redirect-rule=noopjs,method=get",
     ] {
-        assert!(matches!(state(r), RuleState::NotEnforced(_)), "{r}");
+        assert_eq!(state(r), RuleState::Active, "{r}");
     }
 }
 
@@ -429,7 +429,7 @@ fn urlskip_target() {
         i.urlskip_target(&r, true).is_none(),
         "blocked requests need -blocked"
     );
-    assert!(matches!(i.state_of(0), Some(RuleState::NotEnforced(_))));
+    assert_eq!(i.state_of(0), Some(&RuleState::Active));
 }
 
 #[test]
@@ -482,7 +482,7 @@ fn ipaddress_matching() {
         .is_none());
     // Without an address the pre-request path never fires them.
     assert!(i.request_decision(&doc("https://x.top/")).block.is_none());
-    assert!(matches!(i.state_of(0), Some(RuleState::NotEnforced(_))));
+    assert_eq!(i.state_of(0), Some(&RuleState::Active));
 }
 
 #[test]
@@ -512,7 +512,7 @@ fn cname_exceptions() {
         ))
         .block
         .is_none());
-    assert!(matches!(i.state_of(0), Some(RuleState::NotEnforced(_))));
+    assert_eq!(i.state_of(0), Some(&RuleState::Active));
 }
 
 #[test]
@@ -659,14 +659,11 @@ fn generichide_with_location_scoped_generic_rules() {
     assert_eq!(hits(&i, "https://site.example/p"), 1);
     assert_eq!(hits(&i, "https://other.example/p"), 1);
     assert_eq!(hits(&i, "https://other.example/q"), 0);
-    match i.state_of(2) {
-        Some(RuleState::NotEnforced(r)) => assert!(
-            r.contains("only extended generic cosmetics are suppressed")
-                && r.contains("main engine's generic hiding is not affected yet"),
-            "{r}"
-        ),
-        s => panic!("{s:?}"),
-    }
+    assert_eq!(
+        i.state_of(2),
+        Some(&RuleState::Active),
+        "generichide is enforced"
+    );
     let g = build(&["@@||site.example^$genericblock"]);
     assert!(matches!(g.state_of(0), Some(RuleState::NotEnforced(r)) if r.contains("genericblock")));
 }
@@ -727,11 +724,7 @@ fn quoted_replace_and_urlskip_regex_with_steps_parse() {
     let i = build(&[
         r"||pstmrk.it/*/$doc,to=click.pstmrk.it|track.pstmrk.it,urlskip=/\.pstmrk\.it\/[23][mst]{0,2}\/([^\/?#]+)/ -uricomponent +https",
     ]);
-    assert!(
-        matches!(i.state_of(0), Some(RuleState::NotEnforced(_))),
-        "{:?}",
-        i.state_of(0)
-    );
+    assert_eq!(i.state_of(0), Some(&RuleState::Active));
     let r = req_with(
         "https://click.pstmrk.it/2s/dest.example%2Fx/abc",
         ResourceType::Document,
