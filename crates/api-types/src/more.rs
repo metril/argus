@@ -387,6 +387,12 @@ pub struct TestUrlResponse {
     pub exception_rule: Option<String>,
     pub redirected: bool,
     pub rewritten_url: Option<String>,
+    /// Id of the list the matching rule (or the exception) comes from, when known.
+    #[serde(default)]
+    pub list_id: Option<String>,
+    /// Name of that list.
+    #[serde(default)]
+    pub list_name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -972,6 +978,9 @@ pub struct ListLine {
     /// For `duplicate` and `covered`: the list (id) that already provides the rule.
     #[serde(default)]
     pub list: Option<String>,
+    /// For a `duplicate` repeated inside its own list: the source line of the first copy.
+    #[serde(default)]
+    pub of_line: Option<usize>,
     /// A `network` line that is an IP or CIDR range.
     #[serde(default)]
     pub ip: bool,
@@ -989,6 +998,13 @@ pub struct ListLinesPage {
     /// Opaque; pass it back as `cursor`. A cursor from another build or text is refused with 409
     /// `lines_changed`.
     pub next_cursor: Option<String>,
+    /// Opaque; pass it back as `cursor` to get the page that ends just before this one (absent
+    /// on the first page).
+    #[serde(default)]
+    pub prev_cursor: Option<String>,
+    /// Position (0-based) of the first item among all `total` records that match.
+    #[serde(default)]
+    pub offset: usize,
     /// Records per status for the whole list, whatever `status` and `q` are: `all`, `comment`,
     /// `inactive`, `network`, `cosmetic`, `extended`, `duplicate`, `covered`, `disabled`, `unsupported`,
     /// `invalid`, one per extended-rule state (`enforced`, `needs_trust`, `not_enforced`,

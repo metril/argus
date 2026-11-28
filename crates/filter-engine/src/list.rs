@@ -44,6 +44,14 @@ pub struct FilterList {
     /// [`crate::ListReport::redundant`]).
     #[serde(default)]
     pub redundant: bool,
+    /// Lines the last build could not use (conversion errors, rejected and invalid extended
+    /// rules); `None` until a build has recorded it.
+    #[serde(default)]
+    pub report_invalid: Option<usize>,
+    /// Extended rules the last build left off because the list is not trusted; `None` until a
+    /// build has recorded it.
+    #[serde(default)]
+    pub report_needs_trust: Option<usize>,
 }
 
 impl FilterList {
@@ -63,6 +71,8 @@ impl FilterList {
             trusted: false,
             report_attention: false,
             redundant: false,
+            report_invalid: None,
+            report_needs_trust: None,
         }
     }
 }

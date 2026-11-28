@@ -13,6 +13,18 @@ pub use api_types::{
     RecentBlockedResponse, UpdateCustomRulesRequest, UpdateFilterListRequest, ValidateRulesRequest,
     ValidateRulesResponse,
 };
+/// Where a page of lines starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineSeek {
+    First,
+    /// A `next_cursor` or `prev_cursor`.
+    Cursor(String),
+    /// The first matching line at or after this source line.
+    FromLine(usize),
+    /// This position among the matching lines.
+    Offset(usize),
+}
+
 pub type FilterListsResponse = api_types::Page<FilterList>;
 
 /// Filter blocking statistics.
@@ -91,13 +103,14 @@ impl ApiClient {
     pub async fn test_url(
         &self,
         url: &str,
+        source_url: &str,
         resource_type: &str,
     ) -> Result<TestUrlResponse, ApiError> {
         self.post(
             "/rules/test",
             &TestUrlRequest {
                 url: url.to_string(),
-                source_url: None,
+                source_url: Some(source_url.trim().to_string()).filter(|s| !s.is_empty()),
                 resource_type: Some(resource_type.to_string()).filter(|t| !t.is_empty()),
             },
         )
@@ -206,11 +219,6 @@ impl ApiClient {
         self.update_filter_list(id, &req).await
     }
 
-    /// What the last build made of a list
-    pub async fn get_list_report(&self, id: &str) -> Result<ListReport, ApiError> {
-        self.get(&format!("/lists/{}/report", id)).await
-    }
-
     /// Build state and totals of the installed engine
     pub async fn get_build_summary(&self) -> Result<BuildSummary, ApiError> {
         self.get("/engine/build").await
@@ -244,13 +252,13 @@ impl ApiClient {
     }
 
     /// A page of a list's source lines with the build's verdict on each (`status` is the
-    /// comma-separated filter, `q` a substring of the rule).
+    /// comma-separated filter, `q` a substring of the rule), from `seek`.
     pub async fn list_lines(
         &self,
         id: &str,
         status: &str,
         q: &str,
-        cursor: Option<&str>,
+        seek: &LineSeek,
         limit: u32,
     ) -> Result<ListLinesPage, ApiError> {
         let enc = |s: &str| String::from(js_sys::encode_uri_component(s));
@@ -261,10 +269,18 @@ impl ApiClient {
         if !q.trim().is_empty() {
             path.push_str(&format!("&q={}", enc(q.trim())));
         }
-        if let Some(c) = cursor {
-            path.push_str(&format!("&cursor={}", enc(c)));
+        match seek {
+            LineSeek::First => {}
+            LineSeek::Cursor(c) => path.push_str(&format!("&cursor={}", enc(c))),
+            LineSeek::FromLine(n) => path.push_str(&format!("&from_line={n}")),
+            LineSeek::Offset(n) => path.push_str(&format!("&offset={n}")),
         }
         self.get(&path).await
+    }
+
+    /// Fetch the current `ETag` of the custom rules, leaving what the user typed alone.
+    pub async fn custom_rules_etag(&self) -> Result<Option<String>, ApiError> {
+        self.get_custom_rules().await.map(|(_, tag)| tag)
     }
 
     /// What a build would make of each line of `rules`, judged as the user's own (trusted) rules.

@@ -24,6 +24,9 @@ pub fn ConfirmButton(
     /// moves focus to the button and starts the 4 s revert.
     #[prop(optional)]
     armed: Option<RwSignal<bool>>,
+    /// Leave out the trash icon.
+    #[prop(optional)]
+    no_icon: bool,
 ) -> impl IntoView {
     let armed = armed.unwrap_or_else(|| RwSignal::new(false));
     let timer = StoredValue::new_local(None::<Timeout>);
@@ -66,7 +69,7 @@ pub fn ConfirmButton(
             }
             on:blur=move |_| armed.set(false)
         >
-            <Show when=move || !armed.get()><Icon name="trash" /></Show>
+            <Show when=move || !armed.get() && !no_icon><Icon name="trash" /></Show>
             {move || if armed.get() { confirm_label.clone() } else { l1.clone() }}
         </button>
         {cancel.then(|| view! {

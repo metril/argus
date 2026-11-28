@@ -3,6 +3,8 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use super::icon::Icon;
+
 const FOCUSABLE: &str = "a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])";
 
 /// Visible, enabled focusable descendants of `dialog`.
@@ -136,7 +138,7 @@ pub fn Modal(
                             }
                         }
                     >
-                        "x"
+                        <Icon name="x" />
                     </button>
                 </div>
                 <div class="modal-body">

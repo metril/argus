@@ -160,7 +160,7 @@ pub enum Stage {
     Compile,
 }
 
-/// The verdict on one rule of one source line (20 bytes: text, reasons and list names live in
+/// The verdict on one rule of one source line (24 bytes: text, reasons and list names live in
 /// the [`Classified`] and are shared).
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -181,6 +181,9 @@ pub struct Record {
     pub ip: bool,
     /// The rule was rewritten into engine syntax (set on the first rule of a rewritten line).
     pub translated: bool,
+    /// For a [`Kind::Duplicate`] repeated inside its own list: the source line of the first copy
+    /// (0 when unknown or not applicable).
+    pub dup_of: u32,
 }
 
 const NO_REASON: u32 = u32::MAX;
@@ -721,6 +724,7 @@ fn record(line: u32, kind: Kind) -> Record {
         other: NO_LIST,
         extra: NO_EXTRA,
         reason: NO_REASON,
+        dup_of: 0,
     }
 }
 
@@ -803,8 +807,8 @@ pub fn classify_list(input: &ListInput, live: Option<Live<'_>>, judge: Judge<'_>
         reason_ids.insert(s.into(), i);
         i
     };
-    let mut seen_engine: HashSet<u64> = HashSet::new();
-    let mut seen_dom: HashSet<(u64, u8)> = HashSet::new();
+    let mut seen_engine: HashMap<u64, u32> = HashMap::new();
+    let mut seen_dom: HashMap<(u64, u8), u32> = HashMap::new();
     let mut ext_rules: Vec<ExtRule> = Vec::new();
     // Index of the record each pending extended rule belongs to.
     let mut ext_at: Vec<usize> = Vec::new();
@@ -861,11 +865,13 @@ pub fn classify_list(input: &ListInput, live: Option<Live<'_>>, judge: Judge<'_>
                             r.kind = Kind::Duplicate;
                             r.other = o;
                             counts.duplicate += 1;
-                        } else if !seen_engine.insert(line_hash(&rule)) {
+                        } else if let Some(&first) = seen_engine.get(&line_hash(&rule)) {
                             r.kind = Kind::Duplicate;
                             r.other = me;
+                            r.dup_of = first;
                             counts.duplicate += 1;
                         } else {
+                            seen_engine.insert(line_hash(&rule), r.line);
                             match eng.parsed.expect("owned rule parsed") {
                                 Parsed::Network => {
                                     r.kind = Kind::Network;
@@ -1030,7 +1036,7 @@ enum Dom {
 fn dom_verdict(
     r: &mut Record,
     counts: &mut Counts,
-    seen: &mut HashSet<(u64, u8)>,
+    seen: &mut HashMap<(u64, u8), u32>,
     key: (u64, u8),
     me: u16,
     v: Dom,
@@ -1046,19 +1052,23 @@ fn dom_verdict(
             r.other = owner;
             counts.duplicate += 1;
         }
-        Dom::Owned(_) if !seen.insert(key) => {
-            r.kind = Kind::Duplicate;
-            r.other = me;
-            counts.duplicate += 1;
-        }
         Dom::Disabled => {
             r.kind = Kind::Disabled;
             counts.disabled += 1;
         }
-        Dom::Owned(_) => {
-            r.kind = Kind::Network;
-            counts.network += 1;
-        }
+        Dom::Owned(_) => match seen.get(&key) {
+            Some(&first) => {
+                r.kind = Kind::Duplicate;
+                r.other = me;
+                r.dup_of = first;
+                counts.duplicate += 1;
+            }
+            None => {
+                seen.insert(key, r.line);
+                r.kind = Kind::Network;
+                counts.network += 1;
+            }
+        },
     }
 }
 

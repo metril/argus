@@ -4,25 +4,46 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use api_types::ListLine;
+use api_types::{ListLine, ListLinesPage};
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_params_map};
 
 use super::build::{nudge_build_poll, watch_build, BuildWatch};
 use super::logic::{
-    anchor_step, parse_line_anchor, pill_kind, segment_counts, showing_text, summary_bar,
-    toggle_filter, verdict, waiting_text, AnchorStep, LineFilter, RowStatus, Tone, ViewerKey,
+    cap_q, fetch_error_text, parse_line_anchor, pill_kind, segment_counts, summary_bar,
+    toggle_filter, verdict, waiting_text, LineFilter, RowStatus, Tone, ViewerKey,
 };
-use super::{focus_soon, lists::remember_open};
-use crate::api::filters::FilterList;
-use crate::api::ApiClient;
+use super::window::{wanted, Chunk, Geometry, Need, Window, PAGE};
+use super::{
+    focus_soon,
+    lists::{remember_open, restore_list},
+};
+use crate::api::filters::{FilterList, LineSeek};
+use crate::api::{ApiClient, ApiError};
 use crate::components::{ConfirmButton, Icon, Layout, Pill, Segmented, Switch, Tip};
-use crate::pages::vlist::*;
+use crate::pages::vlist::{query_get, query_set};
 use crate::state::{use_app_state, Toast};
 use crate::utils::{copy_text, format_number};
 
-const LINE_PAGE: u32 = 100;
+const ROW_WIDE: f64 = 36.0;
+const ROW_NARROW: f64 = 104.0;
+/// Width of the lines box under which rows stack (matches the CSS container query).
+const NARROW_PX: i32 = 640;
+const SKELETON_ROWS: usize = 10;
+
+/// Why a page is being fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    /// The list, the filter or the search changed: start over.
+    Restart,
+    /// Go to a source line (a deep link, the Go to line box, a "Same as line N" link).
+    Seek,
+    /// The view moved far from the loaded pages.
+    Jump,
+    Next,
+    Prev,
+}
 
 /// `/filters/:id`. Switching to another list remounts the page, so nothing carries over.
 #[component]
@@ -36,47 +57,56 @@ pub fn FilterViewPage() -> impl IntoView {
     }
 }
 
-/// Fetch the names of the lists a page of lines points at ("Also in <name>").
-fn track_names(items: RwSignal<Vec<ListLine>>, names: RwSignal<HashMap<String, String>>) {
-    Effect::new(move |_| {
-        let mut ids: Vec<String> =
-            items.with(|v| v.iter().filter_map(|l| l.list.clone()).collect());
-        ids.sort();
-        ids.dedup();
-        for id in ids {
-            if names.with_untracked(|m| m.contains_key(&id)) {
-                continue;
-            }
-            names.update(|m| {
-                m.insert(id.clone(), id.clone());
-            });
-            wasm_bindgen_futures::spawn_local(async move {
-                if let Ok(l) = ApiClient::new().get_filter_list(&id).await {
-                    let _ = names.try_update(|m| {
-                        m.insert(id, l.name);
-                    });
-                }
+/// Fetch the name of a list a line points at ("Also in <name>"), once.
+fn ensure_name(names: RwSignal<HashMap<String, String>>, id: &str) {
+    if names.with_untracked(|m| m.contains_key(id)) {
+        return;
+    }
+    let id = id.to_string();
+    names.update(|m| {
+        m.insert(id.clone(), id.clone());
+    });
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(l) = ApiClient::new().get_filter_list(&id).await {
+            let _ = names.try_update(|m| {
+                m.insert(id, l.name);
             });
         }
     });
 }
 
+/// One line of the list, or a placeholder while its page loads.
 #[component]
 fn LineRow(
-    line: ListLine,
+    line: Option<ListLine>,
+    own_id: String,
     allowlist: bool,
     hl: RwSignal<Option<usize>>,
     names: RwSignal<HashMap<String, String>>,
+    goto: Callback<usize>,
 ) -> impl IntoView {
-    let v = verdict(&line, allowlist);
+    let Some(line) = line else {
+        return view! {
+            <div class="lrow sk" aria-hidden="true">
+                <span class="ln"><i></i></span><code><i></i></code><span class="ls"><i></i></span><span class="why"><i></i></span>
+            </div>
+        }
+        .into_any();
+    };
+    let v = verdict(&line, allowlist, &own_id);
     let open = RwSignal::new(false);
     let n = line.line;
     let rule = line.rule.clone();
     let rule_title = line.rule.clone();
     let also = v.also_in.clone();
+    let same = v.same_as;
     let text = v.text.clone();
-    let title_text = v.text.clone();
+    let title_text = v.raw.clone();
     let tone = v.tone;
+    let covered = line.status == "covered";
+    if let Some(id) = &also {
+        ensure_name(names, id);
+    }
     view! {
         <div class="lrow" class:is-bad=move || tone == Tone::Bad class:is-warn=move || tone == Tone::Warn
             class:open=move || open.get() class:hl=move || hl.get() == Some(n) data-line=n.to_string()>
@@ -91,19 +121,42 @@ fn LineRow(
                 }>{rule}</code>
             <span class="ls"><Pill kind=pill_kind(v.pill) text=v.pill /></span>
             <span class="why muted" title=title_text>
-                {match also {
-                    Some(lid) => {
+                {match (also, same) {
+                    (_, Some(first)) => view! {
+                        <a class="lnk" href=format!("#L{first}") on:click=move |ev: web_sys::MouseEvent| {
+                            ev.prevent_default();
+                            goto.run(first);
+                        }>{format!("Same as line {first}")}</a>
+                    }.into_any(),
+                    (Some(lid), None) => {
                         let href = format!("/filters/{lid}");
                         let lid2 = lid.clone();
                         view! {
-                            {if line.status == "covered" { "Also covered by " } else { "Also in " }}
+                            {if covered { "Also covered by " } else { "Also in " }}
                             <a class="lnk" href=href on:click=move |_| remember_open(&lid2)>{move || names.with(|m| m.get(&lid).cloned().unwrap_or_else(|| lid.clone()))}</a>
                         }.into_any()
                     }
-                    None => view! { {text} }.into_any(),
+                    (None, None) => view! { {text} }.into_any(),
                 }}
             </span>
         </div>
+    }
+    .into_any()
+}
+
+/// Put `#L<n>` in the address bar without adding a history entry.
+fn set_hash(n: Option<usize>) {
+    let Some(w) = web_sys::window() else { return };
+    let loc = w.location();
+    let (Ok(path), Ok(search)) = (loc.pathname(), loc.search()) else {
+        return;
+    };
+    let url = match n {
+        Some(n) => format!("{path}{search}#L{n}"),
+        None => format!("{path}{search}"),
+    };
+    if let Ok(h) = w.history() {
+        let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
     }
 }
 
@@ -116,7 +169,9 @@ fn ListPage(id: String) -> impl IntoView {
     let list = RwSignal::new(Option::<FilterList>::None);
     let load_err = RwSignal::new(Option::<String>::None);
     let filter = RwSignal::new(LineFilter::from_key(&query_get("f").unwrap_or_default()));
-    let q = RwSignal::new(query_get("q").unwrap_or_default());
+    let q0 = cap_q(&query_get("q").unwrap_or_default());
+    let q = RwSignal::new(q0.clone());
+    let q_text = RwSignal::new(q0);
     let comments = RwSignal::new(query_get("c").is_some());
     let counts = RwSignal::new(BTreeMap::<String, usize>::new());
     let in_build = RwSignal::new(Option::<bool>::None);
@@ -128,11 +183,38 @@ fn ListPage(id: String) -> impl IntoView {
     let debounce = StoredValue::new_local(None::<Timeout>);
     let notice_t = StoredValue::new_local(None::<Timeout>);
     let retried = StoredValue::new_local(false);
+    let keep_target = StoredValue::new_local(false);
+    let first_key = StoredValue::new_local(true);
     let target = RwSignal::new(
         web_sys::window()
             .and_then(|w| w.location().hash().ok())
             .and_then(|h| parse_line_anchor(&h)),
     );
+    // Trusted / Type: one change at a time; Type waits for a confirmation.
+    let flag_busy = RwSignal::new(false);
+    let pending_type = RwSignal::new(Option::<bool>::None);
+
+    // The window onto the lines.
+    let win = RwSignal::new(Window::default());
+    let first = RwSignal::new((0usize, 0.0f64));
+    let view_h = RwSignal::new(560.0f64);
+    let narrow = RwSignal::new(false);
+    let inflight = RwSignal::new(false);
+    let err = RwSignal::new(Option::<String>::None);
+    let no_text = RwSignal::new(false);
+    let gen = StoredValue::new_local(0u64);
+    let failed = StoredValue::new_local(None::<(LineSeek, Intent)>);
+    let prog_top = StoredValue::new_local(-100.0f64);
+    let jump_t = StoredValue::new_local(None::<Timeout>);
+    let scroll_ref: NodeRef<leptos::html::Div> = NodeRef::new();
+    let box_ref: NodeRef<leptos::html::Div> = NodeRef::new();
+
+    let row_h = Signal::derive(move || if narrow.get() { ROW_NARROW } else { ROW_WIDE });
+    let geom = move |total: usize| Geometry {
+        total,
+        row_h: row_h.get_untracked(),
+        view_h: view_h.get_untracked(),
+    };
 
     let load_list = {
         let id = id.clone();
@@ -153,100 +235,267 @@ fn ListPage(id: String) -> impl IntoView {
     };
     load_list();
 
-    // The lines. The feed restarts only when the key changes; a lists refresh or a build poll
-    // never touches it.
-    let feed_cell = StoredValue::new_local(None::<Feed<ListLine>>);
     let key = {
         let id = id.clone();
         Memo::new(move |_| {
             ViewerKey::new(&id, filter.get(), comments.get(), &q.get(), restarts.get())
         })
     };
-    let fetch: Fetcher<ListLine> = {
+
+    let say = move |msg: String| {
+        notice.set(Some(msg));
+        notice_t.set_value(Some(Timeout::new(8000, move || {
+            let _ = notice.try_set(None);
+        })));
+    };
+
+    // Put the top of the view on row `pos` (programmatic: not a user scroll).
+    let scroll_to = move |pos: usize, total: usize, reveal: bool| {
+        let g = geom(total);
+        let top = g.scroll_for(pos);
+        prog_top.set_value(top);
+        first.set(g.top_row(top));
+        // The scroll space grows when the new total is rendered: set the position after that.
+        Timeout::new(40, move || {
+            if let Some(el) = scroll_ref.get_untracked() {
+                let el: web_sys::HtmlElement = el.into();
+                el.set_scroll_top(top as i32);
+            }
+            if let Some(b) = box_ref.get_untracked().filter(|_| reveal) {
+                let b: web_sys::HtmlElement = b.into();
+                b.scroll_into_view();
+            }
+        })
+        .forget();
+    };
+
+    type RunFn = Rc<dyn Fn(LineSeek, Intent)>;
+    let run_cell: StoredValue<Option<RunFn>, LocalStorage> = StoredValue::new_local(None);
+    let run: RunFn = {
         let id = id.clone();
-        Rc::new(move |cursor, _| {
-            let k = key.get_untracked();
-            let id = id.clone();
-            Box::pin(async move {
-                match ApiClient::new()
-                    .list_lines(&id, &k.status, &k.q, cursor.as_deref(), LINE_PAGE)
-                    .await
-                {
+        Rc::new(move |seek: LineSeek, intent: Intent| {
+            if inflight.get_untracked() && matches!(intent, Intent::Next | Intent::Prev) {
+                return;
+            }
+            if !matches!(intent, Intent::Next | Intent::Prev) {
+                gen.update_value(|g| *g += 1);
+            }
+            let g = gen.get_value();
+            inflight.set(true);
+            err.set(None);
+            let (k, id, seek2) = (key.get_untracked(), id.clone(), seek.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let r = ApiClient::new()
+                    .list_lines(&id, &k.status, &k.q, &seek2, PAGE as u32)
+                    .await;
+                if gen.try_get_value() != Some(g) {
+                    return;
+                }
+                let _ = inflight.try_set(false);
+                match r {
                     Ok(p) => {
-                        let _ = counts.try_set(p.counts);
-                        let _ = in_build.try_set(Some(p.in_build));
-                        Ok((p.items, p.next_cursor, p.total))
+                        let _ = failed.try_set_value(None);
+                        let ListLinesPage {
+                            items,
+                            total,
+                            offset,
+                            prev_cursor,
+                            next_cursor,
+                            counts: c,
+                            in_build: ib,
+                            ..
+                        } = p;
+                        let _ = counts.try_set(c);
+                        let _ = in_build.try_set(Some(ib));
+                        let chunk = Chunk {
+                            start: offset,
+                            items,
+                            prev: prev_cursor,
+                            next: next_cursor,
+                        };
+                        match intent {
+                            Intent::Restart | Intent::Seek | Intent::Jump => {
+                                let line = match seek2 {
+                                    LineSeek::FromLine(t) => Some(t),
+                                    _ => None,
+                                };
+                                let hit = line.is_some_and(|t| {
+                                    chunk.items.first().is_some_and(|l| l.line == t)
+                                });
+                                let pos = chunk.start;
+                                let _ = win.try_update(|w| w.replace(chunk, total));
+                                match line {
+                                    Some(t) if hit => {
+                                        target.set(None);
+                                        hl.set(Some(t));
+                                        scroll_to(pos.saturating_sub(1), total, true);
+                                    }
+                                    Some(t) => {
+                                        // Not there under this filter: show everything once.
+                                        let narrowed = filter.get_untracked() != LineFilter::All
+                                            || !comments.get_untracked()
+                                            || !q.get_untracked().is_empty();
+                                        if narrowed && !retried.get_value() {
+                                            retried.set_value(true);
+                                            keep_target.set_value(true);
+                                            target.set(Some(t));
+                                            filter.set(LineFilter::All);
+                                            comments.set(true);
+                                            q.set(String::new());
+                                            q_text.set(String::new());
+                                        } else {
+                                            target.set(None);
+                                            say(format!("Line {t} is not in this list."));
+                                            scroll_to(pos, total, false);
+                                        }
+                                    }
+                                    None if intent == Intent::Restart => scroll_to(0, total, false),
+                                    None => {}
+                                }
+                            }
+                            Intent::Next | Intent::Prev => {
+                                let focus = first.get_untracked().0;
+                                let joined = win
+                                    .try_update(|w| {
+                                        if intent == Intent::Next {
+                                            w.append(chunk, total, focus)
+                                        } else {
+                                            w.prepend(chunk, total, focus)
+                                        }
+                                    })
+                                    .unwrap_or(true);
+                                if !joined {
+                                    // The list moved under us: take the view's position afresh.
+                                    if let Some(f) = run_cell.get_value() {
+                                        f(LineSeek::Offset(focus), Intent::Jump);
+                                    }
+                                }
+                            }
+                        }
                     }
                     Err(e) if e.code() == Some("lines_changed") => {
-                        // The build moved on under the cursor: start again from the top.
                         let _ = notice.try_set(Some(
-                            "The list was rebuilt, so the lines start again from the top.".into(),
+                            "The list was rebuilt, so the lines were loaded again.".into(),
                         ));
-                        notice_t.set_value(Some(Timeout::new(8000, move || {
-                            let _ = notice.try_set(None);
-                        })));
-                        if let Some(f) = feed_cell.get_value() {
-                            f.reload(None, false, None);
+                        let at = first.get_untracked().0;
+                        if let Some(f) = run_cell.get_value() {
+                            f(LineSeek::Offset(at.saturating_sub(10)), Intent::Jump);
                         }
-                        Err(e)
                     }
-                    Err(e) => Err(e),
+                    Err(ApiError::NotFound(_)) if intent == Intent::Restart => {
+                        let _ = no_text.try_set(true);
+                        let _ = win.try_set(Window::default());
+                    }
+                    Err(e) => {
+                        let _ = failed.try_set_value(Some((seek, intent)));
+                        let _ = err.try_set(Some(e.text()));
+                    }
                 }
-            })
+            });
         })
     };
-    let feed = Feed::new(fetch);
-    feed_cell.set_value(Some(feed));
+    run_cell.set_value(Some(run.clone()));
+    let run_now = move |seek: LineSeek, intent: Intent| {
+        if let Some(f) = run_cell.get_value() {
+            f(seek, intent);
+        }
+    };
+
+    // Start over when the list, filter, search or comments switch change. A deep link survives
+    // only the one change this page makes itself (clearing a filter that hides the line).
     Effect::new(move |_| {
         let _ = key.get();
-        feed.reload(None, false, None);
+        let keep = keep_target.get_value();
+        keep_target.set_value(false);
+        if !first_key.get_value() && !keep {
+            target.set(None);
+            hl.set(None);
+        }
+        first_key.set_value(false);
+        gen.update_value(|g| *g += 1);
+        win.set(Window::default());
+        first.set((0, 0.0));
+        err.set(None);
+        no_text.set(false);
+        let seek = target
+            .get_untracked()
+            .map_or(LineSeek::First, LineSeek::FromLine);
+        run_now(seek, Intent::Restart);
     });
-    track_names(feed.items, names);
 
-    // URL state: ?f=&q=&c=1 (the #L anchor stays).
+    // Fetch what the view needs: the next or previous page, or a seek when it is far away.
     Effect::new(move |_| {
-        let f = filter.get();
-        query_set(&[
-            ("f", (f != LineFilter::All).then(|| f.key().to_string())),
-            ("q", Some(q.get())),
-            ("c", comments.get().then(|| "1".to_string())),
-        ]);
-    });
-
-    // Deep link: page in until the line shows. Hidden by the filter? Clear it and look once more.
-    Effect::new(move |_| {
-        let loading = feed.loading.get();
-        let n_items = feed.items.with(|v| v.len());
-        let has_more = feed.next.get().is_some();
-        let err = feed.error.get().is_some();
-        let Some(t) = target.get() else { return };
-        if loading || err {
+        let (f, _) = first.get();
+        let _ = (view_h.get(), row_h.get());
+        if inflight.get() || err.with(|e| e.is_some()) {
             return;
         }
-        let _ = n_items;
-        match feed.items.with(|v| anchor_step(v, t, has_more)) {
-            AnchorStep::Found(_) => {
-                target.set(None);
-                hl.set(Some(t));
-                Timeout::new(60, move || scroll_to_line(t)).forget();
-            }
-            AnchorStep::FetchMore => feed.more(),
-            AnchorStep::NotHere => {
-                let narrowed = filter.get_untracked() != LineFilter::All
-                    || !comments.get_untracked()
-                    || !q.get_untracked().is_empty();
-                if narrowed && !retried.get_value() {
-                    retried.set_value(true);
-                    filter.set(LineFilter::All);
-                    comments.set(true);
-                    q.set(String::new());
-                } else {
-                    target.set(None);
-                    notice.set(Some(format!("Line {t} is not in this list.")));
-                }
+        let vis = geom(0).visible();
+        let (a, b) = wanted(f, vis);
+        match win.with(|w| w.need(a, b)) {
+            Need::Nothing => jump_t.set_value(None),
+            Need::Next(c) => run_now(LineSeek::Cursor(c), Intent::Next),
+            Need::Prev(c) => run_now(LineSeek::Cursor(c), Intent::Prev),
+            Need::Jump(p) => {
+                // The view is still being dragged: ask once it settles.
+                jump_t.set_value(Some(Timeout::new(120, move || {
+                    if !inflight.get_untracked() {
+                        run_now(LineSeek::Offset(p), Intent::Jump);
+                    }
+                })));
             }
         }
     });
+
+    let on_scroll = move |_| {
+        let Some(el) = scroll_ref.get_untracked() else {
+            return;
+        };
+        let el: web_sys::HtmlElement = el.into();
+        let top = el.scroll_top() as f64;
+        view_h.set(el.client_height() as f64);
+        if (top - prog_top.get_value()).abs() > 2.0 && target.get_untracked().is_some() {
+            target.set(None);
+        }
+        let total = win.with_untracked(|w| w.total);
+        first.set(geom(total).top_row(top));
+    };
+    let measure = move || {
+        if let Some(b) = box_ref.get_untracked() {
+            let b: web_sys::HtmlElement = b.into();
+            narrow.set(b.client_width() < NARROW_PX);
+        }
+        if let Some(el) = scroll_ref.get_untracked() {
+            let el: web_sys::HtmlElement = el.into();
+            view_h.set(el.client_height() as f64);
+        }
+    };
+    let resize = window_event_listener(leptos::ev::resize, move |_| measure());
+    let resize = StoredValue::new_local(Some(resize));
+    Timeout::new(0, measure).forget();
+    let collapsed = app.collapsed;
+    Effect::new(move |_| {
+        collapsed.track();
+        Timeout::new(250, measure).forget();
+    });
+
+    // Go to a source line: one request, then scroll and highlight.
+    let goto = Callback::new(move |n: usize| {
+        if n == 0 {
+            return;
+        }
+        retried.set_value(false);
+        hl.set(None);
+        target.set(Some(n));
+        set_hash(Some(n));
+        run_now(LineSeek::FromLine(n), Intent::Seek);
+    });
+    let goto_text = RwSignal::new(String::new());
+    let submit_goto = move || {
+        if let Ok(n) = goto_text.get_untracked().trim().parse::<usize>() {
+            goto.run(n);
+        }
+    };
 
     // A new #L anchor in the address bar (same page).
     let hash_h = window_event_listener(leptos::ev::hashchange, move |_| {
@@ -254,8 +503,7 @@ fn ListPage(id: String) -> impl IntoView {
             .and_then(|w| w.location().hash().ok())
             .and_then(|h| parse_line_anchor(&h))
         {
-            retried.set_value(false);
-            target.set(Some(n));
+            goto.run(n);
         }
     });
     let hash_h = StoredValue::new_local(Some(hash_h));
@@ -265,6 +513,22 @@ fn ListPage(id: String) -> impl IntoView {
                 h.remove();
             }
         });
+        resize.try_update_value(|h| {
+            if let Some(h) = h.take() {
+                h.remove();
+            }
+        });
+        gen.try_update_value(|g| *g += 1);
+    });
+
+    // URL state: ?f=&q=&c=1 (the #L anchor stays).
+    Effect::new(move |_| {
+        let f = filter.get();
+        query_set(&[
+            ("f", (f != LineFilter::All).then(|| f.key().to_string())),
+            ("q", Some(q.get())),
+            ("c", comments.get().then(|| "1".to_string())),
+        ]);
     });
 
     // A build finished: refresh the list's own data; the lines restart only if this page changed
@@ -282,8 +546,13 @@ fn ListPage(id: String) -> impl IntoView {
     });
 
     let set_flag = {
-        let (app, id) = (app.clone(), id.clone());
+        let app = app.clone();
+        let id = id.clone();
         Callback::new(move |(trust, v): (bool, bool)| {
+            if flag_busy.get_untracked() {
+                return;
+            }
+            flag_busy.set(true);
             let (app, id) = (app.clone(), id.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 let r = if trust {
@@ -294,11 +563,12 @@ fn ListPage(id: String) -> impl IntoView {
                 match r {
                     Ok(updated) => {
                         let _ = list.try_set(Some(updated));
-                        pending_rebuild.set(true);
+                        let _ = pending_rebuild.try_set(true);
                         nudge_build_poll();
                     }
                     Err(e) => app.error(format!("Failed to update the list: {}", e.text())),
                 }
+                let _ = flag_busy.try_set(false);
             });
         })
     };
@@ -341,31 +611,11 @@ fn ListPage(id: String) -> impl IntoView {
                                 .with_action(
                                     "Undo",
                                     Callback::new(move |()| {
-                                        let (app3, f3) = (app2.clone(), f2.clone());
-                                        wasm_bindgen_futures::spawn_local(async move {
-                                            match ApiClient::new()
-                                                .add_filter_list(
-                                                    &f3.id,
-                                                    &f3.name,
-                                                    &f3.url,
-                                                    f3.enabled,
-                                                    &f3.format,
-                                                    f3.allowlist,
-                                                    f3.trusted,
-                                                )
-                                                .await
-                                            {
-                                                Ok(_) => {
-                                                    nudge_build_poll();
-                                                    app3.success(format!("Restored {}", f3.name));
-                                                }
-                                                Err(e) => app3.error(format!(
-                                                    "Could not restore {}: {}",
-                                                    f3.name,
-                                                    e.text()
-                                                )),
-                                            }
-                                        });
+                                        restore_list(
+                                            app2.clone(),
+                                            f2.clone(),
+                                            Callback::new(|()| {}),
+                                        )
                                     }),
                                 ),
                         );
@@ -400,17 +650,59 @@ fn ListPage(id: String) -> impl IntoView {
         .iter()
         .map(|f| (f.key().to_string(), f.label().to_string()))
         .collect();
-    let seg_counts = Signal::derive(move || counts.with(|c| segment_counts(c, comments.get())));
+    let seg_counts = Signal::derive(move || {
+        counts.with(|c| {
+            if c.is_empty() {
+                Vec::new()
+            } else {
+                segment_counts(c, comments.get())
+            }
+        })
+    });
     let waiting = Memo::new(move |_| counts.with(|c| c.get("needs_trust").copied().unwrap_or(0)));
     let allowlist = move || list.with(|l| l.as_ref().is_some_and(|l| l.allowlist));
-    // Equal line numbers (one source line can make several rules) stay apart by position.
-    let numbered = Signal::derive(move || {
-        feed.items
-            .get()
-            .into_iter()
-            .enumerate()
-            .collect::<Vec<(usize, ListLine)>>()
-    });
+    let type_now = move || if allowlist() { "allow" } else { "block" };
+    let counted = Memo::new(move |_| counts.with(|c| !c.is_empty()));
+
+    // The rows in view: loaded lines, or placeholders for pages still on the way.
+    let top_row = Memo::new(move |_| first.get().0);
+    let rows = move || {
+        let f = top_row.get();
+        let total = win.with(|w| w.total);
+        let vis = Geometry {
+            total,
+            row_h: row_h.get(),
+            view_h: view_h.get(),
+        }
+        .visible();
+        (f..(f + vis).min(total))
+            .map(|pos| (pos, win.with(|w| w.get(pos).cloned())))
+            .collect::<Vec<_>>()
+    };
+    let space_px = move || {
+        let total = win.with(|w| w.total);
+        Geometry {
+            total,
+            row_h: row_h.get(),
+            view_h: view_h.get(),
+        }
+        .space_px()
+    };
+    let show_skeleton =
+        move || win.with(|w| w.is_empty()) && err.with(|e| e.is_none()) && !no_text.get();
+    let empty_msg = move || {
+        if no_text.get() {
+            Some("There are no lines yet: the list has not been downloaded.")
+        } else if win.with(|w| w.is_empty() && w.total == 0)
+            && !inflight.get()
+            && err.with(|e| e.is_none())
+        {
+            Some("No lines match.")
+        } else {
+            None
+        }
+    };
+    let own_id = id.clone();
 
     view! {
         <a class="lnk tk-back" href="/filters"><Icon name="chev-l" />"Filters"</a>
@@ -438,29 +730,56 @@ fn ListPage(id: String) -> impl IntoView {
                 <button type="button" class="btn" on:click=update>"Update"</button>
             </div>
         </div>
-        {move || list.with(|l| l.as_ref().and_then(|l| l.last_error.clone())).map(|e| view! {
-            <div class="banner err" role="alert"><Icon name="alert" /><span class="bt">{format!("The last update failed: {e}. The previous copy is still used.")}</span></div>
-        })}
         <div class="row fl-hline">
             <span class="row">
                 <Switch label="Trusted" text=Signal::derive(|| "Trusted".to_string())
                     checked=Signal::derive(move || list.with(|l| l.as_ref().is_some_and(|l| l.trusted)))
-                    disabled=Signal::derive(move || list.with(|l| l.is_none()))
+                    disabled=Signal::derive(move || flag_busy.get() || list.with(|l| l.is_none()))
                     on_change=Callback::new(move |v: bool| set_flag.run((true, v))) />
                 <Tip text="Lets this list rewrite pages and run scripts. Turn on only for lists you trust." label="About Trusted" />
             </span>
             <span class="row">
                 <span class="muted">"Type"</span>
                 <Segmented label="Type" class="sm" options=type_options
-                    value=Signal::derive(move || if allowlist() { "allow".to_string() } else { "block".to_string() })
-                    disabled=Signal::derive(move || list.with(|l| l.is_none()))
-                    on_change=Callback::new(move |v: String| set_flag.run((false, v == "allow"))) />
+                    value=Signal::derive(move || match pending_type.get() {
+                        Some(true) => "allow".to_string(),
+                        Some(false) => "block".to_string(),
+                        None => type_now().to_string(),
+                    })
+                    disabled=Signal::derive(move || flag_busy.get() || list.with(|l| l.is_none()))
+                    on_change=Callback::new(move |v: String| {
+                        // Choosing only proposes the change; nothing is saved until it is confirmed.
+                        let want = v == "allow";
+                        pending_type.set((want != allowlist()).then_some(want));
+                    }) />
                 <Tip text="Blocklist: blocks what it lists. Allowlist: never blocks what it lists." label="About the list type" />
             </span>
         </div>
+        {move || pending_type.get().map(|to_allow| view! {
+            <div class="banner warn" role="alertdialog" aria-label="Change the list type">
+                <Icon name="alert" />
+                <span class="bt">{if to_allow {
+                    "Every rule in this list becomes an exception: it will stop blocking and start allowing."
+                } else {
+                    "Every exception in this list becomes a blocking rule: it will stop allowing and start blocking."
+                }}</span>
+                <span class="ba">
+                    <button type="button" class="btn" on:click=move |_| pending_type.set(None)>"Cancel"</button>
+                    <button type="button" class="btn primary" disabled=move || flag_busy.get() on:click=move |_| {
+                        pending_type.set(None);
+                        set_flag.run((false, to_allow));
+                    }>{if to_allow { "Change to Allowlist" } else { "Change to Blocklist" }}</button>
+                </span>
+            </div>
+        })}
+        {move || list.with(|l| l.as_ref().and_then(|l| l.last_error.clone().map(|e| (e, l.last_updated.is_some())))).map(|(e, had_copy)| view! {
+            <div class="banner err" role="alert" title=e.clone()><Icon name="alert" /><span class="bt">
+                {format!("{} {}", fetch_error_text(&e), if had_copy { "The previous copy is still used." } else { "Never downloaded." })}
+            </span></div>
+        })}
         {move || (waiting.get() > 0 && !list.with(|l| l.as_ref().is_some_and(|l| l.trusted))).then(|| view! {
             <div class="muted">
-                <button type="button" class="lnk" on:click=move |_| { filter.set(LineFilter::NeedsTrust); comments.set(false); q.set(String::new()); }>
+                <button type="button" class="lnk" on:click=move |_| { filter.set(LineFilter::NeedsTrust); comments.set(false); q.set(String::new()); q_text.set(String::new()); }>
                     {waiting_text(waiting.get())}
                 </button>
             </div>
@@ -485,7 +804,7 @@ fn ListPage(id: String) -> impl IntoView {
         })}
         <div class="card tk-card fl-sum">
             <div class="sumbar" role="group" aria-label="Rule outcomes">
-                {move || counts.with(summary_bar).into_iter().map(|s| {
+                {move || counts.with(summary_bar).into_iter().filter(|s| s.count > 0).map(|s| {
                     let (f, label, count) = (s.filter, s.label, s.count);
                     view! {
                         <button type="button" class=format!("c-{}", s.key) style=format!("flex:{} 1 0", s.weight)
@@ -501,7 +820,7 @@ fn ListPage(id: String) -> impl IntoView {
                     view! {
                         <button type="button" aria-pressed=move || (filter.get() == f).to_string()
                             on:click=move |_| filter.update(|cur| *cur = toggle_filter(*cur, f))>
-                            <i class=format!("c-{}", s.key)></i>{label}" "<b class="num">{format_number(count as u64)}</b>
+                            <i class=format!("c-{}", s.key)></i>{label}" "<b class="num">{move || if counted.get() { format_number(count as u64) } else { "\u{2013}".to_string() }}</b>
                         </button>
                     }
                 }).collect_view()}
@@ -512,10 +831,11 @@ fn ListPage(id: String) -> impl IntoView {
                 <Icon name="search" />
                 <label class="sr" for="lpq">"Search the list's rules"</label>
                 <input id="lpq" class="input" placeholder="Search rules" autocomplete="off" maxlength="256"
-                    value=q.get_untracked()
+                    prop:value=move || q_text.get()
                     on:input=move |ev| {
                         let v = event_target_value(&ev);
-                        debounce.set_value(Some(Timeout::new(250, move || q.set(v))));
+                        q_text.set(v.clone());
+                        debounce.set_value(Some(Timeout::new(250, move || q.set(cap_q(&v)))));
                     } />
             </div>
             <Segmented class="flt lf" label="Show lines" options=line_options
@@ -523,49 +843,64 @@ fn ListPage(id: String) -> impl IntoView {
                 counts=seg_counts
                 on_change=Callback::new(move |v: String| filter.set(LineFilter::from_key(&v))) />
             <span class="tbr">
+                <div class="goto">
+                    <label class="sr" for="lgoto">"Go to line"</label>
+                    <input id="lgoto" class="input mono" type="number" min="1" inputmode="numeric" placeholder="Go to line"
+                        prop:value=move || goto_text.get()
+                        on:input=move |ev| goto_text.set(event_target_value(&ev))
+                        on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { ev.prevent_default(); submit_goto() } />
+                </div>
                 <Switch label="Show comments" text=Signal::derive(|| "Show comments".to_string())
                     checked=comments on_change=Callback::new(move |v: bool| comments.set(v)) />
             </span>
         </div>
         <div class="fl-cq">
-            <div class="lbox" id="fl-lbox">
+            <div class="lbox" id="fl-lbox" node_ref=box_ref>
                 <div class="lrow lh" aria-hidden="true"><span>"Line"</span><span>"Rule"</span><span>"Status"</span><span>"Reason"</span></div>
-                <Scroller feed=feed class="lscroll" id="fl-lines" label="List lines" no_foot=true>
-                    {move || (feed.items.with(|v| v.is_empty()) && !feed.loading.get() && feed.error.get().is_none())
-                        .then(|| view! { <div class="empty">"No lines match."</div> })}
-                    <For each=move || numbered.get() key=|(i, l)| (*i, l.line)
-                        children=move |(_, l)| view! { <LineRow line=l allowlist=allowlist() hl=hl names=names /> } />
-                </Scroller>
+                <div class="lscroll" id="fl-lines" node_ref=scroll_ref tabindex="0" role="region" aria-label="List lines"
+                    on:scroll=on_scroll>
+                    <div class="lspace" style=move || format!("height:{}px", space_px())>
+                        <div class="lview" style=move || format!("height:{}px;--lh:{}px", space_px().min(view_h.get()), row_h.get())>
+                            <div class="lrows" style=move || format!("transform:translateY(-{}px)", first.get().1 * row_h.get())>
+                                {move || show_skeleton().then(|| (0..SKELETON_ROWS).map(|_| view! {
+                                    <LineRow line=None own_id=String::new() allowlist=false hl=hl names=names goto=goto />
+                                }).collect_view())}
+                                <For each=rows key=|(pos, l)| (*pos, l.as_ref().map(|l| (l.line, l.status.clone())))
+                                    children={
+                                        let own_id = own_id.clone();
+                                        move |(_, l)| view! { <LineRow line=l own_id=own_id.clone() allowlist=allowlist() hl=hl names=names goto=goto /> }
+                                    } />
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                {move || empty_msg().map(|m| view! { <div class="empty">{m}</div> })}
+                {move || err.get().map(|msg| view! {
+                    <div class="lerr" role="alert">
+                        <Icon name="alert" />
+                        <span class="bt">{format!("Couldn't load the lines: {msg}")}</span>
+                        <button type="button" class="btn sm" on:click=move |_| {
+                            err.set(None);
+                            if let Some((seek, intent)) = failed.get_value() {
+                                run_now(seek, intent);
+                            }
+                        }>"Retry"</button>
+                    </div>
+                })}
             </div>
             <div class="vfoot fl-vfoot" aria-live="polite">
-                <span>{move || showing_text(feed.items.with(|v| v.len()), feed.total.get())}</span>
-                <span class="dim">{move || if feed.loading.get() { "Loading…" } else if feed.next.get().is_some() { "Scroll for more" } else { "End of list" }}</span>
+                <span>{move || {
+                    let total = win.with(|w| w.total);
+                    let f = top_row.get();
+                    let vis = Geometry { total, row_h: row_h.get(), view_h: view_h.get() }.visible();
+                    super::logic::range_text(f, (f + vis).min(total), total)
+                }}</span>
+                <span class="dim">{move || {
+                    let total = win.with(|w| w.total);
+                    let end = top_row.get() + Geometry { total, row_h: row_h.get(), view_h: view_h.get() }.visible() >= total;
+                    if total > 0 && end { "End of list" } else if total > 0 { "Scroll for more" } else { "" }
+                }}</span>
             </div>
         </div>
-    }
-}
-
-/// Scroll the lines box so that the row of source line `n` is in view (and the box on the page).
-fn scroll_to_line(n: usize) {
-    use wasm_bindgen::JsCast;
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
-    };
-    let (Some(row), Some(scroll)) = (
-        doc.query_selector(&format!("#fl-lines [data-line=\"{n}\"]"))
-            .ok()
-            .flatten(),
-        doc.get_element_by_id("fl-lines"),
-    ) else {
-        return;
-    };
-    if let (Ok(row), Ok(scroll)) = (
-        row.dyn_into::<web_sys::HtmlElement>(),
-        scroll.clone().dyn_into::<web_sys::HtmlElement>(),
-    ) {
-        scroll.set_scroll_top((row.offset_top() - 40).max(0));
-    }
-    if let Some(b) = doc.get_element_by_id("fl-lbox") {
-        b.scroll_into_view();
     }
 }

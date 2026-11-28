@@ -899,7 +899,11 @@ impl ListService {
                     report.duplicates,
                 );
                 let (attention, redundant) = (report.attention, report.redundant);
+                let invalid = report.error_count + report.rejected + report.ext_invalid;
+                let needs_trust = report.ext_needs_trust;
                 let _ = self.store.update_list(id, |l| {
+                    l.report_invalid = Some(invalid);
+                    l.report_needs_trust = Some(needs_trust);
                     l.rule_count = rc;
                     l.duplicate_count = Some(dc);
                     l.report_attention = attention;

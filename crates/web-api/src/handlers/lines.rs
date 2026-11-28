@@ -25,36 +25,125 @@ pub struct LinesQuery {
     pub status: Option<String>,
     /// Case-insensitive substring of the rule text.
     pub q: Option<String>,
-    /// `next_cursor` of the previous page.
+    /// `next_cursor` or `prev_cursor` of a previous page.
     pub cursor: Option<String>,
+    /// Start at the first record at or after this source line (1-based) that matches `status`
+    /// and `q`. Excludes `cursor` and `offset`.
+    pub from_line: Option<u32>,
+    /// Start at this position (0-based) among the matching records. Excludes `cursor` and
+    /// `from_line`.
+    pub offset: Option<usize>,
     /// Page size, 1..=500 (default 100).
     pub limit: Option<u32>,
 }
 
-fn encode_cursor(generation: u64, digest: &str, seq: usize) -> String {
+/// Where a page starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seek {
+    First,
+    /// Records after this record index.
+    After(usize),
+    /// The page that ends just before this record index.
+    Before(usize),
+    /// First match at or after this source line.
+    FromLine(u32),
+    /// This position among the matches.
+    Offset(usize),
+}
+
+fn encode_cursor(generation: u64, digest: &str, seq: usize, back: bool) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
-        "{generation}:{}:{seq}",
-        digest.get(..16).unwrap_or(digest)
+        "{generation}:{}:{seq}{}",
+        digest.get(..16).unwrap_or(digest),
+        if back { ":p" } else { "" }
     ))
 }
 
-fn decode_cursor(c: &str) -> ApiResult<(u64, String, usize)> {
+fn decode_cursor(c: &str) -> ApiResult<(u64, String, Seek)> {
     use base64::Engine;
     let bad = || ApiError::ValidationError("invalid cursor".into());
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(c)
         .map_err(|_| bad())?;
     let s = String::from_utf8(raw).map_err(|_| bad())?;
-    let mut it = s.splitn(3, ':');
-    let (g, d, i) = (it.next(), it.next(), it.next());
+    let mut it = s.splitn(4, ':');
+    let (g, d, i, dir) = (it.next(), it.next(), it.next(), it.next());
+    let seek = |i: usize| match dir {
+        Some("p") => Ok(Seek::Before(i)),
+        None => Ok(Seek::After(i)),
+        Some(_) => Err(bad()),
+    };
     match (g, d, i) {
         (Some(g), Some(d), Some(i)) => Ok((
             g.parse().map_err(|_| bad())?,
             d.to_string(),
-            i.parse().map_err(|_| bad())?,
+            seek(i.parse().map_err(|_| bad())?)?,
         )),
         _ => Err(bad()),
+    }
+}
+
+/// The records a page holds, found over `n` records of which `matches(i)` are wanted.
+#[derive(Debug, PartialEq, Eq)]
+struct Selection {
+    /// Matching records in all.
+    total: usize,
+    /// Position of the first picked record among the matches.
+    offset: usize,
+    picked: Vec<usize>,
+}
+
+/// Pick up to `limit` matching records from `seek`. `line_of(i)` is record `i`'s source line.
+fn select(
+    n: usize,
+    matches: impl Fn(usize) -> bool,
+    line_of: impl Fn(usize) -> u32,
+    seek: Seek,
+    limit: usize,
+) -> Selection {
+    let (mut total, mut before) = (0usize, 0usize);
+    for i in 0..n {
+        if !matches(i) {
+            continue;
+        }
+        total += 1;
+        let is_before = match seek {
+            Seek::First | Seek::Offset(_) => false,
+            Seek::After(a) => i <= a,
+            Seek::Before(b) => i < b,
+            Seek::FromLine(f) => line_of(i) < f,
+        };
+        before += usize::from(is_before);
+    }
+    let start = match seek {
+        Seek::First => 0,
+        Seek::After(_) | Seek::FromLine(_) => before,
+        Seek::Before(_) => before.saturating_sub(limit),
+        Seek::Offset(o) => o.min(total),
+    };
+    // A page before a record ends where that record's position begins.
+    let end = match seek {
+        Seek::Before(_) => before,
+        _ => start + limit,
+    };
+    let mut picked = Vec::with_capacity(limit);
+    let mut pos = 0usize;
+    for i in 0..n {
+        if pos >= end {
+            break;
+        }
+        if matches(i) {
+            if pos >= start {
+                picked.push(i);
+            }
+            pos += 1;
+        }
+    }
+    Selection {
+        total,
+        offset: start,
+        picked,
     }
 }
 
@@ -129,6 +218,7 @@ fn line_of(c: &Classified, r: &Record) -> ListLine {
             .to_string()
         }),
         list: other,
+        of_line: (r.kind == Kind::Duplicate && r.dup_of > 0).then_some(r.dup_of as usize),
         ip: r.ip,
     }
 }
@@ -217,6 +307,8 @@ async fn lines_for(
                 limit: limit as u32,
                 has_more: false,
                 next_cursor: None,
+                prev_cursor: None,
+                offset: 0,
                 counts: Default::default(),
                 format: "abp".into(),
                 in_build: false,
@@ -227,57 +319,81 @@ async fn lines_for(
             "The list has no downloaded text yet".into(),
         ));
     };
-    let after = match q.cursor.as_deref().filter(|c| !c.is_empty()) {
-        Some(cur) => {
-            let (g, d, i) = decode_cursor(cur)?;
+    let seeks = [
+        q.cursor.as_deref().is_some_and(|c| !c.is_empty()),
+        q.from_line.is_some(),
+        q.offset.is_some(),
+    ];
+    if seeks.iter().filter(|b| **b).count() > 1 {
+        return Err(ApiError::ValidationError(
+            "use only one of cursor, from_line and offset".into(),
+        ));
+    }
+    let seek = match (
+        q.cursor.as_deref().filter(|c| !c.is_empty()),
+        q.from_line,
+        q.offset,
+    ) {
+        (Some(cur), _, _) => {
+            let (g, d, seek) = decode_cursor(cur)?;
             if g != generation || !c.digest.starts_with(&d) {
                 return Err(ApiError::conflict(
                     "lines_changed",
                     "The list or the build changed since this cursor was issued; restart from the first page",
                 ));
             }
-            Some(i)
+            seek
         }
-        None => None,
+        (None, Some(0), _) => {
+            return Err(ApiError::ValidationError(
+                "from_line is 1-based (at least 1)".into(),
+            ))
+        }
+        (None, Some(f), _) => Seek::FromLine(f),
+        (None, None, Some(o)) => Seek::Offset(o),
+        _ => Seek::First,
     };
     // The scan over a very large list runs off the async threads.
     let cc = c.clone();
-    let (total, picked) = blocking(move || {
+    let sel = blocking(move || {
         let c = &*cc;
-        let mut total = 0usize;
-        let mut picked: Vec<usize> = Vec::with_capacity(limit + 1);
-        for (i, r) in c.records.iter().enumerate() {
-            if !matches_any(&filters, r) || !(needle.is_empty() || ci_contains(c.rule(r), &needle))
-            {
-                continue;
-            }
-            total += 1;
-            if after.is_some_and(|a| i <= a) {
-                continue;
-            }
-            if picked.len() <= limit {
-                picked.push(i);
-            }
-        }
-        Ok((total, picked))
+        Ok(select(
+            c.records.len(),
+            |i| {
+                let r = &c.records[i];
+                matches_any(&filters, r) && (needle.is_empty() || ci_contains(c.rule(r), &needle))
+            },
+            |i| c.records[i].line,
+            seek,
+            limit,
+        ))
     })
     .await?;
-    let mut picked = picked;
-    let has_more = picked.len() > limit;
-    picked.truncate(limit);
-    let next_cursor = has_more
+    let Selection {
+        total,
+        offset,
+        picked,
+    } = sel;
+    let next_cursor = (offset + picked.len() < total)
         .then(|| {
             picked
                 .last()
-                .map(|&i| encode_cursor(generation, &c.digest, i))
+                .map(|&i| encode_cursor(generation, &c.digest, i, false))
         })
         .flatten();
+    // Past the last record (an offset or a line beyond the end): the page before is the tail.
+    let prev_cursor = (offset > 0).then(|| {
+        let at = picked.first().copied().unwrap_or(c.records.len());
+        encode_cursor(generation, &c.digest, at, true)
+    });
     Ok(Json(ListLinesPage {
         items: picked.iter().map(|&i| line_of(&c, &c.records[i])).collect(),
         total,
         limit: limit as u32,
-        has_more,
+        has_more: next_cursor.is_some(),
         next_cursor,
+        prev_cursor,
+        offset,
         counts: counts_of(&c),
         format: c.format.as_str().into(),
         in_build: c.in_build,
@@ -294,6 +410,11 @@ async fn lines_for(
 /// engine). A list that is disabled, not in the profile, or changed since the last build is
 /// judged on its own (`in_build` false). Pages come from a cache of classified lists; a cursor
 /// from another build or text gets 409 `lines_changed`; `q` is at most 256 characters.
+///
+/// Seeking: `from_line=<n>` starts at the first matching record at or after source line n,
+/// `offset=<k>` at the k-th matching record. Every page carries `offset` (its position among the
+/// `total` matches), `next_cursor` (more after it) and `prev_cursor` (more before it), so a
+/// viewer can page in both directions from a seek.
 ///
 /// Limits: `disabled` is reported for pure domain rules only (a `$badfilter` rule of another
 /// list is invisible for engine rules: the build keeps rule texts as hashes and the engine
@@ -336,4 +457,108 @@ pub async fn get_custom_lines(
     ApiQuery(q): ApiQuery<LinesQuery>,
 ) -> ApiResult<Json<ListLinesPage>> {
     lines_for(state, profile, Target::Custom, q).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records with source lines 1,1,2,4,4,4,7,... and a filter that keeps those not divisible by 3.
+    fn world(n: usize) -> (Vec<u32>, Vec<bool>) {
+        let lines: Vec<u32> = (0..n).map(|i| (i as u32) * 2 / 3 + 1).collect();
+        let keep: Vec<bool> = (0..n).map(|i| i % 3 != 0 && i % 7 != 5).collect();
+        (lines, keep)
+    }
+
+    fn page(lines: &[u32], keep: &[bool], seek: Seek, limit: usize) -> Selection {
+        select(lines.len(), |i| keep[i], |i| lines[i], seek, limit)
+    }
+
+    /// Walk in one direction from `seek`, following the cursors the way the handler issues them.
+    fn walk(lines: &[u32], keep: &[bool], first: Seek, limit: usize, forward: bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut seek = first;
+        loop {
+            let s = page(lines, keep, seek, limit);
+            if forward {
+                out.extend(&s.picked);
+                match (s.offset + s.picked.len() < s.total, s.picked.last()) {
+                    (true, Some(&l)) => seek = Seek::After(l),
+                    _ => return out,
+                }
+            } else {
+                let mut p = s.picked.clone();
+                p.extend(out);
+                out = p;
+                match (s.offset > 0, s.picked.first()) {
+                    (true, Some(&f)) => seek = Seek::Before(f),
+                    (true, None) => seek = Seek::Before(lines.len()),
+                    _ => return out,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_then_both_directions_returns_every_match_once_with_true_lines() {
+        let (lines, keep) = world(500);
+        let all: Vec<usize> = (0..500).filter(|&i| keep[i]).collect();
+        for limit in [1, 7, 100] {
+            for from in [1u32, 2, 37, 150, 330, 333, 999] {
+                let s = page(&lines, &keep, Seek::FromLine(from), limit);
+                assert_eq!(s.total, all.len());
+                let want_first = all.iter().position(|&i| lines[i] >= from);
+                match want_first {
+                    Some(p) => {
+                        assert_eq!(s.offset, p, "from_line {from} lands at the first match");
+                        assert!(lines[s.picked[0]] >= from);
+                        assert_eq!(s.picked[0], all[p]);
+                    }
+                    None => {
+                        assert_eq!(s.offset, all.len(), "past the end");
+                        assert!(s.picked.is_empty());
+                    }
+                }
+                // Forward from the seek, then backward from the seek's own first record.
+                let fwd = walk(&lines, &keep, Seek::FromLine(from), limit, true);
+                assert_eq!(fwd, all[s.offset..], "forward covers the rest exactly once");
+                if s.offset > 0 {
+                    let at = s.picked.first().copied().unwrap_or(lines.len());
+                    let back = walk(&lines, &keep, Seek::Before(at), limit, false);
+                    assert_eq!(
+                        back,
+                        all[..s.offset],
+                        "backward covers the start exactly once"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn offset_and_cursor_pages_agree_and_the_first_page_has_no_prev() {
+        let (lines, keep) = world(300);
+        let all: Vec<usize> = (0..300).filter(|&i| keep[i]).collect();
+        let first = page(&lines, &keep, Seek::First, 10);
+        assert_eq!((first.offset, first.picked.len()), (0, 10));
+        for off in [0usize, 5, 50, all.len() - 1, all.len(), all.len() + 40] {
+            let s = page(&lines, &keep, Seek::Offset(off), 10);
+            let o = off.min(all.len());
+            assert_eq!(s.offset, o);
+            assert_eq!(s.picked, all[o..(o + 10).min(all.len())]);
+        }
+        // The tail via Before(end) is the last `limit` matches.
+        let tail = page(&lines, &keep, Seek::Before(lines.len()), 10);
+        assert_eq!(tail.picked, all[all.len() - 10..]);
+    }
+
+    #[test]
+    fn cursors_round_trip_with_their_direction() {
+        let c = encode_cursor(7, "abcdef0123456789abcd", 42, false);
+        let (g, d, s) = decode_cursor(&c).unwrap();
+        assert_eq!((g, d.as_str(), s), (7, "abcdef0123456789", Seek::After(42)));
+        let c = encode_cursor(7, "abcdef0123456789abcd", 42, true);
+        assert_eq!(decode_cursor(&c).unwrap().2, Seek::Before(42));
+        assert!(decode_cursor("%%").is_err());
+    }
 }

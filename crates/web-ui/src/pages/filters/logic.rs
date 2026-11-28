@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use api_types::{
     ApplyCollectionResponse, CatalogueStatus, CollectionResponse, FilterListResponse as FilterList,
-    ListLine, ListReport, RuleLineResult,
+    ListLine, RuleLineResult,
 };
 
 use crate::utils::format_number;
@@ -72,22 +72,6 @@ impl RowStatus {
     }
 }
 
-/// What the build report adds to a row (fetched on demand, absent until then).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RowExtra {
-    pub invalid: usize,
-    pub needs_trust: usize,
-}
-
-impl RowExtra {
-    pub fn of(r: &ListReport) -> Self {
-        Self {
-            invalid: r.conversion_errors + r.rejected + r.ext_invalid,
-            needs_trust: r.ext_needs_trust,
-        }
-    }
-}
-
 /// The count cell of a row: the main text, plus the "invalid" figure and the muted
 /// "need Trusted" figure when there are any.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +93,7 @@ impl CountText {
     }
 }
 
-pub fn count_text(f: &FilterList, extra: RowExtra) -> CountText {
+pub fn count_text(f: &FilterList) -> CountText {
     let active = f.rule_count;
     let also = f.duplicate_count.unwrap_or(0);
     let main = if f.last_updated.is_none() && active == 0 {
@@ -133,10 +117,10 @@ pub fn count_text(f: &FilterList, extra: RowExtra) -> CountText {
     };
     CountText {
         main,
-        invalid: (extra.invalid > 0)
-            .then(|| format!("{} invalid", format_number(extra.invalid as u64))),
-        needs_trust: (extra.needs_trust > 0)
-            .then(|| format!("{} need Trusted", format_number(extra.needs_trust as u64))),
+        invalid: (f.invalid_count > 0)
+            .then(|| format!("{} invalid", format_number(f.invalid_count as u64))),
+        needs_trust: (f.needs_trust_count > 0)
+            .then(|| format!("{} need Trusted", format_number(f.needs_trust_count as u64))),
     }
 }
 
@@ -300,7 +284,7 @@ pub struct BarSeg {
     pub count: usize,
     pub filter: LineFilter,
     /// Flex weight: the count, but never thinner than 1.2% of the bar so a tiny group stays
-    /// visible and clickable.
+    /// visible and clickable. A group with no lines has weight 0 and is not drawn.
     pub weight: f64,
 }
 
@@ -338,7 +322,11 @@ pub fn summary_bar(counts: &BTreeMap<String, usize>) -> Vec<BarSeg> {
             label,
             count,
             filter,
-            weight: (count as f64).max(total as f64 * 0.012),
+            weight: if count == 0 {
+                0.0
+            } else {
+                (count as f64).max(total as f64 * 0.012)
+            },
         })
         .collect()
 }
@@ -359,22 +347,12 @@ pub fn parse_line_anchor(hash: &str) -> Option<usize> {
     n.parse::<usize>().ok().filter(|n| *n > 0)
 }
 
-/// What to do next while looking for a deep-linked line in the pages loaded so far.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnchorStep {
-    Found(usize),
-    FetchMore,
-    NotHere,
-}
+/// Longest `q` the line list sends (the server refuses more).
+pub const MAX_Q: usize = 256;
 
-pub fn anchor_step(items: &[ListLine], target: usize, has_more: bool) -> AnchorStep {
-    if let Some(i) = items.iter().position(|l| l.line == target) {
-        AnchorStep::Found(i)
-    } else if has_more && items.last().is_none_or(|l| l.line < target) {
-        AnchorStep::FetchMore
-    } else {
-        AnchorStep::NotHere
-    }
+/// A search text as the viewer uses it: trimmed to `MAX_Q` characters.
+pub fn cap_q(q: &str) -> String {
+    q.chars().take(MAX_Q).collect()
 }
 
 /// What restarts the line list: the list, the filter, the search, the comments switch and the
@@ -393,7 +371,7 @@ impl ViewerKey {
         Self {
             id: id.to_string(),
             status: filter.status_param(show_comments),
-            q: q.trim().chars().take(256).collect(),
+            q: cap_q(q.trim()),
             restarts,
         }
     }
@@ -407,106 +385,332 @@ pub enum Tone {
     Bad,
 }
 
-/// How a line shows: pill, reason text and, for a duplicate, the list that has it.
+/// How a line shows: pill, plain-language reason and, for a duplicate, where the other copy is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     pub pill: &'static str,
     pub text: String,
     /// Render "Also in <link>" with this list id.
     pub also_in: Option<String>,
+    /// Render "Same as line N" linking to that line of this list.
+    pub same_as: Option<usize>,
     pub tone: Tone,
+    /// The server's own words (or the rule), for the `title` attribute only.
+    pub raw: String,
 }
 
-fn join_reason(head: &str, reason: &str) -> String {
-    if reason.is_empty() {
-        head.to_string()
-    } else {
-        format!("{head}: {reason}")
+/// What a rule does, read from its syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Syntax {
+    Block,
+    Allow,
+    Badfilter,
+    Hide,
+    Unhide,
+    Script,
+    Unscript,
+    Style,
+    Unstyle,
+}
+
+/// Cosmetic separators, longest first so `#@$?#` is not read as `#@$#`.
+const COSMETIC: &[(&str, Syntax)] = &[
+    ("#@%#", Syntax::Unscript),
+    ("#@$?#", Syntax::Unstyle),
+    ("#@$#", Syntax::Unstyle),
+    ("#@?#", Syntax::Unhide),
+    ("#@#", Syntax::Unhide),
+    ("#%#", Syntax::Script),
+    ("#$?#", Syntax::Style),
+    ("#$#", Syntax::Style),
+    ("#?#", Syntax::Hide),
+    ("##", Syntax::Hide),
+];
+
+fn option_names(rule: &str) -> Vec<String> {
+    match rule.rsplit_once('$') {
+        Some((head, opts)) if (!head.is_empty() && !opts.contains('/')) || opts.contains('=') => {
+            opts.split(',')
+                .map(|o| {
+                    o.split('=')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_start_matches('~')
+                })
+                .filter(|o| !o.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        }
+        _ => Vec::new(),
     }
 }
 
-/// The words for one line: the pill and the reason, in the page's vocabulary.
-pub fn verdict(l: &ListLine, allowlist: bool) -> Verdict {
+/// The kind of rule a line holds: allow (`@@`), `$badfilter`, or one of the cosmetic forms.
+pub fn syntax(rule: &str) -> Syntax {
+    let r = rule.trim();
+    let cos = COSMETIC
+        .iter()
+        .filter_map(|(m, s)| r.find(m).map(|i| (i, m.len(), *s)))
+        .min_by_key(|(i, len, _)| (*i, std::cmp::Reverse(*len)));
+    if let Some((i, len, s)) = cos {
+        let body = &r[i + len..];
+        let script = body.starts_with("+js(") || body.starts_with("//scriptlet(");
+        return match s {
+            Syntax::Hide if script => Syntax::Script,
+            Syntax::Unhide if script => Syntax::Unscript,
+            // `#$#` is a CSS injection when it has a rule block, an ABP snippet otherwise.
+            Syntax::Style if !body.contains('{') => Syntax::Script,
+            s => s,
+        };
+    }
+    if option_names(r).iter().any(|o| o == "badfilter") {
+        Syntax::Badfilter
+    } else if r.starts_with("@@") {
+        Syntax::Allow
+    } else {
+        Syntax::Block
+    }
+}
+
+/// What a rule of this syntax does, in plain words.
+pub fn effect_text(s: Syntax, allowlist: bool, ip: bool) -> &'static str {
+    match (s, allowlist, ip) {
+        (Syntax::Allow, _, true) | (Syntax::Block, true, true) => "Allows this address",
+        (Syntax::Allow, _, false) | (Syntax::Block, true, false) => "Allows matching requests",
+        (Syntax::Block, false, true) => "Blocks this address",
+        (Syntax::Block, false, false) => "Blocks matching requests",
+        (Syntax::Badfilter, _, _) => "Turns off the matching rule",
+        (Syntax::Hide, _, _) => "Hides elements on matching pages",
+        (Syntax::Unhide, _, _) => "Stops hiding elements on matching pages",
+        (Syntax::Script, _, _) => "Runs a script on matching pages",
+        (Syntax::Unscript, _, _) => "Stops a script from running on matching pages",
+        (Syntax::Style, _, _) => "Changes how matching pages look",
+        (Syntax::Unstyle, _, _) => "Stops changing how matching pages look",
+    }
+}
+
+/// What an applied extended rule does, from its kind.
+fn ext_effect(kind: &str) -> &'static str {
+    match kind {
+        "popup" => "Blocks pop-ups opened by matching pages",
+        "replace" => "Rewrites the text of matching responses",
+        "jsonprune" => "Removes fields from matching JSON responses",
+        "xmlprune" => "Removes parts of matching XML responses",
+        "cookie" => "Removes or changes cookies on matching requests",
+        "removeheader" => "Removes a header from matching responses",
+        "hls" => "Removes ads from matching video playlists",
+        "permissions" => "Sets a permissions policy on matching pages",
+        "urltransform" => "Rewrites the address of matching requests",
+        "method" => "Applies to matching requests that use a given method",
+        "header" => "Applies when a response header matches",
+        "to" => "Blocks requests to matching hosts",
+        "denyallow" => "Blocks matching requests except to the allowed hosts",
+        "cosmetic-location" | "extended-css" => "Hides elements on matching pages",
+        "html-filter" => "Removes parts of matching pages before they load",
+        "js-inject" | "snippet" | "scriptlet" => "Runs a script on matching pages",
+        _ => "Applies a rule with extra options",
+    }
+}
+
+/// The `$option` names a rule uses that the server's reason mentions.
+fn option_in_reason(rule: &str, reason: &str) -> Option<String> {
+    let r = reason.to_ascii_lowercase();
+    option_names(rule)
+        .into_iter()
+        .find(|o| r.contains(o.as_str()))
+}
+
+fn sentence(s: &str) -> String {
+    let s = s.trim().trim_end_matches('.');
+    format!("{s}.")
+}
+
+/// "Recognised, but Argus does not apply $urlskip yet."
+pub fn not_enforced_text(rule: &str, kind: Option<&str>, reason: &str) -> String {
+    let what = option_in_reason(rule, reason)
+        .map(|o| format!("${o}"))
+        .or_else(|| {
+            kind.filter(|k| !matches!(*k, "" | "other" | "unsupported-option"))
+                .map(|k| format!("${k}"))
+        });
+    match what {
+        Some(w) => format!("Recognised, but Argus does not apply {w} yet."),
+        None => "Recognised, but Argus does not apply this rule yet.".into(),
+    }
+}
+
+/// "Argus does not support the csp option."
+pub fn unsupported_text(rule: &str, reason: &str) -> String {
+    let r = reason.trim();
+    let low = r.to_ascii_lowercase();
+    if low.contains("redirect stub") {
+        return "An AdGuard redirect placeholder that Argus does not need.".into();
+    }
+    if low.contains("host-only exception") {
+        return "An AdGuard host-only exception that Argus does not need.".into();
+    }
+    if let Some(o) = option_in_reason(rule, r) {
+        return format!("Argus does not support the {o} option.");
+    }
+    if !r.is_empty() && r.len() <= 48 && !r.contains("::") {
+        return format!(
+            "Argus does not support {}.",
+            r.trim_end_matches('.').to_lowercase()
+        );
+    }
+    "Argus does not support this rule.".into()
+}
+
+/// "Invalid: missing closing bracket in :has-text(."
+pub fn invalid_text(reason: &str) -> String {
+    let r = reason.trim();
+    let low = r.to_ascii_lowercase();
+    let bracket = [
+        "unbalanced",
+        "unterminated",
+        "unclosed",
+        "missing closing",
+        "missing )",
+        "unmatched",
+    ]
+    .iter()
+    .any(|k| low.contains(k));
+    if bracket {
+        let pseudo = r
+            .split_whitespace()
+            .rev()
+            .find(|w| w.starts_with(':') || w.contains(":has") || w.contains(":style"))
+            .map(|w| w.trim_matches(|c| c == '`' || c == '\'' || c == '"' || c == ',' || c == '.'));
+        return match pseudo {
+            Some(p) => format!("Invalid: missing closing bracket in {p}."),
+            None => "Invalid: missing closing bracket.".into(),
+        };
+    }
+    if r.is_empty() {
+        return "Invalid: the rule could not be read.".into();
+    }
+    let mut c = r.chars();
+    let first = c
+        .next()
+        .map(|f| f.to_lowercase().collect::<String>())
+        .unwrap_or_default();
+    format!("Invalid: {}", sentence(&format!("{first}{}", c.as_str())))
+}
+
+/// The words for one line: the pill and the plain reason, in the page's vocabulary. `own_list` is
+/// the list the line belongs to (empty for My rules); a duplicate of an earlier line of that same
+/// list reads "Same as line N".
+pub fn verdict(l: &ListLine, allowlist: bool, own_list: &str) -> Verdict {
     let reason = l.reason.as_deref().unwrap_or("").trim().to_string();
-    let v = |pill: &'static str, text: String, tone: Tone| Verdict {
+    let syn = syntax(&l.rule);
+    let mk = |pill: &'static str, text: String, tone: Tone, raw: &str| Verdict {
         pill,
         text,
         also_in: None,
+        same_as: None,
         tone,
+        raw: if raw.is_empty() {
+            l.rule.clone()
+        } else {
+            raw.to_string()
+        },
     };
+    let kind = l.kind.as_deref().unwrap_or("");
     match l.status.as_str() {
-        "network" => v(
-            "Applied",
-            match (l.ip, allowlist) {
-                (true, true) => "Allows this address",
-                (true, false) => "Blocks this address",
-                (false, true) => "Allows matching requests",
-                (false, false) => "Blocks matching requests",
-            }
-            .into(),
-            Tone::None,
-        ),
-        "cosmetic" => v(
-            "Applied",
-            "Hides elements on matching pages".into(),
-            Tone::None,
-        ),
+        "network" | "cosmetic" => {
+            let syn = if l.status == "cosmetic" && matches!(syn, Syntax::Block | Syntax::Allow) {
+                Syntax::Hide
+            } else {
+                syn
+            };
+            mk(
+                "Applied",
+                effect_text(syn, allowlist, l.ip).into(),
+                Tone::None,
+                "",
+            )
+        }
         "extended" => match l.state.as_deref().unwrap_or("enforced") {
-            "enforced" => v(
-                "Extended",
-                match l.kind.as_deref() {
-                    Some(k) if !k.is_empty() => format!("Extended rule ({k}), applied"),
-                    _ => "Extended rule, applied".into(),
+            "enforced" => {
+                let text = match syn {
+                    Syntax::Allow
+                    | Syntax::Badfilter
+                    | Syntax::Unhide
+                    | Syntax::Unscript
+                    | Syntax::Unstyle => effect_text(syn, allowlist, false),
+                    _ => ext_effect(kind),
+                };
+                mk("Applied", text.into(), Tone::None, "")
+            }
+            "needs_trust" => mk(
+                "Needs Trusted",
+                "Turn on Trusted to apply this rule.".into(),
+                Tone::Warn,
+                "",
+            ),
+            "not_enforced" => mk(
+                "Not enforced",
+                not_enforced_text(&l.rule, l.kind.as_deref(), &reason),
+                Tone::Warn,
+                &reason,
+            ),
+            "not_applicable" => mk(
+                "Ignored",
+                "Does not apply to a proxy.".into(),
+                Tone::None,
+                &reason,
+            ),
+            "unsupported" => mk(
+                "Unsupported",
+                unsupported_text(&l.rule, &reason),
+                Tone::Warn,
+                &reason,
+            ),
+            "invalid" => mk("Invalid", invalid_text(&reason), Tone::Bad, &reason),
+            other => mk("Extended", other.replace('_', " "), Tone::Warn, &reason),
+        },
+        "duplicate" | "covered" => {
+            let covered = l.status == "covered";
+            let other = l.list.clone().filter(|s| !s.is_empty());
+            let mut v = mk(
+                "Duplicate",
+                if covered {
+                    "Covered by a shorter rule".into()
+                } else {
+                    "Same as an earlier rule".into()
                 },
                 Tone::None,
-            ),
-            "needs_trust" => v("Needs Trusted", "Needs Trusted".into(), Tone::Warn),
-            "not_enforced" => v(
-                "Not enforced",
-                if reason.is_empty() {
-                    "Not enforced yet".into()
-                } else {
-                    format!("Not enforced yet: {reason}")
-                },
-                Tone::Warn,
-            ),
-            "not_applicable" => v("Ignored", "Not applicable to a proxy".into(), Tone::None),
-            "unsupported" => v(
-                "Unsupported",
-                join_reason("Unsupported", &reason),
-                Tone::Warn,
-            ),
-            "invalid" => v("Invalid", join_reason("Invalid", &reason), Tone::Bad),
-            other => v("Extended", other.replace('_', " "), Tone::Warn),
-        },
-        "duplicate" | "covered" => Verdict {
-            pill: "Duplicate",
-            text: if l.status == "covered" {
-                "Also covered by a shorter rule in another list".into()
-            } else {
-                "Also in another list".into()
-            },
-            also_in: l.list.clone().filter(|s| !s.is_empty()),
-            tone: Tone::None,
-        },
-        "disabled" => v(
+                "",
+            );
+            match (other, l.of_line) {
+                (Some(o), Some(n)) if o == own_list => v.same_as = Some(n),
+                (Some(o), _) if o != own_list => v.also_in = Some(o),
+                _ => {}
+            }
+            v
+        }
+        "disabled" => mk(
             "Ignored",
-            "Disabled by a $badfilter rule".into(),
+            "Turned off by a $badfilter rule.".into(),
             Tone::None,
+            "",
         ),
-        "inactive" => v(
+        "inactive" => mk(
             "Ignored",
-            "In a part of the list that is switched off".into(),
+            "In a part of the list that is switched off.".into(),
             Tone::None,
+            "",
         ),
-        "comment" => v("Comment", String::new(), Tone::None),
-        "unsupported" => v(
+        "comment" => mk("Comment", String::new(), Tone::None, ""),
+        "unsupported" => mk(
             "Unsupported",
-            join_reason("Unsupported", &reason),
+            unsupported_text(&l.rule, &reason),
             Tone::Warn,
+            &reason,
         ),
-        "invalid" => v("Invalid", join_reason("Invalid", &reason), Tone::Bad),
-        other => v("Other", other.replace('_', " "), Tone::None),
+        "invalid" => mk("Invalid", invalid_text(&reason), Tone::Bad, &reason),
+        other => mk("Other", other.replace('_', " "), Tone::None, ""),
     }
 }
 
@@ -514,7 +718,7 @@ pub fn verdict(l: &ListLine, allowlist: bool) -> Verdict {
 pub fn pill_kind(pill: &str) -> &'static str {
     match pill {
         "Applied" => "ok",
-        "Extended" | "Duplicate" => "pass",
+        "Duplicate" => "pass",
         "Invalid" => "failed",
         "Unsupported" | "Not enforced" | "Needs Trusted" => "warn",
         _ => "neutral",
@@ -533,10 +737,18 @@ pub fn line_from_validate(r: &RuleLineResult) -> ListLine {
         reason: None,
         stage: None,
         list: None,
+        of_line: None,
         ip: false,
     };
     match r.outcome.as_str() {
-        "translated" | "accepted" => {}
+        "translated" | "accepted" => {
+            if !matches!(
+                syntax(&r.rule),
+                Syntax::Block | Syntax::Allow | Syntax::Badfilter
+            ) {
+                l.status = "cosmetic".into();
+            }
+        }
         "handed_off" => {
             l.status = "extended".into();
             l.state = r.state.clone();
@@ -576,9 +788,54 @@ pub fn line_from_validate(r: &RuleLineResult) -> ListLine {
 
 /// A line the report should draw the eye to.
 pub fn is_problem(l: &ListLine) -> bool {
-    matches!(verdict(l, false).tone, Tone::Warn | Tone::Bad)
+    matches!(verdict(l, false, "").tone, Tone::Warn | Tone::Bad)
 }
 
+/// What a failed download says, in plain words ("Couldn't download: connection refused.").
+pub fn fetch_error_text(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    let why = if low.contains("refused") {
+        "connection refused".to_string()
+    } else if low.contains("timed out") || low.contains("timeout") || low.contains("deadline") {
+        "the server did not answer in time".to_string()
+    } else if low.contains("dns")
+        || low.contains("lookup")
+        || low.contains("resolve")
+        || low.contains("name or service")
+    {
+        "the host name could not be found".to_string()
+    } else if low.contains("certificate") || low.contains("tls") || low.contains("ssl") {
+        "the server's certificate was not accepted".to_string()
+    } else if let Some(code) = low
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|w| w.len() == 3 && matches!(w.as_bytes()[0], b'4' | b'5'))
+    {
+        match code {
+            "404" => "the address was not found (404)".to_string(),
+            c => format!("the server answered {c}"),
+        }
+    } else if low.contains("destination not allowed") || low.contains("not allowed") {
+        "this address is not allowed".to_string()
+    } else {
+        return "Couldn't download this list.".to_string();
+    };
+    format!("Couldn't download: {why}.")
+}
+
+/// "Showing 1,201\u{2013}1,218 of 1,100,000": the rows in view (`last` is exclusive).
+pub fn range_text(first: usize, last: usize, total: usize) -> String {
+    if total == 0 {
+        return "No lines".to_string();
+    }
+    format!(
+        "Showing {}\u{2013}{} of {}",
+        format_number(first as u64 + 1),
+        format_number(last.max(first + 1) as u64),
+        format_number(total as u64)
+    )
+}
+
+#[cfg(test)]
 pub fn showing_text(shown: usize, total: usize) -> String {
     format!(
         "Showing {} of {}",
@@ -611,6 +868,20 @@ pub struct StripVm {
 }
 
 impl StripVm {
+    /// The modal's status line: only what the header pill does not say ("Checked 2 h ago \u{b7}
+    /// next in 3 h"), or the failure.
+    pub fn status_line(&self) -> String {
+        if self.failed {
+            return self.rest.clone();
+        }
+        let r = self.rest.trim_start_matches(" \u{b7} ");
+        let mut c = r.chars();
+        c.next()
+            .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub fn plain(&self) -> String {
         if self.failed {
             return self.rest.clone();
@@ -737,36 +1008,119 @@ pub struct PreviewVm {
     pub can_apply: bool,
 }
 
+/// "Name is installed from a different URL" for the server's reason text.
+fn conflict_text(name: &str, reason: &str) -> String {
+    let r = reason.trim().trim_end_matches('.');
+    if r.to_ascii_lowercase().contains("another url") {
+        format!("{name} is installed from a different URL")
+    } else {
+        format!("{name}: {r}")
+    }
+}
+
 pub fn preview_vm(r: &ApplyCollectionResponse, name_of: &dyn Fn(&str) -> String) -> PreviewVm {
-    let names = |ids: &[String]| ids.iter().map(|i| name_of(i)).collect::<Vec<_>>();
+    // A list the server leaves alone is never also listed as a change.
+    let left: Vec<&str> = r.conflict.iter().map(|c| c.id.as_str()).collect();
+    let names = |ids: &[String]| {
+        ids.iter()
+            .filter(|i| !left.contains(&i.as_str()))
+            .map(|i| name_of(i))
+            .collect::<Vec<_>>()
+    };
     let mut groups = Vec::new();
     for (heading, ids) in [
         ("Will add", &r.add),
         ("Will turn on", &r.enable),
         ("Will become trusted", &r.trust),
     ] {
-        if !ids.is_empty() {
-            groups.push(PreviewGroup {
-                heading,
-                items: names(ids),
-            });
+        let items = names(ids);
+        if !items.is_empty() {
+            groups.push(PreviewGroup { heading, items });
         }
     }
     PreviewVm {
-        can_apply: !r.add.is_empty() || !r.enable.is_empty() || !r.trust.is_empty(),
+        can_apply: !groups.is_empty(),
         conflicts: r
             .conflict
             .iter()
-            .map(|c| format!("{}: {}", name_of(&c.id), c.reason.trim_end_matches('.')))
+            .map(|c| conflict_text(&name_of(&c.id), &c.reason))
             .collect(),
         groups,
     }
 }
 
-/// Toast after applying a collection.
+/// What applying a collection actually did, compared with the preview the user saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeVm {
+    /// One line per kind of change, trust changes and lists left alone always named.
+    pub lines: Vec<String>,
+    /// Lists the preview did not show: "Added X", "Turned on Y", "Made Z trusted", "Left alone W".
+    pub surprises: Vec<String>,
+}
+
+pub fn apply_outcome(
+    preview: &ApplyCollectionResponse,
+    actual: &ApplyCollectionResponse,
+    name_of: &dyn Fn(&str) -> String,
+) -> OutcomeVm {
+    let join = |ids: &[String]| {
+        ids.iter()
+            .map(|i| name_of(i))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines = Vec::new();
+    for (head, ids) in [
+        ("Added", &actual.add),
+        ("Turned on", &actual.enable),
+        ("Made trusted", &actual.trust),
+    ] {
+        if !ids.is_empty() {
+            lines.push(format!("{head}: {}.", join(ids)));
+        }
+    }
+    for c in &actual.conflict {
+        lines.push(format!(
+            "Left alone: {}.",
+            conflict_text(&name_of(&c.id), &c.reason)
+        ));
+    }
+    if lines.is_empty() {
+        lines.push("Nothing changed.".to_string());
+    }
+    let mut surprises = Vec::new();
+    for (head, now, was) in [
+        ("Added", &actual.add, &preview.add),
+        ("Turned on", &actual.enable, &preview.enable),
+        ("Made trusted", &actual.trust, &preview.trust),
+    ] {
+        let extra: Vec<String> = now.iter().filter(|i| !was.contains(i)).cloned().collect();
+        if !extra.is_empty() {
+            surprises.push(format!("{head} (not in the preview): {}", join(&extra)));
+        }
+    }
+    for c in &actual.conflict {
+        if !preview.conflict.iter().any(|p| p.id == c.id) {
+            surprises.push(format!(
+                "Left alone (not in the preview): {}",
+                conflict_text(&name_of(&c.id), &c.reason)
+            ));
+        }
+    }
+    OutcomeVm { lines, surprises }
+}
+
+/// Toast after applying a collection: what changed, with trust changes and lists left alone named.
 pub fn applied_toast(title: &str, r: &ApplyCollectionResponse) -> String {
     let n = r.add.len() + r.enable.len();
-    format!("{title}: {} turned on", count_noun(n, "list", "lists"))
+    let mut s = format!("{title}: {} turned on", count_noun(n, "list", "lists"));
+    if !r.trust.is_empty() {
+        s.push_str(&format!(", {} made trusted", r.trust.len()));
+    }
+    if !r.conflict.is_empty() {
+        s.push_str(&format!(", {} left alone", r.conflict.len()));
+    }
+    s
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -832,6 +1186,8 @@ mod tests {
             trusted: false,
             attention: false,
             redundant: false,
+            invalid_count: 0,
+            needs_trust_count: 0,
         }
     }
 
@@ -854,26 +1210,23 @@ mod tests {
     #[test]
     fn count_texts_use_separators_and_the_agreed_wording() {
         let mut f = list("a");
-        assert_eq!(count_text(&f, RowExtra::default()).plain(), "61,204 active");
+        assert_eq!(count_text(&f).plain(), "61,204 active");
         f.rule_count = 3;
         f.duplicate_count = Some(13929);
         assert_eq!(
-            count_text(&f, RowExtra::default()).plain(),
+            count_text(&f).plain(),
             "3 active \u{b7} 13,929 also in other lists"
         );
         f.rule_count = 0;
         f.redundant = true;
         assert_eq!(
-            count_text(&f, RowExtra::default()).main,
+            count_text(&f).main,
             "0 active \u{b7} all rules already in other lists"
         );
-        let t = count_text(
-            &list("b"),
-            RowExtra {
-                invalid: 24,
-                needs_trust: 1,
-            },
-        );
+        let mut b = list("b");
+        b.invalid_count = 24;
+        b.needs_trust_count = 1;
+        let t = count_text(&b);
         assert_eq!(t.invalid.as_deref(), Some("24 invalid"));
         assert_eq!(t.needs_trust.as_deref(), Some("1 need Trusted"));
         assert_eq!(
@@ -882,37 +1235,13 @@ mod tests {
         );
         let mut off = list("c");
         off.enabled = false;
-        assert_eq!(
-            count_text(&off, RowExtra::default()).main,
-            "61,204 rules when on"
-        );
+        assert_eq!(count_text(&off).main, "61,204 rules when on");
         off.rule_count = 1;
-        assert_eq!(count_text(&off, RowExtra::default()).main, "1 rule when on");
+        assert_eq!(count_text(&off).main, "1 rule when on");
         let mut fresh = list("d");
         fresh.last_updated = None;
         fresh.rule_count = 0;
-        assert_eq!(
-            count_text(&fresh, RowExtra::default()).main,
-            "Not fetched yet"
-        );
-    }
-
-    #[test]
-    fn invalid_counts_conversion_errors_rejections_and_invalid_extended() {
-        let r = ListReport {
-            conversion_errors: 2,
-            rejected: 3,
-            ext_invalid: 4,
-            ext_needs_trust: 5,
-            ..Default::default()
-        };
-        assert_eq!(
-            RowExtra::of(&r),
-            RowExtra {
-                invalid: 9,
-                needs_trust: 5
-            }
-        );
+        assert_eq!(count_text(&fresh).main, "Not fetched yet");
     }
 
     #[test]
@@ -996,11 +1325,17 @@ mod tests {
         );
         assert_eq!(bar[1].filter, LineFilter::Duplicate);
         assert_eq!(bar[2].filter, LineFilter::Issues);
-        // A zero group is still 1.2% of the bar wide so it stays clickable.
+        // A small group is never thinner than 1.2% of the bar, so it stays clickable.
         let mut z = counts();
-        z.insert("ignored".into(), 0);
+        z.insert("ignored".into(), 1);
+        z.insert("applied".into(), 10_000);
         let b = summary_bar(&z);
-        assert!((b[3].weight - 74.0 * 0.012).abs() < 1e-9);
+        assert!((b[3].weight - 10_020.0 * 0.012).abs() < 1e-9);
+        // A group with no lines has no width at all, and an empty list has an empty track.
+        z.insert("ignored".into(), 0);
+        assert_eq!(summary_bar(&z)[3].weight, 0.0);
+        let none = summary_bar(&BTreeMap::new());
+        assert!(none.iter().all(|s| s.weight == 0.0 && s.count == 0));
         assert_eq!(
             toggle_filter(LineFilter::Issues, LineFilter::Issues),
             LineFilter::All
@@ -1030,22 +1365,9 @@ mod tests {
             reason: None,
             stage: None,
             list: None,
+            of_line: None,
             ip: false,
         }
-    }
-
-    #[test]
-    fn anchor_search_pages_until_the_line_is_found_or_passed() {
-        let items = vec![ll(3, "network"), ll(9, "network")];
-        assert_eq!(anchor_step(&items, 9, true), AnchorStep::Found(1));
-        assert_eq!(anchor_step(&items, 50, true), AnchorStep::FetchMore);
-        assert_eq!(anchor_step(&items, 50, false), AnchorStep::NotHere);
-        assert_eq!(
-            anchor_step(&items, 5, true),
-            AnchorStep::NotHere,
-            "passed it: hidden by the filter"
-        );
-        assert_eq!(anchor_step(&[], 5, true), AnchorStep::FetchMore);
     }
 
     #[test]
@@ -1089,48 +1411,315 @@ mod tests {
         );
     }
 
+    fn rl(status: &str, rule: &str) -> ListLine {
+        ListLine {
+            rule: rule.into(),
+            ..ll(1, status)
+        }
+    }
+
+    fn ext(rule: &str, kind: &str, state: &str, reason: Option<&str>) -> ListLine {
+        ListLine {
+            kind: Some(kind.into()),
+            state: Some(state.into()),
+            reason: reason.map(str::to_string),
+            ..rl("extended", rule)
+        }
+    }
+
     #[test]
-    fn verdicts_use_the_agreed_vocabulary() {
-        let mut l = ll(1, "extended");
-        l.state = Some("not_enforced".into());
-        l.reason = Some("urlskip is matched but not applied".into());
-        let v = verdict(&l, false);
-        assert_eq!(v.pill, "Not enforced");
+    fn reasons_follow_the_rule_kind_in_one_place() {
+        let t = |l: &ListLine, allow: bool| verdict(l, allow, "").text;
+        // Network rules.
         assert_eq!(
-            v.text,
-            "Not enforced yet: urlskip is matched but not applied"
-        );
-        l.state = Some("not_applicable".into());
-        assert_eq!(verdict(&l, false).text, "Not applicable to a proxy");
-        l.state = Some("needs_trust".into());
-        assert_eq!(verdict(&l, false).text, "Needs Trusted");
-        l.state = Some("invalid".into());
-        l.reason = Some("unterminated :style(".into());
-        let v = verdict(&l, false);
-        assert_eq!(
-            (v.pill, v.text.as_str(), v.tone),
-            ("Invalid", "Invalid: unterminated :style(", Tone::Bad)
-        );
-        let mut d = ll(2, "duplicate");
-        d.list = Some("easylist".into());
-        let v = verdict(&d, false);
-        assert_eq!(
-            (v.pill, v.also_in.as_deref()),
-            ("Duplicate", Some("easylist"))
+            t(&rl("network", "||ads.example^"), false),
+            "Blocks matching requests"
         );
         assert_eq!(
-            verdict(&ll(3, "disabled"), false).text,
-            "Disabled by a $badfilter rule"
-        );
-        let mut u = ll(4, "unsupported");
-        u.reason = Some("look-around".into());
-        assert_eq!(verdict(&u, false).text, "Unsupported: look-around");
-        assert_eq!(
-            verdict(&ll(5, "network"), true).text,
+            t(&rl("network", "||ads.example^"), true),
             "Allows matching requests"
         );
+        assert_eq!(
+            t(&rl("network", "@@||ok.example^"), false),
+            "Allows matching requests"
+        );
+        assert_eq!(
+            t(&rl("network", "@@||ok.example^$script"), true),
+            "Allows matching requests"
+        );
+        assert_eq!(
+            t(&rl("network", "||ads.example^$badfilter"), false),
+            "Turns off the matching rule"
+        );
+        assert_eq!(
+            t(&rl("network", "@@||x^$important,badfilter"), false),
+            "Turns off the matching rule"
+        );
+        let mut ip = rl("network", "10.0.0.0/8");
+        ip.ip = true;
+        assert_eq!(
+            (t(&ip, false), t(&ip, true)),
+            ("Blocks this address".into(), "Allows this address".into())
+        );
+        // Cosmetic rules, scriptlets and their exceptions, on either page.
+        for (rule, want) in [
+            ("example.com##.sponsor", "Hides elements on matching pages"),
+            ("##.ad", "Hides elements on matching pages"),
+            (
+                "example.com#?#div:has(> .ad)",
+                "Hides elements on matching pages",
+            ),
+            (
+                "example.com#@#.sponsor",
+                "Stops hiding elements on matching pages",
+            ),
+            (
+                "example.com##+js(abort-on-property-read, x)",
+                "Runs a script on matching pages",
+            ),
+            (
+                "example.com#%#//scriptlet('abort-on-property-read', 'x')",
+                "Runs a script on matching pages",
+            ),
+            (
+                "example.com#$#abort-on-property-read x",
+                "Runs a script on matching pages",
+            ),
+            (
+                "example.com#@#+js(abort-on-property-read, x)",
+                "Stops a script from running on matching pages",
+            ),
+            (
+                "example.com#$#.a { color: red !important }",
+                "Changes how matching pages look",
+            ),
+            (
+                "example.com#@$#.a { color: red }",
+                "Stops changing how matching pages look",
+            ),
+        ] {
+            for status in ["cosmetic", "network"] {
+                assert_eq!(t(&rl(status, rule), false), want, "{status}: {rule}");
+            }
+            assert_eq!(
+                t(&rl("cosmetic", rule), true),
+                want,
+                "allowlist list: {rule}"
+            );
+        }
+        // The "Allows"/"Hides" words never describe a rule of the other kind.
+        assert!(!t(&rl("cosmetic", "a.com##.x"), false).contains("Blocks"));
+        assert!(!t(&rl("network", "$$||x^"), false).contains("Hides"));
+    }
+
+    #[test]
+    fn extended_rules_are_applied_with_a_plain_reason_not_a_status() {
+        let v = verdict(
+            &ext("||a.test^$popup", "popup", "enforced", None),
+            false,
+            "",
+        );
+        assert_eq!(
+            (v.pill, v.text.as_str()),
+            ("Applied", "Blocks pop-ups opened by matching pages")
+        );
+        assert_ne!(
+            v.pill, "Extended",
+            "'Extended' is a rule type, not a status"
+        );
+        for (kind, want) in [
+            ("replace", "Rewrites the text of matching responses"),
+            ("cookie", "Removes or changes cookies on matching requests"),
+            ("scriptlet", "Runs a script on matching pages"),
+            (
+                "html-filter",
+                "Removes parts of matching pages before they load",
+            ),
+            ("removeheader", "Removes a header from matching responses"),
+        ] {
+            assert_eq!(
+                verdict(&ext("r", kind, "enforced", None), false, "").text,
+                want
+            );
+        }
+        // Exceptions and $badfilter keep their own meaning.
+        assert_eq!(
+            verdict(
+                &ext("@@||a.test^$replace=/a/b/", "replace", "enforced", None),
+                false,
+                ""
+            )
+            .text,
+            "Allows matching requests"
+        );
+        assert_eq!(
+            verdict(
+                &ext(
+                    "||a.test^$replace=/a/b/,badfilter",
+                    "replace",
+                    "enforced",
+                    None
+                ),
+                false,
+                ""
+            )
+            .text,
+            "Turns off the matching rule"
+        );
+        assert_eq!(
+            verdict(
+                &ext("a.com#@#+js(x)", "scriptlet", "enforced", None),
+                false,
+                ""
+            )
+            .text,
+            "Stops a script from running on matching pages"
+        );
+    }
+
+    #[test]
+    fn every_extended_state_has_one_plain_sentence() {
+        let nt = verdict(
+            &ext("||a^$replace=/a/b/", "replace", "needs_trust", None),
+            false,
+            "",
+        );
+        assert_eq!(
+            (nt.pill, nt.text.as_str(), nt.tone),
+            (
+                "Needs Trusted",
+                "Turn on Trusted to apply this rule.",
+                Tone::Warn
+            )
+        );
+        let ne = verdict(
+            &ext(
+                "||a^$urlskip=?u",
+                "unsupported-option",
+                "not_enforced",
+                Some("ExtIndex::urlskip_target is not wired"),
+            ),
+            false,
+            "",
+        );
+        assert_eq!(
+            (ne.pill, ne.text.as_str()),
+            (
+                "Not enforced",
+                "Recognised, but Argus does not apply $urlskip yet."
+            )
+        );
+        assert_eq!(
+            ne.raw, "ExtIndex::urlskip_target is not wired",
+            "raw text only for the title"
+        );
+        assert_eq!(
+            verdict(
+                &ext(
+                    "||a^$weird",
+                    "scriptlet",
+                    "not_enforced",
+                    Some("no resource")
+                ),
+                false,
+                ""
+            )
+            .text,
+            "Recognised, but Argus does not apply $scriptlet yet."
+        );
+        let un = verdict(
+            &ext(
+                "||a^$csp=x",
+                "unsupported-option",
+                "unsupported",
+                Some("unsupported option: csp"),
+            ),
+            false,
+            "",
+        );
+        assert_eq!(
+            (un.pill, un.text.as_str()),
+            ("Unsupported", "Argus does not support the csp option.")
+        );
+        let inv = verdict(
+            &ext(
+                "a.com##div:has-text(",
+                "extended-css",
+                "invalid",
+                Some("unterminated bracket in :has-text("),
+            ),
+            false,
+            "",
+        );
+        assert_eq!(
+            (inv.pill, inv.text.as_str(), inv.tone),
+            (
+                "Invalid",
+                "Invalid: missing closing bracket in :has-text(.",
+                Tone::Bad
+            )
+        );
+        assert_eq!(
+            verdict(&ext("x", "other", "not_applicable", None), false, "").text,
+            "Does not apply to a proxy."
+        );
+        // Plain statuses of the line list.
+        let mut u = rl("unsupported", "||a^$x");
+        u.reason = Some("look-around".into());
+        assert_eq!(
+            verdict(&u, false, "").text,
+            "Argus does not support look-around."
+        );
+        let mut bad = rl("invalid", "||bad$$");
+        bad.reason = Some("empty domain= value".into());
+        assert_eq!(
+            verdict(&bad, false, "").text,
+            "Invalid: empty domain= value."
+        );
+        assert_eq!(
+            verdict(&rl("disabled", "||a^"), false, "").text,
+            "Turned off by a $badfilter rule."
+        );
+        assert_eq!(verdict(&rl("comment", "! x"), false, "").pill, "Comment");
         assert_eq!(pill_kind("Invalid"), "failed");
-        for banned in ["handed off", "deduped", "skipped", "rejected", "compressed"] {
+        assert_eq!(pill_kind("Applied"), "ok");
+    }
+
+    #[test]
+    fn duplicates_name_the_other_list_or_the_earlier_line() {
+        let mut d = rl("duplicate", "||a^");
+        d.list = Some("easylist".into());
+        let v = verdict(&d, false, "mine");
+        assert_eq!(
+            (v.pill, v.also_in.as_deref(), v.same_as),
+            ("Duplicate", Some("easylist"), None)
+        );
+        // Inside its own list: "Same as line N", never a link to the list it is on.
+        let mut same = rl("duplicate", "||a^");
+        same.list = Some("mine".into());
+        same.of_line = Some(4);
+        let v = verdict(&same, false, "mine");
+        assert_eq!((v.also_in, v.same_as), (None, Some(4)));
+        // In My rules (no list) a repeat reads as a repeat.
+        let mine = rl("duplicate", "||a^");
+        assert_eq!(verdict(&mine, false, "").text, "Same as an earlier rule");
+        assert_eq!(
+            verdict(&rl("covered", "||a.b^"), false, "").text,
+            "Covered by a shorter rule"
+        );
+    }
+
+    #[test]
+    fn no_status_uses_internal_words() {
+        for banned in [
+            "handed off",
+            "deduped",
+            "skipped",
+            "rejected",
+            "compressed",
+            "extindex",
+            "enforced",
+        ] {
             for s in [
                 "network",
                 "cosmetic",
@@ -1142,10 +1731,48 @@ mod tests {
                 "unsupported",
                 "invalid",
             ] {
-                let t = verdict(&ll(1, s), false).text.to_lowercase();
+                let t = verdict(&ll(1, s), false, "").text.to_lowercase();
                 assert!(!t.contains(banned), "{s}: {t}");
             }
         }
+    }
+
+    #[test]
+    fn download_errors_read_in_plain_words() {
+        assert_eq!(
+            fetch_error_text(
+                "error sending request: tcp connect error: Connection refused (os error 111)"
+            ),
+            "Couldn't download: connection refused."
+        );
+        assert_eq!(
+            fetch_error_text("operation timed out"),
+            "Couldn't download: the server did not answer in time."
+        );
+        assert_eq!(
+            fetch_error_text("HTTP status client error (404 Not Found)"),
+            "Couldn't download: the address was not found (404)."
+        );
+        assert_eq!(
+            fetch_error_text("HTTP 503"),
+            "Couldn't download: the server answered 503."
+        );
+        assert_eq!(
+            fetch_error_text("dns error: failed to lookup address"),
+            "Couldn't download: the host name could not be found."
+        );
+        assert_eq!(fetch_error_text("???"), "Couldn't download this list.");
+    }
+
+    #[test]
+    fn an_overlong_q_is_cut_on_read_and_the_range_reads_plainly() {
+        assert_eq!(cap_q(&"x".repeat(1000)).chars().count(), MAX_Q);
+        assert_eq!(cap_q("short"), "short");
+        assert_eq!(
+            range_text(1200, 1218, 1_100_000),
+            "Showing 1,201\u{2013}1,218 of 1,100,000"
+        );
+        assert_eq!(range_text(0, 0, 0), "No lines");
     }
 
     #[test]
@@ -1162,6 +1789,11 @@ mod tests {
             line_from_validate(&r("translated", None, None)).status,
             "network"
         );
+        let cos = RuleLineResult {
+            rule: "example.com##.x".into(),
+            ..r("accepted", None, None)
+        };
+        assert_eq!(line_from_validate(&cos).status, "cosmetic");
         let h = line_from_validate(&r(
             "handed_off",
             Some("unsupported"),
@@ -1339,7 +1971,117 @@ mod tests {
         assert!(!preview_vm(&only, &|i| i.into()).can_apply);
         assert_eq!(
             applied_toast("Recommended (13)", &r),
-            "Recommended (13): 3 lists turned on"
+            "Recommended (13): 3 lists turned on, 1 made trusted, 1 left alone"
         );
+    }
+
+    fn resp(
+        add: &[&str],
+        enable: &[&str],
+        trust: &[&str],
+        conflict: &[(&str, &str)],
+    ) -> ApplyCollectionResponse {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        ApplyCollectionResponse {
+            dry_run: false,
+            add: v(add),
+            enable: v(enable),
+            trust: v(trust),
+            already: vec![],
+            conflict: conflict
+                .iter()
+                .map(|(id, reason)| CollectionConflict {
+                    id: id.to_string(),
+                    reason: reason.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_list_left_alone_is_never_also_listed_as_added() {
+        let r = resp(
+            &["a", "social"],
+            &[],
+            &["a"],
+            &[(
+                "social",
+                "A list with this id but another URL is installed; it is left unchanged",
+            )],
+        );
+        let p = preview_vm(&r, &|i| i.to_uppercase());
+        assert_eq!(p.groups.len(), 2, "add and trust only");
+        assert_eq!(p.groups[0].items, vec!["A"], "SOCIAL is not under Will add");
+        assert!(p
+            .groups
+            .iter()
+            .all(|g| !g.items.contains(&"SOCIAL".to_string())));
+        assert_eq!(
+            p.conflicts,
+            vec!["SOCIAL is installed from a different URL"]
+        );
+        let only_conflict = resp(
+            &["social"],
+            &[],
+            &[],
+            &[("social", "another URL is installed")],
+        );
+        assert!(!preview_vm(&only_conflict, &|i| i.into()).can_apply);
+    }
+
+    #[test]
+    fn the_apply_result_says_what_the_preview_did_not() {
+        let name = |i: &str| i.to_uppercase();
+        let shown = resp(&["a"], &["b"], &[], &[]);
+        // As previewed: plain lines, nothing surprising.
+        let same = apply_outcome(&shown, &resp(&["a"], &["b"], &[], &[]), &name);
+        assert!(same.surprises.is_empty());
+        assert_eq!(same.lines, vec!["Added: A.", "Turned on: B."]);
+        // A new signed release landed in between: more added, a trust grant, a conflict.
+        let got = resp(
+            &["a", "c"],
+            &["b", "d"],
+            &["c"],
+            &[("e", "another URL is installed")],
+        );
+        let out = apply_outcome(&shown, &got, &name);
+        assert_eq!(
+            out.surprises,
+            vec![
+                "Added (not in the preview): C",
+                "Turned on (not in the preview): D",
+                "Made trusted (not in the preview): C",
+                "Left alone (not in the preview): E is installed from a different URL",
+            ]
+        );
+        assert!(
+            out.lines.iter().any(|l| l == "Made trusted: C."),
+            "trust changes are always named"
+        );
+        assert!(
+            out.lines.iter().any(|l| l.starts_with("Left alone: E")),
+            "so are conflicts"
+        );
+        // A conflict the preview showed is named but is not a surprise.
+        let seen = resp(&["a"], &[], &[], &[("e", "another URL is installed")]);
+        let out = apply_outcome(&seen, &seen.clone(), &name);
+        assert!(out.surprises.is_empty());
+        assert!(out.lines.iter().any(|l| l.starts_with("Left alone: E")));
+        assert_eq!(
+            apply_outcome(&shown, &resp(&[], &[], &[], &[]), &name).lines,
+            vec!["Nothing changed."]
+        );
+    }
+
+    #[test]
+    fn the_modal_status_line_does_not_repeat_the_header_pill() {
+        let s = strip_vm(&status("fetched", None), Some(7200), Some(10800));
+        assert_eq!(s.status_line(), "Checked 2 h ago \u{b7} next in 3 h");
+        let f = strip_vm(
+            &status("fetched", Some("signature invalid")),
+            Some(10800),
+            None,
+        );
+        assert!(f.status_line().starts_with("Last check failed 3 h ago"));
     }
 }

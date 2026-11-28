@@ -180,6 +180,15 @@ disabled or the password is wrong.
   served) and `scriptlet_resources_dropped` (name and reason of each resource of the library that
   failed validation and is not served: syntax error, unresolved dependency). Scriptlets that
   `requiresTrust` (uBO's `trusted-*`) only run for rules of trusted lists.
+- `GET /lists` rows also carry `invalid_count` (conversion errors + rejected + invalid extended
+  rules of the last build) and `needs_trust_count` (extended rules left off because the list is
+  not trusted), taken from the stored report (0 until a build has seen the list).
+- `POST /lists` and `POST /lists/catalogue/{id}` log a trust grant in the audit log (as
+  `PUT /lists/{id}` and a collection apply do) when the new list is trusted.
+- `POST /rules/test` uses the live decision (IP lists, the domain set, then the engine), without
+  touching statistics, and returns `list_id` / `list_name` of the list that owns the matching rule
+  or exception when known. Without `source_url` the request is tested as loaded from its own
+  site, so `$third-party` rules do not match.
 - `GET /lists/{id}/report`, `GET /rules/custom/report`: `ListReport` of the last build (detected
   format, network/cosmetic/ext/skipped/deduped/rejected counts, first parse issues, header metadata,
   content SHA). `conversion_errors` (lines that are not rules) and `rejected` (rules the engine's
@@ -205,6 +214,12 @@ disabled or the password is wrong.
   case-insensitive substring of the rule. `counts` covers the whole list whatever the filter.
   A list that is disabled or changed since the last build is judged on its own (`in_build`
   false). The cursor names the build and the text; a stale one gets `409 lines_changed`.
+  Seeking, for lists of any size: `from_line=<n>` starts at the first matching record at or after
+  source line n, `offset=<k>` at the k-th matching record (use one of `cursor`, `from_line`,
+  `offset`; `from_line` is at least 1). Every page carries `offset` (the position of its first
+  item among the `total` matches), `next_cursor` (more after it) and `prev_cursor` (more before
+  it; pass it as `cursor` to page upwards), so a viewer can hold a few pages and drop the rest.
+  A `duplicate` repeated inside its own list has `of_line`, the source line of the first copy.
 - `GET /engine/build`: `BuildSummary` with the build state (`idle`, `fetching`, `compiling`,
   `failed` with the error; a failed build leaves the previous engine serving), last build duration
   and time, domain-set size and handed-off rule counts per kind. `ext_stats` reports what the

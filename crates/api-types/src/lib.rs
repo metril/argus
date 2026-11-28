@@ -936,6 +936,13 @@ pub struct FilterListResponse {
     /// Every rule of the list is already provided by another rule: it adds nothing of its own.
     #[serde(default)]
     pub redundant: bool,
+    /// Lines the last build could not use: conversion errors, rejected rules and invalid
+    /// extended rules (from the stored report; 0 until a build has seen the list).
+    #[serde(default)]
+    pub invalid_count: usize,
+    /// Extended rules the last build left off because the list is not trusted.
+    #[serde(default)]
+    pub needs_trust_count: usize,
 }
 
 /// Filter lists per status, for the current search text.

@@ -148,7 +148,7 @@ pub fn Segmented(
                         }
                     >
                         {l}
-                        {counts.map(|c| view! { <span class="n">{move || c.get().get(idx).copied().unwrap_or(0).to_string()}</span> })}
+                        {counts.map(|c| view! { {move || c.get().get(idx).map(|n| view! { <span class="n">{n.to_string()}</span> })} })}
                     </button>
                 }
             }).collect_view()}

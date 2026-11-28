@@ -3,11 +3,13 @@
 
 mod build;
 mod catalogue;
+mod guard;
 mod lists;
 mod logic;
 mod my_rules;
 mod test_url;
 mod viewer;
+mod window;
 
 use leptos::prelude::*;
 
@@ -16,6 +18,7 @@ use crate::components::{Layout, Tabs};
 pub use viewer::FilterViewPage;
 
 use build::watch_build;
+use guard::{LeaveGuard, NavGuard};
 use lists::ListsTab;
 use my_rules::MyRulesTab;
 use test_url::TestUrlTab;
@@ -53,6 +56,8 @@ pub fn FiltersPage() -> impl IntoView {
     let tab = RwSignal::new(String::new());
     let dirty = RwSignal::new(false);
     let watch = watch_build();
+    let guard = NavGuard::new(dirty);
+    provide_context(guard);
 
     let items = Signal::derive(move || {
         vec![
@@ -78,6 +83,10 @@ pub fn FiltersPage() -> impl IntoView {
                     <p class="muted">"Block lists, your own rules and a way to test them."</p>
                 </div>
             </div>
+            <LeaveGuard guard=guard on_keep=Callback::new(move |()| {
+                crate::components::tabs::push_tab("rules", false);
+                tab.set("rules".to_string());
+            }) />
             <Tabs items=items active=tab label="Filters sections" />
             <div role="tabpanel" id="panel-lists" aria-labelledby="tab-lists" class="fl-panel" hidden=move || tab.get() != "lists">
                 <Show when=move || tab.get() == "lists">

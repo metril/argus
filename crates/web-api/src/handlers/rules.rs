@@ -206,8 +206,10 @@ pub async fn get_custom_report(State(state): State<Arc<AppState>>) -> ApiResult<
     Ok(Json(super::lists::report_dto("custom", &r, None)))
 }
 
-/// Would this request be blocked, and by which rule? Uses the live engine; statistics are not
-/// affected.
+/// Would this request be blocked, and by which rule? Uses the live engine, including the domain
+/// and IP lists; statistics are not affected. `list_id` and `list_name` name the list of the
+/// matching rule (or of the exception) when known. Without `source_url` the request is tested as
+/// loaded from its own site, so `$third-party` rules do not match; pass the page that loads it.
 #[utoipa::path(
     post, path = "/rules/test", tag = "rules",
     security(("bearer_auth" = ["rules:read"])),
@@ -221,9 +223,17 @@ pub async fn test_url(
     req.validate()?;
     let source = req.source_url.clone().unwrap_or_else(|| req.url.clone());
     let kind = req.resource_type.clone().unwrap_or_else(|| "other".into());
-    let engine = state.shared_engine.engine();
-    let r = filter_engine::RequestMatcher::check_request(&engine, &req.url, &source, &kind)
-        .map_err(|e| ApiError::ValidationError(e.to_string()))?;
+    // The live decision, as the proxy takes it: IP lists and the domain set (hosts-style lists)
+    // first, then the engine. Without the bookkeeping, so statistics are not affected.
+    let r = state.shared_engine.check_deferred(&req.url, &source, &kind);
+    let list_id = r.list_id.clone();
+    let list_name = match &list_id {
+        Some(id) => {
+            let (st, id) = (state.clone(), id.clone());
+            blocking(move || Ok(st.filter_store.get(&id)?.map(|l| l.name))).await?
+        }
+        None => None,
+    };
     Ok(Json(TestUrlResponse {
         blocked: r.blocked,
         important: r.important,
@@ -231,6 +241,8 @@ pub async fn test_url(
         exception_rule: r.exception_rule,
         redirected: r.redirect.is_some(),
         rewritten_url: r.rewritten_url,
+        list_id,
+        list_name,
     }))
 }
 

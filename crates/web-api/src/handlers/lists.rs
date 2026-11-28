@@ -26,6 +26,7 @@ use crate::state::{blocking, AppState};
 fn filter_list_response(state: &AppState, list: &filter_engine::FilterList) -> FilterListResponse {
     let status = state.filter_store.get_status(&list.id).unwrap_or_default();
     let attention = needs_attention(list, status.last_error.is_some()) || list.report_attention;
+    let (invalid_count, needs_trust_count) = report_figures(state, list);
     FilterListResponse {
         id: list.id.clone(),
         name: list.name.clone(),
@@ -41,7 +42,27 @@ fn filter_list_response(state: &AppState, list: &filter_engine::FilterList) -> F
         trusted: list.trusted,
         attention,
         redundant: list.redundant,
+        invalid_count,
+        needs_trust_count,
     }
+}
+
+/// `(invalid, needs trust)` of a list from its last build: recorded on the list by the build, or
+/// (for a list last built before it was recorded) read once from the stored report.
+fn report_figures(state: &AppState, list: &filter_engine::FilterList) -> (usize, usize) {
+    if let (Some(i), Some(t)) = (list.report_invalid, list.report_needs_trust) {
+        return (i, t);
+    }
+    state
+        .list_service
+        .report(&list.id)
+        .map(|r| {
+            (
+                r.error_count + r.rejected + r.ext_invalid,
+                r.ext_needs_trust,
+            )
+        })
+        .unwrap_or((0, 0))
 }
 
 /// A fetch error, or an enabled list that was never fetched / is over 7 days old. (The caller
@@ -225,6 +246,9 @@ pub async fn add_filter_list(
     let (st, l) = (state.clone(), list.clone());
     blocking(move || Ok(st.filter_store.upsert_durable(&l)?)).await?;
     info!("Filter list '{}' added by {}", req.id, p.username);
+    if list.trusted {
+        audit_trust_change(&state, &p, &list.id, true);
+    }
     state.list_service.trigger();
     Ok((
         StatusCode::CREATED,
@@ -1173,6 +1197,9 @@ pub async fn add_from_catalogue(
         "Filter list '{id}' added from the catalogue by {}",
         p.username
     );
+    if list.trusted {
+        audit_trust_change(&state, &p, &list.id, true);
+    }
     state.list_service.trigger();
     Ok((
         StatusCode::CREATED,

@@ -1,7 +1,6 @@
 //! The Lists tab: catalogue strip, toolbar, one row per list (virtual list, A-Z rail) and the
 //! build state.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
@@ -11,7 +10,8 @@ use uuid::Uuid;
 
 use super::build::{nudge_build_poll, BuildIndicator, BuildWatch};
 use super::catalogue::{CatalogueModal, CatalogueStore, CatalogueStrip};
-use super::logic::{count_text, remove_effect, removed_toast, RowExtra, RowStatus};
+use super::guard::NavGuard;
+use super::logic::{count_text, fetch_error_text, remove_effect, removed_toast, RowStatus};
 use crate::api::filters::{ago_rfc3339, FilterList, FilterListCounts};
 use crate::api::ApiClient;
 use crate::components::{
@@ -22,6 +22,8 @@ use crate::state::{use_app_state, Toast};
 use crate::utils::{copy_text, format_number};
 
 const PAGE_SIZE: u32 = 40;
+/// The A-Z rail shows only for more lists than this (and never when the rows stack).
+const RAIL_MIN: usize = 40;
 /// List container width under which rows stack as cards (matches the CSS container query).
 const NARROW_PX: i32 = 700;
 
@@ -65,13 +67,14 @@ fn list_narrow() -> bool {
 #[derive(Clone, Copy)]
 struct RowCtx {
     counts: RwSignal<Option<FilterListCounts>>,
-    extras: RwSignal<HashMap<String, RowExtra>>,
     store: CatalogueStore,
     reload: RwSignal<u32>,
 }
 
-/// Re-add a removed list with its old settings (the id is free again once it is deleted).
-fn restore(app: crate::state::AppState, f: FilterList, ctx: RowCtx) {
+/// Re-add a removed list with its old settings (the id is free again once it is deleted). A
+/// trusted list comes back trusted: the server logs that grant like any other trust change. A
+/// second Undo finds it already back and says so.
+pub(super) fn restore_list(app: crate::state::AppState, f: FilterList, after: Callback<()>) {
     wasm_bindgen_futures::spawn_local(async move {
         match ApiClient::new()
             .add_filter_list(
@@ -87,8 +90,16 @@ fn restore(app: crate::state::AppState, f: FilterList, ctx: RowCtx) {
         {
             Ok(_) => {
                 nudge_build_poll();
-                ctx.reload.update(|n| *n += 1);
-                app.success(format!("Restored {}", f.name));
+                after.run(());
+                app.success(if f.trusted {
+                    format!("Restored {}, and Trusted is on again.", f.name)
+                } else {
+                    format!("Restored {}", f.name)
+                });
+            }
+            Err(e) if e.code() == Some("already_exists") => {
+                after.run(());
+                app.info(format!("{} is already back.", f.name));
             }
             Err(e) => app.error(format!("Could not restore {}: {}", f.name, e.text())),
         }
@@ -119,31 +130,6 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
     let id = filter.id.clone();
     let r = live_row(feed.items, filter, |f: &FilterList| f.id.as_str());
     let arm = RwSignal::new(false);
-
-    // The build report adds "N invalid" and "N need Trusted"; fetched once per row per build.
-    {
-        let id = id.clone();
-        let inflight = StoredValue::new(false);
-        Effect::new(move |_| {
-            let have = ctx.extras.with(|m| m.contains_key(&id));
-            if have || inflight.get_value() {
-                return;
-            }
-            inflight.set_value(true);
-            let id = id.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let extra = ApiClient::new()
-                    .get_list_report(&id)
-                    .await
-                    .map(|rep| RowExtra::of(&rep))
-                    .unwrap_or_default();
-                let _ = ctx.extras.try_update(|m| {
-                    m.insert(id, extra);
-                });
-                inflight.set_value(false);
-            });
-        });
-    }
 
     let on_flag = {
         let (app, id) = (app.clone(), id.clone());
@@ -178,9 +164,17 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
     };
     let view_contents = {
         let (navigate, id) = (navigate.clone(), id.clone());
+        let guard = use_context::<NavGuard>();
         Callback::new(move |()| {
             remember_open(&id);
-            navigate(&format!("/filters/{id}"), Default::default());
+            let to = format!("/filters/{id}");
+            let go = |p: &str| navigate(p, Default::default());
+            match guard {
+                Some(g) => {
+                    g.go(&to, &go);
+                }
+                None => go(&to),
+            }
         })
     };
     let copy_url = {
@@ -219,7 +213,13 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                         let (app2, f2) = (app.clone(), f.clone());
                         app.show_toast(Toast::success(msg).with_action(
                             "Undo",
-                            Callback::new(move |()| restore(app2.clone(), f2.clone(), ctx)),
+                            Callback::new(move |()| {
+                                restore_list(
+                                    app2.clone(),
+                                    f2.clone(),
+                                    Callback::new(move |()| ctx.reload.update(|n| *n += 1)),
+                                )
+                            }),
                         ));
                         focus_list();
                     }
@@ -249,8 +249,10 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                 {move || if arm.get() {
                     view! { <span class="flr-warn">{r.with(remove_effect)}</span> }.into_any()
                 } else {
-                    let t = r.with(|f| count_text(f, ctx.extras.with(|m| m.get(&f.id).copied().unwrap_or_default())));
+                    let t = r.with(count_text);
+                    let err = r.with(|f| f.last_error.clone());
                     view! {
+                        {err.map(|e| view! { <span class="flr-warn">{fetch_error_text(&e)}</span>" \u{b7} " })}
                         <span>{t.main}</span>
                         {t.invalid.map(|x| view! { " \u{b7} "<span>{x}</span> })}
                         {t.needs_trust.map(|x| view! { " \u{b7} "<span class="flr-m">{x}</span> })}
@@ -392,13 +394,11 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
     let row_h = Signal::derive(move || if narrow.get() { 124.0 } else { 48.0 });
     let show_catalogue = RwSignal::new(false);
     let show_add = RwSignal::new(false);
-    let extras = RwSignal::new(HashMap::<String, RowExtra>::new());
 
     let store = CatalogueStore::new();
     store.load();
     let ctx = RowCtx {
         counts,
-        extras,
         store,
         reload,
     };
@@ -479,13 +479,11 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
         anchor_t.set_value(Some(Timeout::new(250, move || query_set(&[("fa", label)]))));
     });
 
-    // A build finished: refresh rows in place (scroll kept), drop cached report figures, and
-    // look at the catalogue again.
+    // A build finished: refresh rows in place (scroll kept) and look at the catalogue again.
     Effect::new(move |was: Option<u32>| {
         let n = watch.finished.get();
         if was.is_some_and(|w| w != n) {
             feed.refresh_loaded();
-            extras.update(|m| m.clear());
             store.load();
         }
         n
@@ -516,6 +514,24 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
         true
     });
 
+    let show_rail =
+        Memo::new(move |_| sort.get() == "name" && feed.total.get() > RAIL_MIN && !narrow.get());
+    let jump_letter = {
+        let app = app.clone();
+        Callback::new(move |l: char| {
+            let app = app.clone();
+            feed.reload(
+                Some(l.to_string()),
+                true,
+                Some(Callback::new(move |n: usize| {
+                    if n == 0 {
+                        dead.update(|d| d.push(l));
+                        app.info(format!("No lists starting with {}", l.to_ascii_uppercase()));
+                    }
+                })),
+            );
+        })
+    };
     let update_all = {
         let app = app.clone();
         move |_| {
@@ -541,7 +557,7 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
         counts
             .get()
             .map(|c| vec![c.all, c.on, c.off, c.attn])
-            .unwrap_or_else(|| vec![0; 4])
+            .unwrap_or_default()
     });
 
     view! {
@@ -587,15 +603,25 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
                 <Show
                     when=move || !feed.items.with(|v| v.is_empty()) || feed.error.get().is_some()
                     fallback=move || view! {
-                        <div class="empty">
-                            <b>{move || if feed.loading.get() { "Loading…" } else if !q.get().is_empty() || !mode.get().is_empty() { "No lists match" } else { "No lists yet" }}</b>
-                            {move || (!feed.loading.get() && (!q.get().is_empty() || !mode.get().is_empty())).then(|| view! {
-                                <button type="button" class="btn" style="margin-top:8px" on:click=move |_| {
-                                    q.set(String::new());
-                                    mode.set(String::new());
-                                }>"Clear filters"</button>
-                            })}
-                        </div>
+                        {move || if feed.loading.get() {
+                            view! {
+                                <ul class="flist sk" aria-hidden="true">
+                                    {(0..6).map(|_| view! { <li class="flr sk"><span class="sw-sk"></span><div class="flr-n"><i></i></div><div class="flr-s"><i></i></div><div class="flr-c"><i></i></div><div class="flr-u"><i></i></div><div class="flr-a"></div></li> }).collect_view()}
+                                </ul>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <div class="empty">
+                                    <b>{if !q.get().is_empty() || !mode.get().is_empty() { "No lists match" } else { "No lists yet" }}</b>
+                                    {(!q.get().is_empty() || !mode.get().is_empty()).then(|| view! {
+                                        <button type="button" class="btn" style="margin-top:8px" on:click=move |_| {
+                                            q.set(String::new());
+                                            mode.set(String::new());
+                                        }>"Clear filters"</button>
+                                    })}
+                                </div>
+                            }.into_any()
+                        }}
                     }
                 >
                     <div class="vwrap" id="fl-list-wrap">
@@ -612,27 +638,14 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
                             label="Filter lists"
                             as_list=true
                         />
-                        <nav class="azrail" aria-label="Jump to letter" class:inv=move || !(sort.get() == "name" && feed.total.get() > 12)>
-                            {LETTERS.iter().map(|&l| {
-                                let app = app.clone();
-                                view! {
-                                    <button type="button" disabled=move || dead.get().contains(&l)
-                                        on:click=move |_| {
-                                            let app = app.clone();
-                                            feed.reload(
-                                                Some(l.to_string()),
-                                                true,
-                                                Some(Callback::new(move |n: usize| {
-                                                    if n == 0 {
-                                                        dead.update(|d| d.push(l));
-                                                        app.info(format!("No lists starting with {}", l.to_ascii_uppercase()));
-                                                    }
-                                                })),
-                                            );
-                                        }>{l.to_ascii_uppercase().to_string()}</button>
-                                }
+                        <Show when=move || show_rail.get()>
+                        <nav class="azrail" aria-label="Jump to letter">
+                            {LETTERS.iter().map(|&l| view! {
+                                <button type="button" disabled=move || dead.get().contains(&l)
+                                    on:click=move |_| jump_letter.run(l)>{l.to_ascii_uppercase().to_string()}</button>
                             }).collect_view()}
                         </nav>
+                        </Show>
                     </div>
                 </Show>
                 <div class="vfoot" aria-live="polite">

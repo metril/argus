@@ -6,9 +6,12 @@ use std::collections::HashMap;
 use leptos::prelude::*;
 
 use super::build::nudge_build_poll;
-use super::logic::{applied_toast, collection_card, preview_vm, strip_vm, PreviewVm, StripVm};
+use super::logic::{
+    applied_toast, apply_outcome, collection_card, preview_vm, strip_vm, OutcomeVm, PreviewVm,
+    StripVm,
+};
 use super::{focus_soon, secs_since, secs_until};
-use crate::api::filters::{CatalogueEntryResponse, CatalogueResponse};
+use crate::api::filters::{ApplyCollectionResponse, CatalogueEntryResponse, CatalogueResponse};
 use crate::api::ApiClient;
 use crate::components::{ConfirmButton, Icon, Modal, Pill};
 use crate::state::use_app_state;
@@ -178,6 +181,9 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
         })
     };
     let preview = RwSignal::new(Option::<PreviewVm>::None);
+    // What the preview was made from, to compare with what the apply really did.
+    let previewed = StoredValue::new_local(None::<ApplyCollectionResponse>);
+    let outcome = RwSignal::new(Option::<OutcomeVm>::None);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let apply_id = format!("pv-apply-{id}");
@@ -189,6 +195,7 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
         move |_| {
             busy.set(true);
             error.set(None);
+            outcome.set(None);
             let (id, apply_id, cancel_id) = (id.clone(), apply_id.clone(), cancel_id.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 match ApiClient::new().apply_collection(&id, true).await {
@@ -198,6 +205,7 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
                             names.get(i).cloned().unwrap_or_else(|| i.to_string())
                         });
                         let focus = if vm.can_apply { apply_id } else { cancel_id };
+                        previewed.set_value(Some(r));
                         preview.set(Some(vm));
                         focus_soon(focus);
                     }
@@ -221,6 +229,13 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
                             .map(|c| super::logic::collection_title(&c))
                             .unwrap_or_default();
                         app.success(applied_toast(&title, &r));
+                        // What really happened, set against what the preview promised.
+                        let names = name_map(store);
+                        let name_of =
+                            |i: &str| names.get(i).cloned().unwrap_or_else(|| i.to_string());
+                        let was = previewed.get_value().unwrap_or_else(|| r.clone());
+                        outcome.set(Some(apply_outcome(&was, &r, &name_of)));
+                        previewed.set_value(None);
                         preview.set(None);
                         nudge_build_poll();
                         store.load();
@@ -245,6 +260,7 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
                             super::logic::count_noun(r.disabled.len(), "list", "lists")
                         ));
                         preview.set(None);
+                        outcome.set(None);
                         nudge_build_poll();
                         store.load();
                         on_changed.run(());
@@ -275,12 +291,26 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
                             <button type="button" class="btn" disabled=move || busy.get() || preview.get().is_some() on:click=open_preview>{label}</button>
                         })}
                         {card.can_turn_off.then(|| view! {
-                            <ConfirmButton large=true label="Turn all off" confirm_label="Turn all off?" cancel=true on_confirm=turn_off />
+                            <ConfirmButton large=true no_icon=true label="Turn all off" confirm_label="Turn all off?" cancel=true on_confirm=turn_off />
                         })}
                         {card.all_on.then(|| view! { <span class="muted">"All on."</span> })}
                     }
                 })}
             </div>
+            {move || outcome.get().map(|o| {
+                let surprised = !o.surprises.is_empty();
+                view! {
+                    <div class=if surprised { "banner warn cat-out" } else { "banner ok cat-out" } role="status">
+                        <Icon name=if surprised { "alert" } else { "check" } />
+                        <span class="bt">
+                            {surprised.then(|| view! { <b>"This is not what the preview showed. "</b> })}
+                            {o.surprises.iter().map(|x| view! { <span class="cat-sur">{x.clone()}</span> }).collect_view()}
+                            {o.lines.iter().map(|x| view! { <span class="cat-line">{x.clone()}</span> }).collect_view()}
+                        </span>
+                        <span class="ba"><button type="button" class="btn" on:click=move |_| outcome.set(None)>"Dismiss"</button></span>
+                    </div>
+                }
+            })}
             {move || preview.get().map(|p| {
                 let (apply_id, cancel_id) = (apply_id.clone(), cancel_id.clone());
                 let apply = apply.clone();
@@ -408,8 +438,8 @@ pub fn CatalogueModal(
     view! {
         <Modal title="Catalogue" open=open class="cat-modal" badge=badge>
             <p class="hint">
-                {move || store.view_model().map(|v| v.plain()).unwrap_or_else(|| "Catalogue not loaded yet".to_string())}
-                " \u{b7} Check each list's licence before use."
+                {move || store.view_model().map(|v| format!("{} \u{b7} ", v.status_line())).unwrap_or_else(|| "Catalogue not loaded yet \u{b7} ".to_string())}
+                "Check each list's licence before use."
             </p>
             {move || add_error.get().map(|e| view! { <div class="banner err" role="alert"><Icon name="alert" /><span class="bt">{e}</span></div> })}
             {move || (!coll_ids.get().is_empty()).then(|| view! {

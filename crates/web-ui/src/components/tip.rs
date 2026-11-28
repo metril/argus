@@ -116,11 +116,11 @@ pub fn Tip(
     view! {
         <span class="tip-wrap" node_ref=wrap
             on:mouseenter=move |_| open.set(true)
-            on:mouseleave=move |_| if !pinned.get_untracked() { open.set(false) }>
+            on:mouseleave=move |_| if !pinned.try_get_untracked().unwrap_or(true) { let _ = open.try_set(false); }>
             <button type="button" class=if as_badge { "tip badge" } else { "tip" }
                 aria-label=if as_badge { None } else { Some(label) } aria-describedby=id.clone()
                 on:focus=move |_| open.set(true)
-                on:blur=move |_| if !pinned.get_untracked() { open.set(false) }
+                on:blur=move |_| if !pinned.try_get_untracked().unwrap_or(true) { let _ = open.try_set(false); }
                 on:click=move |_| {
                     if pinned.get_untracked() {
                         close();
@@ -131,7 +131,7 @@ pub fn Tip(
                 }>
                 {if as_badge { view! { {badge} }.into_any() } else { view! { <Icon name="info" /> }.into_any() }}
             </button>
-            <span class="tipb" role="tooltip" id=id node_ref=bubble hidden=move || !open.get()>{text}</span>
+            <span class="tipb" role="tooltip" id=id node_ref=bubble hidden=move || !open.try_get().unwrap_or(false)>{text}</span>
         </span>
     }
 }

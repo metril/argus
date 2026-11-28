@@ -1,86 +1,36 @@
 //! My rules: the editor, Save in the card footer, and the per-line report from the classifier.
 
-use api_types::ValidateRulesResponse;
-use gloo_timers::callback::Timeout;
-use leptos::prelude::*;
-use leptos_router::hooks::use_navigate;
-use wasm_bindgen::{closure::Closure, JsCast};
-
 use super::build::nudge_build_poll;
 use super::logic::{editor_status, is_problem, line_from_validate, pill_kind, rule_count, verdict};
 use crate::api::ApiClient;
-use crate::components::{Icon, Pill, Segmented};
+use crate::components::{ConfirmButton, Icon, Pill, Segmented};
 use crate::state::use_app_state;
+use api_types::ValidateRulesResponse;
+use gloo_timers::callback::Timeout;
+use leptos::prelude::*;
 
 const LINE_PX: i32 = 19;
 
-/// Ask before leaving the page while `dirty`: closing or reloading the tab (the browser's own
-/// prompt) and in-app links (a banner with Leave / Keep editing).
-#[component]
-fn LeaveGuard(dirty: RwSignal<bool>) -> impl IntoView {
-    let navigate = use_navigate();
-    let pending = RwSignal::new(Option::<String>::None);
-    let unload = window_event_listener_untyped("beforeunload", move |ev: web_sys::Event| {
-        if dirty.try_get_untracked().unwrap_or(false) {
-            ev.prevent_default();
-        }
-    });
-    // Capture phase, so it runs before the router follows the link.
-    let click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |ev: web_sys::MouseEvent| {
-        if !dirty.try_get_untracked().unwrap_or(false) || ev.default_prevented() {
-            return;
-        }
-        let href = ev
-            .target()
-            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-            .and_then(|e| e.closest("a[href]").ok().flatten())
-            .and_then(|a| a.get_attribute("href"));
-        if let Some(h) = href.filter(|h| h.starts_with('/') && !h.starts_with("//")) {
-            ev.prevent_default();
-            ev.stop_propagation();
-            pending.set(Some(h));
-        }
-    });
-    if let Some(w) = web_sys::window() {
-        let _ = w.add_event_listener_with_callback_and_bool(
-            "click",
-            click.as_ref().unchecked_ref(),
-            true,
-        );
+const DRAFT_KEY: &str = "argus.filters.my-rules.draft";
+
+/// The unsaved text kept for this browser tab (`sessionStorage`), if any.
+fn draft_load() -> Option<String> {
+    web_sys::window()?
+        .session_storage()
+        .ok()??
+        .get_item(DRAFT_KEY)
+        .ok()?
+}
+
+fn draft_save(text: &str) {
+    if let Some(Ok(Some(st))) = web_sys::window().map(|w| w.session_storage()) {
+        let _ = st.set_item(DRAFT_KEY, text);
     }
-    let holder = StoredValue::new_local(Some((unload, click)));
-    on_cleanup(move || {
-        holder.try_update_value(|h| {
-            if let Some((u, c)) = h.take() {
-                u.remove();
-                if let Some(w) = web_sys::window() {
-                    let _ = w.remove_event_listener_with_callback_and_bool(
-                        "click",
-                        c.as_ref().unchecked_ref(),
-                        true,
-                    );
-                }
-            }
-        });
-    });
-    view! {
-        {move || pending.get().map(|to| {
-            let navigate = navigate.clone();
-            view! {
-                <div class="banner warn" role="alertdialog" aria-label="Unsaved rules">
-                    <Icon name="alert" />
-                    <span class="bt"><b>"You have unsaved rules."</b>" Leave without saving them?"</span>
-                    <span class="ba">
-                        <button type="button" class="btn" on:click=move |_| pending.set(None)>"Keep editing"</button>
-                        <button type="button" class="btn danger" on:click=move |_| {
-                            dirty.set(false);
-                            pending.set(None);
-                            navigate(&to, Default::default());
-                        }>"Leave"</button>
-                    </span>
-                </div>
-            }
-        })}
+}
+
+fn draft_clear() {
+    if let Some(Ok(Some(st))) = web_sys::window().map(|w| w.session_storage()) {
+        let _ = st.remove_item(DRAFT_KEY);
     }
 }
 
@@ -98,11 +48,29 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
     let report = RwSignal::new(Option::<ValidateRulesResponse>::None);
     let report_err = RwSignal::new(Option::<String>::None);
     let only_issues = RwSignal::new(false);
+    // The filter follows the report until the user picks one.
+    let picked = RwSignal::new(false);
+    let restored = RwSignal::new(false);
+    let draft_t = StoredValue::new_local(None::<Timeout>);
     let ta: NodeRef<leptos::html::Textarea> = NodeRef::new();
     let debounce = StoredValue::new_local(None::<Timeout>);
     let seq = StoredValue::new(0u32);
 
     Effect::new(move |_| dirty.set(text.get() != saved.get()));
+    // Whatever is typed is kept for this tab, so a reload or a stray click never loses it.
+    Effect::new(move |_| {
+        let (t, s, ok) = (text.get(), saved.get(), loaded.get());
+        if !ok {
+            return;
+        }
+        draft_t.set_value(Some(Timeout::new(250, move || {
+            if t == s {
+                draft_clear();
+            } else {
+                draft_save(&t);
+            }
+        })));
+    });
 
     let check = move || {
         let t = text.get_untracked();
@@ -137,7 +105,10 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
         wasm_bindgen_futures::spawn_local(async move {
             match ApiClient::new().get_custom_rules().await {
                 Ok((resp, tag)) => {
-                    let _ = text.try_set(resp.rules.clone());
+                    // Text typed before a reload or a close comes back, with a notice.
+                    let draft = draft_load().filter(|d| *d != resp.rules);
+                    let _ = restored.try_set(draft.is_some());
+                    let _ = text.try_set(draft.unwrap_or_else(|| resp.rules.clone()));
                     let _ = saved.try_set(resp.rules);
                     let _ = etag.try_set(tag);
                     let _ = load_err.try_set(None);
@@ -157,15 +128,13 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
     };
     load();
 
-    let save = {
+    // Save `text` with `tag`; a 412 means the rules changed somewhere else.
+    let save_with = {
         let app = app.clone();
-        move |_| {
+        move |tag: String| {
             saving.set(true);
             save_err.set(None);
-            let (rules, tag) = (
-                text.get_untracked(),
-                etag.get_untracked().unwrap_or_default(),
-            );
+            let rules = text.get_untracked();
             let app = app.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 match ApiClient::new().update_custom_rules(&rules, &tag).await {
@@ -173,13 +142,12 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
                         etag.set(new_tag);
                         saved.set(rules);
                         conflict.set(false);
+                        restored.set(false);
+                        draft_clear();
                         nudge_build_poll();
                         app.success("Rules saved, engine recompiling");
                     }
-                    Err(crate::api::ApiError::Conflict(m)) => {
-                        let _ = m;
-                        conflict.set(true);
-                    }
+                    Err(crate::api::ApiError::Conflict(_)) => conflict.set(true),
                     Err(e) => {
                         save_err.set(Some(format!("The rules could not be saved: {}", e.text())))
                     }
@@ -188,6 +156,51 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
             });
         }
     };
+    let save = {
+        let save_with = save_with.clone();
+        move |_| save_with(etag.get_untracked().unwrap_or_default())
+    };
+    // Take the current ETag without touching the text. With `then_save`, save right away.
+    let take_etag = {
+        let save_with = save_with.clone();
+        move |then_save: bool| {
+            saving.set(true);
+            save_err.set(None);
+            let save_with = save_with.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                match ApiClient::new().custom_rules_etag().await {
+                    Ok(tag) => {
+                        etag.set(tag.clone());
+                        conflict.set(false);
+                        saving.set(false);
+                        if then_save {
+                            save_with(tag.unwrap_or_default());
+                        }
+                    }
+                    Err(e) => {
+                        saving.set(false);
+                        save_err.set(Some(format!(
+                            "Could not check the saved rules: {}. Try again.",
+                            e.text()
+                        )));
+                    }
+                }
+            });
+        }
+    };
+    let keep_mine = {
+        let take_etag = take_etag.clone();
+        move |_| take_etag(true)
+    };
+    let keep_editing = {
+        let take_etag = take_etag.clone();
+        move |_| take_etag(false)
+    };
+    let reload_theirs = Callback::new(move |()| {
+        draft_clear();
+        restored.set(false);
+        load();
+    });
 
     let go_to_line = move |n: usize| {
         let Some(el) = ta.get_untracked() else { return };
@@ -215,12 +228,17 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
         })
     });
     let problems = Signal::derive(move || rows.with(|r| r.iter().filter(|x| x.1).count()));
+    Effect::new(move |_| {
+        let p = problems.get();
+        if !picked.get_untracked() {
+            only_issues.set(p > 0);
+        }
+    });
     let seg_value =
         Signal::derive(move || if only_issues.get() { "issues" } else { "all" }.to_string());
     let seg_counts = Signal::derive(move || vec![rows.with(|r| r.len()), problems.get()]);
 
     view! {
-        <LeaveGuard dirty=dirty />
         {move || load_err.get().map(|e| view! {
             <div class="banner err" role="alert"><Icon name="alert" /><span class="bt">{e}</span>
                 <span class="ba"><button type="button" class="btn" on:click=move |_| load()>"Retry"</button></span></div>
@@ -235,12 +253,20 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
                     text.set(event_target_value(&ev));
                     debounce.set_value(Some(Timeout::new(450, check)));
                 }></textarea>
+            {move || restored.get().then(|| view! {
+                <div class="banner info" role="status"><Icon name="info" />
+                    <span class="bt"><b>"Your unsaved changes were restored."</b>" They were kept in this tab. Save to keep them, or discard them."</span>
+                    <span class="ba">
+                        <ConfirmButton large=true no_icon=true cancel=true label="Discard" confirm_label="Discard my changes?" on_confirm=reload_theirs />
+                    </span></div>
+            })}
             {move || conflict.get().then(|| view! {
                 <div class="banner warn" role="alert"><Icon name="alert" />
-                    <span class="bt"><b>"These rules changed somewhere else."</b>" Reloading replaces what you typed with the saved version."</span>
+                    <span class="bt"><b>"These rules changed somewhere else."</b>" Choose what happens to what you typed."</span>
                     <span class="ba">
-                        <button type="button" class="btn" on:click=move |_| conflict.set(false)>"Keep editing"</button>
-                        <button type="button" class="btn" on:click=move |_| load()>"Reload"</button>
+                        <ConfirmButton large=true no_icon=true cancel=true label="Reload theirs" confirm_label="Discard mine?" on_confirm=reload_theirs />
+                        <button type="button" class="btn" disabled=move || saving.get() on:click=keep_editing.clone()>"Keep editing"</button>
+                        <button type="button" class="btn" disabled=move || saving.get() on:click=keep_mine.clone()>"Keep mine"</button>
                     </span></div>
             })}
             {move || save_err.get().map(|e| view! { <div class="banner err" role="alert"><Icon name="alert" /><span class="bt">{e}</span></div> })}
@@ -256,7 +282,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
             <span class="tbr">
                 <Segmented label="Show report lines" options=vec![("all".to_string(), "All".to_string()), ("issues".to_string(), "Need attention".to_string())]
                     value=seg_value counts=seg_counts
-                    on_change=Callback::new(move |v: String| only_issues.set(v == "issues")) />
+                    on_change=Callback::new(move |v: String| { picked.set(true); only_issues.set(v == "issues") }) />
             </span>
         </div>
         {move || report_err.get().map(|e| view! { <div class="banner err" role="alert"><Icon name="alert" /><span class="bt">{e}</span></div> })}
@@ -270,7 +296,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
                         return view! { <div class="empty">{msg}</div> }.into_any();
                     }
                     shown.into_iter().map(|(n, _, l)| {
-                        let v = verdict(&l, false);
+                        let v = verdict(&l, false, "");
                         let rule = l.rule.clone();
                         let bad = v.tone != super::logic::Tone::None;
                         let tone_bad = v.tone == super::logic::Tone::Bad;
@@ -279,7 +305,7 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
                                 <button type="button" class="ln mono lnbtn" aria-label=format!("Go to line {n} in the editor") on:click=move |_| go_to_line(n)>{n}</button>
                                 <code title=l.rule.clone() on:click=move |_| go_to_line(n)>{rule}</code>
                                 <span class="ls"><Pill kind=pill_kind(v.pill) text=v.pill /></span>
-                                <span class="why muted">{v.text.clone()}</span>
+                                <span class="why muted" title=v.raw.clone()>{v.text.clone()}</span>
                             </div>
                         }
                     }).collect_view().into_any()
