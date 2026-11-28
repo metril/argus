@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
+import { Select } from '../select';
 import { makeCookie, siteOf } from '../../lib/cookiejar/model';
 import type { RuleSet } from '../../lib/cookiejar/rules';
 import { errText, useClient } from './client';
@@ -32,16 +33,14 @@ export function RulesTab({ site }: { site: string }) {
 
   return (
     <div class="cm-body">
-      {err && <div class="banner err" role="alert"><span class="bt">{err}</span></div>}
+      {err && <div class="banner it md err" role="alert"><span class="bt">{err}</span></div>}
       <div class="rgrid">
         <div class="card rows full">
           <div class="srow center">
             <Sw on={rules.autoDelete.enabled} label="Auto-delete" onChange={(v) => void apply({ autoDelete: { enabled: v, delayMinutes: rules.autoDelete.delayMinutes } })} />
             <span>
               Delete cookies for sites not on the keep list{' '}
-              <select class="select inl" aria-label="Wait" value={String(rules.autoDelete.delayMinutes)} onChange={(e) => void apply({ autoDelete: { enabled: rules.autoDelete.enabled, delayMinutes: Number(targetValue(e)) } })}>
-                {delayOpts.map(([m, l]) => <option key={m} value={String(m)}>{l}</option>)}
-              </select>{' '}
+              <Select cls="inl" label="Wait" value={String(rules.autoDelete.delayMinutes)} onChange={(v) => void apply({ autoDelete: { enabled: rules.autoDelete.enabled, delayMinutes: Number(v) } })} options={delayOpts.map(([m, l]) => ({ v: String(m), l }))} />{' '}
               after the last tab closes
             </span>
           </div>

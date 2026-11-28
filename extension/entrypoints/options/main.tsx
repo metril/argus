@@ -86,7 +86,7 @@ function App() {
         <>
           <section class="card">
             <h2>This browser</h2>
-            <BrowserCard sub="Filter this browser." />
+            <BrowserCard inline sub="Filter this browser." />
           </section>
           <Permissions url={s.argusUrl} />
         </>

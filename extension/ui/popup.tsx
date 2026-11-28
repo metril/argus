@@ -140,7 +140,7 @@ export function App() {
         </div>
         {/* Full-width rows that belong under the grid go here. */}
         <div class="pslot" data-testid="actions-slot">
-          {site && <SiteBypassRow st={bp} reload={() => { if (tabId !== undefined) void browser.tabs.reload(tabId); }} onSignIn={() => setSwitching(true)} />}
+          {site && <SiteBypassRow st={bp} reloadElsewhere={sw.changed} reload={() => { if (tabId !== undefined) void browser.tabs.reload(tabId); }} onSignIn={() => setSwitching(true)} />}
         </div>
         {armErr && <div class="note" data-testid="arm-error">Could not start on this page.</div>}
         {site && <SiteRulesCard site={site} sr={sr} />}

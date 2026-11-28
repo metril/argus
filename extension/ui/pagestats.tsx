@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { CATEGORIES, CATEGORY_LABELS, fetchFilterStats, fetchTimeseries, getSiteState, setSiteOff, type FilterStats, type Series, type SeriesRange, type Settings } from '../lib/api';
 import { chartData, type CategoryPick } from '../lib/chart';
 import { blockedTotal, percent, registrableDomain, totalRequests, type TabStats } from '../lib/stats';
+import { Select } from './select';
 import { isThirdParty } from '../lib/siterules';
 import { GridToggle, type SiteRules } from './siterules';
 import { Banner, Switch } from './components';
@@ -96,10 +97,7 @@ export function StatsView({ settings, onScope }: { settings: Settings; onScope: 
       <section class="card" data-testid="chart-card">
         <Segmented<SeriesRange> label="Range" cls="wide" value={range} onChange={setRange} options={RANGES.map((r) => ({ v: r.id, l: r.label }))} />
         <div class="chart-bar">
-          <select class="in" aria-label="Category" value={cat} onChange={(e) => setCat((e.target as HTMLSelectElement).value as CategoryPick)}>
-            <option value="all">All</option>
-            {CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABELS[c]}</option>)}
-          </select>
+          <Select<CategoryPick> label="Category" value={cat} onChange={setCat} options={[{ v: 'all', l: 'All' }, ...CATEGORIES.map((c) => ({ v: c as CategoryPick, l: CATEGORY_LABELS[c] }))]} />
         </div>
         <BlockedChart series={series} range={range} cat={cat} />
       </section>
@@ -139,10 +137,10 @@ export function useSiteSwitch(settings: Settings, site: string, onScope: () => v
 export function SiteToggle({ site, st }: { site: string; st: SiteSwitchState }) {
   if (st.off === undefined) return null;
   return (
-    <label class="tog" data-testid="site-switch">
-      On this site
+    <div class="tog" data-testid="site-switch">
       <Switch on={!st.off} label={`Argus on ${site}`} onChange={st.toggle} />
-    </label>
+      <span aria-hidden="true">On this site</span>
+    </div>
   );
 }
 

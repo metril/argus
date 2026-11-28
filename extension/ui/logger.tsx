@@ -4,6 +4,8 @@ import { applyFilters, exportText, noFilters, statusLabel, STATUS_KEYS, STATUS_L
 import type { LogRow } from '../lib/logs';
 import { makeRule, type RuleOptions } from '../lib/rulegen';
 import { hostnameOf, registrableDomain } from '../lib/stats';
+import { Segmented, SwRow } from './cookies/kit';
+import { Select } from './select';
 import { settings } from './store';
 
 const MAX_SHOWN = 1000;
@@ -70,10 +72,11 @@ export function Logger() {
     <div class="lg">
       <header class="lg-bar">
         <span class="brand">Argus logger</span>
-        <select class="in lg-tab" aria-label="Tab" value={tabId ?? ''} onChange={(e) => setTabId(Number((e.target as HTMLSelectElement).value))}>
-          {tabs.map((t) => <option key={t.id} value={t.id}>{(t.title || t.url).slice(0, 80)}</option>)}
-          {tabId !== undefined && !tabs.some((t) => t.id === tabId) && <option value={tabId}>Tab {tabId}</option>}
-        </select>
+        <Select label="Tab" cls="lg-tab" value={tabId === undefined ? '' : String(tabId)} onChange={(v) => setTabId(Number(v))}
+          options={[
+            ...tabs.map((t) => ({ v: String(t.id), l: (t.title || t.url).slice(0, 80) })),
+            ...(tabId !== undefined && !tabs.some((t) => t.id === tabId) ? [{ v: String(tabId), l: `Tab ${tabId}` }] : []),
+          ]} />
         <input class="in lg-search" type="search" placeholder="Search URL, rule, list" aria-label="Search" value={filters.search} onInput={(e) => set({ search: (e.target as HTMLInputElement).value })} />
         <button type="button" class="btn" onClick={() => (paused ? resume() : setPaused(true))}>{paused ? 'Resume' : 'Pause'}</button>
         <button type="button" class="btn" onClick={clear}>Clear</button>
@@ -86,25 +89,25 @@ export function Logger() {
         <span class="sepv" />
         {TYPE_KEYS.map((k: TypeKey) => <Chip key={k} on={filters.types.has(k)} onClick={() => set({ types: toggled(filters.types, k) })}>{TYPE_LABELS[k]}</Chip>)}
       </div>
-      {!settings.value?.token && <div class="note">Sign in from the extension popup to see the log.</div>}
-      <div class="lg-scroll">
+      {!settings.value?.token && <div class="note" role="status">Sign in from the extension popup to see the log.</div>}
+      <div class="lg-scroll" hidden={shown.length === 0}>
         <table class="lg-tbl" data-testid="log-table">
           <thead><tr><th>Time</th><th>Status</th><th>URL</th><th>Type</th><th>Rule</th><th>List</th></tr></thead>
           <tbody>
             {shown.map((r) => (
               <tr key={r.seq} class={`o-${r.outcome}`} tabIndex={0} onClick={() => setPicked(r)} onKeyDown={(e) => { if (e.key === 'Enter') setPicked(r); }}>
-                <td class="mono">{timeOf(r.time)}</td>
-                <td><span class={`st st-${r.outcome}`}>{statusLabel(r)}</span>{r.user_rule && <span class="st st-user">user</span>}</td>
-                <td class="mono u" title={r.url}>{r.url}{r.third_party === true && <span class="tp"> 3p</span>}</td>
-                <td>{TYPE_LABELS[typeKey(r.type)]}</td>
-                <td class="mono u" title={r.rule ?? ''}>{r.rule ?? ''}</td>
-                <td class="u">{r.list_name ?? r.list_id ?? ''}</td>
+                <td class="mono" data-label="Time">{timeOf(r.time)}</td>
+                <td data-label="Status"><span class={`st st-${r.outcome}`}>{statusLabel(r)}</span>{r.user_rule && <span class="st st-user">user</span>}</td>
+                <td class="mono u url" data-label="URL" title={r.url}>{r.url}{r.third_party === true && <span class="tp"> 3p</span>}</td>
+                <td data-label="Type">{TYPE_LABELS[typeKey(r.type)]}</td>
+                <td class="mono u" data-label="Rule" title={r.rule ?? ''}>{r.rule ?? ''}</td>
+                <td class="u" data-label="List">{r.list_name ?? r.list_id ?? ''}</td>
               </tr>
             ))}
           </tbody>
         </table>
-        {shown.length === 0 && <div class="note">{rows.length ? 'No request matches the filters.' : 'No requests logged for this tab yet. Reload the page.'}</div>}
       </div>
+      {shown.length === 0 && <div class="lg-empty muted" role="status" data-testid="log-empty">{rows.length ? 'No request matches the filters.' : 'No requests logged for this tab yet. Reload the page.'}</div>}
       {picked && <RuleDialog row={picked} onClose={() => setPicked(undefined)} />}
     </div>
   );
@@ -135,20 +138,17 @@ export function RuleDialog({ row, onClose }: { row: LogEntry; onClose: () => voi
     else if (r.scope) setMsg('Sign in again from the popup to allow creating rules.');
     else setMsg(r.status === 400 ? `Argus rejected this rule: ${r.message ?? 'it is not an accepted rule.'}` : 'Could not save. Try again.');
   };
-  const Radio = <K extends 'action' | 'scope' | 'match'>(k: K, v: RuleOptions[K], label: string) => (
-    <label><input type="radio" name={k} checked={opts[k] === v} onChange={() => upd({ [k]: v } as Partial<RuleOptions>)} /> {label}</label>
-  );
   return (
     <div class="dlg-scrim" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="dlg" role="dialog" aria-modal="true" aria-label="Create rule" data-testid="rule-dialog">
         <h2>Create a rule</h2>
         <div class="mono u2">{row.url}</div>
-        <fieldset><legend class="lbl">Action</legend>{Radio('action', 'block', 'Block')}{Radio('action', 'unblock', 'Unblock (exception)')}</fieldset>
-        <fieldset><legend class="lbl">Scope</legend>{Radio('scope', 'site', `Only on ${opts.site || 'this site'}`)}{Radio('scope', 'everywhere', 'Everywhere')}</fieldset>
-        <fieldset><legend class="lbl">Match</legend>{Radio('match', 'url', 'Exact URL')}{Radio('match', 'path', 'Path prefix')}{Radio('match', 'host', 'Whole host')}</fieldset>
+        <fieldset><legend class="lbl">Action</legend><Segmented<RuleOptions['action']> label="Action" value={opts.action} onChange={(v) => upd({ action: v })} options={[{ v: 'block', l: 'Block' }, { v: 'unblock', l: 'Unblock (exception)' }]} /></fieldset>
+        <fieldset><legend class="lbl">Scope</legend><Segmented<RuleOptions['scope']> label="Scope" value={opts.scope} onChange={(v) => upd({ scope: v })} options={[{ v: 'site', l: `Only on ${opts.site || 'this site'}` }, { v: 'everywhere', l: 'Everywhere' }]} /></fieldset>
+        <fieldset><legend class="lbl">Match</legend><Segmented<RuleOptions['match']> label="Match" value={opts.match} onChange={(v) => upd({ match: v })} options={[{ v: 'url', l: 'Exact URL' }, { v: 'path', l: 'Path prefix' }, { v: 'host', l: 'Whole host' }]} /></fieldset>
         <fieldset>
-          <label><input type="checkbox" checked={opts.thirdParty} onChange={(e) => upd({ thirdParty: (e.target as HTMLInputElement).checked })} /> Third-party only</label>
-          <label><input type="checkbox" checked={opts.important} onChange={(e) => upd({ important: (e.target as HTMLInputElement).checked })} /> Important</label>
+          <SwRow on={opts.thirdParty} label="Third-party only" onChange={(v) => upd({ thirdParty: v })} />
+          <SwRow on={opts.important} label="Important" onChange={(v) => upd({ important: v })} />
         </fieldset>
         <label class="fld"><span class="lbl">Rule</span>
           <input class="in mono" aria-label="Rule text" value={text} onInput={(e) => { setEdited(true); setText((e.target as HTMLInputElement).value); }} />
