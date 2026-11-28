@@ -15,6 +15,7 @@ pub mod palette;
 pub mod pill;
 pub mod profile_selector;
 pub mod sidebar;
+pub mod spark;
 pub mod tabs;
 pub mod tip;
 pub mod toast;

@@ -981,6 +981,9 @@ pub struct TrafficTopHost {
     /// Hosts folded together after eviction or idleness.
     #[serde(default)]
     pub other: bool,
+    /// Bytes of this host by how the proxy handled them.
+    #[serde(default)]
+    pub handling: TrafficHandling,
 }
 
 /// A row of the traffic table: one device (`group=device`) or one host (`group=host`).
@@ -1024,6 +1027,12 @@ pub struct TrafficRowDto {
 pub struct TrafficTotals {
     pub up: u64,
     pub down: u64,
+    /// Current smoothed bytes per second over all rows the caller may see (not only the
+    /// returned ones).
+    #[serde(default)]
+    pub up_rate: f64,
+    #[serde(default)]
+    pub down_rate: f64,
 }
 
 /// Traffic accounting snapshot. Poll every `interval_ms` or so and draw `*_rate`.
@@ -1035,6 +1044,11 @@ pub struct TrafficResponse {
     /// Server time (RFC 3339) and in Unix milliseconds.
     pub at: String,
     pub at_ms: u64,
+    /// When the counters started or were last reset (RFC 3339) and in Unix milliseconds.
+    #[serde(default)]
+    pub since: String,
+    #[serde(default)]
+    pub since_ms: u64,
     /// How often the figures are refreshed on the server.
     pub interval_ms: u64,
     /// Whether per-host figures are included (they need `logs:read` besides `stats:read`).

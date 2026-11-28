@@ -289,6 +289,12 @@ profile-restricted token) clears them. `GET /stats/proxy` and `/system/metrics` 
 `requests.bytes_received` (from clients) and `requests.bytes_sent` (to clients); these were always 0
 before and are now real. They reset with the traffic counters.
 
+The response also carries `since` / `since_ms` (when the counters started or were last reset),
+`totals.up_rate` / `totals.down_rate` (the current rates over every device the caller may see,
+not only the returned `limit` rows) and, on each `top_hosts` entry, a `handling` split like the
+host rows have. The reset is audited like every other write (`POST /stats/traffic/reset`, scope
+`stats:reset`, actor and token).
+
 ## Recently blocked requests
 
 `GET /stats/blocked/recent` reads the engine's bounded ring (newest first, paginated) and filters by

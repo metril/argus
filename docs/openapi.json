@@ -7747,6 +7747,15 @@
             },
             "type": "array"
           },
+          "since": {
+            "description": "When the counters started or were last reset (RFC 3339) and in Unix milliseconds.",
+            "type": "string"
+          },
+          "since_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "totals": {
             "$ref": "#/components/schemas/TrafficTotals",
             "description": "Totals the caller may see (all devices, or those of its profiles)."
@@ -7882,6 +7891,10 @@
             "format": "double",
             "type": "number"
           },
+          "handling": {
+            "$ref": "#/components/schemas/TrafficHandling",
+            "description": "Bytes of this host by how the proxy handled them."
+          },
           "host": {
             "type": "string"
           },
@@ -7917,10 +7930,19 @@
             "minimum": 0,
             "type": "integer"
           },
+          "down_rate": {
+            "format": "double",
+            "type": "number"
+          },
           "up": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "up_rate": {
+            "description": "Current smoothed bytes per second over all rows the caller may see (not only the\nreturned ones).",
+            "format": "double",
+            "type": "number"
           }
         },
         "required": [

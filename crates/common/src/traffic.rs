@@ -57,5 +57,7 @@ pub struct TrafficSnapshot {
     /// Exact process-wide totals since start or the last reset.
     pub up_total: u64,
     pub down_total: u64,
+    /// Unix milliseconds when the counters started or were last reset.
+    pub since_ms: u64,
     pub devices: Vec<DeviceTraffic>,
 }
