@@ -1121,10 +1121,12 @@ pub fn apply_outcome(
                 continue;
             }
             taken.push(i);
+            let trusted = actual.trust.contains(i);
             items.push(OutcomeItem {
                 name: name_of(i),
-                extra: !was.contains(i),
-                trusted: actual.trust.contains(i),
+                // Trust the preview did not promise is a surprise too.
+                extra: !was.contains(i) || (trusted && !preview.trust.contains(i)),
+                trusted,
             });
         }
         if !items.is_empty() {
@@ -2141,6 +2143,17 @@ mod tests {
         assert!(apply_outcome(&shown, &resp(&[], &[], &[], &[]), &name)
             .rows
             .is_empty());
+    }
+
+    #[test]
+    fn trust_the_preview_did_not_show_is_flagged() {
+        let name = |i: &str| i.to_uppercase();
+        let shown = resp(&["a"], &[], &[], &[]);
+        let same = apply_outcome(&shown, &resp(&["a"], &[], &["a"], &[]), &name);
+        assert!(same.surprised, "a is now trusted but the preview said not");
+        assert!(same.rows[0].items[0].extra && same.rows[0].items[0].trusted);
+        let both = resp(&["a"], &[], &["a"], &[]);
+        assert!(!apply_outcome(&both, &both.clone(), &name).surprised);
     }
 
     #[test]

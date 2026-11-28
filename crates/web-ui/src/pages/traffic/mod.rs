@@ -81,7 +81,7 @@ fn measure_spark(wrap: NodeRef<leptos::html::Div>, w: RwSignal<f64>) {
             .flatten()
             .map(|s| s.client_width() as f64)
             .filter(|v| *v > 100.0)
-            .unwrap_or_else(|| el.client_width() as f64 - 32.0);
+            .unwrap_or_else(|| el.client_width() as f64 - 32.0 - 72.0);
         if px > 100.0 && w.try_get_untracked().is_some_and(|c| (c - px).abs() > 0.5) {
             let _ = w.try_set(px);
         }
@@ -426,7 +426,7 @@ fn TrafficBody() -> impl IntoView {
     let history = RwSignal::new(History::default());
     let hover = RwSignal::new(false);
     let card: NodeRef<leptos::html::Div> = NodeRef::new();
-    let spark_w = RwSignal::new(spark_width());
+    let spark_w = RwSignal::new(spark_width() - 72.0);
     let dev = Rows::new();
     let hosts = Rows::new();
     let tops = RwSignal::new(true);

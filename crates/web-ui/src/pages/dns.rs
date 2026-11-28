@@ -353,7 +353,7 @@ pub fn DnsPage() -> impl IntoView {
             <p class="form-help">
                 "How Argus resolves names for its own connections to websites. It is not a DNS server and does not filter by DNS; blocking happens on the requests themselves."
             </p>
-            <div class="settings-grid">
+            <div class="settings-grid dns-grid">
                 <Card title="Upstream servers" sub="One per line, AdGuard syntax. Empty uses the system resolver." class="settings-card">
                     <ListBox
                         label="Upstreams"
@@ -419,7 +419,7 @@ pub fn DnsPage() -> impl IntoView {
                     {toggle("Optimistic caching", "Answer from an expired cache entry at once and refresh it in the background.", form.optimistic)}
                 </Card>
 
-                <Card title="Options" class="settings-card">
+                <Card title="Options" sub="Validation, IPv6 and client subnet." class="settings-card">
                     {toggle("DNSSEC validation", "Refuse answers that fail validation. Names in unsigned zones still resolve.", form.dnssec)}
                     {toggle("IPv6 (AAAA)", "Off: only IPv4 addresses are used.", form.ipv6)}
                     <div class="field">

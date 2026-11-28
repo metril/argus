@@ -50,7 +50,7 @@ pub fn Protected(children: Children) -> impl IntoView {
         <Show when=move || checked.get() && user.get().is_none() && error.get().is_some()>
             <div class="auth-wrap">
                 <div class="reg-card">
-                    <h2>"Can't reach the server"</h2>
+                    <h1>"Can't reach the server"</h1>
                     <span class="err" role="alert">{move || error.get().unwrap_or_default()}</span>
                     <button class="btn primary" type="button" on:click={
                         let check = check.clone();

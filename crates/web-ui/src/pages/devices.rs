@@ -293,7 +293,6 @@ pub fn DevicesPage() -> impl IntoView {
         <Layout>
             <div class="page-header">
                 <h1 class="page-title">"Devices"</h1>
-                <button class="btn primary" on:click=open_create>"New device"</button>
             </div>
             <p class="hint">
                 "A device selects a profile by its address (or a CIDR prefix such as 192.168.1.0/24) \
@@ -329,6 +328,7 @@ pub fn DevicesPage() -> impl IntoView {
                             <option value="name">"Name"</option>
                             <option value="last_seen">"Last seen"</option>
                         </select>
+                        <button class="btn primary right" type="button" on:click=open_create><Icon name="plus" />"New device"</button>
                     </div>
                 </div>
                 <Show
@@ -356,17 +356,17 @@ pub fn DevicesPage() -> impl IntoView {
                                         </div>
                                         <span class="dim">{token_state(&d)}</span>
                                         <span class="dim">{d.last_seen.clone().unwrap_or_else(|| "never".to_string())}</span>
-                                        <div class="row-gap" style="justify-content:flex-end">
-                                            <button class="btn sm" on:click=move |_| open_edit(de.clone())>"Edit"</button>
+                                        <div class="acts">
                                             <button class="btn sm" on:click=move |_| issue(di.clone())>
                                                 {if has_token { "Reissue token" } else { "Issue token" }}
                                             </button>
                                             {has_token.then(|| view! {
-                                                <ConfirmButton label="Revoke token" confirm_label="Revoke?"
+                                                <ConfirmButton no_icon=true label="Revoke token" confirm_label="Revoke?"
                                                     on_confirm=Callback::new(move |()| revoke(dr.clone())) />
                                             })}
                                             <ConfirmButton label="Delete" confirm_label="Delete?"
                                                 on_confirm=Callback::new(move |()| delete(dd.clone())) />
+                                            <button class="btn sm" on:click=move |_| open_edit(de.clone())>"Edit"</button>
                                         </div>
                                     </div>
                                 }.into_any()

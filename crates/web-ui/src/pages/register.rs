@@ -106,7 +106,7 @@ pub fn RegisterPage() -> impl IntoView {
             <Show
                 when=move || !closed.get()
                 fallback=|| view! {
-                    <h2>"Registration closed"</h2>
+                    <h1>"Registration closed"</h1>
                     <p class="muted">"An admin account already exists on this server. Ask an administrator to create your account."</p>
                     <a class="btn primary" href="/login" style="height:36px">"Back to sign in"</a>
                 }
@@ -114,7 +114,7 @@ pub fn RegisterPage() -> impl IntoView {
                 <div class="steps" aria-label="Setup steps">
                     <span class="on">"1 admin account"</span><span>"2 install CA"</span><span>"3 point clients"</span>
                 </div>
-                <h2>"Create admin account"</h2>
+                <h1>"Create admin account"</h1>
                 <p>"No users exist on this server yet. This account gets the Admin role and can add everyone else."</p>
                 <form class="reg-card" style="width:auto" on:submit=move |ev| on_submit.run(ev) novalidate>
                     <div class="field">

@@ -31,7 +31,7 @@ fn sparkline(points: &[f64]) -> impl IntoView {
         }],
         max,
         |v| format!("{v:.0}%"),
-        24.0,
+        34.0,
         720.0,
         label,
     )
@@ -169,6 +169,7 @@ pub fn DashboardPage() -> impl IntoView {
 
     view! {
         <Layout>
+            <h1 class="sr-only">"Dashboard"</h1>
             <ExtensionBanner />
             <div class="tiles">
                 <Tile label="Requests" value=Signal::derive(move || format_number(total.get())) detail="since engine start" />

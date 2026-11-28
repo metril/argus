@@ -43,7 +43,7 @@ fn debounced(
 
 #[component]
 pub fn AuditPage() -> impl IntoView {
-    view! { <Layout><RequireAdmin><AuditInner /></RequireAdmin></Layout> }
+    view! { <Layout><h1 class="sr-only">"Audit log"</h1><RequireAdmin><AuditInner /></RequireAdmin></Layout> }
 }
 
 #[component]
@@ -120,21 +120,21 @@ fn AuditInner() -> impl IntoView {
         </div>
         <div class="card">
             <Scroller feed=feed class="tbl-wrap">
-                <table class="tbl">
-                    <thead><tr><th>"Time"</th><th>"Actor"</th><th>"Action"</th>{move || has_target.get().then(|| view! { <th>"Target"</th> })}<th>"IP"</th><th>"Result"</th></tr></thead>
-                    <tbody>
+                <table class="tbl rc" role="table">
+                    <thead role="rowgroup"><tr role="row"><th role="columnheader">"Time"</th><th role="columnheader">"Actor"</th><th role="columnheader">"Action"</th>{move || has_target.get().then(|| view! { <th role="columnheader">"Target"</th> })}<th role="columnheader">"IP"</th><th role="columnheader">"Result"</th></tr></thead>
+                    <tbody role="rowgroup">
                         <For each=move || feed.items.get() key=|e| e.id.clone() children=move |e| {
                             let who = e.actor_name.clone().unwrap_or_else(|| e.actor_type.clone());
                             let ok = e.outcome == "success";
                             let target = e.target.clone().unwrap_or_default();
                             view! {
-                                <tr>
-                                    <td class="mono num dim">{fmt_datetime(&e.at)}</td>
-                                    <td>{who}</td>
-                                    <td class="mono">{format!("{} {}", e.method, e.route)}</td>
-                                    {move || has_target.get().then(|| view! { <td class="mono" style="white-space:normal;min-width:160px">{target.clone()}</td> })}
-                                    <td class="mono dim">{e.ip.clone().unwrap_or_default()}</td>
-                                    <td><Pill kind=if ok { "ok" } else { "failed" } text=if ok { "ok".to_string() } else { e.outcome.clone() } /></td>
+                                <tr role="row">
+                                    <td role="cell" class="mono num dim" data-label="Time">{fmt_datetime(&e.at)}</td>
+                                    <td role="cell" data-label="Actor">{who}</td>
+                                    <td role="cell" class="mono" data-label="Action">{format!("{} {}", e.method, e.route)}</td>
+                                    {move || has_target.get().then(|| view! { <td role="cell" class="mono wrapc" data-label="Target">{target.clone()}</td> })}
+                                    <td role="cell" class="mono dim" data-label="IP">{e.ip.clone().unwrap_or_default()}</td>
+                                    <td role="cell" data-label="Result"><Pill kind=if ok { "ok" } else { "failed" } text=if ok { "ok".to_string() } else { e.outcome.clone() } /></td>
                                 </tr>
                             }
                         } />

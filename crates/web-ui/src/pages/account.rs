@@ -149,7 +149,7 @@ pub fn AccountPage() -> impl IntoView {
                                                 {current.then(|| view! { " " <span class="badge">"this session"</span> })}
                                             </div>
                                         </div>
-                                        <ConfirmButton
+                                        <ConfirmButton no_icon=true
                                             label="Revoke"
                                             on_confirm=Callback::new(move |()| revoke_id.set(Some(session_id.clone())))
                                         />

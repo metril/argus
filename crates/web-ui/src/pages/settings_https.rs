@@ -5,7 +5,7 @@ use leptos::prelude::*;
 
 use crate::api::proxy::{WebUiTlsMode, WebUiTlsRequest, WebUiTlsStatus, WebUiTlsUpload};
 use crate::api::ApiClient;
-use crate::components::{ConfirmButton, TagInput};
+use crate::components::{ConfirmButton, Segmented, Switch, TagInput};
 use crate::state::use_app_state;
 use crate::utils::api_base_url;
 
@@ -195,64 +195,97 @@ pub fn HttpsCard() -> impl IntoView {
     view! {
         <div class="card" id="set-https">
             <div class="card-h"><h3>"HTTPS"</h3><span class="sub">"Serve the web UI over TLS on the same port. Applied live; no restart."</span></div>
-            <div class="card-b">
-                <fieldset style="border:0;padding:0;margin:0 0 var(--s3)">
-                    <legend class="lname">"Certificate"</legend>
-                    {[("off", "Off", "Plain HTTP. Use this behind a reverse proxy that terminates TLS."),
-                      ("argus_ca", "Issued by the Argus CA", "Valid for 397 days and renewed automatically. Browsers must trust the Argus CA."),
-                      ("uploaded", "Uploaded certificate", "Your own certificate chain and private key (for example from Let's Encrypt).")]
-                        .into_iter().map(|(v, t, d)| view! {
-                        <label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0">
-                            <input type="radio" name="https-mode" value=v
-                                prop:checked=move || mode.get() == v
-                                on:change=move |_| mode.set(v.to_string()) />
-                            <span><b>{t}</b><br /><small class="hint">{d}</small></span>
-                        </label>
-                    }).collect_view()}
-                </fieldset>
+            <div class="frow">
+                <div class="fl">
+                    <span class="lname">"Certificate"</span>
+                    <small>"How the web UI is served."</small>
+                </div>
+                <div class="fc">
+                    <Segmented
+                        label="Certificate"
+                        options=vec![
+                            ("off".to_string(), "Off".to_string()),
+                            ("argus_ca".to_string(), "Issued by the Argus CA".to_string()),
+                            ("uploaded".to_string(), "Uploaded certificate".to_string()),
+                        ]
+                        value=mode
+                        on_change=Callback::new(move |v: String| mode.set(v))
+                    />
+                    <span class="form-help">{move || match mode.get().as_str() {
+                        "argus_ca" => "Valid for 397 days and renewed automatically. Browsers must trust the Argus CA.",
+                        "uploaded" => "Your own certificate chain and private key (for example from Let's Encrypt).",
+                        _ => "Plain HTTP. Use this behind a reverse proxy that terminates TLS.",
+                    }}</span>
+                </div>
+                <div></div>
+            </div>
 
                 <Show when=move || mode.get() == "argus_ca">
-                    <div style="margin-bottom:var(--s3)">
-                        <TagInput
-                            tags=sans
-                            label="Names in the certificate"
-                            placeholder="host name or IP, then Enter"
-                            error=san_err
-                        />
-                        <small class="hint">"Prefilled with the address you opened this page with. Add every name or IP address clients use."</small>
-                        {move || san_err.get().map(|e| view! { <span class="fmsg bad" role="alert">{e}</span> })}
+                    <div class="frow">
+                        <div class="fl">
+                            <span class="lname">"Host names"</span>
+                            <small>"Prefilled with the address you opened this page with. Add every name or IP address clients use."</small>
+                        </div>
+                        <div class="fc">
+                            <TagInput
+                                tags=sans
+                                label="Host names in the certificate"
+                                placeholder="host name or IP, then Enter"
+                                error=san_err
+                            />
+                            {move || san_err.get().map(|e| view! { <span class="fmsg bad" role="alert">{e}</span> })}
+                        </div>
+                        <div></div>
                     </div>
                 </Show>
 
                 <Show when=move || mode.get() == "uploaded">
-                    <div style="margin-bottom:var(--s3)">
-                        <label class="lname" for="https-cert">"Certificate chain (PEM, server certificate first)"</label>
-                        <textarea id="https-cert" class="input" rows="5" spellcheck="false"
-                            placeholder="-----BEGIN CERTIFICATE-----"
-                            prop:value=move || cert_pem.get()
-                            on:input=move |ev| cert_pem.set(event_target_value(&ev))></textarea>
-                        <label class="lname" for="https-key" style="margin-top:8px;display:block">"Private key (PEM)"</label>
-                        <textarea id="https-key" class="input" rows="4" spellcheck="false" autocomplete="off"
-                            placeholder="-----BEGIN PRIVATE KEY-----"
-                            prop:value=move || key_pem.get()
-                            on:input=move |ev| key_pem.set(event_target_value(&ev))></textarea>
-                        <div style="margin-top:8px">
-                            <button class="btn primary sm" type="button"
-                                disabled=move || busy.get() || cert_pem.get().trim().is_empty() || key_pem.get().trim().is_empty()
-                                on:click=move |_| upload()>"Upload and use"</button>
-                            <small class="hint" style="margin-left:8px">"The key is stored on the server with owner-only permissions and is never shown again."</small>
+                    <div class="frow">
+                        <div class="fl">
+                            <span class="lname">"Certificate files"</span>
+                            <small>"The key is stored on the server with owner-only permissions and is never shown again."</small>
                         </div>
+                        <div class="fc">
+                            <label class="lname" for="https-cert">"Certificate chain (PEM, server certificate first)"</label>
+                            <textarea id="https-cert" class="input" rows="5" spellcheck="false"
+                                placeholder="-----BEGIN CERTIFICATE-----"
+                                prop:value=move || cert_pem.get()
+                                on:input=move |ev| cert_pem.set(event_target_value(&ev))></textarea>
+                            <label class="lname" for="https-key">"Private key (PEM)"</label>
+                            <textarea id="https-key" class="input" rows="4" spellcheck="false" autocomplete="off"
+                                placeholder="-----BEGIN PRIVATE KEY-----"
+                                prop:value=move || key_pem.get()
+                                on:input=move |ev| key_pem.set(event_target_value(&ev))></textarea>
+                            <div>
+                                <button class="btn primary sm" type="button"
+                                    disabled=move || busy.get() || cert_pem.get().trim().is_empty() || key_pem.get().trim().is_empty()
+                                    on:click=move |_| upload()>"Upload and use"</button>
+                            </div>
+                        </div>
+                        <div></div>
                     </div>
                 </Show>
 
                 <Show when=move || mode.get() != "off">
-                    <label style="display:flex;gap:8px;align-items:center;margin-bottom:var(--s3)">
-                        <input type="checkbox" prop:checked=move || redirect.get()
-                            on:change=move |ev| redirect.set(event_target_checked(&ev)) />
-                        <span>"Redirect plain HTTP on this port to HTTPS"</span>
-                    </label>
+                    <div class="frow">
+                        <div class="fl">
+                            <label for="sw-https-redirect">"Redirect plain HTTP"</label>
+                            <small id="swh-https-redirect">"Send plain-HTTP requests on this port to HTTPS."</small>
+                        </div>
+                        <div class="fc">
+                            <Switch
+                                id="sw-https-redirect"
+                                described_by="swh-https-redirect"
+                                checked=redirect
+                                label="Redirect plain HTTP on this port to HTTPS"
+                                on_change=Callback::new(move |v: bool| redirect.set(v))
+                            />
+                        </div>
+                        <div></div>
+                    </div>
                 </Show>
 
+                <div class="card-b">
                 {move || status.get().and_then(|s| s.cert.map(|c| view! {
                     <dl class="kv" style="margin-bottom:var(--s3)">
                         <dt>"Subject"</dt><dd class="mono">{c.subject}</dd>
@@ -264,19 +297,20 @@ pub fn HttpsCard() -> impl IntoView {
                 }))}
                 {move || status.get().and_then(|s| s.error).map(|e| view! { <p class="fmsg bad" role="alert">{e}</p> })}
 
-                <Show when=move || moves()>
-                    <p class="hint" role="note" style="margin-bottom:var(--s2)">
-                        "Saving moves this page to the other address (https:// or http://). Browsers must trust the Argus CA before https:// opens without a warning: "
-                        <a href=ca_url.clone() download="argus-ca.crt" style="color:var(--accent)">"download the CA certificate"</a>
-                        ", install it, then apply. The CA stays downloadable over http:// on this port."
-                    </p>
-                </Show>
                 <Show when=move || logs_out()>
                     <p class="fmsg bad" role="note" style="margin-bottom:var(--s2)">
                         "Turning HTTPS off moves this page to http:// and signs you out: session cookies are marked Secure and are not sent over http. Log in again afterwards."
                     </p>
                 </Show>
-                <div>
+                </div>
+                <div class="card-footer">
+                <Show when=move || moves()>
+                    <p class="hint fnote" role="note">
+                        "Saving moves this page to the other address (https:// or http://). Browsers must trust the Argus CA before https:// opens without a warning: "
+                        <a href=ca_url.clone() download="argus-ca.crt" style="color:var(--accent)">"download the CA certificate"</a>
+                        ", install it, then apply. The CA stays downloadable over http:// on this port."
+                    </p>
+                </Show>
                     <Show when=move || moves() fallback=move || view! {
                         <button class="btn primary" type="button" disabled=move || busy.get() on:click=move |_| apply()>"Apply HTTPS settings"</button>
                     }>
@@ -284,12 +318,12 @@ pub fn HttpsCard() -> impl IntoView {
                             label="Apply and move this page"
                             confirm_label="Confirm: move this page"
                             large=true
+                            no_icon=true
                             disabled=Signal::derive(move || busy.get())
                             on_confirm=Callback::new(move |_| apply())
                         />
                     </Show>
                 </div>
-            </div>
         </div>
     }
 }

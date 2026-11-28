@@ -175,7 +175,7 @@ pub fn RevealPanel(reveal: Reveal, on_done: Callback<()>) -> impl IntoView {
             </div>
         </div>
         <div class="card tk-card tk-reveal">
-            <div class="banner warn" role="status">
+            <div class="banner warn" role="alert">
                 <Icon name="alert" />
                 <span class="bt"><b>"Copy your token now."</b>" This is the only time it's shown. If you lose it, regenerate it."</span>
             </div>

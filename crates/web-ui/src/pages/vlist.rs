@@ -7,6 +7,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use leptos::prelude::*;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 
 use crate::api::ApiError;
 
@@ -232,6 +234,14 @@ where
 #[cfg(test)]
 mod paging_tests {
     use super::*;
+
+    #[test]
+    fn near_end_means_within_160px_of_the_visible_bottom() {
+        assert!(near_end(900.0, 800.0));
+        assert!(near_end(960.0, 800.0));
+        assert!(!near_end(961.0, 800.0));
+        assert!(near_end(-50.0, 800.0), "list scrolled past the top");
+    }
 
     #[test]
     fn retry_repeats_the_fetch_that_failed() {
@@ -473,11 +483,52 @@ where
     let check_end = move || {
         if let Some(el) = node.get_untracked() {
             let el: web_sys::HtmlElement = el.into();
-            if (el.scroll_top() + el.client_height()) as f64 >= el.scroll_height() as f64 - 160.0 {
+            // Below 640px a table becomes cards and the box stops being a scroll container
+            // (`overflow: visible`): an ancestor (`.main`) scrolls, so load more when the end of
+            // the list is near the bottom of that ancestor's visible area.
+            if overflow_y(&el) == "visible" {
+                let boundary = scroll_parent(&el)
+                    .map(|p| p.get_bounding_client_rect().bottom())
+                    .unwrap_or_else(|| {
+                        web_sys::window()
+                            .and_then(|w| w.inner_height().ok())
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(800.0)
+                    });
+                if near_end(el.get_bounding_client_rect().bottom(), boundary) {
+                    feed.more();
+                }
+            } else if (el.scroll_top() + el.client_height()) as f64
+                >= el.scroll_height() as f64 - 160.0
+            {
                 feed.more();
             }
         }
     };
+    // Listen on the element that really scrolls: the nearest scrolling ancestor of the box.
+    let listener = StoredValue::new_local(None::<(web_sys::EventTarget, Closure<dyn FnMut()>)>);
+    Effect::new(move |_| {
+        let Some(el) = node.get() else { return };
+        let el: web_sys::HtmlElement = el.into();
+        let target: web_sys::EventTarget = match scroll_parent(&el) {
+            Some(p) => p.into(),
+            None => match web_sys::window() {
+                Some(w) => w.into(),
+                None => return,
+            },
+        };
+        let cb = Closure::<dyn FnMut()>::new(check_end);
+        let _ = target.add_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref());
+        listener.set_value(Some((target, cb)));
+    });
+    on_cleanup(move || {
+        listener.try_update_value(|h| {
+            if let Some((t, cb)) = h.take() {
+                let _ =
+                    t.remove_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref());
+            }
+        });
+    });
     // A short first page may not fill the box: keep asking until it does or the list ends.
     Effect::new(move |_| {
         feed.items.track();
@@ -510,6 +561,31 @@ where
             </div>
         })}
     }
+}
+
+fn overflow_y(el: &web_sys::HtmlElement) -> String {
+    web_sys::window()
+        .and_then(|w| w.get_computed_style(el).ok().flatten())
+        .and_then(|c| c.get_property_value("overflow-y").ok())
+        .unwrap_or_default()
+}
+
+/// The nearest ancestor that scrolls vertically (`overflow-y: auto|scroll`), if any.
+fn scroll_parent(el: &web_sys::HtmlElement) -> Option<web_sys::HtmlElement> {
+    let mut cur = el.parent_element();
+    while let Some(p) = cur {
+        let h: web_sys::HtmlElement = p.clone().dyn_into().ok()?;
+        if matches!(overflow_y(&h).as_str(), "auto" | "scroll") {
+            return Some(h);
+        }
+        cur = p.parent_element();
+    }
+    None
+}
+
+/// The list's bottom edge is within one screenful's lead (160px) of the visible area's bottom.
+pub fn near_end(list_bottom: f64, visible_bottom: f64) -> bool {
+    list_bottom <= visible_bottom + 160.0
 }
 
 /// True under the 760px breakpoint.
