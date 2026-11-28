@@ -72,6 +72,21 @@ impl ToastType {
     }
 }
 
+/// A button on a toast (e.g. Undo).
+#[derive(Clone)]
+pub struct ToastAction {
+    pub label: String,
+    pub run: Callback<()>,
+}
+
+impl std::fmt::Debug for ToastAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToastAction")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
 /// Toast notification
 #[derive(Debug, Clone)]
 pub struct Toast {
@@ -81,6 +96,8 @@ pub struct Toast {
     pub duration_ms: u32,
     /// How many identical messages this toast stands for.
     pub count: u32,
+    /// Optional button; clicking it runs the callback and dismisses the toast.
+    pub action: Option<ToastAction>,
 }
 
 impl Toast {
@@ -93,6 +110,7 @@ impl Toast {
             toast_type,
             duration_ms: 5000,
             count: 1,
+            action: None,
         }
     }
 
@@ -114,6 +132,16 @@ impl Toast {
     /// Create an info toast
     pub fn info(message: impl Into<String>) -> Self {
         Self::new(message, ToastType::Info)
+    }
+
+    /// Add a button to the toast (and keep it up long enough to be used).
+    pub fn with_action(mut self, label: impl Into<String>, run: Callback<()>) -> Self {
+        self.action = Some(ToastAction {
+            label: label.into(),
+            run,
+        });
+        self.duration_ms = self.duration_ms.max(10_000);
+        self
     }
 
     /// Set custom duration

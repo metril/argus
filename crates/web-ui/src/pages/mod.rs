@@ -34,7 +34,7 @@ pub use dashboard::DashboardPage;
 pub use devices::DevicesPage;
 pub use dns::DnsPage;
 pub use extension::ExtensionPage;
-pub use filters::FiltersPage;
+pub use filters::{FilterViewPage, FiltersPage};
 pub use login::LoginPage;
 pub use logs::LogsPage;
 pub use policy::PolicyPage;

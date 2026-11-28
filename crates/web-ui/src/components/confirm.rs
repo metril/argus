@@ -20,15 +20,34 @@ pub fn ConfirmButton(
     /// While armed, show a Cancel button right after this one.
     #[prop(optional)]
     cancel: bool,
+    /// Let the parent arm (and read) the button, e.g. from a menu item. Arming from outside
+    /// moves focus to the button and starts the 4 s revert.
+    #[prop(optional)]
+    armed: Option<RwSignal<bool>>,
 ) -> impl IntoView {
-    let armed = RwSignal::new(false);
+    let armed = armed.unwrap_or_else(|| RwSignal::new(false));
     let timer = StoredValue::new_local(None::<Timeout>);
+    let btn: NodeRef<leptos::html::Button> = NodeRef::new();
+    Effect::new(move |was: Option<bool>| {
+        let now = armed.get();
+        if now && !was.unwrap_or(false) {
+            timer.set_value(Some(Timeout::new(4000, move || armed.set(false))));
+            Timeout::new(0, move || {
+                if let Some(b) = btn.get_untracked() {
+                    let _ = b.focus();
+                }
+            })
+            .forget();
+        }
+        now
+    });
     let confirm_label = confirm_label.unwrap_or_else(|| "Confirm".to_string());
     let l1 = label.clone();
     let sr = format!("{label}: press again to confirm");
     view! {
         <button
             type="button"
+            node_ref=btn
             class=move || format!(
                 "btn danger{} {} {}",
                 if large { "" } else { " sm" },
@@ -43,7 +62,6 @@ pub fn ConfirmButton(
                     on_confirm.run(());
                 } else {
                     armed.set(true);
-                    timer.set_value(Some(Timeout::new(4000, move || armed.set(false))));
                 }
             }
             on:blur=move |_| armed.set(false)

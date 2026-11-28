@@ -33,6 +33,9 @@ fn ToastItem(toast: Toast, on_close: Callback<()>) -> impl IntoView {
     view! {
         <div class=format!("toast {}", toast.toast_type.class())>
             <span>{toast.message}{(toast.count > 1).then(|| format!(" \u{d7}{}", toast.count))}</span>
+            {toast.action.map(|a| view! {
+                <button type="button" class="btn sm toast-act" on:click=move |_| { a.run.run(()); on_close.run(()); }>{a.label}</button>
+            })}
             <button type="button" class="x" aria-label="Dismiss" on:click=move |_| on_close.run(())>"x"</button>
         </div>
     }

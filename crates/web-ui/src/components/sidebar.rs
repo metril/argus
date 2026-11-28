@@ -57,7 +57,7 @@ pub const PROTECTION: &[NavItem] = &[
         path: "/filters",
         label: "Filters",
         icon: "filter",
-        sub: "Lists and custom rules",
+        sub: "Lists and your own rules",
         scope: None,
     },
     NavItem {

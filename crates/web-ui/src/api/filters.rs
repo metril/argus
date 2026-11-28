@@ -7,9 +7,11 @@ use super::client::{ApiClient, ApiError};
 // Aliases preserve the names the UI pages already use.
 pub use api_types::FilterListResponse as FilterList;
 pub use api_types::{
-    AddFilterListRequest, BlockedEntry, BuildState, BuildSummary, CatalogueEntryResponse,
-    CatalogueResponse, CustomRulesResponse, ListReport, RecentBlockedResponse,
-    UpdateCustomRulesRequest, UpdateFilterListRequest,
+    AddFilterListRequest, ApplyCollectionRequest, ApplyCollectionResponse, BlockedEntry,
+    BuildState, BuildSummary, CatalogueEntryResponse, CatalogueResponse, CatalogueStatus,
+    CollectionResponse, CustomRulesResponse, DisableCollectionResponse, ListLinesPage, ListReport,
+    RecentBlockedResponse, UpdateCustomRulesRequest, UpdateFilterListRequest, ValidateRulesRequest,
+    ValidateRulesResponse,
 };
 pub type FilterListsResponse = api_types::Page<FilterList>;
 
@@ -34,24 +36,6 @@ pub fn ago_rfc3339(ts: Option<&str>) -> String {
 }
 
 impl ApiClient {
-    /// A page of the rules the network engine handed off (cosmetic, scriptlet, replace, ...),
-    /// optionally of one list and filtered by text.
-    pub async fn list_ext_rules(
-        &self,
-        list: &str,
-        q: &str,
-        cursor: Option<&str>,
-    ) -> Result<api_types::Page<api_types::ExtRuleResponse>, ApiError> {
-        let enc = |s: &str| String::from(js_sys::encode_uri_component(s));
-        self.get(&format!(
-            "/rules/ext?limit=100&list={}&q={}{}",
-            enc(list),
-            enc(q.trim()),
-            super::admin::cur(cursor)
-        ))
-        .await
-    }
-
     /// List filter lists with pagination
     pub async fn list_filter_lists(
         &self,
@@ -103,14 +87,18 @@ impl ApiClient {
         self.post("/lists/refresh", &()).await
     }
 
-    /// Which rule decides a URL.
-    pub async fn test_url(&self, url: &str) -> Result<TestUrlResponse, ApiError> {
+    /// Which rule decides a URL, for a request of this resource type (`""` = other).
+    pub async fn test_url(
+        &self,
+        url: &str,
+        resource_type: &str,
+    ) -> Result<TestUrlResponse, ApiError> {
         self.post(
             "/rules/test",
             &TestUrlRequest {
                 url: url.to_string(),
                 source_url: None,
-                resource_type: None,
+                resource_type: Some(resource_type.to_string()).filter(|t| !t.is_empty()),
             },
         )
         .await
@@ -253,5 +241,70 @@ impl ApiClient {
             }
         }
         self.get(&path).await
+    }
+
+    /// A page of a list's source lines with the build's verdict on each (`status` is the
+    /// comma-separated filter, `q` a substring of the rule).
+    pub async fn list_lines(
+        &self,
+        id: &str,
+        status: &str,
+        q: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<ListLinesPage, ApiError> {
+        let enc = |s: &str| String::from(js_sys::encode_uri_component(s));
+        let mut path = format!("/lists/{}/lines?limit={limit}", enc(id));
+        if !status.is_empty() {
+            path.push_str(&format!("&status={}", enc(status)));
+        }
+        if !q.trim().is_empty() {
+            path.push_str(&format!("&q={}", enc(q.trim())));
+        }
+        if let Some(c) = cursor {
+            path.push_str(&format!("&cursor={}", enc(c)));
+        }
+        self.get(&path).await
+    }
+
+    /// What a build would make of each line of `rules`, judged as the user's own (trusted) rules.
+    pub async fn validate_my_rules(&self, rules: &str) -> Result<ValidateRulesResponse, ApiError> {
+        self.post(
+            "/rules/validate",
+            &ValidateRulesRequest {
+                rules: rules.to_string(),
+                format: None,
+                allowlist: None,
+                trusted: Some(true),
+            },
+        )
+        .await
+    }
+
+    /// Check the argus-lists catalogue now.
+    pub async fn refresh_catalogue(&self) -> Result<CatalogueStatus, ApiError> {
+        self.post("/lists/catalogue/refresh", &()).await
+    }
+
+    /// What applying (or only previewing) a collection does.
+    pub async fn apply_collection(
+        &self,
+        id: &str,
+        dry_run: bool,
+    ) -> Result<ApplyCollectionResponse, ApiError> {
+        self.post(
+            &format!("/lists/catalogue/collections/{id}/apply"),
+            &ApplyCollectionRequest { dry_run },
+        )
+        .await
+    }
+
+    /// Turn every list of a collection off (they stay installed).
+    pub async fn disable_collection(
+        &self,
+        id: &str,
+    ) -> Result<DisableCollectionResponse, ApiError> {
+        self.post(&format!("/lists/catalogue/collections/{id}/disable"), &())
+            .await
     }
 }

@@ -1,0 +1,101 @@
+//! Test a URL: which rule decides a request.
+
+use api_types::TestUrlResponse;
+use leptos::prelude::*;
+
+use crate::api::ApiClient;
+use crate::components::Icon;
+
+const TYPES: &[&str] = &[
+    "other",
+    "document",
+    "sub_frame",
+    "script",
+    "image",
+    "stylesheet",
+    "font",
+    "xhr",
+    "media",
+    "ping",
+    "websocket",
+];
+
+#[component]
+pub fn TestUrlTab() -> impl IntoView {
+    let url = RwSignal::new(String::new());
+    let kind = RwSignal::new("other".to_string());
+    let result = RwSignal::new(Option::<TestUrlResponse>::None);
+    let error = RwSignal::new(Option::<String>::None);
+    let busy = RwSignal::new(false);
+
+    let run = move || {
+        let (u, k) = (url.get_untracked(), kind.get_untracked());
+        if u.trim().is_empty() {
+            error.set(Some(
+                "Enter a URL, for example https://example.com/ads.js".into(),
+            ));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match ApiClient::new().test_url(u.trim(), &k).await {
+                Ok(r) => result.set(Some(r)),
+                Err(e) => {
+                    result.set(None);
+                    error.set(Some(e.text()));
+                }
+            }
+            busy.set(false);
+        });
+    };
+
+    view! {
+        <div class="card tk-card">
+            <div class="tu-row">
+                <div class="field grow">
+                    <label for="tuUrl">"URL"</label>
+                    <input id="tuUrl" class="input mono" placeholder="https://example.com/ads.js" spellcheck="false"
+                        prop:value=move || url.get()
+                        on:input=move |ev| url.set(event_target_value(&ev))
+                        on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { run() } />
+                </div>
+                <div class="field">
+                    <label for="tuType">"Type"</label>
+                    <select id="tuType" class="select tu-type" prop:value=move || kind.get() on:change=move |ev| kind.set(event_target_value(&ev))>
+                        {TYPES.iter().map(|t| view! { <option value=*t>{*t}</option> }).collect_view()}
+                    </select>
+                </div>
+                <button type="button" class="btn primary" disabled=move || busy.get() on:click=move |_| run()>"Test"</button>
+            </div>
+            <div class="tu-out" aria-live="polite">
+                {move || error.get().map(|e| view! { <div class="banner err" role="alert"><Icon name="alert" /><span class="bt">{e}</span></div> })}
+                {move || match result.get() {
+                    None if error.get().is_none() => view! { <div class="hint">"Enter a URL and press Test."</div> }.into_any(),
+                    None => ().into_any(),
+                    Some(r) if r.blocked => view! {
+                        <div class="banner err"><Icon name="x" />
+                            <span class="bt">
+                                <b>"Blocked"</b>
+                                {r.matched_rule.clone().map(|m| view! { " by "<code class="mono">{m}</code> })}
+                                {r.important.then(|| view! { <span class="dim">" \u{b7} important rule"</span> })}
+                                {r.redirected.then(|| view! { <span class="dim">" \u{b7} redirected to a neutered resource"</span> })}
+                            </span></div>
+                    }.into_any(),
+                    Some(r) => view! {
+                        <div class="banner ok"><Icon name="check" />
+                            <span class="bt">
+                                <b>"Allowed"</b>
+                                {match (r.exception_rule.clone(), r.matched_rule.clone()) {
+                                    (Some(e), _) => view! { ". An exception matched: "<code class="mono">{e}</code> }.into_any(),
+                                    (None, Some(m)) => view! { " by "<code class="mono">{m}</code> }.into_any(),
+                                    (None, None) => view! { ". No rule matched this request." }.into_any(),
+                                }}
+                                {r.rewritten_url.clone().map(|m| view! { <div class="dim">"Rewritten to "<code class="mono">{m}</code></div> })}
+                            </span></div>
+                    }.into_any(),
+                }}
+            </div>
+        </div>
+    }
+}
