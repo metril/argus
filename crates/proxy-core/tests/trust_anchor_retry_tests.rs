@@ -286,3 +286,54 @@ async fn the_plain_client_never_sends_the_extension_or_retries() {
     assert_eq!(o.tcp(), 1);
     assert_eq!(retries(), before);
 }
+
+/// The plain retry is a second connection: `$ipaddress` must be judged on it too, or a rule that
+/// blocks every other request to the host would let this one through.
+#[tokio::test]
+async fn the_plain_retry_still_carries_the_ip_gate() {
+    let trusted = ca("trusted");
+    let o = origin(&trusted, true, false).await;
+    let r = rig(&trusted, |_| {});
+    let judged = Arc::new(AtomicUsize::new(0));
+    let j = judged.clone();
+    let err = r
+        .client
+        .get(o.url())
+        .header("user-agent", UA_156)
+        .ip_gate(move |ip| {
+            assert!(ip.is_loopback());
+            j.fetch_add(1, Ordering::SeqCst);
+            Some(77)
+        })
+        .send()
+        .await
+        .map(|resp| resp.status().as_u16())
+        .unwrap_err();
+    assert_eq!(err.blocked_rule(), Some(77), "{err}");
+    assert_eq!(o.with_ta(), vec![true, false], "the retry did happen");
+    assert_eq!(
+        judged.load(Ordering::SeqCst),
+        1,
+        "judged once, on the retry's connection"
+    );
+}
+
+#[tokio::test]
+async fn the_plain_upgrade_retry_still_carries_the_ip_gate() {
+    let trusted = ca("trusted");
+    let o = origin(&trusted, true, false).await;
+    let r = rig(&trusted, |_| {});
+    let err = r
+        .client
+        .get(o.url())
+        .header("user-agent", UA_156)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .ip_gate(|_| Some(78))
+        .send_upgrade()
+        .await
+        .map(|(resp, _)| resp.status().as_u16())
+        .unwrap_err();
+    assert_eq!(err.blocked_rule(), Some(78), "{err}");
+    assert_eq!(o.with_ta(), vec![true, false], "the retry did happen");
+}
