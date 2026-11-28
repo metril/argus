@@ -56,6 +56,37 @@ fn place(menu: &web_sys::Element) {
     }
 }
 
+/// Place a `position:fixed` menu (one inside a scrolling or clipping list): right edge on the
+/// trigger's right edge, inside the viewport, below the trigger or above it when there is no room.
+fn place_fixed(menu: &web_sys::Element) {
+    const GAP: f64 = 8.0;
+    let Some(win) = web_sys::window() else { return };
+    let dim = |v: Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>| {
+        v.ok().and_then(|v| v.as_f64()).unwrap_or(0.0)
+    };
+    let (vw, vh) = (dim(win.inner_width()), dim(win.inner_height()));
+    let Some(wrap) = menu.parent_element() else {
+        return;
+    };
+    let (w, m) = (
+        wrap.get_bounding_client_rect(),
+        menu.get_bounding_client_rect(),
+    );
+    let Ok(el) = menu.clone().dyn_into::<web_sys::HtmlElement>() else {
+        return;
+    };
+    let left = (w.right() - m.width()).min(vw - GAP - m.width()).max(GAP);
+    let top = if w.bottom() + 4.0 + m.height() > vh - GAP && w.top() - 4.0 - m.height() >= GAP {
+        w.top() - 4.0 - m.height()
+    } else {
+        w.bottom() + 4.0
+    };
+    let style = el.style();
+    let _ = style.set_property("left", &format!("{left}px"));
+    let _ = style.set_property("top", &format!("{top}px"));
+    let _ = style.set_property("visibility", "visible");
+}
+
 /// Button that opens a menu of `MenuItem`s.
 #[component]
 pub fn Menu(
@@ -64,6 +95,10 @@ pub fn Menu(
     /// accessible name).
     #[prop(into, optional)]
     icon: String,
+    /// Position the menu with `position:fixed` so a scrolling or clipping parent (a virtual
+    /// list row) cannot cut it off.
+    #[prop(optional)]
+    fixed: bool,
     children: ChildrenFn,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
@@ -75,7 +110,11 @@ pub fn Menu(
             gloo_timers::callback::Timeout::new(0, move || {
                 if let Some(m) = menu.get_untracked() {
                     let m: web_sys::Element = m.into();
-                    place(&m);
+                    if fixed {
+                        place_fixed(&m);
+                    } else {
+                        place(&m);
+                    }
                     if let Some(first) = items(&m).first() {
                         let _ = first.focus();
                     }
@@ -126,7 +165,7 @@ pub fn Menu(
             </button>
             <Show when=move || open.get()>
                 <div class="menu-scrim" on:click=move |_| close()></div>
-                <div class="menu" role="menu" node_ref=menu
+                <div class=if fixed { "menu fixed" } else { "menu" } role="menu" node_ref=menu
                     on:keydown=move |ev: web_sys::KeyboardEvent| {
                         let key = ev.key();
                         if key == "Escape" {

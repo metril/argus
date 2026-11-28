@@ -12,6 +12,8 @@ pub fn App() -> impl IntoView {
     // Provide global state contexts
     provide_app_state();
     provide_auth_state();
+    // Before the router, so it hears Back and Forward first.
+    crate::pages::filters::install_pop_guard();
 
     view! {
         <AppRouter />

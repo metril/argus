@@ -3720,7 +3720,7 @@
             "type": "boolean"
           },
           "duplicate_count": {
-            "description": "Rules of this list dropped as duplicates of an earlier list (or of itself) at the last\nbuild of its current download; `rule_count + duplicate_count` is the list's total.\nAbsent until a build has seen the current download.",
+            "description": "Duplicates in this list at the last build of its current download: rules repeated in an\nearlier list (or itself) and rules a shorter rule already covers (the list page's\nDuplicates count). Absent until a build has seen the current download.",
             "minimum": 0,
             "type": [
               "integer",
@@ -3736,6 +3736,11 @@
           },
           "id": {
             "type": "string"
+          },
+          "invalid_count": {
+            "description": "Lines the last build could not use: conversion errors, rejected rules and invalid\nextended rules (from the stored report; 0 until a build has seen the list).",
+            "minimum": 0,
+            "type": "integer"
           },
           "last_checked": {
             "description": "When the list was last fetched or revalidated (RFC 3339).",
@@ -3760,11 +3765,17 @@
           "name": {
             "type": "string"
           },
+          "needs_trust_count": {
+            "description": "Extended rules the last build left off because the list is not trusted.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "redundant": {
             "description": "Every rule of the list is already provided by another rule: it adds nothing of its own.",
             "type": "boolean"
           },
           "rule_count": {
+            "description": "Rules of this list in effect: network, cosmetic and enforced extended rules (the list\npage's Applied count).",
             "minimum": 0,
             "type": "integer"
           },
@@ -4048,6 +4059,14 @@
               "null"
             ]
           },
+          "of_line": {
+            "description": "For a `duplicate` repeated inside its own list: the source line of the first copy.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "reason": {
             "description": "Why, for `unsupported`, `invalid` and the unenforced extended states.",
             "type": [
@@ -4123,6 +4142,18 @@
           },
           "next_cursor": {
             "description": "Opaque; pass it back as `cursor`. A cursor from another build or text is refused with 409\n`lines_changed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offset": {
+            "description": "Position (0-based) of the first item among all `total` records that match.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prev_cursor": {
+            "description": "Opaque; pass it back as `cursor` to get the page that ends just before this one (absent\non the first page).",
             "type": [
               "string",
               "null"
@@ -7537,11 +7568,29 @@
           "important": {
             "type": "boolean"
           },
+          "list_id": {
+            "description": "Id of the list the matching rule (or the exception) comes from, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "list_name": {
+            "description": "Name of that list.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "matched_rule": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "protection_off": {
+            "description": "True while protection is switched off: nothing is blocked, whatever the rules say.",
+            "type": "boolean"
           },
           "redirected": {
             "type": "boolean"
@@ -16456,7 +16505,7 @@
     },
     "/api/v1/lists/{id}/lines": {
       "get": {
-        "description": "`profile` judges the list against that profile's engine and list set (default: the global\nengine). A list that is disabled, not in the profile, or changed since the last build is\njudged on its own (`in_build` false). Pages come from a cache of classified lists; a cursor\nfrom another build or text gets 409 `lines_changed`; `q` is at most 256 characters.\n\nLimits: `disabled` is reported for pure domain rules only (a `$badfilter` rule of another\nlist is invisible for engine rules: the build keeps rule texts as hashes and the engine\nresolves `$badfilter` on parsed filters, so such a rule is shown as `network`). The extended\nrules' state is judged per list, so a `$badfilter` in another list does not change it, and a\nrule in the same list that an `@@` exception of another list neutralises is still `enforced`.",
+        "description": "`profile` judges the list against that profile's engine and list set (default: the global\nengine). A list that is disabled, not in the profile, or changed since the last build is\njudged on its own (`in_build` false). Pages come from a cache of classified lists; a cursor\nfrom another build or text gets 409 `lines_changed`; `q` is at most 256 characters.\n\nSeeking: `from_line=<n>` starts at the first matching record at or after source line n,\n`offset=<k>` at the k-th matching record. Every page carries `offset` (its position among the\n`total` matches), `next_cursor` (more after it) and `prev_cursor` (more before it), so a\nviewer can page in both directions from a seek.\n\nLimits: `disabled` is reported for pure domain rules only (a `$badfilter` rule of another\nlist is invisible for engine rules: the build keeps rule texts as hashes and the engine\nresolves `$badfilter` on parsed filters, so such a rule is shown as `network`). The extended\nrules' state is judged per list, so a `$badfilter` in another list does not change it, and a\nrule in the same list that an `@@` exception of another list neutralises is still `enforced`.",
         "operationId": "get_list_lines",
         "parameters": [
           {
@@ -16496,12 +16545,33 @@
             }
           },
           {
-            "description": "`next_cursor` of the previous page.",
+            "description": "`next_cursor` or `prev_cursor` of a previous page.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Start at the first record at or after this source line (1-based) that matches `status`\nand `q`. Excludes `cursor` and `offset`.",
+            "in": "query",
+            "name": "from_line",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Start at this position (0-based) among the matching records. Excludes `cursor` and\n`from_line`.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
             }
           },
           {
@@ -19847,12 +19917,33 @@
             }
           },
           {
-            "description": "`next_cursor` of the previous page.",
+            "description": "`next_cursor` or `prev_cursor` of a previous page.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Start at the first record at or after this source line (1-based) that matches `status`\nand `q`. Excludes `cursor` and `offset`.",
+            "in": "query",
+            "name": "from_line",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Start at this position (0-based) among the matching records. Excludes `cursor` and\n`from_line`.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
             }
           },
           {
@@ -20628,7 +20719,7 @@
             ]
           }
         ],
-        "summary": "Would this request be blocked, and by which rule? Uses the live engine; statistics are not\naffected.",
+        "summary": "Would this request be blocked, and by which rule? Uses the live engine, including the domain\nand IP lists; statistics are not affected. `list_id` and `list_name` name the list of the\nmatching rule (or of the exception) when known. Without `source_url` the request is tested as\nloaded from its own site, so `$third-party` rules do not match; pass the page that loads it.\n`list_id` and `list_name` need `lists:read`. `protection_off` is true while protection is\nswitched off: nothing is blocked then, whatever the rules say.",
         "tags": [
           "rules"
         ]

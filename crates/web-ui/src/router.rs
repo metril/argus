@@ -23,6 +23,7 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/dns") view=|| view! { <Protected><DnsPage /></Protected> } />
                 <Route path=path!("/bypass") view=|| view! { <Protected><BypassPage /></Protected> } />
                 <Route path=path!("/filters") view=|| view! { <Protected><FiltersPage /></Protected> } />
+                <Route path=path!("/filters/:id") view=|| view! { <Protected><FilterViewPage /></Protected> } />
                 <Route path=path!("/logs") view=|| view! { <Protected><LogsPage /></Protected> } />
                 <Route path=path!("/blocked") view=|| view! { <Protected><BlockedPage /></Protected> } />
                 <Route path=path!("/account") view=|| view! { <Protected><AccountPage /></Protected> } />

@@ -14,6 +14,10 @@ const COLLECTIONS: &str = r#"[
 
 /// A context whose filter catalogue verifies with a fresh key and holds a signed release.
 async fn ctx_with_catalogue() -> TestContext {
+    ctx_with(COLLECTIONS).await
+}
+
+async fn ctx_with(collections: &str) -> TestContext {
     let ctx = TestContext::with_fetch_allowed(&["127.0.0.1"])
         .await
         .unwrap();
@@ -26,7 +30,7 @@ async fn ctx_with_catalogue() -> TestContext {
     ctx.state
         .filter_catalogue()
         .set_config_source(move || cfg.clone());
-    let text = filters_with_collections(COLLECTIONS);
+    let text = filters_with_collections(collections);
     let sig = s.sign(&text, "v2026.11.23", "filters.json");
     ctx.state
         .filter_catalogue()
@@ -379,4 +383,16 @@ async fn a_profile_restricted_token_cannot_apply_disable_or_refresh() {
             .assert_status(StatusCode::FORBIDDEN);
     }
     assert!(ctx.state.filter_store.get("a").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_list_named_twice_in_a_collection_is_planned_and_applied_once() {
+    let ctx = ctx_with(r#"[{"id":"dup","name":"Dup","lists":["a","b","a"]}]"#).await;
+    let admin = ctx.admin().await;
+    let d = apply(&admin, "dup", true).await;
+    assert_eq!(ids(&d["add"]), ["a", "b"]);
+    assert_eq!(ids(&d["trust"]), ["a"]);
+    let r = apply(&admin, "dup", false).await;
+    assert_eq!(ids(&r["add"]), ["a", "b"]);
+    assert_eq!(ids(&r["trust"]), ["a"]);
 }
