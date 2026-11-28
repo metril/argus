@@ -409,7 +409,7 @@ pub fn UserscriptsPage() -> impl IntoView {
         <Layout>
             <ProfileSelector reload=reload />
             <div class="us-head">
-                <h1 class="page-title">"Userscripts"</h1>
+                <h1 class="sr-only">"Userscripts"</h1>
                 <div class="acts">
                     <button type="button" class="btn primary" aria-label="Install from URL" on:click=move |_| show_install.set(true)>
                         <Icon name="plus" />
@@ -454,7 +454,7 @@ pub fn UserscriptsPage() -> impl IntoView {
                             {move || match (inject_err.get(), inject_warn()) {
                                 (Some(e), _) => view! { <span class="hint warn">{e}</span> }.into_any(),
                                 (None, Some(w)) => view! {
-                                    <span class="hint warn" role="status"><Icon name="alert" />" "{w}</span>
+                                    <span class="hint warn" role="status"><Icon name="alert" /><span>{w}</span></span>
                                 }.into_any(),
                                 (None, None) if mode.get() != MasterMode::Editable => view! {
                                     <span class="hint">"Only an admin can change this."</span>

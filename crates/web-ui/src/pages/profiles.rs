@@ -190,7 +190,6 @@ pub fn ProfilesPage() -> impl IntoView {
         <Layout>
             <div class="page-header">
                 <h1 class="page-title">"Profiles"</h1>
-                <button class="btn primary" on:click=open_create>"New profile"</button>
             </div>
             <p class="hint">
                 "A profile is a set of enabled filter lists plus its own rules. Devices pick a \
@@ -198,27 +197,30 @@ pub fn ProfilesPage() -> impl IntoView {
                  lists and custom rules and cannot be renamed or deleted."
             </p>
             <Card title="Profiles" class="settings-card">
-                <div class="search">
-                    <Icon name="search" />
-                    <label class="sr" for="profQ">"Search profiles"</label>
-                    <input class="input" id="profQ" placeholder="Search profiles"
-                        prop:value=move || pq_raw.get()
-                        on:input=move |ev| {
-                            let v = event_target_value(&ev);
-                            pq_raw.set(v.clone());
-                            pq_t.set_value(Some(Timeout::new(250, move || pq.set(v))));
-                        } />
+                <div class="toolbar">
+                    <div class="search grow">
+                        <Icon name="search" />
+                        <label class="sr" for="profQ">"Search profiles"</label>
+                        <input class="input" id="profQ" placeholder="Search profiles"
+                            prop:value=move || pq_raw.get()
+                            on:input=move |ev| {
+                                let v = event_target_value(&ev);
+                                pq_raw.set(v.clone());
+                                pq_t.set_value(Some(Timeout::new(250, move || pq.set(v))));
+                            } />
+                    </div>
+                    <button class="btn primary right" type="button" on:click=open_create><Icon name="plus" />"New profile"</button>
                 </div>
-                <Scroller feed=profiles class="tbl-wrap"><table class="tbl">
-                    <thead>
-                        <tr>
-                            <th>"Name"</th>
-                            <th>"Description"</th>
-                            <th>"Lists"</th>
-                            <th></th>
+                <Scroller feed=profiles class="tbl-wrap"><table class="tbl rc" role="table">
+                    <thead role="rowgroup">
+                        <tr role="row">
+                            <th role="columnheader">"Name"</th>
+                            <th role="columnheader">"Description"</th>
+                            <th role="columnheader">"Lists"</th>
+                            <th role="columnheader"></th>
                         </tr>
                     </thead>
-                    <tbody>
+                    <tbody role="rowgroup">
                         <For
                             each=move || profiles.items.get()
                             key=|p| format!("{}/{}/{}", p.id, p.name, p.updated_at)
@@ -226,35 +228,41 @@ pub fn ProfilesPage() -> impl IntoView {
                                 let builtin = is_default(&p);
                                 let (pe, pd) = (p.clone(), p.clone());
                                 view! {
-                                    <tr>
-                                        <td>
+                                    <tr role="row">
+                                        <td role="cell">
                                             {p.name.clone()}
                                             {builtin.then(|| view! {
-                                                <span class="us-badge">"built-in"</span>
+                                                <span class="us-badge sfx">"built-in"</span>
                                             })}
                                         </td>
-                                        <td>
+                                        <td role="cell" data-label="Description">
                                             {p.description.clone()}
                                             {p.last_error.clone().map(|e| view! {
                                                 <p class="form-error">"Last build failed: "{e}</p>
                                             })}
                                         </td>
-                                        <td>{if builtin {
+                                        <td role="cell" data-label="Lists">{if builtin {
                                             "global lists".to_string()
                                         } else {
                                             format!("{} enabled", p.lists.len())
                                         }}</td>
-                                        <td>
-                                            <button
-                                                class="btn sm"
-                                                disabled=builtin
-                                                on:click=move |_| open_edit(pe.clone())
-                                            >"Edit"</button>
-                                            <button
-                                                class="btn danger sm"
-                                                disabled=builtin
-                                                on:click=move |_| open_delete(pd.clone())
-                                            >"Delete"</button>
+                                        <td role="cell" class="r">
+                                            {if builtin {
+                                                view! { <span class="muted">"Built-in, read-only"</span> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <div class="acts">
+                                                        <button
+                                                            class="btn danger sm"
+                                                            on:click=move |_| open_delete(pd.clone())
+                                                        ><Icon name="trash" />"Delete"</button>
+                                                        <button
+                                                            class="btn sm"
+                                                            on:click=move |_| open_edit(pe.clone())
+                                                        >"Edit"</button>
+                                                    </div>
+                                                }.into_any()
+                                            }}
                                         </td>
                                     </tr>
                                 }

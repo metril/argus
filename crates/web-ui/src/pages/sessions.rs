@@ -16,7 +16,7 @@ use crate::utils::{fmt_ago, fmt_datetime, ua_label};
 
 #[component]
 pub fn SessionsPage() -> impl IntoView {
-    view! { <Layout><RequireAdmin><SessionsInner /></RequireAdmin></Layout> }
+    view! { <Layout><h1 class="sr-only">"Sessions & tokens"</h1><RequireAdmin><SessionsInner /></RequireAdmin></Layout> }
 }
 
 #[component]
@@ -141,22 +141,22 @@ fn SessionsInner() -> impl IntoView {
                 <div class="r"><ConfirmButton label="Revoke all except mine" confirm_label="Sign out others?" on_confirm=revoke_others /></div>
             </div>
             <Scroller feed=sessions class="tbl-wrap">
-                <table class="tbl">
-                    <thead><tr><th>"User"</th><th>"Device"</th><th>"IP"</th><th>"Signed in"</th><th>"Last active"</th><th></th></tr></thead>
-                    <tbody>
+                <table class="tbl rc" role="table">
+                    <thead role="rowgroup"><tr role="row"><th role="columnheader">"User"</th><th role="columnheader">"Device"</th><th role="columnheader">"IP"</th><th role="columnheader">"Signed in"</th><th role="columnheader">"Last active"</th><th role="columnheader"></th></tr></thead>
+                    <tbody role="rowgroup">
                         <For each=move || sessions.items.get() key=|s| s.id.clone() children={
                             let revoke = revoke_session.clone();
                             move |s| {
                                 let id = s.id.clone();
                                 let revoke = revoke.clone();
                                 view! {
-                                    <tr>
-                                        <td>{s.username.clone()}{s.current.then(|| view! { " " <span class="badge">"this session"</span> })}</td>
-                                        <td><span class="ua" title=s.user_agent.clone().unwrap_or_default()>{s.user_agent.as_deref().map(ua_label).unwrap_or_else(|| "Unknown".into())}</span></td>
-                                        <td class="mono">{s.ip_address.clone().unwrap_or_default()}</td>
-                                        <td class="num">{fmt_datetime(&s.created_at)}</td>
-                                        <td class="num">{fmt_ago(&s.last_activity)}</td>
-                                        <td class="r">{if s.current {
+                                    <tr role="row">
+                                        <td role="cell">{s.username.clone()}{s.current.then(|| view! { <span class="badge sfx">"this session"</span> })}</td>
+                                        <td role="cell" data-label="Device"><span class="ua" title=s.user_agent.clone().unwrap_or_default()>{s.user_agent.as_deref().map(ua_label).unwrap_or_else(|| "Unknown".into())}</span></td>
+                                        <td role="cell" class="mono" data-label="IP">{s.ip_address.clone().unwrap_or_default()}</td>
+                                        <td role="cell" class="num" data-label="Signed in">{fmt_datetime(&s.created_at)}</td>
+                                        <td role="cell" class="num" data-label="Last active">{fmt_ago(&s.last_activity)}</td>
+                                        <td role="cell" class="r">{if s.current {
                                             view! { <span class="dim">"current"</span> }.into_any()
                                         } else {
                                             view! { <ConfirmButton label="Revoke" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
@@ -173,22 +173,22 @@ fn SessionsInner() -> impl IntoView {
         <div class="card">
             <div class="card-h"><h3>"API tokens"</h3><span class="sub">"All users"</span></div>
             <Scroller feed=tokens class="tbl-wrap">
-                <table class="tbl">
-                    <thead><tr><th>"Name"</th><th>"Owner"</th><th>"Scopes"</th><th>"Last used"</th><th>"Expires"</th><th></th></tr></thead>
-                    <tbody>
+                <table class="tbl rc" role="table">
+                    <thead role="rowgroup"><tr role="row"><th role="columnheader">"Name"</th><th role="columnheader">"Owner"</th><th role="columnheader">"Scopes"</th><th role="columnheader">"Last used"</th><th role="columnheader">"Expires"</th><th role="columnheader"></th></tr></thead>
+                    <tbody role="rowgroup">
                         <For each=move || tokens.items.get() key=|t| format!("{}{}", t.id, t.revoked) children={
                             let revoke = revoke_token.clone();
                             move |t| {
                                 let id = t.id.clone();
                                 let revoke = revoke.clone();
                                 view! {
-                                    <tr>
-                                        <td>{t.name.clone()}</td>
-                                        <td>{t.created_by_name.clone()}</td>
-                                        <td style="white-space:normal;min-width:200px">{scope_tags(&t.scopes)}</td>
-                                        <td class="num">{t.last_used_at.as_deref().map(fmt_ago).unwrap_or_else(|| "never".into())}</td>
-                                        <td class="num">{t.expires_at.as_deref().map(fmt_datetime).unwrap_or_else(|| "never".into())}</td>
-                                        <td class="r">{if t.revoked {
+                                    <tr role="row">
+                                        <td role="cell">{t.name.clone()}</td>
+                                        <td role="cell" data-label="Owner">{t.created_by_name.clone()}</td>
+                                        <td role="cell" class="wrapc" data-label="Scopes">{scope_tags(&t.scopes)}</td>
+                                        <td role="cell" class="num" data-label="Last used">{t.last_used_at.as_deref().map(fmt_ago).unwrap_or_else(|| "never".into())}</td>
+                                        <td role="cell" class="num" data-label="Expires">{t.expires_at.as_deref().map(fmt_datetime).unwrap_or_else(|| "never".into())}</td>
+                                        <td role="cell" class="r">{if t.revoked {
                                             view! { <span class="dim">"revoked"</span> }.into_any()
                                         } else {
                                             view! { <ConfirmButton label="Revoke" confirm_label="Confirm revoke" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()

@@ -291,6 +291,7 @@ pub fn BypassPage() -> impl IntoView {
 
     view! {
         <Layout>
+            <h1 class="sr-only">"Bypass"</h1>
             <div class="card bpstrip">
                 <p class="bpex">
                     <b>"Don't decrypt"</b>" (the default, as in AdGuard) tunnels a site as is: host blocking still applies and it is logged by host. "
@@ -332,7 +333,18 @@ pub fn BypassPage() -> impl IntoView {
                             <b>"Sites with EV certificates"</b>
                             <small>"Banks often use Extended Validation certificates. Argus checks the real certificate before decrypting and tunnels these instead."</small>
                         </div>
-                        <Pill kind="passthrough" text="don't decrypt" />
+                        <span class="segw" title="EV sites are never decrypted">
+                            <Segmented
+                                label="Mode, sites with EV certificates. EV sites are never decrypted."
+                                class="ev"
+                                options=mode_opts()
+                                value=Signal::derive(|| "no_decrypt".to_string())
+                                on_change=Callback::new(|_: String| {})
+                                disabled=true
+                            />
+                        </span>
+                        <span class="cnt" aria-hidden="true"></span>
+                        <span class="btn sm ghost vh-spacer" aria-hidden="true">"View hosts"</span>
                     </div>
                     <For
                         each=move || cats.get()
@@ -362,6 +374,7 @@ pub fn BypassPage() -> impl IntoView {
                                     <Segmented
                                         label=format!("Mode, {title2}")
                                         options=mode_opts()
+                                        disabled=Signal::derive(move || !r.with(|c| c.enabled))
                                         value=Signal::derive(move || r.with(|c| mode_key(c.mode).to_string()))
                                         on_change=Callback::new(move |v: String| update(id2.clone(), UpdateBypassCategory { mode: Some(parse_mode(&v)), ..Default::default() }))
                                     />
@@ -382,8 +395,8 @@ pub fn BypassPage() -> impl IntoView {
                         }
                     />
                 </div>
+                <div class="cardnote form-help">"Downloaded from the metril/argus-lists repo and checked against Argus's signing key. Nothing is bundled. Until these lists first load, Argus decrypts nothing (hostname blocking still works)."</div>
             </div>
-            <span class="hint" style="margin-top:-8px">"Downloaded from the metril/argus-lists repo and checked against Argus's signing key. Nothing is bundled. Until these lists first load, Argus decrypts nothing (hostname blocking still works)."</span>
 
             <Show when=move || failsafe().active>
                 <div class="suggest" role="note">
@@ -548,7 +561,6 @@ pub fn BypassPage() -> impl IntoView {
                             view! {
                                 <button type="button" class="chip" aria-pressed=move || subscribed().to_string() disabled=subscribed title=r.with_untracked(|s| s.description.clone())
                                     on:click=move |_| add_sub(CreateBypassSubscription { suggested_id: Some(id.clone()), ..Default::default() })>
-                                    <span class="ck"><Icon name="check" /></span>
                                     {move || r.with(|s| if s.subscribed { s.name.clone() } else { format!("+ {}", s.name) })}
                                 </button>
                             }

@@ -33,7 +33,7 @@ const ROLES: [UserRole; 3] = [UserRole::Admin, UserRole::User, UserRole::Viewer]
 
 #[component]
 pub fn UsersPage() -> impl IntoView {
-    view! { <Layout><RequireAdmin><UsersInner /></RequireAdmin></Layout> }
+    view! { <Layout><h1 class="sr-only">"Users"</h1><RequireAdmin><UsersInner /></RequireAdmin></Layout> }
 }
 
 #[component]
@@ -234,13 +234,13 @@ fn UsersInner() -> impl IntoView {
                     >{match r { UserRole::Admin => "Admin", UserRole::User => "User", UserRole::Viewer => "Viewer" }}</ChipSelect>
                 }).collect_view()}
             </div>
-            <button class="btn primary" type="button" on:click=open_new><Icon name="plus" />"New user"</button>
+            <button class="btn primary right" type="button" on:click=open_new><Icon name="plus" />"New user"</button>
         </div>
         <div class="card">
             <Scroller feed=users class="tbl-wrap">
-                <table class="tbl">
-                    <thead><tr><th>"User"</th><th>"Role"</th><th>"Enabled"</th><th>"Profile"</th><th class="r">"Sessions"</th><th title="When the user last signed in (not their last activity)">"Last sign-in"</th><th></th></tr></thead>
-                    <tbody>
+                <table class="tbl rc" role="table">
+                    <thead role="rowgroup"><tr role="row"><th role="columnheader">"User"</th><th role="columnheader">"Role"</th><th role="columnheader">"Enabled"</th><th role="columnheader">"Profile"</th><th role="columnheader" class="r">"Sessions"</th><th role="columnheader" title="When the user last signed in (not their last activity)">"Last sign-in"</th><th role="columnheader"></th></tr></thead>
+                    <tbody role="rowgroup">
                         <For
                             each=move || users.items.get()
                             key=|u| format!("{}{}{}{}", u.id, role_key(u.role), u.enabled, u.last_login.clone().unwrap_or_default())
@@ -256,10 +256,10 @@ fn UsersInner() -> impl IntoView {
                                     let u2 = u.clone();
                                     let prof_name = u.default_profile.clone().map(|id| profiles.get_untracked().into_iter().find(|p| p.0 == id).map(|p| p.1).unwrap_or(id));
                                     view! {
-                                        <tr>
-                                            <td>{u.username.clone()}{is_me.then(|| view! { " " <span class="badge">"you"</span> })}</td>
-                                            <td><span class=if u.role == UserRole::Admin { "badge admin" } else { "badge" }>{role_key(u.role)}</span></td>
-                                            <td>
+                                        <tr role="row">
+                                            <td role="cell">{u.username.clone()}{is_me.then(|| view! { <span class="badge sfx">"you"</span> })}</td>
+                                            <td role="cell" data-label="Role"><span class=if u.role == UserRole::Admin { "badge admin" } else { "badge" }>{role_key(u.role)}</span></td>
+                                            <td role="cell" data-label="Enabled">
                                                 <Switch
                                                     checked=u.enabled
                                                     label=format!("Enabled, {}", u.username)
@@ -267,11 +267,15 @@ fn UsersInner() -> impl IntoView {
                                                     on_change=Callback::new(move |on: bool| toggle_enabled(id_t.clone(), on))
                                                 />
                                             </td>
-                                            <td>{prof_name.unwrap_or_else(|| "-".into())}</td>
-                                            <td class="r num">{u.session_count}</td>
-                                            <td class="num">{u.last_login.as_deref().map(fmt_ago).unwrap_or_else(|| "never".into())}</td>
-                                            <td class="r">
-                                                <button class="btn sm ghost" type="button" on:click=move |_| {
+                                            <td role="cell" data-label="Profile">{prof_name.unwrap_or_else(|| "-".into())}</td>
+                                            <td role="cell" class="r num" data-label="Sessions">{u.session_count}</td>
+                                            <td role="cell" class="num" data-label="Last sign-in">{u.last_login.as_deref().map(fmt_ago).unwrap_or_else(|| "never".into())}</td>
+                                            <td role="cell" class="r">
+                                                <div class="acts">
+                                                {(!is_me).then(|| view! {
+                                                    <ConfirmButton label="Delete" on_confirm=Callback::new(move |_| delete(id_d.clone())) />
+                                                })}
+                                                <button class="btn sm" type="button" on:click=move |_| {
                                                     editing.set(Some(u2.clone()));
                                                     f_name.set(u2.username.clone());
                                                     f_role.set(role_key(u2.role).into());
@@ -280,9 +284,7 @@ fn UsersInner() -> impl IntoView {
                                                     f_err.set(None);
                                                     open.set(true);
                                                 }>"Edit"</button>
-                                                {(!is_me).then(|| view! {
-                                                    <ConfirmButton label="Delete" on_confirm=Callback::new(move |_| delete(id_d.clone())) />
-                                                })}
+                                                </div>
                                             </td>
                                         </tr>
                                     }

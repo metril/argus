@@ -1,5 +1,6 @@
 //! The text and control tokens of `style/main.css` keep their contrast in every theme block:
-//! primary and secondary text >= 4.5:1, disabled text and control borders >= 3:1, on every surface.
+//! primary, secondary and tertiary text >= 4.5:1, disabled text (`--text-off`) and control borders >= 3:1, on every
+//! surface. The tertiary tone is the secondary tone.
 
 use std::collections::HashMap;
 use std::fs;
@@ -61,6 +62,7 @@ fn text_and_control_tokens_keep_their_contrast_in_every_theme_block() {
     for (name, sel) in blocks {
         let sel_tight = sel.replace('{', "");
         let b = block(&css, &sel_tight);
+        assert_eq!(b["--text-3"], b["--text-2"], "{name}: --text-3 is --text-2");
         for surface in ["--bg", "--surface", "--surface-2", "--surface-3"] {
             let s = hex(b
                 .get(surface)
@@ -68,7 +70,8 @@ fn text_and_control_tokens_keep_their_contrast_in_every_theme_block() {
             for (tok, need) in [
                 ("--text", 4.5),
                 ("--text-2", 4.5),
-                ("--text-3", 3.0),
+                ("--text-3", 4.5),
+                ("--text-off", 3.0),
                 ("--ctl", 3.0),
             ] {
                 let r = ratio(hex(&b[tok]), s);

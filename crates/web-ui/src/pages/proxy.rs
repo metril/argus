@@ -4,7 +4,7 @@ use leptos::prelude::*;
 
 use crate::api::proxy::{ProxyConfigResponse, UpdateProxyConfigRequest};
 use crate::api::ApiClient;
-use crate::components::{Icon, Layout, Pill, Switch};
+use crate::components::{uid, Icon, Layout, Pill, Switch};
 use crate::state::use_app_state;
 use crate::utils::{copy_text, format_number};
 use api_types::{ListenerFlagsUpdate, ListenerFlagsView};
@@ -163,13 +163,12 @@ pub fn ProxyPage() -> impl IntoView {
                             .unwrap_or(false)
                     });
                     let name = if which == Which::Explicit { "explicit" } else { "transparent" };
+                    let (id, hid) = (uid("sw"), uid("swh"));
                     view! {
                         <div class="srow">
-                            <div class="txt">
-                                <b>{*label}</b>
-                                <small>{if which == Which::Explicit { *d_exp } else { *d_tr }}</small>
-                            </div>
                             <Switch
+                                id=id.clone()
+                                described_by=hid.clone()
                                 checked=checked
                                 label=format!("{label}, {name}")
                                 disabled=Signal::derive(move || cfg.read().is_none())
@@ -182,6 +181,10 @@ pub fn ProxyPage() -> impl IntoView {
                                     save(req, format!("{name} {label} {}", if on { "on" } else { "off" }));
                                 })
                             />
+                            <div class="txt">
+                                <label for=id><b>{*label}</b></label>
+                                <small id=hid>{if which == Which::Explicit { *d_exp } else { *d_tr }}</small>
+                            </div>
                         </div>
                     }
                 })
@@ -204,6 +207,7 @@ pub fn ProxyPage() -> impl IntoView {
 
     view! {
         <Layout>
+            <h1 class="sr-only">"Proxy"</h1>
             {move || cfg.read().as_ref().and_then(|c| c.bind.as_ref()).and_then(|b| b.webui_moved_to.clone()).map(|a| view! { <div class="card"><div class="card-b"><span class="hint" role="status">{format!("Web UI is on {a} because the configured port is in use. Change the port under ")}<a href="/settings" style="color:var(--accent)">"Settings"</a>"."</span></div></div> })}
             <div class="grid2">
                 <article class="card" aria-labelledby="pxE">

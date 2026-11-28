@@ -473,11 +473,38 @@ where
     let check_end = move || {
         if let Some(el) = node.get_untracked() {
             let el: web_sys::HtmlElement = el.into();
-            if (el.scroll_top() + el.client_height()) as f64 >= el.scroll_height() as f64 - 160.0 {
+            // Below 640px a table becomes cards and the box stops being a scroll container
+            // (`overflow: visible`): the page scrolls, so load more when the end is near the viewport.
+            let in_page = web_sys::window()
+                .and_then(|w| w.get_computed_style(&el).ok().flatten())
+                .and_then(|c| c.get_property_value("overflow-y").ok())
+                .is_some_and(|o| o == "visible");
+            if in_page {
+                let vh = web_sys::window()
+                    .and_then(|w| w.inner_height().ok())
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(800.0);
+                if el.get_bounding_client_rect().bottom() <= vh + 160.0 {
+                    feed.more();
+                }
+            } else if (el.scroll_top() + el.client_height()) as f64
+                >= el.scroll_height() as f64 - 160.0
+            {
                 feed.more();
             }
         }
     };
+    let page_scroll =
+        StoredValue::new_local(Some(window_event_listener(leptos::ev::scroll, move |_| {
+            check_end()
+        })));
+    on_cleanup(move || {
+        page_scroll.try_update_value(|h| {
+            if let Some(h) = h.take() {
+                h.remove();
+            }
+        });
+    });
     // A short first page may not fill the box: keep asking until it does or the list ends.
     Effect::new(move |_| {
         feed.items.track();

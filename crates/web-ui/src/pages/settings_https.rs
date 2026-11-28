@@ -5,7 +5,7 @@ use leptos::prelude::*;
 
 use crate::api::proxy::{WebUiTlsMode, WebUiTlsRequest, WebUiTlsStatus, WebUiTlsUpload};
 use crate::api::ApiClient;
-use crate::components::{ConfirmButton, TagInput};
+use crate::components::{ConfirmButton, Segmented, Switch, TagInput};
 use crate::state::use_app_state;
 use crate::utils::api_base_url;
 
@@ -195,24 +195,33 @@ pub fn HttpsCard() -> impl IntoView {
     view! {
         <div class="card" id="set-https">
             <div class="card-h"><h3>"HTTPS"</h3><span class="sub">"Serve the web UI over TLS on the same port. Applied live; no restart."</span></div>
-            <div class="card-b">
-                <fieldset style="border:0;padding:0;margin:0 0 var(--s3)">
-                    <legend class="lname">"Certificate"</legend>
-                    {[("off", "Off", "Plain HTTP. Use this behind a reverse proxy that terminates TLS."),
-                      ("argus_ca", "Issued by the Argus CA", "Valid for 397 days and renewed automatically. Browsers must trust the Argus CA."),
-                      ("uploaded", "Uploaded certificate", "Your own certificate chain and private key (for example from Let's Encrypt).")]
-                        .into_iter().map(|(v, t, d)| view! {
-                        <label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0">
-                            <input type="radio" name="https-mode" value=v
-                                prop:checked=move || mode.get() == v
-                                on:change=move |_| mode.set(v.to_string()) />
-                            <span><b>{t}</b><br /><small class="hint">{d}</small></span>
-                        </label>
-                    }).collect_view()}
-                </fieldset>
+            <div class="frow">
+                <div class="fl">
+                    <span class="lname">"Certificate"</span>
+                    <small>"How the web UI is served."</small>
+                </div>
+                <div class="fc">
+                    <Segmented
+                        label="Certificate"
+                        options=vec![
+                            ("off".to_string(), "Off".to_string()),
+                            ("argus_ca".to_string(), "Issued by the Argus CA".to_string()),
+                            ("uploaded".to_string(), "Uploaded certificate".to_string()),
+                        ]
+                        value=mode
+                        on_change=Callback::new(move |v: String| mode.set(v))
+                    />
+                    <span class="form-help">{move || match mode.get().as_str() {
+                        "argus_ca" => "Valid for 397 days and renewed automatically. Browsers must trust the Argus CA.",
+                        "uploaded" => "Your own certificate chain and private key (for example from Let's Encrypt).",
+                        _ => "Plain HTTP. Use this behind a reverse proxy that terminates TLS.",
+                    }}</span>
+                </div>
+                <div></div>
+            </div>
 
                 <Show when=move || mode.get() == "argus_ca">
-                    <div style="margin-bottom:var(--s3)">
+                    <div class="card-b">
                         <TagInput
                             tags=sans
                             label="Names in the certificate"
@@ -225,7 +234,7 @@ pub fn HttpsCard() -> impl IntoView {
                 </Show>
 
                 <Show when=move || mode.get() == "uploaded">
-                    <div style="margin-bottom:var(--s3)">
+                    <div class="card-b">
                         <label class="lname" for="https-cert">"Certificate chain (PEM, server certificate first)"</label>
                         <textarea id="https-cert" class="input" rows="5" spellcheck="false"
                             placeholder="-----BEGIN CERTIFICATE-----"
@@ -246,13 +255,25 @@ pub fn HttpsCard() -> impl IntoView {
                 </Show>
 
                 <Show when=move || mode.get() != "off">
-                    <label style="display:flex;gap:8px;align-items:center;margin-bottom:var(--s3)">
-                        <input type="checkbox" prop:checked=move || redirect.get()
-                            on:change=move |ev| redirect.set(event_target_checked(&ev)) />
-                        <span>"Redirect plain HTTP on this port to HTTPS"</span>
-                    </label>
+                    <div class="frow">
+                        <div class="fl">
+                            <label for="sw-https-redirect">"Redirect plain HTTP"</label>
+                            <small id="swh-https-redirect">"Send plain-HTTP requests on this port to HTTPS."</small>
+                        </div>
+                        <div class="fc">
+                            <Switch
+                                id="sw-https-redirect"
+                                described_by="swh-https-redirect"
+                                checked=redirect
+                                label="Redirect plain HTTP on this port to HTTPS"
+                                on_change=Callback::new(move |v: bool| redirect.set(v))
+                            />
+                        </div>
+                        <div></div>
+                    </div>
                 </Show>
 
+                <div class="card-b">
                 {move || status.get().and_then(|s| s.cert.map(|c| view! {
                     <dl class="kv" style="margin-bottom:var(--s3)">
                         <dt>"Subject"</dt><dd class="mono">{c.subject}</dd>
@@ -276,7 +297,8 @@ pub fn HttpsCard() -> impl IntoView {
                         "Turning HTTPS off moves this page to http:// and signs you out: session cookies are marked Secure and are not sent over http. Log in again afterwards."
                     </p>
                 </Show>
-                <div>
+                </div>
+                <div class="card-footer">
                     <Show when=move || moves() fallback=move || view! {
                         <button class="btn primary" type="button" disabled=move || busy.get() on:click=move |_| apply()>"Apply HTTPS settings"</button>
                     }>
@@ -289,7 +311,6 @@ pub fn HttpsCard() -> impl IntoView {
                         />
                     </Show>
                 </div>
-            </div>
         </div>
     }
 }

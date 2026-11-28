@@ -107,7 +107,7 @@ pub fn TestUrlTab() -> impl IntoView {
                             <span class="bt"><b>"Protection is off."</b>" Nothing is blocked while it is off, so this URL is not blocked."</span></div>
                     }.into_any(),
                     Some(r) if r.blocked => view! {
-                        <div class="banner err"><Icon name="x" />
+                        <div class="banner err" role="alert"><Icon name="x" />
                             <span class="bt">
                                 <b>"Blocked"</b>
                                 {r.matched_rule.clone().map(|m| view! { " by "<code class="mono">{m}</code> })}
@@ -117,7 +117,7 @@ pub fn TestUrlTab() -> impl IntoView {
                             </span></div>
                     }.into_any(),
                     Some(r) => view! {
-                        <div class="banner ok"><Icon name="check" />
+                        <div class="banner ok" role="status"><Icon name="check" />
                             <span class="bt">
                                 <b>"Allowed"</b>
                                 {match (r.exception_rule.clone(), r.matched_rule.clone()) {

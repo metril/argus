@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use crate::api::policy::*;
 use crate::api::ApiClient;
 use crate::components::{
-    Card, ConfirmButton, Drawer, Icon, Layout, ProfileSelector, Segmented, Switch,
+    uid, Card, ConfirmButton, Drawer, Icon, Layout, ProfileSelector, Segmented, Switch,
 };
 use crate::state::{use_app_state, AppState};
 
@@ -184,14 +184,17 @@ fn PolicyTop(reload: RwSignal<u32>) -> impl IntoView {
               get: fn(&PolicySettingsDto) -> bool,
               set: fn(&mut PolicySettingsDto, bool)| {
             let edit = edit.clone();
+            let (id, hid) = (uid("sw"), uid("swh"));
             view! {
                 <div class="srow">
-                    <div class="txt"><b>{label}</b><small>{sub}</small></div>
                     <Switch
+                        id=id.clone()
+                        described_by=hid.clone()
                         checked=Signal::derive(move || full.get().is_some_and(|s| get(&s)))
                         label=label
                         on_change=Callback::new(move |v: bool| edit(Box::new(move |s| set(s, v))))
                     />
+                    <div class="txt"><label for=id><b>{label}</b></label><small id=hid>{sub}</small></div>
                 </div>
             }
         }
@@ -238,9 +241,10 @@ fn PolicyTop(reload: RwSignal<u32>) -> impl IntoView {
                     <div></div>
                 </div>
                 {move || panel.get().filter(|p| p.auth == "pin" && !p.pin_set).map(|_| view! {
-                    <p class="hint" role="alert" style="color:var(--error)">
-                        "No PIN is set, so the in-page panel cannot apply changes (they are refused). Set a PIN below, or choose another confirmation method."
-                    </p>
+                    <div class="banner warn" role="status">
+                        <Icon name="alert" />
+                        <span class="bt">"No PIN is set, so the in-page panel cannot apply changes. Set a PIN below, or choose another confirmation method."</span>
+                    </div>
                 })}
                 <InlineRow
                     label="PIN"
@@ -263,12 +267,8 @@ fn PolicyTop(reload: RwSignal<u32>) -> impl IntoView {
                         hotkey: Some(h), ..Default::default()
                     }))
                 />
-                <span class="hint">
-                    {move || panel.get().map(|p| format!(
-                        "{} Confirmation host: {}",
-                        if p.pin_set { "A PIN is set." } else { "No PIN set." },
-                        p.reserved_host
-                    ))}
+                <span class="form-help">
+                    {move || panel.get().map(|p| format!("Confirmation host: {}", p.reserved_host))}
                 </span>
             </div>
         </div>
@@ -281,18 +281,20 @@ fn PolicyTop(reload: RwSignal<u32>) -> impl IntoView {
                 {sw("Remove meta refresh", "On pages whose scripts are blocked", |s| s.strip_meta_refresh, |s, v| s.strip_meta_refresh = v)}
                 {sw("Block denied third-party requests at the proxy", "When the page is known, instead of relying on CSP alone", |s| s.network_hints, |s, v| s.network_hints = v)}
                 <div class="srow">
-                    <div class="txt"><b>"Offer the in-page panel"</b><small>"Off by default"</small></div>
                     <Switch
+                        id="sw-panel"
+                        described_by="swh-panel"
                         checked=Signal::derive(move || panel.get().is_some_and(|p| p.enabled))
                         label="Offer the in-page panel"
                         on_change=Callback::new(move |v: bool| ep_on(PanelSettingsInput {
                             enabled: Some(v), ..Default::default()
                         }))
                     />
+                    <div class="txt"><label for="sw-panel"><b>"Offer the in-page panel"</b></label><small id="swh-panel">"Off by default"</small></div>
                 </div>
-                <div class="srow">
-                    <div class="txt"><b>"Userscript menu button"</b><small>"Corner button listing GM menu commands, without the panel"</small></div>
-                    <select class="select" aria-label="Userscript menu button"
+                <div class="irow">
+                    <div class="lbl"><label for="menu-btn-sel">"Userscript menu button"</label><small>"Corner button listing GM menu commands, without the panel"</small></div>
+                    <select class="select" id="menu-btn-sel"
                         prop:value=move || panel.get().map(|p| p.menu_button).unwrap_or_default()
                         on:change=move |ev| ep_menu(PanelSettingsInput {
                             menu_button: Some(event_target_value(&ev)), ..Default::default()
@@ -301,6 +303,7 @@ fn PolicyTop(reload: RwSignal<u32>) -> impl IntoView {
                         <option value="on_demand">"When scripts register commands"</option>
                         <option value="always">"Always"</option>
                     </select>
+                    <div></div>
                 </div>
             </div>
         </div>
