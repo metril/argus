@@ -126,6 +126,9 @@ pub struct ResponseTransforms {
     /// Procedural CSS for the in-page evaluator: selector, optional style declarations and the
     /// optional media query the style is limited to.
     pub procedural: Vec<(String, Option<String>, Option<String>)>,
+    /// The entries of `procedural` that a rule with a host or location of its own gave (the rest
+    /// are generic).
+    pub procedural_site: Vec<(String, Option<String>, Option<String>)>,
     /// Content-dependent element removals.
     pub element_filters: Vec<ElementFilter>,
     /// Elements to delete from HTML documents (HTML filters, `##^`).

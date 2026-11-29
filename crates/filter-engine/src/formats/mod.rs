@@ -21,11 +21,12 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use abp::PreTokens;
-pub(crate) use abp::{convert_line_for, preprocess_trace, Pre, Rule};
 pub use abp::{
-    find_includes, mp4_conflict, preprocess_and_meta, preprocess_and_meta_for, split_cosmetic,
-    split_option_tokens, split_options, split_pipe_tokens, ubo_option_misuse, Cosmetic, Origin,
+    ag_semantics, find_includes, legacy_ext_to_pseudo, mp4_conflict, preprocess_and_meta,
+    preprocess_and_meta_for, split_cosmetic, split_option_tokens, split_options, split_pipe_tokens,
+    ubo_option_misuse, url_is_adguard_syntax, Cosmetic, Origin,
 };
+pub(crate) use abp::{convert_line_in, preprocess_trace, Pre, Rule};
 pub(crate) use ext::scriptlet_target;
 pub use ext::{
     classify_rejected, is_css_injection, is_mapped_abp_snippet, mapped_abp_snippet_names,
@@ -55,7 +56,16 @@ pub use iplist::{IpRange, IpSet};
 /// options `strict-first-party`, `strict-third-party`, `queryprune`, `beacon`, `rewrite=`,
 /// `responseheader` and `mp4` are read as their canonical forms; rules shorter than 4 characters
 /// are dropped from raw AdGuard lists.
-pub const CONVERTER_VERSION: u32 = 12;
+///
+/// 13: AdGuard's old `[-ext-has="…"]` attribute form is rewritten to `:has(…)` and friends;
+/// AdGuard `#?#` rules carry AdGuard's `:xpath` / `:matches-css` semantics in the rule text; `##`
+/// rules of AdGuard's own lists carry them too, and exceptions are emitted in both the rewritten
+/// and the written form; the persisted rule table also lists the host-scoped cosmetic rules whose
+/// selector a generic rule shares (`RuleOrigins::overlap`); whether `##` rules carry AdGuard's
+/// semantics follows the list's URL (AdGuard-product builds, not `/extension/ublock/`) instead of
+/// an `adguard-` id; a host-scoped rule whose domains are all negated is generic and no longer
+/// counts for the overlap table.
+pub const CONVERTER_VERSION: u32 = 13;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;
@@ -252,6 +262,10 @@ pub struct ConvertOptions {
     pub trusted: bool,
     /// Where the list comes from; decides the `!#if` tokens and whether `!+` hints apply.
     pub origin: Origin,
+    /// The list is written in AdGuard syntax (a forced AdGuard format, a raw AdGuard source or an
+    /// AdGuard-product build on `filters.adtidy.org`; never decided by the id or by sniffing). `##` and `#@#` rules with `:xpath` or
+    /// `:matches-css` then carry AdGuard's meaning, as the `#?#` family always does.
+    pub adguard_syntax: bool,
     /// Record which source line produced each rule, skip and error (non-ABP formats; see
     /// [`crate::inspect`]).
     pub trace: bool,

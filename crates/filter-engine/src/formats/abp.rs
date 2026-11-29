@@ -771,6 +771,36 @@ impl Origin {
     }
 }
 
+/// Is the list at `url` written in AdGuard syntax (so its `##` / `#@#` rules carry AdGuard's
+/// meaning for `:matches-css` and a target-less `:xpath`, see [`ConvertOptions::adguard_syntax`])?
+/// True for a raw AdGuard source ([`Origin::AdguardRaw`]) and for the `filters.adtidy.org` builds
+/// made for AdGuard's own products (`/extension/{chromium,firefox,edge,opera,safari}/`,
+/// `/windows/`, `/mac/`, `/android/`, `/ios/`, `/linux/`, `/cli/`). `/extension/ublock/` builds are
+/// AdGuard's translation to uBO syntax (extended `#?#` rules come out as `##`, `#$?#{remove}` as
+/// `:remove()`, argument text untouched) and read as uBO's. Anything else is uBO syntax.
+pub fn url_is_adguard_syntax(url: &str) -> bool {
+    if Origin::of_url(url) == Origin::AdguardRaw {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().map(|h| h.trim_end_matches('.')) != Some("filters.adtidy.org")
+    {
+        return false;
+    }
+    let mut seg = u.path_segments().into_iter().flatten();
+    match seg.next() {
+        Some("extension") => matches!(
+            seg.next(),
+            Some("chromium" | "firefox" | "edge" | "opera" | "safari")
+        ),
+        Some("windows" | "mac" | "android" | "ios" | "linux" | "cli") => true,
+        _ => false,
+    }
+}
+
 /// The preprocessor environment of one list.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreTokens {
@@ -1379,7 +1409,269 @@ fn remove_form(body: &str) -> Option<&str> {
     (is_remove_decl(inner) && !b[..i].trim().is_empty()).then(|| b[..i].trim_end())
 }
 
-fn cosmetic_rule(t: &str, c: &Cosmetic<'_>) -> Rule {
+/// AdGuard's backward-compatible attribute form of extended selectors, rewritten to the pseudo-class
+/// form: `div[-ext-has=".ad"]` is `div:has(.ad)`, `[-ext-contains="x"]` is `:has-text(x)`,
+/// `[-ext-matches-css="…"]` (and `-before` / `-after`) is `:matches-css(…)`. Only a bracket that
+/// starts with `-ext-` and names one of those is touched, so a class like `.x-ext-has` or an attribute
+/// like `[class*="-ext-has"]` stays as written, as does anything inside quotes.
+/// `None` when nothing changed.
+pub fn legacy_ext_to_pseudo(sel: &str) -> Option<String> {
+    if !sel.contains("[-ext-") {
+        return None;
+    }
+    let b = sel.as_bytes();
+    let mut out = String::with_capacity(sel.len());
+    let (mut i, mut last, mut changed) = (0, 0, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'[' => {
+                let end = bracket_end(b, i);
+                if let Some(p) = end.and_then(|e| legacy_bracket(&sel[i + 1..e - 1])) {
+                    out.push_str(&sel[last..i]);
+                    out.push_str(&p);
+                    last = end.unwrap_or(i);
+                    changed = true;
+                }
+                i = end.unwrap_or(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sel[last.min(sel.len())..]);
+    Some(out)
+}
+
+/// Index just past the `]` closing the bracket opened at `open` (quotes and escapes honoured).
+fn bracket_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b']' => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `-ext-has="x"` (the inside of a bracket) as `:has(x)`.
+fn legacy_bracket(inner: &str) -> Option<String> {
+    let rest = inner.trim().strip_prefix("-ext-")?;
+    let (name, val) = rest.split_once('=')?;
+    let pseudo = match name.trim() {
+        "has" => "has",
+        "contains" | "has-text" => "has-text",
+        "matches-css" => "matches-css",
+        "matches-css-before" => "matches-css-before",
+        "matches-css-after" => "matches-css-after",
+        _ => return None,
+    };
+    let val = val.trim();
+    let q = val.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let body = val.strip_prefix(q)?.strip_suffix(q)?;
+    // The quote that wraps the value is the only escape the old syntax has.
+    let esc = format!("\\{q}");
+    let mut arg = body.replace(&esc, &q.to_string());
+    if !balanced_parens(&arg) {
+        if pseudo != "has-text" || arg.starts_with('/') {
+            return None;
+        }
+        // Plain text with a stray parenthesis: a regex that matches the same text.
+        arg = format!("/{}/", regex_escape(&arg));
+    }
+    Some(format!(":{pseudo}({arg})"))
+}
+
+/// What AdGuard's extended-CSS syntax (`#?#`, `#$?#` and their exceptions) means where uBO's `##`
+/// differs, written into the rule itself so every later stage (the engine, the extended index, the
+/// in-page evaluator) sees one meaning: a rule that starts with `:xpath(` is evaluated from `body`
+/// (uBO: from the document), and a `:matches-css` value that is not a `/regex/` is a
+/// case-insensitive whole-value pattern (uBO: case-sensitive), written as `/^...$/i`.
+/// `None` when nothing changed.
+pub fn ag_semantics(body: &str) -> Option<String> {
+    let mut out = body.to_string();
+    let mut changed = false;
+    if out.trim_start().starts_with(":xpath(") {
+        out = format!("body{}", out.trim_start());
+        changed = true;
+    }
+    let mut from = 0;
+    while let Some(rel) = out[from..].find(":matches-css") {
+        let at = from + rel;
+        let mut i = at + ":matches-css".len();
+        for suffix in ["-before", "-after"] {
+            if out[i..].starts_with(suffix) {
+                i += suffix.len();
+                break;
+            }
+        }
+        if !out[i..].starts_with('(') {
+            from = i;
+            continue;
+        }
+        let Some(close) = matching_paren(&out, i) else {
+            break;
+        };
+        if let Some(arg) = css_arg_case_insensitive(&out[i + 1..close]) {
+            out.replace_range(i + 1..close, &arg);
+            changed = true;
+            from = i + 1 + arg.len();
+        } else {
+            from = close;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Index of the `)` closing the `(` at `open` (escapes and quotes honoured).
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut depth, mut i) = (0i32, open);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `[pseudo,] name: value` with a literal or `*` wildcard value as `[pseudo,] name: /^re$/i`.
+fn css_arg_case_insensitive(arg: &str) -> Option<String> {
+    let mut a = arg.trim();
+    let quoted = a
+        .chars()
+        .next()
+        .filter(|c| (*c == '"' || *c == '\'') && a.len() > 1 && a.ends_with(*c));
+    let unescaped;
+    if let Some(q) = quoted {
+        unescaped = a[1..a.len() - 1].replace(&format!("\\{q}"), &q.to_string());
+        a = &unescaped;
+    }
+    let mut pseudo = "";
+    let mut d = a;
+    if let Some((head, rest)) = a.split_once(',') {
+        let h = head.trim().trim_start_matches(':');
+        if !h.is_empty()
+            && h.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-')
+            && rest.contains(':')
+        {
+            pseudo = head.trim();
+            d = rest;
+        }
+    }
+    let (name, value) = d.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut v = value.trim();
+    let vq = v
+        .chars()
+        .next()
+        .filter(|c| (*c == '"' || *c == '\'') && v.len() > 1 && v.ends_with(*c));
+    let vu;
+    if let Some(q) = vq {
+        vu = v[1..v.len() - 1].replace(&format!("\\{q}"), &q.to_string());
+        v = &vu;
+    }
+    // Already a `/regex/flags`: nothing to translate.
+    if let Some(rest) = v.strip_prefix('/') {
+        if let Some(end) = rest.rfind('/') {
+            if end > 0
+                && rest[end + 1..]
+                    .bytes()
+                    .all(|c| matches!(c, b'i' | b'm' | b'u'))
+            {
+                return None;
+            }
+        }
+    }
+    let mut re = String::from("^");
+    for c in v.chars() {
+        match c {
+            '*' => re.push_str(".*"),
+            '.' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\' => {
+                re.push('\\');
+                re.push(c);
+            }
+            _ => re.push(c),
+        }
+    }
+    re.push('$');
+    let head = if pseudo.is_empty() {
+        String::new()
+    } else {
+        format!("{pseudo}, ")
+    };
+    Some(format!("{head}{name}: /{re}/i"))
+}
+
+fn balanced_parens(s: &str) -> bool {
+    let (mut depth, mut it) = (0i32, s.chars());
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => {
+                it.next();
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if "\\.*+?()|[]{}^$/".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `ag`: the list is AdGuard's (see [`ConvertOptions::adguard_syntax`]).
+fn cosmetic_rule(t: &str, c: &Cosmetic<'_>, ag: bool) -> Rule {
     if c.has_location_modifiers() {
         return Rule::Ext(ExtRule::new(ExtKind::CosmeticLocation, t));
     }
@@ -1388,11 +1680,66 @@ fn cosmetic_rule(t: &str, c: &Cosmetic<'_>) -> Rule {
     if c.is_location() {
         return Rule::Ext(ExtRule::new(ExtKind::CosmeticLocation, t));
     }
-    cosmetic_rule_inner(t, c)
+    cosmetic_rule_inner(t, c, ag, false)
 }
 
-fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
+/// `raw_form`: the body is already in the form to emit (no AdGuard rewrite).
+fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>, ag: bool, raw_form: bool) -> Rule {
     let exception = c.sep.starts_with("#@");
+    // AdGuard's old attribute form (`[-ext-has="x"]`) becomes `:has(x)` before anything else looks at the rule.
+    if matches!(
+        c.sep,
+        "##" | "#@#" | "#?#" | "#@?#" | "#$#" | "#@$#" | "#$?#" | "#@$?#"
+    ) && !c.body.starts_with('^')
+    {
+        if let Some(body) = legacy_ext_to_pseudo(c.body) {
+            let t2 = format!("{}{}{}{body}", c.prefix, c.domains, c.sep);
+            let c2 = Cosmetic {
+                domains: c.domains,
+                sep: c.sep,
+                body: &body,
+                modifiers: c.modifiers.clone(),
+                prefix: c.prefix,
+            };
+            return match cosmetic_rule_inner(&t2, &c2, ag, raw_form) {
+                Rule::Emit(r, _) => Rule::Emit(r, true),
+                o => o,
+            };
+        }
+    }
+    // AdGuard's `:xpath` and `:matches-css` mean something else than uBO's. The rewrite is written
+    // into the rule so every later stage sees one meaning. It applies to the extended-CSS
+    // separators (`#?#` family: AdGuard syntax by itself) and, in an AdGuard list, to `##` too
+    // (AdGuard lists write most extended rules that way). An exception names a rule by its text,
+    // and the rule it cancels may stand in either form (AdGuard's rewritten, uBO's as written, or
+    // in a user's list typed against the original), so an exception is emitted in both.
+    let ext_sep = matches!(c.sep, "#?#" | "#@?#" | "#$?#" | "#@$?#");
+    if !raw_form && !c.body.starts_with('^') && (ext_sep || ag || exception) {
+        if let Some(body) = ag_semantics(c.body) {
+            let t2 = format!("{}{}{}{body}", c.prefix, c.domains, c.sep);
+            let c2 = Cosmetic {
+                domains: c.domains,
+                sep: c.sep,
+                body: &body,
+                modifiers: c.modifiers.clone(),
+                prefix: c.prefix,
+            };
+            let rewritten = cosmetic_rule_inner(&t2, &c2, ag, true);
+            if !exception {
+                return match rewritten {
+                    Rule::Emit(r, _) => Rule::Emit(r, true),
+                    o => o,
+                };
+            }
+            return match (rewritten, cosmetic_rule_inner(t, c, ag, true)) {
+                (Rule::Emit(mut a, _), Rule::Emit(b, _)) => {
+                    a.extend(b);
+                    Rule::Emit(a, true)
+                }
+                (r, _) => r,
+            };
+        }
+    }
     if let Some(hosts) = c.plain_modifier_domains() {
         // `[$domain=a.com|b.com]##sel` is `a.com,b.com##sel`.
         let t2 = format!("{hosts}{}{}", c.sep, c.body);
@@ -1403,7 +1750,7 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
             modifiers: Vec::new(),
             prefix: "",
         };
-        return match cosmetic_rule(&t2, &c2) {
+        return match cosmetic_rule(&t2, &c2, ag) {
             Rule::Emit(r, _) => Rule::Emit(r, true),
             o => o,
         };
@@ -1524,7 +1871,13 @@ fn to_exception(rule: &str) -> String {
 }
 
 /// Convert one preprocessed line. `None` for blanks, comments and headers.
+#[cfg(test)]
 pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
+    convert_line_with(raw, allowlist, false)
+}
+
+/// [`convert_line`] for a list of AdGuard syntax (`ag`, see [`ConvertOptions::adguard_syntax`]).
+pub(crate) fn convert_line_with(raw: &str, allowlist: bool, ag: bool) -> Option<Rule> {
     let t = raw.trim();
     if t.is_empty() || t.starts_with('!') {
         return None;
@@ -1537,7 +1890,7 @@ pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
         return None; // `# comment`
     }
     let rule = match cosmetic {
-        Some(c) => cosmetic_rule(t, &c),
+        Some(c) => cosmetic_rule(t, &c, ag),
         None => network_rule(t),
     };
     Some(match rule {
@@ -1562,7 +1915,6 @@ pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
 /// raw AdGuard lists are.
 pub(crate) const MIN_ADGUARD_RULE_LEN: usize = 4;
 
-/// [`convert_line`] under the rules of the list's origin.
 /// tsurlfilter's `NetworkRule.isTooGeneral`: no modifiers and a pattern (the rule without `@@` and
 /// `$options`) shorter than 4 JavaScript characters, that is UTF-16 code units.
 fn is_too_general(rule: &str) -> bool {
@@ -1571,7 +1923,14 @@ fn is_too_general(rule: &str) -> bool {
     modifiers.is_none() && pattern.encode_utf16().count() < MIN_ADGUARD_RULE_LEN
 }
 
-pub(crate) fn convert_line_for(raw: &str, allowlist: bool, origin: Origin) -> Option<Rule> {
+/// [`convert_line_with`] under the rules of the list's origin (`ag`: see
+/// [`ConvertOptions::adguard_syntax`]).
+pub(crate) fn convert_line_in(
+    raw: &str,
+    allowlist: bool,
+    origin: Origin,
+    ag: bool,
+) -> Option<Rule> {
     let t = raw.trim();
     if origin == Origin::AdguardRaw
         && !t.is_empty()
@@ -1583,7 +1942,12 @@ pub(crate) fn convert_line_for(raw: &str, allowlist: bool, origin: Origin) -> Op
     {
         return Some(Rule::Error("rule shorter than 4 characters"));
     }
-    convert_line(raw, allowlist)
+    convert_line_with(raw, allowlist, ag)
+}
+
+#[cfg(test)]
+pub(crate) fn convert_line_for(raw: &str, allowlist: bool, origin: Origin) -> Option<Rule> {
+    convert_line_in(raw, allowlist, origin, false)
 }
 
 pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
@@ -1601,7 +1965,8 @@ pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
         None,
     );
     for (line_no, raw) in lines {
-        let Some(rule) = convert_line_for(raw, opts.allowlist, opts.origin) else {
+        let Some(rule) = convert_line_in(raw, opts.allowlist, opts.origin, opts.adguard_syntax)
+        else {
             continue;
         };
         match rule {
@@ -1651,6 +2016,162 @@ mod tests {
             Some(Rule::Ext(e)) => format!("ext:{}", e.kind.as_str()),
             Some(Rule::Split(r, e)) => format!("split:{}|{}", r.join("\n"), e.raw),
             Some(Rule::Error(e)) => format!("err:{e}"),
+        }
+    }
+
+    #[test]
+    fn old_ext_has_attr() {
+        // Every legacy name becomes its pseudo-class; rule and exception alike.
+        let cases = [
+            (r#"a.com##div[-ext-has=".ad"]"#, "a.com##div:has(.ad)"),
+            (
+                r#"a.com#?#div[-ext-has='a[href="x"]']"#,
+                r#"a.com#?#div:has(a[href="x"])"#,
+            ),
+            (
+                r#"a.com#?#p[-ext-contains="Sponsored"]"#,
+                "a.com#?#p:has-text(Sponsored)",
+            ),
+            (
+                r#"a.com#?#p[-ext-contains="/ad\d+/"]"#,
+                r"a.com#?#p:has-text(/ad\d+/)",
+            ),
+            (r#"a.com#?#p[-ext-has-text="x"]"#, "a.com#?#p:has-text(x)"),
+            (
+                r#"a.com#?#div[-ext-matches-css="background-image: url(data:*)"]"#,
+                r"a.com#?#div:matches-css(background-image: /^url\(data:.*\)$/i)",
+            ),
+            (
+                r#"a.com#?#div[-ext-matches-css-before="content: x"]"#,
+                "a.com#?#div:matches-css-before(content: /^x$/i)",
+            ),
+            (
+                r#"a.com#?#div[-ext-matches-css-after="content: x"]"#,
+                "a.com#?#div:matches-css-after(content: /^x$/i)",
+            ),
+            // Several in a row, with CSS between.
+            (
+                r#"a.com#?#div[-ext-has=".a"] > span[-ext-contains="b"]"#,
+                "a.com#?#div:has(.a) > span:has-text(b)",
+            ),
+            (r#"a.com#@#div[-ext-has=".ad"]"#, "a.com#@#div:has(.ad)"),
+            (r#"a.com#@?#div[-ext-has=".ad"]"#, "a.com#@?#div:has(.ad)"),
+            // A stray parenthesis in plain text becomes a regex that matches the same text.
+            (
+                r#"a.com#?#p[-ext-contains="a(b"]"#,
+                r"a.com#?#p:has-text(/a\(b/)",
+            ),
+            // An escaped quote of the wrapping kind.
+            (
+                r#"a.com#?#p[-ext-contains="say \"hi\""]"#,
+                r#"a.com#?#p:has-text(say "hi")"#,
+            ),
+        ];
+        for (raw, want) in cases {
+            let got = routed(raw);
+            let got = got.strip_prefix("emit:").unwrap_or(&got);
+            assert_eq!(got, want, "{raw}");
+        }
+        // The rewritten rule still counts as translated.
+        assert!(matches!(
+            convert_line(r#"a.com##div[-ext-has=".ad"]"#, false),
+            Some(Rule::Emit(_, true))
+        ));
+    }
+
+    #[test]
+    fn adguard_syntax_keeps_adguard_semantics() {
+        let cases = [
+            // AdGuard: wildcard values are case-insensitive, no target is the body.
+            (
+                "a.com#?#div:matches-css(content: *AD*)",
+                "a.com#?#div:matches-css(content: /^.*AD.*$/i)",
+            ),
+            (
+                r#"a.com#?#div:matches-css(before, content: "x*")"#,
+                "a.com#?#div:matches-css(before, content: /^x.*$/i)",
+            ),
+            (
+                "a.com#?#div:matches-css(content: /^AD$/)",
+                "a.com#?#div:matches-css(content: /^AD$/)",
+            ),
+            ("a.com#?#:xpath(//div)", "a.com#?#body:xpath(//div)"),
+            // An exception is emitted in both forms: the rule it cancels may stand in either.
+            (
+                "a.com#@?#:xpath(//div)",
+                "a.com#@?#body:xpath(//div)\na.com#@?#:xpath(//div)",
+            ),
+            ("a.com#?#div:xpath(//a)", "a.com#?#div:xpath(//a)"),
+            (
+                "a.com#$?#:xpath(//div) { remove: true }",
+                "a.com##body:xpath(//div):remove()",
+            ),
+            // uBO syntax is untouched.
+            (
+                "a.com##div:matches-css(content: *AD*)",
+                "a.com##div:matches-css(content: *AD*)",
+            ),
+            ("a.com##:xpath(//div)", "a.com##:xpath(//div)"),
+        ];
+        for (raw, want) in cases {
+            let got = routed(raw);
+            let got = got.strip_prefix("emit:").unwrap_or(&got);
+            assert_eq!(got, want, "{raw}");
+        }
+    }
+
+    /// In an AdGuard list `##` rules read as AdGuard writes them; elsewhere they keep uBO's meaning.
+    /// Exceptions of either separator match the rule in both forms, whatever list they are in.
+    #[test]
+    fn adguard_lists_and_exceptions_in_both_forms() {
+        let emit = |raw: &str, ag: bool| match convert_line_with(raw, false, ag) {
+            Some(Rule::Emit(r, _)) => r.join("\n"),
+            _ => panic!("{raw}: not an emitted rule"),
+        };
+        let raw = "a.com##div:matches-css(content: *AD*)";
+        let rewritten = "a.com##div:matches-css(content: /^.*AD.*$/i)";
+        assert_eq!(emit(raw, false), raw, "uBO list: as written");
+        assert_eq!(
+            emit(raw, true),
+            rewritten,
+            "AdGuard list: AdGuard's meaning"
+        );
+        assert_eq!(
+            emit("a.com##:xpath(//div)", true),
+            "a.com##body:xpath(//div)"
+        );
+        assert_eq!(emit("a.com##:xpath(//div)", false), "a.com##:xpath(//div)");
+        // `#@#` and `#@?#`, in any list: the rewritten and the written form.
+        for sep in ["#@#", "#@?#"] {
+            for ag in [false, true] {
+                let ex = format!("a.com{sep}div:matches-css(content: *AD*)");
+                assert_eq!(
+                    emit(&ex, ag),
+                    format!("a.com{sep}div:matches-css(content: /^.*AD.*$/i)\n{ex}"),
+                    "{sep} ag={ag}"
+                );
+            }
+        }
+        // Nothing to rewrite: one line, as before.
+        assert_eq!(emit("a.com#@#.ad", true), "a.com#@#.ad");
+        assert_eq!(emit("a.com##.ad", true), "a.com##.ad");
+    }
+
+    #[test]
+    fn ext_class_name_untouched() {
+        for sel in [
+            "div.x-ext-has",
+            ".-ext-has",
+            "div.foo-ext-contains > a",
+            r#"div[class*="-ext-has"]"#,
+            r#"div[data-x="[-ext-has='a']"]"#,
+            "div[-ext-unknown=\"x\"]",
+            "div[-ext-has]",
+            r#"a:has-text("[-ext-has='x']")"#,
+        ] {
+            assert_eq!(legacy_ext_to_pseudo(sel), None, "{sel}");
+            let raw = format!("a.com##{sel}");
+            assert!(!routed(&raw).contains(":has("), "{raw} -> {}", routed(&raw));
         }
     }
 
@@ -2418,6 +2939,42 @@ mod tests {
         // FiltersDownloader `resolveConditionConstant`: anything not defined is false.
         let t = "!#if env_newthing\nyes\n!#else\nelse\n!#endif\n";
         assert_eq!(active(t, Origin::AdguardRaw, false), ["else"]);
+    }
+
+    #[test]
+    fn syntax_family_of_url_table() {
+        // `/extension/ublock/` is AdGuard's translation to uBO syntax; the other product builds and
+        // raw sources are AdGuard syntax. Evidence: the same filter 2 in both builds holds
+        // `site##sel:matches-css(...)` (ublock) where chromium has `site#?#sel:matches-css(...)`.
+        let cases = [
+            ("https://filters.adtidy.org/extension/ublock/filters/2.txt", false),
+            ("https://filters.adtidy.org/extension/ublock/filters/3.txt", false),
+            ("https://filters.adtidy.org/extension/chromium/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/chromium/filters/3.txt", true),
+            ("https://filters.adtidy.org/extension/firefox/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/edge/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/opera/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/safari/filters/2.txt", true),
+            ("https://filters.adtidy.org/windows/filters/2.txt", true),
+            ("https://filters.adtidy.org/mac/filters/2.txt", true),
+            ("https://filters.adtidy.org/android/filters/2.txt", true),
+            ("https://filters.adtidy.org/ios/filters/2.txt", true),
+            ("https://filters.adtidy.org/cli/filters/2.txt", true),
+            ("https://filters.adtidy.org/", false),
+            ("https://filters.adtidy.org/extension/", false),
+            ("https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/BaseFilter/sections/adservers.txt", true),
+            ("https://filters.adguard.com/filters/2.txt", true),
+            ("https://easylist.to/easylist/easylist.txt", false),
+            ("https://ublockorigin.github.io/uAssets/filters/filters.min.txt", false),
+            ("https://example.com/filters.adtidy.org/windows/filters/2.txt", false),
+            ("https://filters.adtidy.org.evil.test/windows/filters/2.txt", false),
+            ("https://evil.test\\@filters.adtidy.org/windows/filters/2.txt", false),
+            ("file:///extension/chromium/filters/2.txt", false),
+            ("not a url", false),
+        ];
+        for (url, want) in cases {
+            assert_eq!(url_is_adguard_syntax(url), want, "{url}");
+        }
     }
 
     #[test]

@@ -206,6 +206,10 @@ pub struct ResponsePlan<'a> {
     pub html_removals: Vec<&'a HtmlRemoval>,
     /// Script / procedural-CSS injections for the page.
     pub injections: Vec<&'a Injection>,
+    /// The procedural-CSS injections of `injections` that some rule with a host or location of its
+    /// own gave (the others are generic): a page's own rule counts as site-specific even when a
+    /// generic rule has the same text.
+    pub site_procedural: Vec<&'a Injection>,
     /// For logging: the rules that matched and could act. Exact-name `$cookie` rules whose
     /// cookie is absent from the request's `Cookie` / the response's `Set-Cookie` headers are
     /// not listed.

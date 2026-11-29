@@ -41,6 +41,11 @@ pub struct ListCompileStats {
     pub redirect_missing: usize,
     /// First few distinct missing resource names.
     pub redirect_missing_names: Vec<String>,
+    /// `##+js(name, ...)` rules naming a scriptlet the loaded library does not have (only counted
+    /// when the known names were supplied). The engine injects nothing for such a rule.
+    pub scriptlet_missing: usize,
+    /// First few distinct missing scriptlet names.
+    pub scriptlet_missing_names: Vec<String>,
 }
 
 /// A compiled engine.
@@ -68,6 +73,7 @@ fn parse_chunk(
     lines: &[&str],
     permissions: PermissionMask,
     known: Option<&HashSet<String>>,
+    known_scriptlets: Option<&HashSet<String>>,
 ) -> ChunkOut {
     let mut out = ChunkOut {
         list,
@@ -117,6 +123,12 @@ fn parse_chunk(
                 out.stats.network += 1;
             }
             Ok(ParsedFilter::Cosmetic(f)) => {
+                if let Some(known) = known_scriptlets {
+                    if let Some(name) = missing_scriptlet(&f, known) {
+                        out.stats.scriptlet_missing += 1;
+                        push_distinct(&mut out.stats.scriptlet_missing_names, name);
+                    }
+                }
                 out.cos.push(f);
                 out.stats.cosmetic += 1;
             }
@@ -139,6 +151,28 @@ fn parse_chunk(
     out
 }
 
+fn push_distinct(names: &mut Vec<String>, n: String) {
+    if names.len() < 8 && !names.contains(&n) {
+        names.push(n);
+    }
+}
+
+/// The scriptlet an engine `##+js(name, ...)` rule names, when `known` (bare names, see
+/// [`crate::known_scriptlet_names`]) lacks it. Exceptions never inject, so they are not checked.
+fn missing_scriptlet(f: &CosmeticFilter, known: &HashSet<String>) -> Option<String> {
+    use adblock::filters::cosmetic::CosmeticFilterMask;
+    if !f.mask.contains(CosmeticFilterMask::SCRIPT_INJECT)
+        || f.mask.contains(CosmeticFilterMask::UNHIDE)
+    {
+        return None;
+    }
+    let raw = f.raw_line.as_deref()?;
+    let call = raw.split_once("+js(")?.1;
+    let name = call.split([',', ')']).next()?.trim();
+    let bare = name.trim_end_matches(".js");
+    (!bare.is_empty() && !known.contains(bare)).then(|| name.to_string())
+}
+
 /// Parse and compile `lists` (each: converted rule text, one rule per line); no list is trusted.
 pub fn compile_lists(lists: &[&str]) -> Compiled {
     compile_lists_with(lists, &[])
@@ -148,7 +182,7 @@ pub fn compile_lists(lists: &[&str]) -> Compiled {
 /// Rules of a trusted list may inject scriptlets that require trust (`trusted-*`); rules of any
 /// other list cannot, whatever the resource library holds.
 pub fn compile_lists_with(lists: &[&str], trusted: &[bool]) -> Compiled {
-    compile_lists_checked(lists, trusted, None)
+    compile_lists_checked(lists, trusted, None, None)
 }
 
 /// Like [`compile_lists_with`]; with `known_redirects` (see [`crate::known_redirect_names`]) every
@@ -157,6 +191,7 @@ pub fn compile_lists_checked(
     lists: &[&str],
     trusted: &[bool],
     known_redirects: Option<&HashSet<String>>,
+    known_scriptlets: Option<&HashSet<String>>,
 ) -> Compiled {
     let line_vecs: Vec<Vec<&str>> = lists.iter().map(|t| t.lines().collect()).collect();
     let chunks: Vec<(usize, usize, &[&str])> = line_vecs
@@ -176,7 +211,7 @@ pub fn compile_lists_checked(
             } else {
                 PermissionMask::default()
             };
-            parse_chunk(*li, *first, c, perm, known_redirects)
+            parse_chunk(*li, *first, c, perm, known_redirects, known_scriptlets)
         })
         .collect();
 
@@ -191,6 +226,10 @@ pub fn compile_lists_checked(
         s.ext += o.stats.ext;
         s.rejected += o.stats.rejected;
         s.redirect_missing += o.stats.redirect_missing;
+        s.scriptlet_missing += o.stats.scriptlet_missing;
+        for n in o.stats.scriptlet_missing_names {
+            push_distinct(&mut s.scriptlet_missing_names, n);
+        }
         for n in o.stats.redirect_missing_names {
             if s.redirect_missing_names.len() < 8 && !s.redirect_missing_names.contains(&n) {
                 s.redirect_missing_names.push(n);

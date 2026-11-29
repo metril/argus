@@ -374,7 +374,13 @@ e2e_test!(
             assert!(html.contains("/__adblock__/boot."), "{html}");
             let b = bundles(&env, &html).await;
             // Both run (the page runtime has no resource library in this test).
-            assert!(b.contains("\"prevent-element-src-loading\""), "{b}");
+            // An AdGuard-only name: AdGuard's own function (`ag:`) when the bundled snapshot is
+            // loaded (the workspace build enables it), the page runtime's name otherwise.
+            assert!(
+                b.contains("\"prevent-element-src-loading\"")
+                    || b.contains("\"ag:prevent-element-src-loading\""),
+                "{b}"
+            );
             assert!(b.contains("\"no-topics\""), "{b}");
             // No selector made of the scriptlet call or of the action.
             assert!(!html.contains("+js("), "{html}");
@@ -410,6 +416,93 @@ e2e_test!(
         // The extended-rule script exposes its text for frames and still runs as written.
         let b = bundles(&env, &html).await;
         assert!(b.contains(".xs=") && b.contains("window.__m=1;"), "{b}");
+    }
+);
+
+/// The page config of a document the proxy injected into.
+fn page_cfg(html: &str) -> serde_json::Value {
+    let i = html.find("id=\"__ab_cfg\">").expect("cfg") + "id=\"__ab_cfg\">".len();
+    serde_json::from_str(&html[i..i + html[i..].find("</script>").unwrap()]).unwrap()
+}
+
+e2e_test!(
+    extended_css_without_a_host_is_generic_and_does_not_turn_the_hook_on,
+    // A rule with a location of its own and no host is the one kind of `#?#` rule the extended index
+    // holds without a host.
+    rules = ["[$path=/p]#?#.g:has-text(Ad)"],
+    |env| {
+        env.origin.route(
+            "/p",
+            MockResponse::html("<html><head></head><body>x</body></html>"),
+        );
+        let c = page_cfg(&text(get(&env, HttpVersion::Http1, "/p", "document", &[])).await);
+        let items = c["p"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{c}");
+        // Marked generic: it never runs inside shadow roots, and no hook is installed for it.
+        assert_eq!(items[0]["gen"], 1, "{c}");
+        assert!(c.get("h").is_none(), "{c}");
+    }
+);
+
+e2e_test!(
+    extended_css_with_a_host_is_the_pages_own_even_when_a_generic_rule_has_its_text,
+    rules = [
+        "[$path=/p]#?#.g:has-text(Ad)",
+        "[$path=/p]ext.test#?#.g:has-text(Ad)",
+        "[$path=/p]ext.test#?#.s:has-text(Ad)"
+    ],
+    |env| {
+        env.origin.route(
+            "/p",
+            MockResponse::html("<html><head></head><body>x</body></html>"),
+        );
+        let c = page_cfg(&text(get(&env, HttpVersion::Http1, "/p", "document", &[])).await);
+        let items = c["p"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{c}");
+        assert!(items.iter().all(|i| i.get("gen").is_none()), "{c}");
+        assert_eq!(c["h"], 1, "{c}");
+    }
+);
+
+e2e_test!(
+    an_earlier_builds_runtime_script_paths_get_the_current_script,
+    rules = ["ext.test##.ad"],
+    |env| {
+        env.origin.route(
+            "/p",
+            MockResponse::html("<html><head></head><body>x</body></html>"),
+        );
+        let html = text(get(&env, HttpVersion::Http1, "/p", "document", &[])).await;
+        let i = html.find("src=\"/__adblock__/boot.").unwrap();
+        let r = &html[i + 5..];
+        let current = &r[..r.find('"').unwrap()];
+        let fetch = |path: String| {
+            let c = env.client();
+            let u = env.origin.https_url(H, &path);
+            async move { c.get(&u).await }
+        };
+        let now = fetch(current.to_string()).await;
+        assert_eq!(now.status(), 200);
+        assert!(now.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable"));
+        let body = now.text().await.unwrap();
+        // An earlier build's hash: the same script, but revalidated, never a 404.
+        let old = fetch(format!(
+            "/__adblock__/boot.{}.js",
+            "0123456789abcdef01234567"
+        ))
+        .await;
+        assert_eq!(old.status(), 200);
+        assert_eq!(old.headers()["cache-control"], "no-cache");
+        assert_eq!(old.text().await.unwrap(), body);
+        // Not shaped like a build's hash: still nothing.
+        let bad = fetch("/__adblock__/boot.nothex.js".to_string()).await;
+        assert_eq!(bad.status(), 404);
+        // A scriptlet bundle is addressed by its content: an unknown one has no current script.
+        let s = fetch(format!("/__adblock__/s/{}.js", "0123456789abcdef01234567")).await;
+        assert_eq!(s.status(), 404);
     }
 );
 

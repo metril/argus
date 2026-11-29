@@ -63,7 +63,8 @@ function (cfg, entries, W) {
   try { SS = W.sessionStorage; } catch (e) { SS = null; }
   var ssGet = SS ? uncurry(W.Storage.prototype.getItem) : null,
       ssSet = SS ? uncurry(W.Storage.prototype.setItem) : null;
-  var cur = D && D.currentScript;
+  var csDesc = docProto && ObjDesc(docProto, "currentScript");
+  var cur = csDesc && csDesc.get ? csDesc.get.call(D) : (D && D.currentScript);
   var nonce = cur ? (cur.nonce || "") : "";
   if (cur && cur.parentNode) { try { removeC(cur.parentNode, cur); } catch (e) { /* ignore */ } }
 

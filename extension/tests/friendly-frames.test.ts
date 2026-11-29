@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { Bridge } from '../lib/bridge';
 import { attachFriendlyFrame, FriendlyFrames, FRAMES_SCRIPT_FILE, FRAMES_SCRIPT_ID, runInFrame } from '../lib/friendly-frames';
 
-const win = (href: string, parent?: any, extra: object = {}) => {
-  const w: any = { location: { href }, document: { documentElement: {} }, ...extra };
+// The runtime lives on a non-enumerable property whose name is random per document.
+const win = (href: string, parent?: any, extra: { rt?: object } & Record<string, unknown> = {}) => {
+  const { rt, ...rest } = extra;
+  const w: any = { location: { href }, document: { documentElement: {} }, ...rest };
+  if (rt) Object.defineProperty(w, 'q7x2k9m4pa', { value: rt, enumerable: false, writable: true, configurable: true });
   w.parent = parent ?? w;
   return w;
 };
@@ -12,16 +15,27 @@ describe('attachFriendlyFrame', () => {
   it('hands about:blank, srcdoc and blob frames to the nearest ancestor runtime', () => {
     for (const href of ['about:blank', 'about:srcdoc', 'blob:https://a.test/1-2']) {
       const frame = vi.fn();
-      const top = win('https://a.test/', undefined, { __argusRuntime: { frame } });
+      const top = win('https://a.test/', undefined, { rt: { frame, run: () => {} } });
       const child = win(href, top);
       expect(attachFriendlyFrame(child)).toBe(true);
       expect(frame).toHaveBeenCalledWith(child);
     }
   });
 
+  it('finds the runtime by its shape, not by a name', () => {
+    const frame = vi.fn();
+    const top = win('https://a.test/', undefined, { rt: { frame, run: () => {} } });
+    // an enumerable property, or one without `run`, is not it
+    Object.defineProperty(top, 'x1', { value: { frame: vi.fn(), run() {} }, enumerable: true });
+    Object.defineProperty(top, 'x2', { value: { frame: vi.fn() }, enumerable: false });
+    const child = win('about:blank', top);
+    expect(attachFriendlyFrame(child)).toBe(true);
+    expect(frame).toHaveBeenCalledWith(child);
+  });
+
   it('walks past a frame that has no runtime of its own', () => {
     const frame = vi.fn();
-    const top = win('https://a.test/', undefined, { __argusRuntime: { frame } });
+    const top = win('https://a.test/', undefined, { rt: { frame, run: () => {} } });
     const mid = win('about:blank', top);
     const leaf = win('about:blank', mid);
     expect(attachFriendlyFrame(leaf)).toBe(true);
@@ -30,7 +44,7 @@ describe('attachFriendlyFrame', () => {
 
   it('ignores ordinary documents, top windows and parents without a runtime', () => {
     const frame = vi.fn();
-    const top = win('https://a.test/', undefined, { __argusRuntime: { frame } });
+    const top = win('https://a.test/', undefined, { rt: { frame, run: () => {} } });
     expect(attachFriendlyFrame(win('https://a.test/x', top))).toBe(false);
     expect(attachFriendlyFrame(win('about:blank'))).toBe(false);
     expect(attachFriendlyFrame(win('about:blank', win('https://b.test/')))).toBe(false);
@@ -38,14 +52,14 @@ describe('attachFriendlyFrame', () => {
   });
 
   it('survives a cross-origin parent', () => {
-    const top: any = { get __argusRuntime() { throw new Error('SecurityError'); } };
+    const top: any = new Proxy({}, { ownKeys() { throw new Error('SecurityError'); } });
     top.parent = top;
     expect(attachFriendlyFrame(win('about:blank', top))).toBe(false);
   });
 
   it('waits for the document when it does not exist yet', () => {
     const frame = vi.fn();
-    const top = win('https://a.test/', undefined, { __argusRuntime: { frame } });
+    const top = win('https://a.test/', undefined, { rt: { frame, run: () => {} } });
     let later: (() => void) | undefined;
     const child = win('about:srcdoc', top, {
       document: { addEventListener: (_: string, f: () => void) => { later = f; } },

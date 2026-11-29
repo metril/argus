@@ -6,6 +6,9 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const asset = (n: string) => readFileSync(resolve(process.cwd(), '../crates/proxy-core/assets', n), 'utf8');
+// The boot text is static; the runtime global's name arrives in the page config (`r`, random per
+// document); the tests use this one.
+const RT = 'rtglobal7';
 const BODY = ['procedural.js', 'natives.js', 'boot.js'].map(asset).join('\n');
 const argusBoot: (cfg?: any, nonce?: string, base?: string, css?: string) => void =
   new Function(`return function argusBoot(cfg0,nonce0,base0,css0){\n${BODY}\n}`)();
@@ -14,8 +17,7 @@ const w = window as any;
 const tick = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); };
 
 function boot(cfg: object = {}, ...rest: [string?, string?, string?]) {
-  delete (document as any)[Symbol.for('argus.boot')];
-  argusBoot({ t: 'tok', u: 'https://page.test/p', ...cfg }, ...rest);
+  argusBoot({ t: 'tok', u: 'https://page.test/p', r: RT, ...cfg }, ...rest);
 }
 
 function page(classes: string[]) {
@@ -24,14 +26,14 @@ function page(classes: string[]) {
 
 function cosmetic(): string {
   return [...document.querySelectorAll('style')].map((s) => s.textContent).join('\n')
-    + ((document as any).adoptedStyleSheets ?? []).map((s: any) => s.__t ?? '').join('\n');
+    + ((document as any).adoptedStyleSheets ?? []).map((s: any) => [...(s.cssRules ?? [])].map((r: any) => r.cssText.replace(/\s+/g, '').replace(';}', '}')).join('\n')).join('\n');
 }
 
 beforeEach(() => {
   vi.useFakeTimers();
   document.head.innerHTML = '';
   document.body.innerHTML = '';
-  delete w.__argusRuntime;
+  delete w[RT];
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -103,7 +105,7 @@ describe('class/id requests', () => {
 describe('AdGuard-only scriptlets', () => {
   const run = (name: string, ...args: string[]) => {
     boot();
-    w.__argusRuntime.run('scriptlet', name, args);
+    w[RT].run('scriptlet', name, args);
   };
 
   it('prevent-element-src-loading swaps a matching src and leaves the rest', () => {
@@ -180,9 +182,9 @@ describe('AdGuard-only scriptlets', () => {
     const f = vi.fn(async () => ({ ok: true, json: async () => ({}) }));
     vi.stubGlobal('fetch', f);
     boot();
-    w.__argusRuntime.run('scriptlet', 'no-such-scriptlet', []);
-    w.__argusRuntime.run('scriptlet', 'no-such-scriptlet', []);
-    w.__argusRuntime.run('scriptlet', 'noeval', []);
+    w[RT].run('scriptlet', 'no-such-scriptlet', []);
+    w[RT].run('scriptlet', 'no-such-scriptlet', []);
+    w[RT].run('scriptlet', 'noeval', []);
     return tick().then(() => {
       const bodies = f.mock.calls.map((c: any) => JSON.parse(c[1].body));
       expect(bodies).toHaveLength(1);
@@ -196,24 +198,28 @@ describe('friendly frames', () => {
 
   function fakeFrame(href: string) {
     let script: any = null;
+    let seen = '';
+    let view: any = null;
     const doc: any = {
-      documentElement: { appendChild: (s: any) => { script = s; } },
+      documentElement: { appendChild: (s: any) => { script = s; seen = s.textContent; } },
       head: null,
       createElement: (): any => ({ setAttribute(this: any, k: string, v: string) { this[k] = v; }, remove() {} }),
     };
-    return { win: { document: doc, location: { href } } as any, injected: () => script };
+    // The text is what the script held when it was inserted: the boot clears it right after (the page's observers get an empty tag).
+    return { win: { document: doc, location: { href } } as any, injected: () => (script ? (view ||= Object.assign(Object.create(script), { textContent: seen })) : null), left: () => script?.textContent };
   }
 
   it('injects scriptlets, boot and the page config into about:blank, srcdoc and blob: documents', () => {
     document.head.innerHTML = '<style id="__adblock_cosmetic">.ad{display:none!important}</style>';
     boot({ f: 1, p: [{ s: '.x', a: 'hide' }], k: [0, 0, 0, 0, 'KeyX'], pn: '/__adblock__/panel.js', sw: 1 }, 'N0NCE');
-    w.__argusRuntime.sl = new Function('return function(){window.__sl=1}')();
-    w.__argusRuntime.xs = 'window.__xs=1;';
+    w[RT].sl = new Function('return function(){window.__sl=1}')();
+    w[RT].xs = 'window.__xs=1;';
     for (const href of ['about:blank', 'about:srcdoc', 'blob:https://page.test/1']) {
-      const { win, injected } = fakeFrame(href);
-      w.__argusRuntime.frame(win);
+      const { win, injected, left } = fakeFrame(href);
+      w[RT].frame(win);
       const s = injected();
       expect(s, href).toBeTruthy();
+      expect(left(), 'the token is not left in the tag').toBe('');
       const code: string = s.textContent;
       expect(() => new Function(code), href).not.toThrow();
       expect(code).toContain('function argusBoot(cfg0,nonce0,base0,css0)');
@@ -225,48 +231,68 @@ describe('friendly frames', () => {
       expect(code).not.toContain('/__adblock__/panel.js');
       expect(code).not.toContain('"sw"');
       expect(code).toContain('"u":"https://page.test/p"');
-      // Scriptlets run first, the extended-rule script last (after the boot's runtime exists).
-      expect(code.indexOf('window.__sl=1')).toBeLessThan(code.indexOf('function argusBoot'));
-      expect(code.lastIndexOf('window.__xs=1;')).toBeGreaterThan(code.indexOf('function argusBoot'));
+      // The boot makes the runtime first; the bundles that follow find it by the frame's own name.
+      expect(code.indexOf('window.__sl=1')).toBeGreaterThan(code.indexOf('function argusBoot'));
+      expect(code.lastIndexOf('window.__xs=1;')).toBeGreaterThan(code.indexOf('window.__sl=1'));
+      // A name of the frame's own, in its config and in the script's `data-r`; never the page's.
+      expect(s['data-r']).toMatch(/^[a-z][a-z0-9]{10}$/);
+      expect(s['data-r']).not.toBe(RT);
+      expect(code).toContain(`"r":"${s['data-r']}"`);
+      expect(code).not.toContain(RT);
     }
   });
 
   it('ignores a runtime forged by DOM clobbering', () => {
-    // Markup can make window.__argusRuntime an element whose properties it controls.
+    // Markup can make window[RT] an element whose properties it controls.
     const forged: any = document.createElement('a');
     forged.sl = 'x:1/(window.__pwn=1)';
     forged.xs = 'window.__pwn=1;';
-    forged.q = [['scriptlet', 'noeval', []]];
-    w.__argusRuntime = forged;
+    w[RT] = forged;
     boot({ f: 1 });
-    expect(w.__argusRuntime).not.toBe(forged);
+    expect(w[RT]).not.toBe(forged);
     const a = fakeFrame('about:blank');
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     expect(a.injected().textContent).not.toContain('__pwn');
   });
 
-  it('re-injects a reused window whose document was replaced', () => {
+  it('re-injects a reused window whose document was replaced, under the window\'s one name', () => {
     boot({ f: 1 });
     const a = fakeFrame('about:blank');
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     const b = fakeFrame('about:srcdoc');
     a.win.document = b.win.document;
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     expect(b.injected()).toBeTruthy();
+    // The window keeps its name (the scriptlets' once-per-window guard is keyed by it); another window gets another.
+    expect(b.injected()['data-r']).toBe(a.injected()['data-r']);
+    const c = fakeFrame('about:blank');
+    w[RT].frame(c.win);
+    expect(c.injected()['data-r']).not.toBe(a.injected()['data-r']);
+  });
+
+  it('reads the page config once and removes it; the runtime is a non-enumerable property of the given name', () => {
+    document.body.innerHTML = `<script type="application/json" id="__ab_cfg">${JSON.stringify({ t: 'tok', r: RT })}</script>`;
+    argusBoot();
+    expect(document.getElementById('__ab_cfg')).toBeNull();
+    const d = Object.getOwnPropertyDescriptor(w, RT)!;
+    expect(d.enumerable).toBe(false);
+    expect(typeof d.value.run).toBe('function');
+    expect(typeof d.value.frame).toBe('function');
+    expect(Object.getOwnPropertySymbols(document).map(String).join()).not.toContain(RT);
   });
 
   it('does each document once and leaves ordinary documents alone', () => {
     boot({ f: 1 });
     const a = fakeFrame('about:blank');
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     const first = a.injected();
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     expect(a.injected()).toBe(first);
     const real = fakeFrame('https://ads.example/frame.html');
-    w.__argusRuntime.frame(real.win);
+    w[RT].frame(real.win);
     expect(real.injected()).toBeNull();
     const cross: any = { get document() { throw new Error('SecurityError'); } };
-    expect(() => w.__argusRuntime.frame(cross)).not.toThrow();
+    expect(() => w[RT].frame(cross)).not.toThrow();
   });
 
   it('wraps contentWindow / contentDocument so a frame is reached already injected', () => {

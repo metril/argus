@@ -161,3 +161,57 @@ fn unsafe_styles_are_still_refused_in_the_action_form() {
     );
     assert!(inj.is_empty());
 }
+
+/// `(selector, is the page's own)` of every procedural injection of a plan.
+fn procedural_origin(rules: &[&str], url: &str) -> Vec<(String, bool)> {
+    let i = ExtIndex::build(&rules.iter().map(|r| rule(r, false)).collect::<Vec<_>>());
+    let h: Vec<(&str, &str)> = vec![("content-type", "text/html")];
+    let req = RequestInfo {
+        source_url: None,
+        ..RequestInfo::new(url, "GET", ResourceType::Document)
+    };
+    let plan = i.response_plan(
+        &req,
+        &ResponseInfo {
+            status: 200,
+            headers: &h,
+        },
+    );
+    plan.injections
+        .iter()
+        .filter_map(|inj| match inj {
+            Injection::ProceduralCss { selector, .. } => {
+                Some((selector.clone(), plan.site_procedural.contains(inj)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A `#?#` rule without a host is generic; one with a host is the page's own, also when a generic
+/// rule has the same text.
+#[test]
+fn procedural_injections_know_whether_a_site_gave_them() {
+    let got = procedural_origin(
+        &["#?#.g:has-text(a)", "a.example#?#.s:has-text(b)"],
+        "https://a.example/",
+    );
+    assert!(
+        got.contains(&((".g:has-text(a)").to_string(), false)),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&((".s:has-text(b)").to_string(), true)),
+        "{got:?}"
+    );
+    let same = procedural_origin(
+        &["#?#.x:has-text(a)", "a.example#?#.x:has-text(a)"],
+        "https://a.example/",
+    );
+    assert_eq!(same, [(".x:has-text(a)".to_string(), true)], "site wins");
+    let other = procedural_origin(
+        &["#?#.x:has-text(a)", "a.example#?#.x:has-text(a)"],
+        "https://b.example/",
+    );
+    assert_eq!(other, [(".x:has-text(a)".to_string(), false)]);
+}

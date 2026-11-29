@@ -136,6 +136,13 @@ pub const HOSTS: &[&str] = &[
     "victim.test",
     "tok.test",
     "proc.test",
+    "shadow.test",
+    "ops.test",
+    "fam.test",
+    "hook.test",
+    "nohook.test",
+    "hostile.test",
+    "pin.test",
     "gen.test",
     "pp.test",
     "sty.test",
@@ -257,11 +264,9 @@ fn resources_json(which: Resources) -> String {
                 let p = dir.join(n);
                 std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
             };
-            // The uBO library plus AdGuard's `ag:` function resources, as the service loads them
-            // (with this process's random guard id in place of the snapshot's placeholder).
+            // The uBO library plus AdGuard's `ag:` function resources, as the service loads them.
             let ag: filter_engine::AdguardSnapshot =
                 serde_json::from_str(&read("adguard-scriptlets.json")).expect("adguard snapshot");
-            let ag = ag.with_process_guard_id();
             filter_engine::merge_resources_json(
                 &read("ubo-resources.json"),
                 &serde_json::to_string(&ag.resources).unwrap(),
@@ -693,3 +698,166 @@ pub async fn eval_on(page: &Page, js: &str) -> serde_json::Value {
 
 /// Standard HTML page with a `.ad` element and a parse-time probe of `foo` and the ad's display.
 pub const TEST_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+
+/// The same scenarios in Firefox: one origin + proxy + a headless Firefox driven over Marionette,
+/// with the same method names as [`Session`] so a scenario body runs in either. The proxy is the
+/// browser's explicit HTTP(S) proxy and its CA is trusted browser-wide. Page scripts run through
+/// `window.wrappedJSObject.eval`, so they see the page's own objects, not Xray wrappers.
+/// Console errors and CSP reports are not collected ([`Self::assert_clean`] checks nothing).
+pub struct FfSession {
+    pub origin: TestOrigin,
+    pub proxy: TestProxy,
+    m: tokio::sync::Mutex<marionette::Marionette>,
+    child: tokio::process::Child,
+    _profile: tempfile::TempDir,
+}
+
+fn find_firefox() -> Option<PathBuf> {
+    if let Some(p) = common::env::var_os("FIREFOX") {
+        return Some(PathBuf::from(p));
+    }
+    which("firefox")
+}
+
+impl FfSession {
+    /// `None` (after printing why) when there is no Firefox, unless `ARGUS_REQUIRE_BROWSER=1`.
+    pub async fn start(rules: &[&str]) -> Option<FfSession> {
+        Self::start_full(rules, Resources::Minimal).await
+    }
+
+    /// As [`Self::start`], with the scriptlet/redirect library `resources` loaded.
+    pub async fn start_full(rules: &[&str], resources: Resources) -> Option<FfSession> {
+        let Some(bin) = find_firefox() else {
+            let msg = "no Firefox found (set ARGUS_FIREFOX=/path/to/firefox)";
+            if common::env::var("REQUIRE_BROWSER").is_some_and(|v| v == "1") {
+                panic!("ARGUS_REQUIRE_BROWSER=1 but {msg}");
+            }
+            eprintln!("SKIPPED: {msg}");
+            return None;
+        };
+        let origin = TestOrigin::start().await;
+        let proxy = TestProxy::start(EntryMode::Explicit, &origin, rules)
+            .await
+            .expect("start proxy");
+        proxy
+            .engine
+            .set_resources_from_json(&resources_json(resources))
+            .expect("load scriptlet resources");
+        let profile = tempfile::tempdir().expect("profile dir");
+        let mport = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let (host, port) = (proxy.addr.ip(), proxy.addr.port());
+        let prefs = format!(
+            "user_pref('marionette.port', {mport});\n\
+             user_pref('network.proxy.type', 1);\n\
+             user_pref('network.proxy.http', '{host}');\n\
+             user_pref('network.proxy.http_port', {port});\n\
+             user_pref('network.proxy.ssl', '{host}');\n\
+             user_pref('network.proxy.ssl_port', {port});\n\
+             user_pref('network.proxy.no_proxies_on', 'localhost, 127.0.0.1');\n\
+             user_pref('app.update.enabled', false);\n\
+             user_pref('browser.shell.checkDefaultBrowser', false);\n\
+             user_pref('datareporting.policy.dataSubmissionEnabled', false);\n\
+             user_pref('toolkit.telemetry.enabled', false);\n\
+             user_pref('network.captive-portal-service.enabled', false);\n\
+             user_pref('browser.privatebrowsing.autostart', false);\n\
+             user_pref('security.mixed_content.block_active_content', false);\n"
+        );
+        std::fs::write(profile.path().join("user.js"), prefs).expect("user.js");
+        let log = std::fs::File::create(profile.path().join("ff.log")).expect("log");
+        let child = tokio::process::Command::new(&bin)
+            .args(["-headless", "-marionette", "-no-remote", "-profile"])
+            .arg(profile.path())
+            .arg("about:blank")
+            .env("MOZ_HEADLESS", "1")
+            .env("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS", "1")
+            .stdout(std::process::Stdio::from(log.try_clone().expect("log")))
+            .stderr(std::process::Stdio::from(log))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap_or_else(|e| panic!("launch {}: {e}", bin.display()));
+        let mut m = marionette::Marionette::connect(mport)
+            .await
+            .expect("marionette");
+        m.trust_ca(&String::from_utf8_lossy(&proxy.ca_pem))
+            .await
+            .expect("trust the proxy CA");
+        Some(FfSession {
+            origin,
+            proxy,
+            m: tokio::sync::Mutex::new(m),
+            child,
+            _profile: profile,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.origin.https_port()
+    }
+    pub fn base(&self, host: &str) -> String {
+        format!("https://{host}:{}", self.port())
+    }
+    pub fn url(&self, host: &str, path: &str) -> String {
+        format!("{}{path}", self.base(host))
+    }
+    /// The same origin response fetched directly (no proxy: loopback is never proxied).
+    pub fn direct_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.origin.http_port())
+    }
+
+    pub async fn goto(&self, url: &str) {
+        self.m
+            .lock()
+            .await
+            .navigate(url)
+            .await
+            .unwrap_or_else(|e| panic!("goto {url}: {e}"));
+    }
+
+    /// Evaluate a JS expression (promises are awaited) and return its JSON value.
+    pub async fn eval(&self, js: &str) -> serde_json::Value {
+        let body = "const w = window.wrappedJSObject; const v = await w.eval(args[0]); \
+                    const s = w.JSON.stringify(v === undefined ? null : v); return s === undefined ? null : JSON.parse(s);";
+        self.m
+            .lock()
+            .await
+            .run(body, serde_json::json!([js]))
+            .await
+            .unwrap_or_else(|e| panic!("eval `{js}`: {e}"))
+    }
+
+    /// Poll `js` until it is truthy; panics on timeout.
+    pub async fn wait_for(&self, what: &str, js: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let v = self.eval(js).await;
+            if v.as_bool().unwrap_or(false) || v.as_i64().is_some_and(|n| n != 0) {
+                return;
+            }
+            if Instant::now() > deadline {
+                panic!("timed out waiting for {what}: `{js}` = {v}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn display(&self, selector: &str) -> String {
+        self.eval(&format!(
+            "(() => {{ const e = document.querySelector({selector:?}); \
+             return e ? getComputedStyle(e).display : 'missing'; }})()"
+        ))
+        .await
+        .as_str()
+        .unwrap_or("?")
+        .to_string()
+    }
+
+    /// Nothing is collected in Firefox (see the type's docs): scenarios assert behaviour.
+    pub async fn assert_clean(&self) {}
+
+    pub async fn finish(mut self) {
+        let _ = self.child.kill().await;
+    }
+}

@@ -31,6 +31,18 @@ pub struct ListInput {
 }
 
 impl ListInput {
+    /// Is the list written in AdGuard syntax: a forced AdGuard format, a raw AdGuard source or an
+    /// AdGuard-product build on `filters.adtidy.org` (see [`crate::formats::url_is_adguard_syntax`]).
+    /// Never decided by the list id or by sniffing the text: AdGuard's `/extension/ublock/` builds
+    /// are uBO syntax whatever their id.
+    pub fn adguard_syntax(&self) -> bool {
+        (!self.allowlist && self.format == ListFormat::Adguard)
+            || self
+                .source_url
+                .as_deref()
+                .is_some_and(crate::formats::url_is_adguard_syntax)
+    }
+
     /// Preprocessor origin of this list.
     pub fn origin(&self) -> Origin {
         self.source_url
@@ -120,6 +132,13 @@ pub struct ListReport {
     /// First few distinct missing resource names.
     #[serde(default)]
     pub redirect_missing_names: Vec<String>,
+    /// `##+js()` rules naming a scriptlet the loaded library lacks: unsupported (nothing is
+    /// injected), whatever the converter routed them to. Only counted by [`build_set_checked`].
+    #[serde(default)]
+    pub scriptlet_missing: usize,
+    /// First few distinct missing scriptlet names.
+    #[serde(default)]
+    pub scriptlet_missing_names: Vec<String>,
     /// Rules the engine's compiler rejected.
     pub rejected: usize,
     /// Pure domain rules disabled by a `$badfilter` rule (not counted in `network`).
@@ -324,7 +343,7 @@ fn source_line(content: &str, n: usize) -> String {
 
 /// Convert, dedupe and compile `inputs`.
 pub fn build_set(inputs: &[ListInput]) -> BuiltSet {
-    build_set_checked(inputs, None)
+    build_set_checked(inputs, None, None)
 }
 
 /// Like [`build_set`]; with `known_redirects` (see [`crate::known_redirect_names`]) rules whose
@@ -332,6 +351,7 @@ pub fn build_set(inputs: &[ListInput]) -> BuiltSet {
 pub fn build_set_checked(
     inputs: &[ListInput],
     known_redirects: Option<&HashSet<String>>,
+    known_scriptlets: Option<&HashSet<String>>,
 ) -> BuiltSet {
     let mut converted: Vec<Converted> = inputs
         .par_iter()
@@ -344,6 +364,7 @@ pub fn build_set_checked(
                     includes: i.includes.clone(),
                     trusted: i.trusted,
                     origin: i.origin(),
+                    adguard_syntax: i.adguard_syntax(),
                     ..Default::default()
                 },
             )
@@ -402,7 +423,7 @@ pub fn build_set_checked(
 
     let texts: Vec<&str> = deduped.iter().map(|(t, _)| t.as_str()).collect();
     let trusted: Vec<bool> = inputs.iter().map(|i| i.trusted).collect();
-    let compiled = compile_lists_checked(&texts, &trusted, known_redirects);
+    let compiled = compile_lists_checked(&texts, &trusted, known_redirects, known_scriptlets);
     drop(texts);
     let engine_network = compiled.per_list.iter().any(|c| c.network > 0);
     let domain_build = routed
@@ -427,6 +448,14 @@ pub fn build_set_checked(
                 input.id,
                 cs.redirect_missing,
                 cs.redirect_missing_names.join(", ")
+            );
+        }
+        if cs.scriptlet_missing > 0 {
+            tracing::warn!(
+                "List {}: {} scriptlet rule(s) name a scriptlet the loaded library lacks (unsupported, nothing injected), e.g. {}",
+                input.id,
+                cs.scriptlet_missing,
+                cs.scriptlet_missing_names.join(", ")
             );
         }
         let domain_dup = domain_dups.get(li).copied().unwrap_or(0);
@@ -490,6 +519,8 @@ pub fn build_set_checked(
             ext: c.ext.len() + cs.ext,
             redirect_missing: cs.redirect_missing,
             redirect_missing_names: cs.redirect_missing_names.clone(),
+            scriptlet_missing: cs.scriptlet_missing,
+            scriptlet_missing_names: cs.scriptlet_missing_names.clone(),
             rejected: cs.rejected,
             ip_ranges: c.ip_block.len() + c.ip_allow.len(),
             error_count: c.stats.error_count,
@@ -697,6 +728,28 @@ mod tests {
         );
         let l = |id: &str| input(id, "", ListFormat::Auto, false);
         assert!(is_adguard_origin(&l("adguard-base")));
+        // The `##` semantics follow what the list is, not its id.
+        let from = |id: &str, url: &str, f: ListFormat| {
+            let mut i = input(id, "", f, false);
+            i.source_url = Some(url.into());
+            i
+        };
+        let ub = "https://filters.adtidy.org/extension/ublock/filters/2.txt";
+        let ch = "https://filters.adtidy.org/extension/chromium/filters/2.txt";
+        assert!(!from("adguard-base", ub, ListFormat::Ubo).adguard_syntax());
+        assert!(
+            !l("adguard-base").adguard_syntax(),
+            "an id alone is not a signal"
+        );
+        assert!(from("custom-1", ch, ListFormat::Auto).adguard_syntax());
+        assert!(from("adguard-base", ch, ListFormat::Ubo).adguard_syntax());
+        assert!(input("x", "", ListFormat::Adguard, false).adguard_syntax());
+        assert!(from(
+            "x",
+            "https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/a.txt",
+            ListFormat::Auto
+        )
+        .adguard_syntax());
         let forced = input("x", "", ListFormat::Adguard, false);
         assert!(is_adguard_origin(&forced));
         // Auto-detected AdGuard syntax does not count.
