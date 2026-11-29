@@ -83,6 +83,7 @@ fn snapshot(p_a: u64, p_b: u64) -> TrafficSnapshot {
         interval_ms: 1000,
         up_total: 1_000 + 500 + 40,
         down_total: 9_000 + 100 + 7,
+        since_ms: 1_700_000_000_000,
         devices: vec![
             DeviceTraffic {
                 key: "i:10.0.0.5".into(),
@@ -135,7 +136,15 @@ async fn device_rows_carry_totals_rates_handling_and_top_hosts() {
     assert_eq!(v["interval_ms"], 1000);
     assert_eq!(v["at_ms"], 1_700_000_005_000u64);
     assert!(v["at"].as_str().unwrap().starts_with("2023-11-14T"));
-    assert_eq!(v["totals"], json!({"up": 1540, "down": 9107}));
+    assert_eq!(
+        v["totals"],
+        json!({"up": 1540, "down": 9107, "up_rate": 110.0, "down_rate": 5020.0})
+    );
+    assert_eq!(v["since_ms"], 1_700_000_000_000u64);
+    assert!(v["since"]
+        .as_str()
+        .unwrap()
+        .starts_with("2023-11-14T22:13:20"));
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     // Busiest first by current rate.
@@ -150,6 +159,8 @@ async fn device_rows_carry_totals_rates_handling_and_top_hosts() {
     let top = rows[0]["top_hosts"].as_array().unwrap();
     assert_eq!(top[0]["host"], "fast.example");
     assert_eq!(top[1]["host"], "slow.example");
+    assert_eq!(top[0]["handling"]["decrypted"], 8_000);
+    assert_eq!(top[0]["handling"]["plain"], 900);
     // The token digest is never shown whole.
     let id = rows[1]["device_id"].as_str().unwrap();
     assert_eq!(id, format!("t:{}", "ab".repeat(6)));
@@ -180,7 +191,10 @@ async fn host_group_merges_devices_and_keeps_other_hosts() {
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r["device_id"] == "i:10.0.0.5"));
-    assert_eq!(v["totals"], json!({"up": 1000, "down": 9000}));
+    assert_eq!(
+        v["totals"],
+        json!({"up": 1000, "down": 9000, "up_rate": 100.0, "down_rate": 5000.0})
+    );
 }
 
 #[tokio::test]
@@ -242,7 +256,10 @@ async fn a_restricted_token_sees_only_its_profiles_devices() {
     assert_eq!(rows[0]["device_id"], "i:10.0.0.5");
     assert_eq!(rows[0]["profile_id"], p1);
     // Totals are the visible devices', never the whole proxy's.
-    assert_eq!(v["totals"], json!({"up": 1000, "down": 9000}));
+    assert_eq!(
+        v["totals"],
+        json!({"up": 1000, "down": 9000, "up_rate": 100.0, "down_rate": 5000.0})
+    );
     // Hosts of other profiles' devices do not leak through the host grouping either.
     let v: Value = ctx
         .bearer("GET", &format!("{T}?group=host"), &secret)
@@ -292,7 +309,10 @@ async fn scopes_are_enforced_and_reset_clears() {
     assert_eq!(*fake.resets.lock().unwrap(), 1);
     let v: Value = admin.get(T).await.json();
     assert!(v["rows"].as_array().unwrap().is_empty());
-    assert_eq!(v["totals"], json!({"up": 0, "down": 0}));
+    assert_eq!(
+        v["totals"],
+        json!({"up": 0, "down": 0, "up_rate": 0.0, "down_rate": 0.0})
+    );
 }
 
 #[tokio::test]
@@ -374,4 +394,37 @@ async fn a_restricted_token_without_logs_read_sees_no_hosts() {
     ctx.bearer("GET", &format!("{T}?group=host"), &secret)
         .await
         .assert_status(StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn totals_rates_cover_all_rows_not_only_the_limit() {
+    let (ctx, _) = setup(0, 0).await;
+    let admin = ctx.admin().await;
+    let v: Value = admin.get(&format!("{T}?limit=1")).await.json();
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(v["totals"]["up_rate"], 110.0);
+    assert_eq!(v["totals"]["down_rate"], 5020.0);
+}
+
+#[tokio::test]
+async fn reset_is_audited_with_actor_and_scope() {
+    let (ctx, _) = setup(0, 0).await;
+    let admin = ctx.admin().await;
+    admin.post(&format!("{T}/reset")).await.assert_status_ok();
+    let log: Value = admin.get("/api/v1/audit?limit=50").await.json();
+    assert!(
+        log["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["method"] == "POST"
+                && e["scope"] == "stats:reset"
+                && e["outcome"] == "success"
+                && e["actor_type"] == "user"
+                && e["actor_name"] == "admin_user"
+                && e["route"]
+                    .as_str()
+                    .is_some_and(|r| r.ends_with("/stats/traffic/reset"))),
+        "{log}"
+    );
 }

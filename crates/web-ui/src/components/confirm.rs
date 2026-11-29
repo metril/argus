@@ -27,6 +27,9 @@ pub fn ConfirmButton(
     /// Leave out the trash icon.
     #[prop(optional)]
     no_icon: bool,
+    /// Icon shown instead of the trash can.
+    #[prop(into, optional)]
+    icon: Option<String>,
 ) -> impl IntoView {
     let armed = armed.unwrap_or_else(|| RwSignal::new(false));
     let timer = StoredValue::new_local(None::<Timeout>);
@@ -69,7 +72,7 @@ pub fn ConfirmButton(
             }
             on:blur=move |_| armed.set(false)
         >
-            <Show when=move || !armed.get() && !no_icon><Icon name="trash" /></Show>
+            <Show when=move || !armed.get() && !no_icon><Icon name=icon.clone().unwrap_or_else(|| "trash".to_string()) /></Show>
             {move || if armed.get() { confirm_label.clone() } else { l1.clone() }}
         </button>
         {cancel.then(|| view! {

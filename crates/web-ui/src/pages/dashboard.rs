@@ -4,6 +4,7 @@ use leptos::prelude::*;
 
 use super::extension::ExtensionBanner;
 use crate::api::ApiClient;
+use crate::components::spark::{sparkline as spark, SparkSeries};
 use crate::components::{Layout, Pill, Segmented, Tile};
 use crate::utils::format_number;
 
@@ -16,63 +17,24 @@ fn fmt_uptime(secs: u64) -> String {
     }
 }
 
-/// SVG sparkline (percent values 0..100) with a baseline, a gridline and a last-point marker.
+/// Block-rate sparkline (percent values 0..100).
 fn sparkline(points: &[f64]) -> impl IntoView {
-    const W: f64 = 720.0;
-    const H: f64 = 168.0;
-    const PAD: f64 = 24.0;
-    const PADX: f64 = 8.0;
     let max = points.iter().cloned().fold(10.0_f64, f64::max).ceil();
-    let n = points.len().max(2) as f64;
-    let x = |i: usize| PADX + (W - 2.0 * PADX) * (i as f64) / (n - 1.0);
-    let y = |v: f64| H - PAD - (H - 2.0 * PAD) * (v / max);
-    let line: String = points
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            format!(
-                "{}{:.1},{:.1}",
-                if i == 0 { "M" } else { " L" },
-                x(i),
-                y(*v)
-            )
-        })
-        .collect();
-    let area = if points.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{line} L{:.1},{:.1} L{:.1},{:.1} Z",
-            x(points.len() - 1),
-            H - PAD,
-            x(0),
-            H - PAD
-        )
-    };
-    let last = points.last().copied();
-    let label = last
+    let label = points
+        .last()
         .map(|v| format!("Block rate over the sampled period, currently {v:.1} percent"))
         .unwrap_or_else(|| "Block rate: waiting for samples".to_string());
-    // Axis labels are HTML so they keep their size when the chart scales down.
-    let at = |v: f64| format!("top:{:.2}%", y(v) / H * 100.0);
-    view! {
-        <div class="spark-box">
-            <div class="spark-ax" aria-hidden="true">
-                <span style=at(max)>{format!("{max:.0}%")}</span>
-                <span style=at(max / 2.0)>{format!("{:.0}%", max / 2.0)}</span>
-                <span style=at(0.0)>"0%"</span>
-            </div>
-            <svg class="spark" viewBox="0 0 720 168" role="img" aria-label=label>
-                <line x1=PADX y1=H - PAD x2=W - PADX y2=H - PAD stroke="var(--line-strong)" />
-                <line x1=PADX y1=y(max / 2.0) x2=W - PADX y2=y(max / 2.0) stroke="var(--line)" stroke-dasharray="3 4" />
-                <path d=area fill="var(--accent-soft)" stroke="none" />
-                <path d=line fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
-                {last.map(|v| view! {
-                    <circle cx=x(points.len() - 1) cy=y(v) r="3.5" fill="var(--accent)" />
-                })}
-            </svg>
-        </div>
-    }
+    spark(
+        &[SparkSeries {
+            points,
+            color: "var(--accent)",
+        }],
+        max,
+        |v| format!("{v:.0}%"),
+        34.0,
+        720.0,
+        label,
+    )
 }
 
 #[component]

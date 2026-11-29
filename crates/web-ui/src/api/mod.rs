@@ -10,6 +10,7 @@ pub mod policy;
 pub mod profiles;
 pub mod proxy;
 pub mod tokens;
+pub mod traffic;
 pub mod users;
 pub mod userscripts;
 
