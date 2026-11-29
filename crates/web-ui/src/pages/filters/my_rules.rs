@@ -274,14 +274,14 @@ pub fn MyRulesTab(dirty: RwSignal<bool>) -> impl IntoView {
                 <div class="banner info" role="status"><Icon name="info" />
                     <span class="bt"><b>"Your unsaved changes were restored."</b>" They were kept in this tab. Save to keep them, or discard them."</span>
                     <span class="ba">
-                        <ConfirmButton large=true no_icon=true cancel=true label="Discard" confirm_label="Discard my changes?" on_confirm=reload_theirs />
+                        <ConfirmButton large=true no_icon=true label="Discard" confirm_label="Discard my changes?" on_confirm=reload_theirs />
                     </span></div>
             })}
             {move || conflict.get().then(|| view! {
                 <div class="banner warn" role="alert"><Icon name="alert" />
                     <span class="bt"><b>"These rules changed somewhere else."</b>" Keep editing means your next Save replaces the other version."</span>
                     <span class="ba">
-                        <ConfirmButton large=true no_icon=true cancel=true label="Reload theirs" confirm_label="Discard mine?" on_confirm=reload_theirs />
+                        <ConfirmButton large=true no_icon=true label="Reload theirs" confirm_label="Discard mine?" on_confirm=reload_theirs />
                         <button type="button" class="btn" disabled=move || saving.get() on:click=keep_editing.clone()>"Keep editing"</button>
                         <button type="button" class="btn" disabled=move || saving.get() on:click=keep_mine.clone()>"Keep mine"</button>
                     </span></div>

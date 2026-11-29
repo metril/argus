@@ -21,6 +21,7 @@ fn script(trusted: bool, rule: &str) -> String {
         allowlist: false,
         trusted,
         includes: Default::default(),
+        source_url: None,
     }]);
     built.install_into(&e);
     e.cosmetic_for("https://site.test/").injected_script
@@ -60,6 +61,7 @@ mod bundled {
             allowlist: false,
             trusted,
             includes: Default::default(),
+            source_url: None,
         }])
         .install_into(&e);
         e.cosmetic_for("https://site.test/").injected_script

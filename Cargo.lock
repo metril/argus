@@ -7079,6 +7079,7 @@ dependencies = [
  "js-sys",
  "leptos",
  "leptos_router",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 2.0.18",

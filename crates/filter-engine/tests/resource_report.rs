@@ -37,6 +37,7 @@ fn broken_resources_are_dropped_reported_and_not_served() {
         allowlist: false,
         trusted: false,
         includes: Default::default(),
+        source_url: None,
     }])
     .install_into(&e);
     let js = e.cosmetic_for("https://site.test/").injected_script;
@@ -74,6 +75,7 @@ mod redirects {
                 allowlist: false,
                 trusted: false,
                 includes: Default::default(),
+                source_url: None,
             }],
             None,
         )
@@ -282,6 +284,7 @@ mod redirects {
                 allowlist: false,
                 trusted: false,
                 includes: Default::default(),
+                source_url: None,
             }],
             Some(&known),
         );

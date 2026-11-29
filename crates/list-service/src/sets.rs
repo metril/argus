@@ -148,7 +148,13 @@ impl ListService {
                         .ok()
                         .and_then(|s| s.content_sha)
                         .unwrap_or_default();
-                    format!("{id}|{:?}|{}|{}|{sha}", l.format, l.allowlist, l.trusted)
+                    format!(
+                        "{id}|{:?}|{}|{}|{:?}|{sha}",
+                        l.format,
+                        l.allowlist,
+                        l.trusted,
+                        filter_engine::Origin::of_url(&l.url)
+                    )
                 }
                 _ => format!("{id}|missing"),
             })
@@ -188,6 +194,7 @@ impl ListService {
                     allowlist: i.allowlist,
                     trusted: i.trusted,
                     includes: i.includes,
+                    source_url: i.source_url,
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);
@@ -350,5 +357,37 @@ mod tests {
         // No change -> no rebuild.
         s.reload_now().await;
         assert_eq!(s.set_build_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn url_change_across_origin_classes_rebuilds_but_within_a_class_does_not() {
+        // The hint drops the rule for a raw AdGuard source (platform cli) and not for others.
+        let rules = "!+ PLATFORM(ios)\n||hinted.test^\n||plain.test^\n";
+        let (_d, s) = svc(&[("a", rules)]);
+        let e = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(blocked(&e, "hinted.test") && blocked(&e, "plain.test"));
+        assert_eq!(s.set_build_count(), 1);
+        let set_url = |url: &str| {
+            let mut l = s.store().get("a").unwrap().unwrap();
+            l.url = url.to_string();
+            s.store().upsert(&l).unwrap();
+        };
+        // Same class (uBO origin): same content digest, no rebuild.
+        set_url("https://mirror.example/a.txt");
+        s.reload_now().await;
+        assert_eq!(s.set_build_count(), 1);
+        // Across classes: same content digest, but the build differs, so it rebuilds.
+        set_url("https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/a.txt");
+        s.reload_now().await;
+        assert_eq!(s.set_build_count(), 2);
+        assert!(!blocked(&e, "hinted.test") && blocked(&e, "plain.test"));
+        // Back again within the AdGuard class: no rebuild; out of it: rebuild.
+        set_url("https://cdn.jsdelivr.net/gh/AdguardTeam/AdguardFilters@master/a.txt");
+        s.reload_now().await;
+        assert_eq!(s.set_build_count(), 2);
+        set_url("https://mirror.example/a.txt");
+        s.reload_now().await;
+        assert_eq!(s.set_build_count(), 3);
+        assert!(blocked(&e, "hinted.test"));
     }
 }

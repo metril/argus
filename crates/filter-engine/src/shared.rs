@@ -242,6 +242,7 @@ fn overlay_with(
         allowlist: false,
         trusted: true,
         includes: Default::default(),
+        source_url: None,
     }]);
     let engine = make();
     let live = try_build_engine(&built.blob, &engine.resources())?;

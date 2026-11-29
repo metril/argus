@@ -251,15 +251,17 @@ pub fn ProfilesPage() -> impl IntoView {
                                                 view! { <span class="muted">"Built-in, read-only"</span> }.into_any()
                                             } else {
                                                 view! {
-                                                    <div class="acts">
-                                                        <button
-                                                            class="btn danger sm"
-                                                            on:click=move |_| open_delete(pd.clone())
-                                                        ><Icon name="trash" />"Delete"</button>
+                                                    <div class="acts rowacts">
                                                         <button
                                                             class="btn sm"
                                                             on:click=move |_| open_edit(pe.clone())
                                                         >"Edit"</button>
+                                                        <span class="ra ra-del">
+                                                            <button
+                                                                class="btn danger sm"
+                                                                on:click=move |_| open_delete(pd.clone())
+                                                            ><Icon name="trash" />"Delete"</button>
+                                                        </span>
                                                     </div>
                                                 }.into_any()
                                             }}
@@ -350,7 +352,7 @@ pub fn ProfilesPage() -> impl IntoView {
                 {move || delete_error.get().map(|m| view! { <div class="us-warn">{m}</div> })}
                 <div class="row-gap">
                     <button class="btn" on:click=move |_| show_delete.set(false)>"Cancel"</button>
-                    <button class="btn danger" disabled=move || busy.get() on:click=confirm_delete>"Delete"</button>
+                    <button class="btn danger solid" disabled=move || busy.get() on:click=confirm_delete>"Delete profile"</button>
                 </div>
             </Drawer>
         </Layout>
