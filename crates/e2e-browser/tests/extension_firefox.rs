@@ -539,6 +539,23 @@ impl popfix::Drv for FirefoxDrv {
         )
         .await;
     }
+    async fn page_has(&mut self, needle: &str, text: &str) -> bool {
+        let found = self.switch_to_tab(needle).await;
+        let src = if found {
+            unwrap_value(
+                self.m
+                    .call("WebDriver:GetPageSource", json!({}))
+                    .await
+                    .unwrap_or(Value::Null),
+            )
+            .as_str()
+            .is_some_and(|c| c.contains(text))
+        } else {
+            false
+        };
+        self.switch_to_ext().await;
+        src
+    }
     async fn click(&mut self, needle: &str, sel: &str) {
         for _ in 0..50 {
             if self.switch_to_tab(needle).await {

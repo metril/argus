@@ -160,13 +160,13 @@ export class Bridge {
    * target URL and the opener tab's URL, so `$popup` rules and the opener's `$domain` apply. The
    * proxy matches it to the navigation request of this session (consumed once, 30 s).
    */
-  async reportPopup(target: string, sourceTabId: number): Promise<void> {
+  async reportPopup(target: string, sourceTabId: number, clicked = false): Promise<void> {
     if (!this.sid || !this.ws || !/^https?:/i.test(target)) return;
     try {
       const tab = await this.d.browser.tabs.get(sourceTabId);
       const opener: string | undefined = tab?.url;
       if (!opener || !/^https?:/i.test(opener) || !this.ws) return;
-      this.ws.send(JSON.stringify({ t: 'popup', url: noFrag(target), opener: noFrag(opener) }));
+      this.ws.send(JSON.stringify({ t: 'popup', url: noFrag(target), opener: noFrag(opener), ...(clicked ? { clicked: true } : {}) }));
     } catch { /* tab gone */ }
   }
 

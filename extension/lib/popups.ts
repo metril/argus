@@ -23,7 +23,7 @@ export function navKind(transitionType?: string, qualifiers?: string[]): PopNav 
 }
 export interface PopBridge {
   status(): { connected: boolean };
-  reportPopup(target: string, sourceTabId: number): Promise<void>;
+  reportPopup(target: string, sourceTabId: number, clicked?: boolean): Promise<void>;
   popcheck(m: PopCheck): Promise<{ id: number; close: boolean } | null>;
   popclosed(id: number, outcome: PopOutcome, why?: PopWhy): void;
 }
@@ -79,7 +79,8 @@ export class PopupWatch {
   /** `webNavigation.onCreatedNavigationTarget`. */
   async onCreated(d: { tabId: number; sourceTabId: number; url?: string }): Promise<void> {
     if (d.sourceTabId < 0 || d.tabId < 0) return;
-    if (d.url) void this.d.bridge.reportPopup(d.url, d.sourceTabId);
+    // A link the user pressed (or a form, or a link hidden in a shadow root) is not a pop-up: the proxy must not block its document.
+    if (d.url) void this.d.bridge.reportPopup(d.url, d.sourceTabId, this.d.guard.clicked(d.sourceTabId, d.url, this.now()));
     const br = this.d.browser;
     try {
       let openerUrl: string | undefined;
@@ -103,7 +104,7 @@ export class PopupWatch {
     }
     const c = this.cands.get(d.tabId);
     if (!c || d.frameId !== 0 || !http(d.url)) return;
-    void this.d.bridge.reportPopup(d.url, c.openerId);
+    void this.d.bridge.reportPopup(d.url, c.openerId, this.d.guard.clicked(c.openerId, d.url, c.created) || this.clickedIn(c, c.id, d.url));
   }
 
   /** `webNavigation.onCommitted`. */

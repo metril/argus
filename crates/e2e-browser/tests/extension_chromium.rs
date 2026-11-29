@@ -721,6 +721,19 @@ impl popfix::Drv for ChromiumDrv {
         let p = self.browser.new_page(url).await.expect("new tab");
         let _ = p;
     }
+    async fn page_has(&mut self, needle: &str, text: &str) -> bool {
+        for p in self.browser.pages().await.unwrap_or_default() {
+            if p.url()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|u| u.contains(needle))
+            {
+                return p.content().await.is_ok_and(|c| c.contains(text));
+            }
+        }
+        false
+    }
     async fn click(&mut self, needle: &str, sel: &str) {
         for _ in 0..50 {
             for p in self.browser.pages().await.unwrap_or_default() {

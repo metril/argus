@@ -411,7 +411,17 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
     Blocked for `removed` / `blanked`, Allowed for `kept`; a close also counts in the blocked
     statistics. Unknown ids and other values are ignored.
   * The extension waits 1500 ms for a verdict and closes nothing without `close:true`. The older
-    `{"t":"popup","url":...,"opener":...}` report still works (the opener of a pop-up request).
+    `{"t":"popup","url":...,"opener":...,"clicked":<bool>?}` report is sent for every new tab (and for
+    each navigation of a pop-up tab) and names the opener of a pop-up request: the proxy then judges
+    that tab's document request by `$popup` rules, once (30 s, consumed by the request). `clicked: true`
+    is the extension's click evidence at that moment (a trusted click or form submit on a link, `<area>`
+    or form whose destination is the URL, an unknown-link click in a shadow host, or a click inside
+    the pop-up tab itself): the proxy then notes nothing, and drops an earlier report for the same URL,
+    so the user's own link is served like any ordinary document (a plain `||host^` block still
+    applies). There is no wait: a report that arrives after its document request fails open (the page
+    is not blocked as a pop-up; the later `popcheck` still judges and may close it). The click message
+    of the content script is sent on `mousedown` / `submit`, ahead of the new-tab event, so clicked
+    evidence normally precedes the report.
 * Firefox event pages are suspended: the extension reconnects from an `alarms` tick every 30 seconds.
 * A token may hold at most 8 concurrent sessions (the oldest is closed with `4409`). In Chrome the
   incognito instance (manifest `incognito: "split"`) is a second client with its own session.

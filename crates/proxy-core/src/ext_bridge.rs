@@ -1230,10 +1230,19 @@ impl ExtHub {
                 let (Some(url), Some(opener)) = (get("url"), get("opener")) else {
                     return;
                 };
+                // A link the user pressed is not a pop-up: nothing is noted (and an earlier report
+                // for the same URL is dropped), so its document is never judged by `$popup` rules.
+                let clicked = v.get("clicked").and_then(|c| c.as_bool()).unwrap_or(false);
                 let mut g = self.inner.lock();
                 if let Some(s) = g.sessions.get_mut(&id) {
                     let now = Instant::now();
                     s.popups.retain(|p| now.duration_since(p.2) < POPUP_TTL);
+                    if clicked {
+                        let key = url.split('#').next().unwrap_or(&url);
+                        s.popups
+                            .retain(|p| p.0.split('#').next().unwrap_or(&p.0) != key);
+                        return;
+                    }
                     if s.popups.len() >= MAX_POPUPS {
                         s.popups.pop_front();
                     }

@@ -50,7 +50,7 @@ describe('PopupWatch', () => {
   it('candidate_from_created_target', async () => {
     const w = world();
     await create(w);
-    expect(w.bridge.reportPopup).toHaveBeenCalledWith('https://pop.test/ad', 1);
+    expect(w.bridge.reportPopup).toHaveBeenCalledWith('https://pop.test/ad', 1, false);
     await commit(w, 2);
     expect(w.bridge.popcheck).toHaveBeenCalledWith({ kind: 'popup', target: 'https://pop.test/ad', opener: 'https://site-a.test/pu', guarded: true });
   });
@@ -70,7 +70,7 @@ describe('PopupWatch', () => {
     await w.watch.onCommitted({ tabId: 2, frameId: 0, url: 'about:blank' });
     expect(w.bridge.popcheck).not.toHaveBeenCalled();
     w.watch.onBeforeNavigate({ tabId: 2, frameId: 0, url: 'https://pop.test/real' });
-    expect(w.bridge.reportPopup).toHaveBeenCalledWith('https://pop.test/real', 1);
+    expect(w.bridge.reportPopup).toHaveBeenCalledWith('https://pop.test/real', 1, false);
     w.tabs.get(2)!.url = 'https://pop.test/real';
     await commit(w, 2);
     expect(w.bridge.popcheck).toHaveBeenCalledTimes(1);
@@ -771,5 +771,29 @@ describe('what counts as a click', () => {
     w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', href: 'https://ads.test/other', loose: true });
     await popunder(w, 'https://ads.test/x?q=1');
     expect(w.tabs.has(1)).toBe(false);
+  });
+});
+
+describe('the pop-up report carries the click evidence', () => {
+  it('popup_report_says_clicked_for_a_pressed_link_only', async () => {
+    const w = world();
+    w.guard.onMessage(1, 0, click('https://pop.test/ad'));
+    await create(w);
+    expect(w.bridge.reportPopup).toHaveBeenLastCalledWith('https://pop.test/ad', 1, true);
+    await w.watch.onCreated({ tabId: 3, sourceTabId: 1, url: 'https://pop.test/other' });
+    expect(w.bridge.reportPopup).toHaveBeenLastCalledWith('https://pop.test/other', 1, false);
+  });
+  it('a form submit and an unknown-link click are clicked evidence too, a click in the pop-up covers its navigation', async () => {
+    const w = world();
+    w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', href: 'https://pop.test/ad?x=1', loose: true });
+    await create(w, 'https://pop.test/ad?x=1');
+    expect(w.bridge.reportPopup).toHaveBeenLastCalledWith('https://pop.test/ad?x=1', 1, true);
+    w.guard.onMessage(2, 0, click('https://next.test/p'));
+    w.watch.onBeforeNavigate({ tabId: 2, frameId: 0, url: 'https://next.test/p' });
+    expect(w.bridge.reportPopup).toHaveBeenLastCalledWith('https://next.test/p', 1, true);
+    const u = world();
+    u.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', unknown: true });
+    await create(u);
+    expect(u.bridge.reportPopup).toHaveBeenLastCalledWith('https://pop.test/ad', 1, true);
   });
 });

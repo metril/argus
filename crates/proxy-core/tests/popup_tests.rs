@@ -733,3 +733,76 @@ async fn close_popups_flag_is_pushed_to_sessions() {
     hub.set_close_popups(true);
     assert_eq!(verdict(&mut rx).await, json!({"t":"popups","on":true}));
 }
+
+fn report(url: &str, clicked: bool) -> String {
+    let mut v = json!({"t":"popup","url":url,"opener":"https://page.test/"});
+    if clicked {
+        v["clicked"] = json!(true);
+    }
+    v.to_string()
+}
+
+#[tokio::test]
+async fn clicked_popup_report_is_never_judged_as_a_popup() {
+    let (_ctx, slot, hub, s, _rx) = wired(RULE).await;
+    // a script-opened pop-up to the host: noted, so the request is judged by `$popup` rules
+    hub.on_text(s, &report("https://pop.test/x#f", false)).await;
+    assert_eq!(
+        hub.bound_document(s, "https://pop.test/x", &slot)
+            .as_deref(),
+        Some("https://page.test/")
+    );
+    // the user's clicked link to the same host: nothing noted, the document is an ordinary one
+    hub.on_text(s, &report("https://pop.test/x", true)).await;
+    assert_eq!(hub.bound_document(s, "https://pop.test/x", &slot), None);
+    // a clicked report also drops an earlier unclicked one for the same URL
+    hub.on_text(s, &report("https://pop.test/y", false)).await;
+    hub.on_text(s, &report("https://pop.test/y#g", true)).await;
+    assert_eq!(hub.bound_document(s, "https://pop.test/y", &slot), None);
+}
+
+#[tokio::test]
+async fn popup_report_after_the_request_fails_open_and_is_consumed_by_the_next_navigation() {
+    let (_ctx, slot, hub, s, _rx) = wired(RULE).await;
+    // the request came first: no opener known, so the document is not judged as a pop-up
+    assert_eq!(hub.bound_document(s, "https://pop.test/z", &slot), None);
+    // the late unclicked report waits for the next navigation to that URL
+    hub.on_text(s, &report("https://pop.test/z", false)).await;
+    assert!(hub.bound_document(s, "https://pop.test/z", &slot).is_some());
+    assert_eq!(hub.bound_document(s, "https://pop.test/z", &slot), None);
+}
+
+#[tokio::test]
+async fn popup_rule_blocks_only_an_unclicked_popup_document() {
+    let built = build_set(&[ListInput {
+        id: "L".into(),
+        content: "||pop.test^$popup\n||plain.test^\n".into(),
+        trusted: true,
+        ..Default::default()
+    }]);
+    let mut ext = built.ext.clone();
+    for r in &mut ext {
+        r.trusted = true;
+    }
+    let idx = ext_rules::ExtIndex::build(&ext);
+    let decide = |url: &str, popup: Option<&str>| {
+        proxy_core::ext::request_decision(
+            &idx,
+            url,
+            "GET",
+            "",
+            proxy_core::RequestType::Document,
+            &hyper::HeaderMap::new(),
+            proxy_core::ext::DecisionCtx {
+                popup,
+                ..Default::default()
+            },
+        )
+        .is_some_and(|d| d.block.is_some())
+    };
+    assert!(decide("https://pop.test/x", Some("https://page.test/")));
+    assert!(
+        !decide("https://pop.test/x", None),
+        "clicked: no opener is noted"
+    );
+}

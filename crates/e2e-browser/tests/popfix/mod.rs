@@ -23,6 +23,8 @@ pub trait Drv {
     async fn open(&mut self, url: &str);
     /// A trusted click on `sel` in the tab whose URL contains `needle`.
     async fn click(&mut self, needle: &str, sel: &str);
+    /// Whether the tab whose URL contains `needle` shows a document whose markup contains `text`.
+    async fn page_has(&mut self, needle: &str, text: &str) -> bool;
     /// Whether `goto` produces a `typed` transition in this browser.
     fn can_type_a_url(&self) -> bool {
         true
@@ -470,6 +472,14 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
         })
         .await;
         settle().await; // longer than the verdict timeout: a wrong close would have happened
+    }
+    if k.special == Special::LinkClick {
+        // The user's link: the page itself is served, not the block page.
+        until("the clicked link's own page", async || {
+            d.page_has(&format!("/pop?c={tag}"), "<title>pop</title>")
+                .await
+        })
+        .await;
     }
     let content = format!("c={tag}");
     match k.expect {
