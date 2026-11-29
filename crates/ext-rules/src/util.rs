@@ -303,20 +303,21 @@ impl DomainSet {
             None => self.include.is_empty(),
         }
     }
-    /// Host-bucket plan for page-scoped rules: the plain-suffix keys, and whether the rule must
-    /// also sit in the generic list (it has entity or regex entries, or no positive entry).
-    /// Candidates are a superset of the matches; exclusions are applied by [`Self::matches`].
-    pub fn bucket_plan(&self) -> (Vec<&str>, bool) {
-        let keys: Vec<&str> = self
-            .include
-            .iter()
-            .filter_map(|d| match d {
-                Dom::Suffix(s) => Some(&**s),
-                _ => None,
-            })
-            .collect();
-        let generic = self.include.is_empty() || keys.len() != self.include.len();
-        (keys, generic)
+    /// Host-bucket plan for page-scoped rules: the plain-suffix keys, the entity bases
+    /// (`example.*` -> `example`), and whether the rule must also be scanned for every page (it
+    /// has a regex entry or no positive entry). Candidates are a superset of the matches;
+    /// exclusions are applied by [`Self::matches`].
+    pub fn bucket_plan(&self) -> (Vec<&str>, Vec<&str>, bool) {
+        let (mut keys, mut entities) = (Vec::new(), Vec::new());
+        let mut generic = self.include.is_empty();
+        for d in &self.include {
+            match d {
+                Dom::Suffix(s) => keys.push(&**s),
+                Dom::Entity(b) => entities.push(&**b),
+                Dom::Regex(_) => generic = true,
+            }
+        }
+        (keys, entities, generic)
     }
     /// Plain-suffix keys usable for host bucketing, or `None` if any positive entry is an entity
     /// or the set has no positive entries.
