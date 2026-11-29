@@ -34,12 +34,73 @@ var tt=null;
 try{if(window.trustedTypes&&trustedTypes.createPolicy){tt=trustedTypes.createPolicy('adblock-proxy',{createScriptURL:function(u){if(typeof u==='string'&&u.indexOf('/__adblock__/')===0)return u;throw new TypeError('adblock-proxy: refused');},createScript:function(s){return s;}});}}catch(e){}
 function loadScript(path){var s=document.createElement('script');s.async=false;s.src=tt?tt.createScriptURL(path):path;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);}
 var sheet=null,styleEl=null;
+function dynSheet(){
+if(!sheet&&window.CSSStyleSheet&&document.adoptedStyleSheets!==undefined){sheet=new CSSStyleSheet();document.adoptedStyleSheets=document.adoptedStyleSheets.concat([sheet]);sheet.__t='';}
+return sheet;}
 function addCss(css){
-try{if(!sheet&&window.CSSStyleSheet&&document.adoptedStyleSheets!==undefined){sheet=new CSSStyleSheet();document.adoptedStyleSheets=document.adoptedStyleSheets.concat([sheet]);sheet.__t='';}
-if(sheet){sheet.__t+=css;sheet.replaceSync(sheet.__t);return;}}catch(e){sheet=null;}
+try{if(dynSheet()){sheet.__t+=css;sheet.replaceSync(sheet.__t);return;}}catch(e){sheet=null;}
 if(!styleEl){styleEl=document.createElement('style');if(nonce)styleEl.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(styleEl);}
-styleEl.appendChild(document.createTextNode(css));}
-function procedural(items){if(!items||!items.length)return;try{argusProceduralEngine(window,{addCss:addCss,nonce:nonce}).start(items);}catch(e){}}
+styleEl.appendChild(document.createTextNode(css));
+SH.fb(css);}
+/* Shadow roots. A closed root is out of reach of everything but the code that called attachShadow, so
+   attachShadow is wrapped here, before any page script, and every root it returns is kept (weakly):
+   the hide styles are adopted into each root and the procedural engine runs inside it. The wrapper
+   is a Proxy of the native function (name, length, descriptor and `new` behave as before) and
+   Function.prototype.toString is a Proxy that answers the native text for it; page code gets the
+   root back unchanged and `shadowRoot` of a closed host stays null. */
+var SH=(function(){
+var refs=[],subs=[],seen=new WeakSet(),fbEls=[],psheet=null,cosEl=null,cosDone=false;
+function sheets(){
+var out=[];
+if(!cosDone){cosDone=true;cosEl=document.getElementById('__adblock_cosmetic');}
+if(window.CSSStyleSheet&&document.adoptedStyleSheets!==undefined){
+if(cosEl&&!psheet){psheet=new CSSStyleSheet();psheet.replaceSync(cosEl.textContent);}
+if(psheet)out.push(psheet);
+var d=dynSheet();if(d)out.push(d);}
+return out;}
+function adopt(r){
+try{var ss=sheets();
+if(ss.length){var cur=r.adoptedStyleSheets,need=[];for(var i=0;i<ss.length;i++){if(cur.indexOf(ss[i])<0)need.push(ss[i]);}
+if(need.length)r.adoptedStyleSheets=cur.concat(need);return;}
+}catch(e){}}
+function fallback(r){
+try{if(document.adoptedStyleSheets!==undefined)return;
+var st=document.createElement('style');st.textContent=(cosEl?cosEl.textContent:'')+(styleEl?styleEl.textContent:'');r.appendChild(st);fbEls.push(new WeakRef(st));}catch(e){}}
+function live(){
+var out=[],keep=[];
+for(var i=0;i<refs.length;i++){var r=refs[i].deref();if(!r)continue;keep.push(refs[i]);try{if(r.host&&r.host.isConnected)out.push(r);}catch(e){}}
+refs=keep;return out;}
+var qm=window.queueMicrotask;
+function add(r){
+if(!r||typeof r!=='object'||seen.has(r))return;
+seen.add(r);refs.push(new WeakRef(r));
+adopt(r);fallback(r);
+/* Frameworks set adoptedStyleSheets right after attachShadow, replacing ours: look again once the stack is empty. */
+if(qm)qm.call(window,function(){adopt(r);});
+for(var i=0;i<subs.length;i++){try{subs[i](r);}catch(e){}}}
+var api={
+roots:live,
+adopt:adopt,
+watch:function(cb){subs.push(cb);var l=live();for(var i=0;i<l.length;i++){try{cb(l[i]);}catch(e){}}},
+fb:function(css){for(var i=0;i<fbEls.length;i++){var e=fbEls[i].deref();if(e){try{e.appendChild(document.createTextNode(css));}catch(x){}}}}
+};
+var want=!!(cfg.o||(cfg.p&&cfg.p.length)||css0||document.getElementById('__adblock_cosmetic'));
+if(!want||!window.WeakRef||!window.Proxy||!window.WeakMap)return api;
+try{
+var RA=Reflect.apply,WG=WeakMap.prototype.get,EP=Element.prototype;
+var d=Object.getOwnPropertyDescriptor(EP,'attachShadow');
+if(!d||typeof d.value!=='function')return api;
+var fk=new WeakMap();
+var td=Object.getOwnPropertyDescriptor(Function.prototype,'toString');
+var ts=td.value;
+var tsx=new Proxy(ts,{apply:function(t,th,a){var o;try{o=RA(WG,fk,[th]);}catch(e){}return RA(t,o||th,a);}});
+var px=new Proxy(d.value,{apply:function(t,th,a){var r=RA(t,th,a);try{add(r);}catch(e){}return r;}});
+fk.set(tsx,ts);fk.set(px,d.value);
+Object.defineProperty(Function.prototype,'toString',{value:tsx,writable:td.writable,enumerable:td.enumerable,configurable:td.configurable});
+Object.defineProperty(EP,'attachShadow',{value:px,writable:d.writable,enumerable:d.enumerable,configurable:d.configurable});
+}catch(e){}
+return api;})();
+function procedural(items){if(!items||!items.length)return;try{argusProceduralEngine(window,{addCss:addCss,nonce:nonce,shadow:SH}).start(items);}catch(e){}}
 /* A selector the browser rejects must cost only itself, not the batch it came in. */
 function validSel(s){try{document.createDocumentFragment().querySelector(s);return true;}catch(e){return false;}}
 function observer(){
@@ -48,7 +109,9 @@ var seen=new Set(),inflight=new Set(),applied=new Set(),timer=null,pending=false
 var LIMIT=60000;
 function fresh(){var out=[],all=document.getElementsByTagName('*'),dup=new Set();
 function add(t){if(!seen.has(t)&&!inflight.has(t)&&!dup.has(t)){dup.add(t);out.push(t);}}
-for(var i=0;i<all.length;i++){var e=all[i];if(e.classList){for(var j=0;j<e.classList.length;j++)add('c:'+e.classList[j]);}if(e.id)add('i:'+e.id);}
+function scan(all){for(var i=0;i<all.length;i++){var e=all[i];if(e.classList){for(var j=0;j<e.classList.length;j++)add('c:'+e.classList[j]);}if(e.id)add('i:'+e.id);}}
+scan(all);
+var rs=SH.roots();for(var k=0;k<rs.length;k++){try{scan(rs[k].querySelectorAll('*'));}catch(e){}}
 return out;}
 function batches(tokens){
 var url=pageUrl.slice(0,2000),head=JSON.stringify({url:url,classes:[],ids:[]}).length,out=[],cur={c:[],i:[],t:[],n:head};
@@ -75,7 +138,8 @@ if(++fails>6||retry)return;
 retry=setTimeout(function(){retry=null;request();},Math.min(30000,1000*Math.pow(2,fails-1)));});}
 function schedule(){if(pending)return;pending=true;fails=fails>6?0:fails;timer=setTimeout(request,200);}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',request);else request();
-try{new MutationObserver(schedule).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','id']});}catch(e){}}
+try{var wo={childList:true,subtree:true,attributes:true,attributeFilter:['class','id']},mo=new MutationObserver(schedule);mo.observe(document.documentElement,wo);
+SH.watch(function(r){try{mo.observe(r,wo);schedule();}catch(e){}});}catch(e){}}
 /* Friendly frames: about:blank, srcdoc and blob: documents are never fetched through the proxy,
    so they get this boot (cosmetics, scriptlets, runtime) by reaching them through the parent. */
 var doneDocs=new WeakSet();

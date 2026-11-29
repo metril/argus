@@ -136,6 +136,8 @@ pub const HOSTS: &[&str] = &[
     "victim.test",
     "tok.test",
     "proc.test",
+    "shadow.test",
+    "ops.test",
     "gen.test",
     "pp.test",
     "sty.test",

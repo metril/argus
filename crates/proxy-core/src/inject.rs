@@ -78,6 +78,7 @@ const PROC_MARKERS: &[&str] = &[
     ":style(",
     ":remove-attr(",
     ":remove-class(",
+    ":empty-trimmed",
 ];
 
 /// Whether a selector contains a procedural pseudo-class (needs JS, not CSS).
@@ -624,6 +625,43 @@ mod tests {
         assert!(!h.contains("<style id=\"__adblock_cosmetic\" nonce=\"NONCE\">.box:has-text"));
         assert!(h.contains(r#""s":".box:has-text(Sponsored)""#));
         assert!(h.contains(r#""a":"hide""#));
+    }
+
+    /// `:is()` carrying an extended operator goes to the in-page engine, not the stylesheet.
+    #[test]
+    fn is_with_has_text() {
+        let i = Internal::new();
+        let cos = Cosmetics {
+            hide_selectors: vec![
+                "div:is(.a:has-text(x), .b)".into(),
+                "div:is(.plain, .native)".into(),
+            ],
+            generichide: true,
+            ..Default::default()
+        };
+        let h = build_head(&spec(&cos, &i)).html;
+        assert!(h.contains(r#""s":"div:is(.a:has-text(x), .b)""#), "{h}");
+        assert!(!h.contains("<style id=\"__adblock_cosmetic\" nonce=\"NONCE\">div:is(.a"));
+        // The all-CSS one stays a stylesheet rule.
+        assert!(h.contains("div:is(.plain, .native){display:none!important}"));
+    }
+
+    /// `:empty-trimmed` is not CSS: it must reach the in-page engine, with its text untouched.
+    #[test]
+    fn empty_trimmed_nbsp() {
+        let i = Internal::new();
+        let cos = Cosmetics {
+            hide_selectors: vec![
+                "p.x:empty-trimmed".into(),
+                "div:not(.k:empty-trimmed)".into(),
+            ],
+            generichide: true,
+            ..Default::default()
+        };
+        let h = build_head(&spec(&cos, &i)).html;
+        assert!(h.contains(r#""s":"p.x:empty-trimmed""#), "{h}");
+        assert!(h.contains(r#""s":"div:not(.k:empty-trimmed)""#), "{h}");
+        assert!(!h.contains("{display:none!important}</style>") || !h.contains("empty-trimmed{"));
     }
 
     #[test]

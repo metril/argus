@@ -215,6 +215,134 @@ browser_test!(
     }
 );
 
+browser_test!(
+    closed_shadow_hidden,
+    ["shadow.test##.ad", "shadow.test##.box:has-text(Sponsored)"],
+    |s| {
+        s.origin.route("/", MockResponse::html(
+        "<!doctype html><title>t</title><div id=h1></div><div id=h2></div><div id=h4></div><div id=h5></div>\
+         <script>\
+         const r1 = document.getElementById('h1').attachShadow({mode:'closed'});\
+         r1.innerHTML = '<p class=ad id=in1>ad</p><p class=keep id=in2>keep</p><div class=box id=in3>Sponsored</div><div class=box id=in4>Plain</div>';\
+         window.__r1 = r1;\
+         /* a framework replaces adoptedStyleSheets right after attaching */\
+         const r2 = document.getElementById('h2').attachShadow({mode:'open'});\
+         r2.adoptedStyleSheets = [new CSSStyleSheet()];\
+         r2.innerHTML = '<p class=ad id=in5>ad</p>';\
+         window.__r2 = r2;\
+         const el3 = document.createElement('div'); document.body.appendChild(el3);\
+         const r3 = Reflect.apply(Element.prototype.attachShadow, el3, [{mode:'closed'}]);\
+         r3.innerHTML = '<p class=ad id=in6>ad</p>'; window.__r3 = r3;\
+         const r4 = Element.prototype.attachShadow.call(document.getElementById('h4'), {mode:'closed'});\
+         r4.innerHTML = '<p class=ad id=in8>ad</p>'; window.__r4 = r4;\
+         /* nested: a closed root inside a closed root */\
+         const inner = document.createElement('div'); r1.appendChild(inner);\
+         const r5 = inner.attachShadow({mode:'closed'}); r5.innerHTML = '<p class=ad id=in9>ad</p>'; window.__r5 = r5;\
+         setTimeout(() => { const p = document.createElement('p'); p.className = 'ad'; p.id = 'in7'; p.textContent = 'late'; r1.appendChild(p); }, 300);\
+         </script>"));
+        s.goto(&s.url("shadow.test", "/")).await;
+        let shown = |root: &str, id: &str| {
+            format!(
+                "(e => e ? getComputedStyle(e).display : 'missing')(window.{root}.getElementById('{id}'))"
+            )
+        };
+        for (root, id) in [
+            ("__r1", "in1"),
+            ("__r1", "in3"),
+            ("__r2", "in5"),
+            ("__r3", "in6"),
+            ("__r4", "in8"),
+            ("__r5", "in9"),
+            ("__r1", "in7"),
+        ] {
+            s.wait_for(
+                &format!("{id} hidden"),
+                &format!("{} === 'none'", shown(root, id)),
+            )
+            .await;
+        }
+        assert_eq!(s.eval(&shown("__r1", "in2")).await, "block");
+        assert_eq!(s.eval(&shown("__r1", "in4")).await, "block");
+        // Nothing the page can see changed.
+        let probe = s
+            .eval(
+                "(() => { const A = Element.prototype.attachShadow, T = Function.prototype.toString;\
+                 const d = JSON.stringify(Object.getOwnPropertyDescriptor(Element.prototype, 'attachShadow'));\
+                 let ctor = 'no throw'; try { new A(); } catch (e) { ctor = e.constructor.name; }\
+                 let bad = 'no throw'; try { document.createElement('input').attachShadow({mode:'open'}); } catch (e) { bad = e.name; }\
+                 return JSON.stringify([ A.toString(), T.call(A), T.toString(), T.call(T), A.name, A.length, d, ctor, bad,\
+                 Object.prototype.toString.call(A), document.getElementById('h1').shadowRoot, document.getElementById('h4').shadowRoot,\
+                 document.getElementById('h2').shadowRoot === window.__r2, A.hasOwnProperty('prototype') ]); })()",
+            )
+            .await;
+        let got: Vec<serde_json::Value> =
+            serde_json::from_str(probe.as_str().expect("probe")).expect("probe json");
+        let want = serde_json::json!([
+            "function attachShadow() { [native code] }",
+            "function attachShadow() { [native code] }",
+            "function toString() { [native code] }",
+            "function toString() { [native code] }",
+            "attachShadow",
+            1,
+            "{\"writable\":true,\"enumerable\":true,\"configurable\":true}",
+            "TypeError",
+            "NotSupportedError",
+            "[object Function]",
+            null,
+            null,
+            true,
+            false
+        ]);
+        assert_eq!(serde_json::Value::Array(got), want);
+        s.assert_clean().await;
+    }
+);
+
+browser_test!(
+    procedural_new_operators,
+    [
+        "ops.test##div:is(.a:has-text(Sponsored), .b)",
+        "ops.test##p.e:empty-trimmed",
+        "ops.test#?#section[-ext-has=\".flag\"]",
+        "ops.test#?#div.mc:matches-css(before, content: *AD*)",
+        "ops.test#?#div.at:matches-attr(\"data-*\"=\"adBanner\")",
+        "ops.test#?#div.mp:matches-property(\"memo._owner.src\"=/ad/)",
+        "ops.test#?#a.ra:remove-attr(\"data-track\")",
+        "ops.test#?#:xpath(//div[@class=\"xp\"])"
+    ],
+    |s| {
+        s.origin.route("/", MockResponse::html(
+        "<!doctype html><title>t</title><style>.mc::before{content:\"AD\"}</style>\
+         <div class=a id=i1>Sponsored</div><div class=a id=i2>Plain</div><div class=b id=i3>x</div>\
+         <p class=e id=e1>&nbsp; &nbsp;</p><p class=e id=e2><span></span></p><p class=e id=e3>&#8203;</p>\
+         <p class=e id=e4>t</p><p class=e id=e5><!-- c --></p>\
+         <section id=s1><i class=flag></i></section><section id=s2><i></i></section>\
+         <div class=mc id=m1>m</div><div class=mc2 id=m2>m</div>\
+         <div class=at id=a1 data-kind=adBanner>a</div><div class=at id=a2 data-kind=other>a</div>\
+         <div class=mp id=p1>p</div><div class=mp id=p2>p</div>\
+         <a class=ra id=ra1 data-track=1 href=#>l</a>\
+         <div class=xp id=x1>x</div><div class=xq id=x2>x</div>\
+         <script>document.getElementById('p1').memo={_owner:{src:'http://ad.example/x'}};\
+         document.getElementById('p2').memo={_owner:{src:'http://ok.example/x'}};</script>"));
+        s.goto(&s.url("ops.test", "/")).await;
+        let hidden = |id: &str| {
+            format!("getComputedStyle(document.getElementById('{id}')).display === 'none'")
+        };
+        for id in ["i1", "i3", "e1", "e2", "e5", "s1", "m1", "a1", "p1", "x1"] {
+            s.wait_for(&format!("{id} hidden"), &hidden(id)).await;
+        }
+        s.wait_for(
+            "remove-attr applied",
+            "document.getElementById('ra1').getAttribute('data-track') === null",
+        )
+        .await;
+        for id in ["i2", "e3", "e4", "s2", "m2", "a2", "p2", "x2"] {
+            assert_eq!(s.eval(&hidden(id)).await, false, "{id} must stay visible");
+        }
+        s.assert_clean().await;
+    }
+);
+
 // ---- scriptlet ordering -------------------------------------------------------------------------
 
 browser_test!(

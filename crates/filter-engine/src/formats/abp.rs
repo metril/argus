@@ -1005,6 +1005,128 @@ fn remove_form(body: &str) -> Option<&str> {
     (is_remove_decl(inner) && !b[..i].trim().is_empty()).then(|| b[..i].trim_end())
 }
 
+/// AdGuard's backward-compatible attribute form of extended selectors, rewritten to the pseudo-class
+/// form: `div[-ext-has=".ad"]` is `div:has(.ad)`, `[-ext-contains="x"]` is `:has-text(x)`,
+/// `[-ext-matches-css="…"]` (and `-before` / `-after`) is `:matches-css(…)`. Only a bracket that
+/// starts with `-ext-` and names one of those is touched, so a class like `.x-ext-has` or an attribute
+/// like `[class*="-ext-has"]` stays as written, as does anything inside quotes.
+/// `None` when nothing changed.
+pub fn legacy_ext_to_pseudo(sel: &str) -> Option<String> {
+    if !sel.contains("[-ext-") {
+        return None;
+    }
+    let b = sel.as_bytes();
+    let mut out = String::with_capacity(sel.len());
+    let (mut i, mut last, mut changed) = (0, 0, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'[' => {
+                let end = bracket_end(b, i);
+                if let Some(p) = end.and_then(|e| legacy_bracket(&sel[i + 1..e - 1])) {
+                    out.push_str(&sel[last..i]);
+                    out.push_str(&p);
+                    last = end.unwrap_or(i);
+                    changed = true;
+                }
+                i = end.unwrap_or(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sel[last.min(sel.len())..]);
+    Some(out)
+}
+
+/// Index just past the `]` closing the bracket opened at `open` (quotes and escapes honoured).
+fn bracket_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b']' => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `-ext-has="x"` (the inside of a bracket) as `:has(x)`.
+fn legacy_bracket(inner: &str) -> Option<String> {
+    let rest = inner.trim().strip_prefix("-ext-")?;
+    let (name, val) = rest.split_once('=')?;
+    let pseudo = match name.trim() {
+        "has" => "has",
+        "contains" | "has-text" => "has-text",
+        "matches-css" => "matches-css",
+        "matches-css-before" => "matches-css-before",
+        "matches-css-after" => "matches-css-after",
+        _ => return None,
+    };
+    let val = val.trim();
+    let q = val.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let body = val.strip_prefix(q)?.strip_suffix(q)?;
+    // The quote that wraps the value is the only escape the old syntax has.
+    let esc = format!("\\{q}");
+    let mut arg = body.replace(&esc, &q.to_string());
+    if !balanced_parens(&arg) {
+        if pseudo != "has-text" || arg.starts_with('/') {
+            return None;
+        }
+        // Plain text with a stray parenthesis: a regex that matches the same text.
+        arg = format!("/{}/", regex_escape(&arg));
+    }
+    Some(format!(":{pseudo}({arg})"))
+}
+
+fn balanced_parens(s: &str) -> bool {
+    let (mut depth, mut it) = (0i32, s.chars());
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => {
+                it.next();
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if "\\.*+?()|[]{}^$/".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn cosmetic_rule(t: &str, c: &Cosmetic<'_>) -> Rule {
     if c.has_location_modifiers() {
         return Rule::Ext(ExtRule::new(ExtKind::CosmeticLocation, t));
@@ -1019,6 +1141,27 @@ fn cosmetic_rule(t: &str, c: &Cosmetic<'_>) -> Rule {
 
 fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
     let exception = c.sep.starts_with("#@");
+    // AdGuard's old attribute form (`[-ext-has="x"]`) becomes `:has(x)` before anything else looks at the rule.
+    if matches!(
+        c.sep,
+        "##" | "#@#" | "#?#" | "#@?#" | "#$#" | "#@$#" | "#$?#" | "#@$?#"
+    ) && !c.body.starts_with('^')
+    {
+        if let Some(body) = legacy_ext_to_pseudo(c.body) {
+            let t2 = format!("{}{}{}{body}", c.prefix, c.domains, c.sep);
+            let c2 = Cosmetic {
+                domains: c.domains,
+                sep: c.sep,
+                body: &body,
+                modifiers: c.modifiers.clone(),
+                prefix: c.prefix,
+            };
+            return match cosmetic_rule_inner(&t2, &c2) {
+                Rule::Emit(r, _) => Rule::Emit(r, true),
+                o => o,
+            };
+        }
+    }
     if let Some(hosts) = c.plain_modifier_domains() {
         // `[$domain=a.com|b.com]##sel` is `a.com,b.com##sel`.
         let t2 = format!("{hosts}{}{}", c.sep, c.body);
@@ -1185,6 +1328,84 @@ mod tests {
             Some(Rule::Emit(r, _)) => format!("emit:{}", r.join("\n")),
             Some(Rule::Ext(e)) => format!("ext:{}", e.kind.as_str()),
             Some(Rule::Error(e)) => format!("err:{e}"),
+        }
+    }
+
+    #[test]
+    fn old_ext_has_attr() {
+        // Every legacy name becomes its pseudo-class; rule and exception alike.
+        let cases = [
+            (r#"a.com##div[-ext-has=".ad"]"#, "a.com##div:has(.ad)"),
+            (
+                r#"a.com#?#div[-ext-has='a[href="x"]']"#,
+                r#"a.com#?#div:has(a[href="x"])"#,
+            ),
+            (
+                r#"a.com#?#p[-ext-contains="Sponsored"]"#,
+                "a.com#?#p:has-text(Sponsored)",
+            ),
+            (
+                r#"a.com#?#p[-ext-contains="/ad\d+/"]"#,
+                r"a.com#?#p:has-text(/ad\d+/)",
+            ),
+            (r#"a.com#?#p[-ext-has-text="x"]"#, "a.com#?#p:has-text(x)"),
+            (
+                r#"a.com#?#div[-ext-matches-css="background-image: url(data:*)"]"#,
+                "a.com#?#div:matches-css(background-image: url(data:*))",
+            ),
+            (
+                r#"a.com#?#div[-ext-matches-css-before="content: x"]"#,
+                "a.com#?#div:matches-css-before(content: x)",
+            ),
+            (
+                r#"a.com#?#div[-ext-matches-css-after="content: x"]"#,
+                "a.com#?#div:matches-css-after(content: x)",
+            ),
+            // Several in a row, with CSS between.
+            (
+                r#"a.com#?#div[-ext-has=".a"] > span[-ext-contains="b"]"#,
+                "a.com#?#div:has(.a) > span:has-text(b)",
+            ),
+            (r#"a.com#@#div[-ext-has=".ad"]"#, "a.com#@#div:has(.ad)"),
+            (r#"a.com#@?#div[-ext-has=".ad"]"#, "a.com#@?#div:has(.ad)"),
+            // A stray parenthesis in plain text becomes a regex that matches the same text.
+            (
+                r#"a.com#?#p[-ext-contains="a(b"]"#,
+                r"a.com#?#p:has-text(/a\(b/)",
+            ),
+            // An escaped quote of the wrapping kind.
+            (
+                r#"a.com#?#p[-ext-contains="say \"hi\""]"#,
+                r#"a.com#?#p:has-text(say "hi")"#,
+            ),
+        ];
+        for (raw, want) in cases {
+            let got = routed(raw);
+            let got = got.strip_prefix("emit:").unwrap_or(&got);
+            assert_eq!(got, want, "{raw}");
+        }
+        // The rewritten rule still counts as translated.
+        assert!(matches!(
+            convert_line(r#"a.com##div[-ext-has=".ad"]"#, false),
+            Some(Rule::Emit(_, true))
+        ));
+    }
+
+    #[test]
+    fn ext_class_name_untouched() {
+        for sel in [
+            "div.x-ext-has",
+            ".-ext-has",
+            "div.foo-ext-contains > a",
+            r#"div[class*="-ext-has"]"#,
+            r#"div[data-x="[-ext-has='a']"]"#,
+            "div[-ext-unknown=\"x\"]",
+            "div[-ext-has]",
+            r#"a:has-text("[-ext-has='x']")"#,
+        ] {
+            assert_eq!(legacy_ext_to_pseudo(sel), None, "{sel}");
+            let raw = format!("a.com##{sel}");
+            assert!(!routed(&raw).contains(":has("), "{raw} -> {}", routed(&raw));
         }
     }
 

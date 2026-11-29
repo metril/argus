@@ -1377,6 +1377,9 @@ fn parse_cosmetic(
             }
         }
         "#?#" | "#@?#" | "#$?#" | "#@$?#" | "##" | "#@#" => {
+            // The old `[-ext-has="x"]` form means `:has(x)`; rule and exception are compared in that form.
+            let converted = filter_engine::formats::legacy_ext_to_pseudo(body_t);
+            let body_t = converted.as_deref().unwrap_or(body_t);
             if exception {
                 (Action::Disable { mask: PCSS }, body_t.to_string())
             } else {
@@ -1421,6 +1424,19 @@ mod tests {
 
     fn p(raw: &str) -> Result<ParsedRule, RuleError> {
         parse_rule(&ExtRule::new(ExtKind::Other, raw))
+    }
+
+    /// A `#?#` rule in the old attribute form parses to the pseudo-class selector, and its
+    /// exception compares equal to it.
+    #[test]
+    fn old_ext_form_in_extended_rule() {
+        let r = p(r#"a.com#?#div[-ext-has=".ad"]"#).unwrap();
+        let Action::Inject(Injection::ProceduralCss { selector, .. }) = r.action else {
+            panic!("not procedural")
+        };
+        assert_eq!(selector, "div:has(.ad)");
+        let e = p(r#"a.com#@?#div[-ext-has=".ad"]"#).unwrap();
+        assert_eq!(e.value, r.value);
     }
 
     #[test]
