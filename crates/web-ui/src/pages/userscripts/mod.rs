@@ -142,10 +142,9 @@ pub fn UserscriptsPage() -> impl IntoView {
         });
     }
 
-    // Master switch: whether the proxy injects userscripts at all (live setting).
+    // Whether the proxy injects userscripts at all (a Settings switch). Off: say so, since scripts
+    // silently not running looks like a bug.
     let inject = RwSignal::new(Option::<bool>::None);
-    let inject_err = RwSignal::new(Option::<String>::None);
-    let inject_busy = RwSignal::new(false);
     let user = crate::state::use_auth_state().user;
     let mode = Signal::derive(move || {
         user.with(|u| master_mode(u.as_ref().map_or(&[][..], |u| u.scopes.as_slice())))
@@ -160,41 +159,12 @@ pub fn UserscriptsPage() -> impl IntoView {
         }
         loading.set_value(true);
         wasm_bindgen_futures::spawn_local(async move {
-            match ApiClient::new().get_proxy_config().await {
-                Ok(c) => inject.set(Some(c.userscripts_enabled)),
-                Err(e) => inject_err.set(Some(format!("Couldn't read this setting: {e}"))),
+            if let Ok(c) = ApiClient::new().get_proxy_config().await {
+                inject.try_set(Some(c.userscripts_enabled));
             }
-            loading.set_value(false);
+            loading.try_set_value(false);
         });
     });
-    let set_inject = Callback::new(move |v: bool| {
-        if inject_busy.get_untracked() {
-            return;
-        }
-        inject_busy.set(true);
-        wasm_bindgen_futures::spawn_local(async move {
-            let req = crate::api::proxy::UpdateProxyConfigRequest {
-                userscripts_enabled: Some(v),
-                ..Default::default()
-            };
-            match ApiClient::new().update_proxy_config(&req).await {
-                Ok(c) => {
-                    inject.set(Some(c.userscripts_enabled));
-                    app.get_value().success(if c.userscripts_enabled {
-                        "Userscripts will run on the next page load"
-                    } else {
-                        "Userscript injection is off"
-                    });
-                }
-                Err(e) => app
-                    .get_value()
-                    .error(format!("Couldn't change userscript injection: {e}")),
-            }
-            inject_busy.set(false);
-        });
-    });
-    let inject_warn =
-        move || injection_warning(inject.get(), counts.get().map_or(0, |c| c.enabled));
 
     // Install
     let show_install = RwSignal::new(false);
@@ -442,31 +412,19 @@ pub fn UserscriptsPage() -> impl IntoView {
                     </Menu>
                 </div>
             </div>
-            <div class="card us-master">
-                <div class="card-b">
-                    <div class="us-master-row">
-                        <Switch checked=Signal::derive(move || inject.get().unwrap_or(false))
-                            on_change=set_inject
-                            disabled=Signal::derive(move || mode.get() != MasterMode::Editable || inject.get().is_none() || inject_busy.get())
-                            label="Inject userscripts" />
-                        <div class="us-master-text">
-                            <span class="us-master-label">"Inject userscripts"</span>
-                            {move || match (inject_err.get(), inject_warn()) {
-                                (Some(e), _) => view! { <span class="hint warn">{e}</span> }.into_any(),
-                                (None, Some(w)) => view! {
-                                    <span class="hint warn" role="status"><Icon name="alert" /><span>{w}</span></span>
-                                }.into_any(),
-                                (None, None) if mode.get() != MasterMode::Editable => view! {
-                                    <span class="hint">"Only an admin can change this."</span>
-                                }.into_any(),
-                                (None, None) => view! {
-                                    <span class="hint">"Installed scripts run on the pages they match. Off: they stay installed but never run."</span>
-                                }.into_any(),
-                            }}
-                        </div>
-                    </div>
+            <Show when=move || inject.get() == Some(false)>
+                <div class="banner warn us-off" role="status">
+                    <Icon name="alert" />
+                    <span class="bt">
+                        <b>"Userscripts are off. "</b>"Installed scripts stay installed but do not run. "
+                        {move || if mode.get() == MasterMode::Editable {
+                            view! { <a class="lnk" href="/settings#set-userscripts">"Turn on in Settings"</a> }.into_any()
+                        } else {
+                            view! { "Ask an admin to turn them on in Settings." }.into_any()
+                        }}
+                    </span>
                 </div>
-            </div>
+            </Show>
             <Tabs items=tab_items active=ctx.tab label="Userscripts sections" />
 
             <div role="tabpanel" id="panel-installed" aria-labelledby="tab-installed" class="us-panel" hidden=move || ctx.tab.get() != "installed">

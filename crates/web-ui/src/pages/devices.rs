@@ -11,7 +11,7 @@ use crate::api::profiles::{
     parse_addresses, proxy_url, CreateDeviceRequest, DeviceDto, ProfileDto, UpdateDeviceRequest,
 };
 use crate::api::ApiClient;
-use crate::components::{ConfirmButton, Drawer, Icon, Layout};
+use crate::components::{ConfirmButton, Drawer, Icon, Layout, Menu, MenuItem};
 use crate::state::use_app_state;
 use crate::utils::format_number;
 use gloo_timers::callback::Timeout;
@@ -54,7 +54,20 @@ pub fn DevicesPage() -> impl IntoView {
     let debounce = StoredValue::new_local(None::<Timeout>);
     let anchor_t = StoredValue::new_local(None::<Timeout>);
     let dead = RwSignal::new(Vec::<char>::new());
-    let row_h = Signal::derive(move || if is_narrow() { 120.0 } else { 56.0 });
+    // Cards under 760px; from there to 1040px the actions sit on their own line (see main.css).
+    let row_h = Signal::derive(move || {
+        let w = web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1440.0);
+        if w < 760.0 {
+            120.0
+        } else if w <= 1040.0 {
+            92.0
+        } else {
+            56.0
+        }
+    });
     let profiles = RwSignal::new(Vec::<ProfileDto>::new());
     let reload = RwSignal::new(0u32);
     let busy = RwSignal::new(false);
@@ -347,6 +360,7 @@ pub fn DevicesPage() -> impl IntoView {
                             key=|d: &DeviceDto| format!("{}/{}/{}/{}/{:?}/{:?}", d.id, d.name, d.profile_id, d.ips.join(","), d.token_hint, d.last_seen)
                             render=Callback::new(move |d: DeviceDto| {
                                 let (de, di, dr, dd) = (d.clone(), d.clone(), d.clone(), d.clone());
+                                let arm = RwSignal::new(false);
                                 let has_token = d.has_token;
                                 let pid = d.profile_id.clone();
                                 view! {
@@ -363,13 +377,18 @@ pub fn DevicesPage() -> impl IntoView {
                                                 <ConfirmButton label="Delete" confirm_label="Delete device?"
                                                     on_confirm=Callback::new(move |()| delete(dd.clone())) />
                                             </span>
-                                            <button class="btn sm ra-tok" on:click=move |_| issue(di.clone())>
-                                                {if has_token { "Reissue token" } else { "Issue token" }}
-                                            </button>
-                                            <span class="ra ra-rev">
+                                            <span class="ra ra-tok" class:armed=move || arm.get()>
+                                                <Menu label="Token" fixed=true>
+                                                    <MenuItem on_select=Callback::new({ let d = di.clone(); move |()| issue(d.clone()) })>
+                                                        {if has_token { "Reissue token" } else { "Issue token" }}
+                                                    </MenuItem>
+                                                    {has_token.then(|| view! {
+                                                        <MenuItem on_select=Callback::new(move |()| arm.set(true))>"Revoke token"</MenuItem>
+                                                    })}
+                                                </Menu>
                                                 {has_token.then(|| view! {
-                                                    <ConfirmButton no_icon=true label="Revoke token" confirm_label="Revoke token?"
-                                                        on_confirm=Callback::new(move |()| revoke(dr.clone())) />
+                                                    <ConfirmButton armed=arm no_icon=true label="Revoke token" confirm_label="Revoke token?"
+                                                        on_confirm=Callback::new({ let d = dr.clone(); move |()| revoke(d.clone()) }) />
                                                 })}
                                             </span>
                                         </div>
