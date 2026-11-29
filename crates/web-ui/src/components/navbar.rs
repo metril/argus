@@ -1,5 +1,6 @@
 //! Top bar: menu button (mobile), title, health, profile selector, palette button, theme, user.
 
+use super::select::{Select, SelectOption};
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 
@@ -79,27 +80,14 @@ pub fn Navbar() -> impl IntoView {
                 </div>
                 <div class="profile">
                     <label for="profileSel">"Profile"</label>
-                    <select
-                        id="profileSel"
-                        class="select"
-                        prop:value=move || selected.get()
-                        on:change=move |ev| {
-                            let id = event_target_value(&ev);
+                    <Select id="profileSel"
+                        options=Signal::derive(move || profiles.get().into_iter().map(|p| SelectOption::new(p.id, p.name)).collect::<Vec<_>>())
+                        value=selected
+                        on_change=Callback::new(move |id: String| {
                             set_current_profile(&id);
                             selected.set(id);
                             reload.update(|n| *n += 1);
-                        }
-                    >
-                        <For
-                            each=move || profiles.get()
-                            key=|p| format!("{}/{}", p.id, p.name)
-                            children=move |p| {
-                                let id = p.id.clone();
-                                let sel = id.clone();
-                                view! { <option value=id selected=move || selected.get() == sel>{p.name.clone()}</option> }
-                            }
-                        />
-                    </select>
+                        }) />
                 </div>
                 <button
                     class="kbtn"

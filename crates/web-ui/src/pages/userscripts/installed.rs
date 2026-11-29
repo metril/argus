@@ -1,5 +1,6 @@
 //! Installed tab: toolbar, windowed list, rows, empty states.
 
+use crate::components::select::{pair_options, Select};
 use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
@@ -324,7 +325,9 @@ pub fn InstalledPanel(ctx: Ctx) -> impl IntoView {
                                 prop:value=move || q.get()
                                 on:input=move |ev| {
                                     let v = event_target_value(&ev);
-                                    debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                                    debounce.set_value(Some(Timeout::new(150, move || {
+                                        q.try_set(v);
+                                    })));
                                 } />
                         </div>
                         <div class="seg" role="radiogroup" aria-label="Filter by status">
@@ -340,11 +343,7 @@ pub fn InstalledPanel(ctx: Ctx) -> impl IntoView {
                                 })
                                 .collect_view()}
                         </div>
-                        <select class="select" aria-label="Sort" prop:value=move || sort.get()
-                            on:change=move |ev| sort.set(event_target_value(&ev))>
-                            <option value="name">"Name"</option>
-                            <option value="updated">"Recently updated"</option>
-                        </select>
+                        <Select label="Sort" options=pair_options(&[("name", "Name"), ("updated", "Recently updated")]) value=sort on_change=Callback::new(move |v: String| sort.set(v)) />
                     </div>
                     {move || list_err.get().map(|e| view! {
                         <div class="err row-gap" role="alert">

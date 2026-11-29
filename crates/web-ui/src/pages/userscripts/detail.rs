@@ -371,7 +371,7 @@ fn StorageSec(id: Memo<String>, sc: Sc) -> impl IntoView {
                                     <td class="k">{v.name.clone()}</td>
                                     <td class="sz r">{fmt_bytes(v.size_bytes as u64)}</td>
                                     <td class="v" title=v.preview.clone()>{v.preview.clone()}</td>
-                                    <td class="a"><ConfirmButton label="Delete" confirm_label="Delete?"
+                                    <td class="a"><ConfirmButton label="Delete" confirm_label="Delete key?"
                                         on_confirm=Callback::new(move |()| delete(name.clone())) /></td>
                                 </tr> }
                             } />

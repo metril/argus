@@ -1,5 +1,6 @@
 //! Admin: users table with create/edit drawer.
 
+use crate::components::select::{Select, SelectOption};
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -223,7 +224,9 @@ fn UsersInner() -> impl IntoView {
                 <input class="input" id="userQ" placeholder="Search users" prop:value=move || search.get() on:input=move |ev| {
                     let v = event_target_value(&ev);
                     search.set(v.clone());
-                    debounce.set_value(Some(gloo_timers::callback::Timeout::new(250, move || q.set(v))));
+                    debounce.set_value(Some(gloo_timers::callback::Timeout::new(250, move || {
+                        q.try_set(v);
+                    })));
                 } />
             </div>
             <div class="chips" role="group" aria-label="Role filter">
@@ -271,10 +274,7 @@ fn UsersInner() -> impl IntoView {
                                             <td role="cell" class="r num" data-label="Sessions">{u.session_count}</td>
                                             <td role="cell" class="num" data-label="Last sign-in">{u.last_login.as_deref().map(fmt_ago).unwrap_or_else(|| "never".into())}</td>
                                             <td role="cell" class="r">
-                                                <div class="acts">
-                                                {(!is_me).then(|| view! {
-                                                    <ConfirmButton label="Delete" on_confirm=Callback::new(move |_| delete(id_d.clone())) />
-                                                })}
+                                                <div class="acts rowacts arm">
                                                 <button class="btn sm" type="button" on:click=move |_| {
                                                     editing.set(Some(u2.clone()));
                                                     f_name.set(u2.username.clone());
@@ -284,6 +284,11 @@ fn UsersInner() -> impl IntoView {
                                                     f_err.set(None);
                                                     open.set(true);
                                                 }>"Edit"</button>
+                                                <span class="ra ra-del">
+                                                {(!is_me).then(|| view! {
+                                                    <ConfirmButton label="Delete" confirm_label="Delete user?" on_confirm=Callback::new(move |_| delete(id_d.clone())) />
+                                                })}
+                                                </span>
                                                 </div>
                                             </td>
                                         </tr>
@@ -330,10 +335,13 @@ fn UsersInner() -> impl IntoView {
             <Show when=move || editing.read().is_some()>
                 <div class="field">
                     <label for="uProf">"Default profile"</label>
-                    <select class="select" id="uProf" prop:value=move || f_profile.get() on:change=move |ev| f_profile.set(event_target_value(&ev))>
-                        <option value="">"None"</option>
-                        <For each=move || profiles.get() key=|p| p.0.clone() children=|p| { let v = p.0.clone(); view! { <option value=v>{p.1}</option> } } />
-                    </select>
+                    <Select id="uProf"
+                        options=Signal::derive(move || {
+                            let mut v = vec![SelectOption::new("", "None")];
+                            v.extend(profiles.get().into_iter().map(|p| SelectOption::new(p.0, p.1)));
+                            v
+                        })
+                        value=f_profile on_change=Callback::new(move |v: String| f_profile.set(v)) />
                     <span class="hint">"The profile this account starts on in the UI."</span>
                 </div>
                 <div class="srow">
