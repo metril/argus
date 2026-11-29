@@ -22,15 +22,17 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use abp::PreTokens;
 pub use abp::{
-    ag_semantics, find_includes, legacy_ext_to_pseudo, preprocess_and_meta,
+    ag_semantics, find_includes, legacy_ext_to_pseudo, mp4_conflict, preprocess_and_meta,
     preprocess_and_meta_for, split_cosmetic, split_option_tokens, split_options, split_pipe_tokens,
-    url_is_adguard_syntax, Cosmetic, Origin,
+    ubo_option_misuse, url_is_adguard_syntax, Cosmetic, Origin,
 };
-pub(crate) use abp::{convert_line_with, preprocess_trace, Pre, Rule};
+pub(crate) use abp::{convert_line_in, preprocess_trace, Pre, Rule};
 pub(crate) use ext::scriptlet_target;
 pub use ext::{
-    classify_rejected, scriptlet_alias_table, scriptlet_arg_shape_names,
-    scriptlet_needs_adguard_code, ExtKind, ExtRule,
+    classify_rejected, is_css_injection, is_mapped_abp_snippet, mapped_abp_snippet_names,
+    parse_abp_snippets, scriptlet_alias_table, scriptlet_arg_shape_names, scriptlet_arg_text,
+    scriptlet_call_text, scriptlet_needs_adguard_code, translate_snippet_args, ExtKind, ExtRule,
+    SnippetCall,
 };
 pub use iplist::{IpRange, IpSet};
 
@@ -49,17 +51,21 @@ pub use iplist::{IpRange, IpSet};
 /// names switch to it when a rule's arguments use something uBO's scriptlet reads differently
 /// (`scriptlet_arg_shape_names`); empty scriptlet arguments keep their position.
 ///
-/// 12: AdGuard's old `[-ext-has="…"]` attribute form is rewritten to `:has(…)` and friends;
-/// AdGuard `#?#` rules carry AdGuard's `:xpath` / `:matches-css` semantics in the rule text.
+/// 12: Adblock Plus snippets (`#$#name args; name2 args`) with an AdGuard `abp-` equivalent are
+/// rewritten to `+js(...)` scriptlet calls (one per snippet) instead of being handed off; network
+/// options `strict-first-party`, `strict-third-party`, `queryprune`, `beacon`, `rewrite=`,
+/// `responseheader` and `mp4` are read as their canonical forms; rules shorter than 4 characters
+/// are dropped from raw AdGuard lists.
 ///
-/// 13: `##` rules of AdGuard's own lists carry them too, and exceptions are emitted in both the
-/// rewritten and the written form; the persisted rule table also lists the host-scoped cosmetic
-/// rules whose selector a generic rule shares (`RuleOrigins::overlap`).
-///
-/// 14: whether `##` rules carry AdGuard's semantics follows the list's URL (AdGuard-product builds,
-/// not `/extension/ublock/`) instead of an `adguard-` id; a host-scoped rule whose domains are all
-/// negated is generic and no longer counts for the overlap table.
-pub const CONVERTER_VERSION: u32 = 14;
+/// 13: AdGuard's old `[-ext-has="…"]` attribute form is rewritten to `:has(…)` and friends;
+/// AdGuard `#?#` rules carry AdGuard's `:xpath` / `:matches-css` semantics in the rule text; `##`
+/// rules of AdGuard's own lists carry them too, and exceptions are emitted in both the rewritten
+/// and the written form; the persisted rule table also lists the host-scoped cosmetic rules whose
+/// selector a generic rule shares (`RuleOrigins::overlap`); whether `##` rules carry AdGuard's
+/// semantics follows the list's URL (AdGuard-product builds, not `/extension/ublock/`) instead of
+/// an `adguard-` id; a host-scoped rule whose domains are all negated is generic and no longer
+/// counts for the overlap table.
+pub const CONVERTER_VERSION: u32 = 13;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

@@ -618,6 +618,7 @@ class PSelectorRoot extends PSelector {
         // `:others()` is relative to the document's body: not run inside shadow roots.
         // Generic rules (no site of their own) never go into shadow roots.
         this.inShadow = o.gen !== true && this.tasks.every(t => t instanceof PSelectorOthersTask === false);
+        this.media = o.media === undefined ? '' : o.media;
     }
     prime(input) {
         try {
@@ -699,6 +700,12 @@ const safeStyle = s => {
     if ( /-moz-binding|behavior/i.test(s) ) { return false; }
     return /(?:^|[^a-z-])(?:url|image-set|src|image|cross-fade|element|paint|attr|expression)\s*\(/i.test(s) === false;
 };
+
+// Defensive twin of ext_rules::is_safe_media_query: an at-rule prelude must not end itself or
+// open anything else.
+const safeMedia = q => q === '' || (
+    q.length <= 256 && /^[A-Za-z0-9 ()\-:,.%/>=_]+$/.test(q) &&
+    q.includes('/*') === false && /url\(/i.test(q) === false);
 
 // Selector text -> [{css}, {op, arg}, ...]. Pseudo-classes that are plain CSS stay in the css
 // parts, including `:has()`/`:not()` whose argument holds no procedural operator.
@@ -896,7 +903,8 @@ const compileItem = item => {
         if ( c.action === undefined && ACTION_NAMES.has(item.a) ) {
             c.action = item.a === 'remove' ? [ 'remove' ] : [ item.a, actionArg(item.a, String(item.g === undefined ? '' : item.g)) ];
         }
-        c.raw = JSON.stringify([ c.selector, c.tasks, c.action ]);
+        c.media = typeof item.m === 'string' ? item.m.trim() : '';
+        c.raw = JSON.stringify([ c.selector, c.tasks, c.action, c.media ]);
         c.gen = item.gen === 1;
         out.push(c);
     }
@@ -942,23 +950,25 @@ const start = items => {
         }
         sheetEl.appendChild(document.createTextNode(css));
     };
-    const styleToken = style => {
-        let t = styleTokenMap.get(style);
+    const styleToken = (style, media) => {
+        const key = media === '' ? style : `${media}\u0000${style}`;
+        let t = styleTokenMap.get(key);
         if ( t !== undefined ) { return t; }
-        if ( safeStyle(style) === false ) { return ''; }
+        if ( safeStyle(style) === false || safeMedia(media) === false ) { return ''; }
         t = randomToken();
-        styleTokenMap.set(style, t);
-        addCss(`[${masterToken}][${t}]{${style}}\n`);
+        styleTokenMap.set(key, t);
+        const rule = `[${masterToken}][${t}]{${style}}`;
+        addCss(media === '' ? `${rule}\n` : `@media ${media}{${rule}}\n`);
         return t;
     };
 
-    const processNodes = (nodes, action, styledNodes) => {
+    const processNodes = (nodes, action, media, styledNodes) => {
         const op = action && action[0] || '';
         const arg = op !== '' ? action[1] : '';
         switch ( op ) {
         case '':
         case 'style': {
-            const t = styleToken(arg === '' ? HIDE_STYLE : arg);
+            const t = styleToken(arg === '' ? HIDE_STYLE : arg, media);
             if ( t === '' ) { break; }
             for ( const node of nodes ) {
                 node.setAttribute(masterToken, '');
@@ -1030,7 +1040,7 @@ const start = items => {
             t0 = t1;
             if ( nodes.length === 0 ) { continue; }
             ps.hit = true;
-            try { processNodes(nodes, ps.action, styledNodes); } catch { }
+            try { processNodes(nodes, ps.action, ps.media, styledNodes); } catch { }
         }
         clock.t = t0;
         if ( toUnstyle !== undefined ) {

@@ -248,6 +248,8 @@ pub enum Injection {
     ProceduralCss {
         selector: String,
         style: Option<String>,
+        /// Media query the style applies under (AdGuard's `#$#@media (q) { sel { style } }`).
+        media: Option<String>,
     },
 }
 
@@ -550,12 +552,15 @@ fn type_bit(n: &str) -> Option<u16> {
         "media" => 1 << 6,
         "xmlhttprequest" | "xhr" => 1 << 7,
         "websocket" => 1 << 8,
-        "ping" => 1 << 9,
+        "ping" | "beacon" => 1 << 9,
         "object" | "object-subrequest" => 1 << 10,
         "other" => 1 << 11,
         _ => return None,
     })
 }
+
+/// Snippets the in-page runtime (`boot.js`) implements itself.
+const RUNTIME_SNIPPETS: &[&str] = &["log", "log-addEventListener"];
 
 fn unquote_arg(s: &str) -> String {
     let s = s.trim();
@@ -660,6 +665,12 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     // (target, value, compiled-lazily action builder input)
     let mut act: Option<(String, String)> = None;
 
+    {
+        let refs: Vec<&str> = toks.iter().map(|t| t.trim()).collect();
+        if let Some(why) = filter_engine::formats::mp4_conflict(&refs) {
+            return inv(why);
+        }
+    }
     for t in &toks {
         let t = t.trim();
         if t.is_empty() {
@@ -676,6 +687,23 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
         let (name, val) = match body.split_once('=') {
             Some((n, v)) => (n.to_ascii_lowercase(), Some(v)),
             None => (body.to_ascii_lowercase(), None),
+        };
+        if let Some(why) = filter_engine::formats::ubo_option_misuse(&name, neg, val.is_some()) {
+            return inv(why);
+        }
+        // uBO's synonyms (`static-filtering-parser.js`, `netOptionTokenDescriptors`).
+        let name = match name.as_str() {
+            "queryprune" => "removeparam".to_string(),
+            "responseheader" => "header".to_string(),
+            "rewrite" => "redirect".to_string(),
+            _ => name,
+        };
+        let val = match (
+            body.len() >= 7 && body[..7].eq_ignore_ascii_case("rewrite"),
+            val,
+        ) {
+            (true, Some(v)) => Some(v.strip_prefix("abp-resource:").unwrap_or(v)),
+            _ => val,
         };
         let need = |what: &str| -> Result<&str, RuleError> {
             match val {
@@ -708,14 +736,14 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                     (if n { &mut m_out } else { &mut m_in }).push(m.to_ascii_uppercase());
                 }
             }
-            "strict1p" => {
+            "strict1p" | "strict-first-party" => {
                 party = if neg {
                     Party::StrictThird
                 } else {
                     Party::StrictFirst
                 }
             }
-            "strict3p" => {
+            "strict3p" | "strict-third-party" => {
                 party = if neg {
                     Party::StrictFirst
                 } else {
@@ -725,6 +753,17 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             // `reason=` is a free-text note for list maintainers.
             "reason" => {}
             "popunder" => popunder = !neg,
+            // Deprecated in both products: `media,redirect=noopmp4-1s` (block-only).
+            "mp4" => {
+                if neg || exception || val.is_some() {
+                    return inv("$mp4 only works on a blocking rule, without `~` or a value");
+                }
+                if act.is_some() {
+                    return inv("more than one action modifier");
+                }
+                incl |= 1 << 6;
+                act = Some(("redirect".to_string(), "noopmp4-1s".to_string()));
+            }
             "ipaddress" => {
                 if neg {
                     return inv("$ipaddress cannot be negated");
@@ -1195,6 +1234,38 @@ fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
     Ok(out)
 }
 
+fn is_media_block(body: &str) -> bool {
+    body.get(..6)
+        .is_some_and(|h| h.eq_ignore_ascii_case("@media"))
+        && body[6..].starts_with(|c: char| c.is_whitespace() || c == '(')
+}
+
+/// `@media <query> { <selector> { <declarations> } }` (AdGuard's CSS injection under a media
+/// query) as (query, selector, declarations). One inner rule only: a second rule, a nested
+/// at-rule or an unsafe query is refused.
+fn split_media_block(body: &str) -> Result<(String, String, String), RuleError> {
+    let open = body.find('{').unwrap_or(0);
+    let query = body[6..open].trim();
+    if !crate::style::is_safe_media_query(query) {
+        return inv("unsupported media query");
+    }
+    let inner = body[open + 1..body.len() - 1].trim();
+    let Some(o) = inner.find('{') else {
+        return inv("@media block without a rule");
+    };
+    let Some(inner) = inner.strip_suffix('}') else {
+        return inv("@media block without a rule");
+    };
+    let (sel, decl) = (inner[..o].trim(), inner[o + 1..].trim());
+    if sel.is_empty() || sel.starts_with('@') {
+        return inv("@media block needs a selector rule");
+    }
+    if decl.contains(['{', '}']) {
+        return uns("@media block with more than one rule");
+    }
+    Ok((query.to_string(), sel.to_string(), decl.to_string()))
+}
+
 /// Split a trailing `:remove()` / `:style(...)` action off a selector: the selector, and the
 /// declarations (`remove: true` for the remove action).
 fn split_action(body: &str) -> (String, Option<String>) {
@@ -1321,29 +1392,32 @@ fn parse_cosmetic(
                 )
             }
         }
-        "#$#" | "#@$#" => {
+        "#$#" | "#@$#" if !filter_engine::formats::is_css_injection(body_t) => {
             if exception {
                 (Action::Disable { mask: SNIPPET }, body_t.to_string())
             } else {
-                let calls: Vec<(String, Vec<String>)> = split_top(body_t, ';')
-                    .into_iter()
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                    .map(|c| {
-                        let w = split_top(c, ' ');
-                        let name = w[0].to_string();
-                        (
-                            name,
-                            w[1..]
-                                .iter()
-                                .filter(|x| !x.is_empty())
-                                .map(|x| unquote_arg(x))
-                                .collect(),
-                        )
-                    })
-                    .collect();
+                let calls: Vec<(String, Vec<String>)> =
+                    match filter_engine::formats::parse_abp_snippets(body_t) {
+                        Ok(c) => c.into_iter().map(|c| (c.name, c.args)).collect(),
+                        Err(e) => return inv(e),
+                    };
                 if calls.is_empty() {
                     return inv("empty snippet");
+                }
+                // The converter turns every snippet AdGuard has an `abp-` alias for into a
+                // scriptlet call; what is left runs only if the page runtime has it.
+                if let Some((n, a)) = calls
+                    .iter()
+                    .find(|(n, _)| !RUNTIME_SNIPPETS.contains(&n.as_str()))
+                {
+                    if filter_engine::formats::is_mapped_abp_snippet(n) {
+                        if let Err(why) = filter_engine::formats::translate_snippet_args(n, a) {
+                            return uns(format!("snippet `{n}`: {why}"));
+                        }
+                    }
+                    return uns(format!(
+                        "snippet `{n}`: neither uBlock Origin nor AdGuard implements it"
+                    ));
                 }
                 (
                     Action::Inject(Injection::Snippet(calls)),
@@ -1378,7 +1452,7 @@ fn parse_cosmetic(
                 }
             }
         }
-        "#?#" | "#@?#" | "#$?#" | "#@$?#" | "##" | "#@#" => {
+        "#?#" | "#@?#" | "#$?#" | "#@$?#" | "#$#" | "#@$#" | "##" | "#@#" => {
             // The old `[-ext-has="x"]` form means `:has(x)`; rule and exception are compared in that form.
             let converted = filter_engine::formats::legacy_ext_to_pseudo(body_t);
             let body_t = converted.as_deref().unwrap_or(body_t);
@@ -1396,8 +1470,14 @@ fn parse_cosmetic(
             if exception {
                 (Action::Disable { mask: PCSS }, key)
             } else {
+                let mut media = None;
                 let (selector, style) =
                     match (sep.contains('$'), body_t.find('{'), body_t.ends_with('}')) {
+                        (true, Some(_), true) if is_media_block(body_t) => {
+                            let (q, sel, decl) = split_media_block(body_t)?;
+                            media = Some(q);
+                            (sel, Some(decl))
+                        }
                         (true, Some(o), true) => (
                             body_t[..o].trim().to_string(),
                             Some(body_t[o + 1..body_t.len() - 1].trim().to_string()),
@@ -1416,7 +1496,11 @@ fn parse_cosmetic(
                     ));
                 }
                 (
-                    Action::Inject(Injection::ProceduralCss { selector, style }),
+                    Action::Inject(Injection::ProceduralCss {
+                        selector,
+                        style,
+                        media,
+                    }),
                     key,
                 )
             }
@@ -1577,7 +1661,7 @@ mod tests {
             panic!()
         };
         assert_eq!((name.as_str(), args.len()), ("foo", 2));
-        let r = p("a.com#$#hide-if-contains 'x y' .sel; log hi").unwrap();
+        let r = p("a.com#$#log 'x y' z; log-addEventListener").unwrap();
         let Action::Inject(Injection::Snippet(c)) = &r.action else {
             panic!()
         };
@@ -1585,11 +1669,153 @@ mod tests {
         assert!(p("a.com#?#div:-abp-has(.x)").is_ok());
         assert!(p("a.com#$?#div:xpath(//a) { display:none }").is_ok());
     }
+
+    #[test]
+    fn css_injection_under_a_media_query() {
+        let r = p("example.org#$#@media (min-width: 100px) { .sel { display: none !important; } }")
+            .unwrap();
+        let Action::Inject(Injection::ProceduralCss {
+            selector,
+            style,
+            media,
+        }) = &r.action
+        else {
+            panic!("{:?}", r.action)
+        };
+        assert_eq!(selector, ".sel");
+        assert_eq!(style.as_deref(), Some("display: none !important;"));
+        assert_eq!(media.as_deref(), Some("(min-width: 100px)"));
+        // Real rules from the lists.
+        for raw in [
+            "emojipedia.org#$#@media (max-width: 899px) { body div[class^=\"Container_container-wrapper\"] > .flex-col > div[class^=\"Tabs_tabs_\"][data-sticky] { top: 65px !important; } }",
+            "glosbe.com#$#@media (min-width: 1024px) { .dictionary-grid { grid-template-columns: minmax(180px,200px) minmax(400px,736px) 0 !important; grid-template-rows: 0 auto !important; } }",
+            "yourstory.com#$#@media (max-width: 48rem) { html > body #app_root > main:has(> #header-collapse-trigger) { margin-top: 60px !important; } }",
+            "wunderground.com#$#@media (min-width: 1024px) { body .content-wrap #inner-wrap { height: calc(100vh - 53px) !important; } }",
+        ] {
+            assert!(p(raw).is_ok(), "{raw}: {:?}", p(raw).err());
+        }
+        // Not one rule, an unsafe query or an unsafe style.
+        assert!(matches!(
+            p("a.com#$#@media (min-width: 1px) { .a { top: 0 } .b { top: 1px } }"),
+            Err(RuleError::Unsupported(_))
+        ));
+        for bad in [
+            "a.com#$#@media (min-width: 1px) { @import x; { .a { top: 0 } }",
+            "a.com#$#@media url(x) { .a { top: 0 } }",
+            "a.com#$#@media (min-width: 1px) { .a { background: url(x) } }",
+            "a.com#$#@media (min-width: 1px) { }",
+            "a.com#$#@media (a) { { top: 0 } }",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod option_tests {
     use super::*;
+
+    fn net(raw: &str) -> Result<ParsedRule, RuleError> {
+        parse_rule(&ExtRule::new(ExtKind::Other, raw))
+    }
+
+    #[test]
+    fn strict_long_names() {
+        for (long, short) in [
+            ("strict-first-party", "strict1p"),
+            ("strict-third-party", "strict3p"),
+        ] {
+            let l = net(&format!("||a.test^${long},denyallow=b.test")).unwrap();
+            let s = net(&format!("||a.test^${short},denyallow=b.test")).unwrap();
+            let party = |r: &ParsedRule| r.net.as_ref().map(|n| format!("{:?}", n.party));
+            assert_eq!(party(&l), party(&s), "{long}");
+            assert_ne!(party(&l), Some("Any".into()), "{long}");
+        }
+    }
+
+    #[test]
+    fn ubo_rejects_negation_and_values_where_it_does() {
+        // uBO `validateNet`: strict1p/strict3p `isNegated || hasValue`, responseheader
+        // `isNegated || hasValue === false`, removeparam `isNegated`, ping `hasValue`.
+        for bad in [
+            "||a.test^$~strict-first-party,denyallow=b.test",
+            "||a.test^$~strict-third-party",
+            "||a.test^$~strict1p",
+            "||a.test^$strict3p=x",
+            "||a.test^$strict-first-party=x",
+            "||a.test^$~responseheader=via",
+            "||a.test^$responseheader",
+            "||a.test^$~queryprune=utm",
+            "||a.test^$~removeparam=utm",
+            "||a.test^$beacon=x",
+            "||a.test^$ping=x",
+        ] {
+            assert!(net(bad).is_err(), "{bad}");
+        }
+        assert!(net("||a.test^$~beacon,denyallow=b.test").is_ok());
+        assert!(net("@@||a.test^$strict-first-party").is_ok());
+    }
+
+    #[test]
+    fn queryprune_is_removeparam() {
+        let r = net("||a.test^$queryprune=utm").unwrap();
+        assert!(matches!(r.action, Action::RemoveParam(_)));
+        assert!(net("||a.test^$~queryprune=utm").is_err());
+    }
+
+    #[test]
+    fn beacon_is_ping() {
+        let a = net("||a.test^$beacon,denyallow=b.test").unwrap();
+        let b = net("||a.test^$ping,denyallow=b.test").unwrap();
+        assert_eq!(a.net.unwrap().types, b.net.unwrap().types);
+        let a = net("||a.test^$~beacon,denyallow=b.test").unwrap();
+        let b = net("||a.test^$~ping,denyallow=b.test").unwrap();
+        assert_eq!(a.net.unwrap().types, b.net.unwrap().types);
+    }
+
+    #[test]
+    fn mp4_redirect() {
+        let a = net("||a.test^$mp4,denyallow=b.test").unwrap();
+        let b = net("||a.test^$media,redirect=noopmp4-1s,denyallow=b.test").unwrap();
+        assert_eq!(a.net.unwrap().types, b.net.unwrap().types);
+        assert!(matches!(
+            &a.action,
+            Action::Redirect { resource, .. } if resource == "noopmp4-1s"
+        ));
+        for bad in [
+            "@@||a.test^$mp4",
+            "||a.test^$~mp4",
+            "||a.test^$mp4=x",
+            "||a.test^$mp4,redirect=noopjs",
+            "||a.test^$redirect=noopjs,mp4",
+            "||a.test^$media,mp4",
+            "||a.test^$mp4,media",
+            "||a.test^$mp4,image",
+            "||a.test^$~image,mp4",
+            "||a.test^$mp4,csp=script-src 'none'",
+            "||a.test^$mp4,removeparam=x",
+            "||a.test^$mp4,all",
+            "||a.test^$mp4,mp4",
+        ] {
+            assert!(net(bad).is_err(), "{bad}");
+        }
+        // `all` before `mp4` is allowed in uBO (`all` neither sets a modifier nor counts as a type).
+        assert!(net("||a.test^$all,mp4").is_ok());
+        assert!(net("||a.test^$third-party,mp4").is_ok());
+    }
+
+    #[test]
+    fn rewrite_and_responseheader_are_synonyms() {
+        let a = net("||a.test^$rewrite=abp-resource:blank-js,denyallow=b.test").unwrap();
+        assert!(matches!(
+            &a.action,
+            Action::Redirect { resource, .. } if resource == "blank-js"
+        ));
+        assert!(matches!(
+            net("||a.test^$responseheader=via").unwrap().action,
+            Action::Header(_)
+        ));
+    }
 
     #[test]
     fn regex_values_keep_their_commas() {

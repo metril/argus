@@ -430,11 +430,8 @@ impl SharedEngine {
     }
 
     fn scriptlet_call(&self, name: &str, args: &[String], trusted: bool) -> Option<String> {
-        let mut call = name.trim().trim_end_matches(".js").to_string();
-        for a in args {
-            call.push_str(", ");
-            call.push_str(&a.replace(',', "\\,"));
-        }
+        let call =
+            crate::formats::scriptlet_call_text(name.trim().trim_end_matches(".js"), args).ok()?;
         let key = format!("{}{call}", if trusted { "T" } else { "U" });
         {
             let c = self

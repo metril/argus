@@ -368,6 +368,14 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
                 if is_generic {
                     item["gen"] = serde_json::Value::from(1);
                 }
+                if let Some(m) = v["media"].as_str() {
+                    // The query goes into an at-rule: only a plain one is accepted.
+                    if act != "style" || !ext_rules::is_safe_media_query(m) {
+                        note_unsafe_style();
+                        continue;
+                    }
+                    item["m"] = serde_json::Value::String(m.trim().to_string());
+                }
                 proc_items.push(item);
             }
         }
@@ -1223,5 +1231,28 @@ mod tests {
         let h = build_head(&spec(&cos, &i)).html;
         assert!(!h.contains("evil.test") && !h.contains("@import"), "{h}");
         assert!(h.contains("display: none !important"), "{h}");
+    }
+
+    #[test]
+    fn media_query_reaches_the_page_only_when_plain() {
+        let i = Internal::new();
+        let act = |media: &str| {
+            serde_json::json!({"selector":[{"type":"css-selector","arg":".a"}],
+                "action":{"type":"style","arg":"top: 0 !important"}, "media": media})
+            .to_string()
+        };
+        let cos = Cosmetics {
+            procedural_actions: vec![
+                act("(min-width: 100px)"),
+                act("(a){} @import x; .b"),
+                act("url(http://evil.test/x)"),
+            ],
+            generichide: true,
+            ..Default::default()
+        };
+        let h = build_head(&spec(&cos, &i)).html;
+        assert!(h.contains(r#""m":"(min-width: 100px)""#), "{h}");
+        assert!(!h.contains("evil.test") && !h.contains("@import"), "{h}");
+        assert_eq!(h.matches("top: 0 !important").count(), 1, "{h}");
     }
 }

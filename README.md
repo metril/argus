@@ -386,7 +386,7 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 | HTML filters `##^`, `$$` (`:has-text`, `tag-content`, `min/max-length`) | enforced (`parent-elements` ignored: partial) | no |
 | `#%#` JavaScript | enforced (runs before page scripts, after the boot runtime) | yes |
 | AdGuard scriptlets (all 101 documented, with every alias; AdGuard Scriptlets 2.6.0 bundled) | enforced: the ones uBO also has run uBO's code unless a rule's arguments are ones only AdGuard's code reads as documented, the rest AdGuard's own (`+js(ag:<name>)`); `trusted-*` need a trusted list | yes |
-| ABP snippets (`#$#`) | partial: `log` and `log-addEventListener` run; every other name is reported once per page as `unsupported scriptlet <name>` | yes |
+| ABP snippets (`#$#`) | enforced for the ten names AdGuard implements (`abort-current-inline-script`, `abort-on-property-read`/`-write`, `abort-on-stack-trace`, `json-prune`, `log`, `prevent-listener`, `cookie-remover`, `strip-fetch-query-parameter`, `override-property-read`), one scriptlet per `;`-separated call, no trust needed; any other name is unsupported (neither uBO nor AdGuard has it), `log-addEventListener` still runs from a trusted list | yes |
 | Extended CSS the engine rejected (`#?#`, `#$?#`) | partial: in-page evaluator (`:has-text`, `:matches-css*`, `:matches-attr`, `:matches-path`, `:min-text-length`, `:upward`, `:xpath`) | no |
 | `$popup` | parsed only (no opener information in request headers) | n/a |
 | `$stealth`, `$network`, `$referrerpolicy`, other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |

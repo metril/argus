@@ -57,8 +57,7 @@ pub use parse::{
 };
 pub use removeparam::{apply as apply_removeparam, restore_exempt, RemoveParam};
 pub use replace::{apply_replace, is_textual_content_type, ReplaceSpec, MAX_REPLACE_BYTES};
-pub use style::is_safe_style;
-
+pub use style::{is_safe_media_query, is_safe_style};
 pub use types::{
     BodyTransform, CookieTouch, RequestDecision, RequestInfo, ResourceType, ResponseInfo,
     ResponsePlan, RuleId,

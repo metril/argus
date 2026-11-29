@@ -2878,18 +2878,21 @@ impl ProxyContext {
                 // a site's own rule also gives is that site's.
                 let mut ext_generic: std::collections::HashSet<String> = Default::default();
                 let mut specific: std::collections::HashSet<String> = Default::default();
-                for (selector, style) in &transforms.procedural {
+                for (selector, style, media) in &transforms.procedural {
                     let action = match style {
                         Some(s) if is_remove_style(s) => serde_json::json!({"type": "remove"}),
                         Some(s) => serde_json::json!({"type": "style", "arg": s}),
                         None => serde_json::json!({"type": "hide"}),
                     };
-                    let item = serde_json::json!({"selector": [{"type": "css-selector", "arg": selector}], "action": action})
-                        .to_string();
+                    let mut item = serde_json::json!({"selector": [{"type": "css-selector", "arg": selector}], "action": action});
+                    if let Some(m) = media {
+                        item["media"] = serde_json::Value::String(m.clone());
+                    }
+                    let item = item.to_string();
                     if transforms
                         .procedural_site
                         .iter()
-                        .any(|(s, st)| s == selector && st == style)
+                        .any(|(s, st, m)| s == selector && st == style && m == media)
                     {
                         specific.insert(item.clone());
                     } else {

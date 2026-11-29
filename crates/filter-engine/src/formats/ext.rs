@@ -421,3 +421,382 @@ pub(crate) fn scriptlet_target(adguard: &str, args: &[&str]) -> Option<String> {
         _ => target,
     }
 }
+
+/// One call of an Adblock Plus snippet rule (`name arg1 arg2`), with its source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetCall {
+    /// The call as written, trimmed (what an unmapped call is handed off as).
+    pub raw: String,
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+/// JavaScript's `\s` / `String.prototype.trim` white space (WhiteSpace and LineTerminator).
+fn js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+/// JavaScript `parseInt(s, 16)`: leading white space, an optional sign, an optional `0x`, then the
+/// longest run of hex digits; `None` is `NaN`.
+fn js_parse_int_hex(s: &str) -> Option<i64> {
+    let t = s.trim_start_matches(js_space);
+    let (neg, t) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let t = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    let digits: String = t.chars().take_while(char::is_ascii_hexdigit).collect();
+    let v = i64::from_str_radix(&digits, 16).ok()?;
+    Some(if neg { -v } else { v })
+}
+
+/// Split the body of an Adblock Plus snippet rule (`#$#name arg...; name2 arg...`) into calls:
+/// a line-by-line port of eyeo's `parseScript` (adblockpluscore `lib/snippets.js`).
+/// - the script is trimmed and a `;` appended; arguments are separated by white space;
+/// - only `'` quotes (a `"` is an ordinary character); a quoted run may hold white space and `;`,
+///   and a closed quote makes an empty argument count;
+/// - `\n`, `\r`, `\t` are the control characters, any other escaped character is itself;
+/// - `\u` takes the next four UTF-16 units and appends `parseInt(.., 16)` of them as a code
+///   unit (nothing when that is `NaN`), so a surrogate pair joins into one character; a
+///   negative value is a `RangeError` in `String.fromCodePoint` and invalidates the rule;
+/// - `;` outside quotes ends a call, an empty call is skipped;
+/// - an unterminated quote, escape or `\u` swallows the appended `;`: only the last call is lost.
+pub fn parse_abp_snippets(body: &str) -> Result<Vec<SnippetCall>, &'static str> {
+    let script = body.trim_matches(js_space);
+    let mut tree: Vec<SnippetCall> = Vec::new();
+    let (mut escape, mut within_quotes, mut quotes_closed) = (false, false, false);
+    let mut unicode_escape: Option<String> = None;
+    let mut call: Vec<String> = Vec::new();
+    let mut argument: Vec<u16> = Vec::new();
+    let mut call_start = 0usize;
+    let mut buf = [0u16; 2];
+    let positions = script
+        .char_indices()
+        .chain(std::iter::once((script.len(), ';')));
+    for (i, character) in positions {
+        let after_quotes_closed = quotes_closed;
+        quotes_closed = false;
+        if let Some(esc) = unicode_escape.as_mut() {
+            esc.push(character);
+            if esc.encode_utf16().count() == 4 {
+                match js_parse_int_hex(esc) {
+                    Some(n) if n < 0 => return Err("bad \\u escape in snippet"),
+                    Some(n) => argument.push(n as u16),
+                    None => {}
+                }
+                unicode_escape = None;
+            }
+        } else if escape {
+            escape = false;
+            match character {
+                'u' => unicode_escape = Some(String::new()),
+                'n' => argument.push(b'\n'.into()),
+                'r' => argument.push(b'\r'.into()),
+                't' => argument.push(b'\t'.into()),
+                c => argument.extend_from_slice(c.encode_utf16(&mut buf)),
+            }
+        } else if character == '\\' {
+            escape = true;
+        } else if character == '\'' {
+            within_quotes = !within_quotes;
+            if !within_quotes {
+                quotes_closed = true;
+            }
+        } else if within_quotes || (character != ';' && !js_space(character)) {
+            argument.extend_from_slice(character.encode_utf16(&mut buf));
+        } else {
+            if !argument.is_empty() || after_quotes_closed {
+                call.push(String::from_utf16_lossy(&argument));
+                argument.clear();
+            }
+            if character == ';' {
+                if let Some((name, args)) = call.split_first() {
+                    tree.push(SnippetCall {
+                        raw: script[call_start..i].trim_matches(js_space).to_string(),
+                        name: name.clone(),
+                        args: args.to_vec(),
+                    });
+                    call.clear();
+                }
+                call_start = i + 1;
+            }
+        }
+    }
+    Ok(tree)
+}
+
+/// One argument of a `+js(...)` call, written so that adblock-rust's `parse_scriptlet_args` reads
+/// back exactly `arg`. Plain text stays plain (a comma becomes `\,`); an empty argument, one that
+/// starts with a quote character or white space, ends in white space or a backslash, or has a
+/// backslash next to a comma is wrapped in a quote character it does not contain (inside quotes
+/// the parser takes the text as written). Control characters (including line and paragraph
+/// separators) are refused, as is an argument no form can carry: one holding all three quote
+/// characters where quoting is needed, or ending in an odd number of backslashes, which would
+/// escape the separator or the closing quote (only a last argument may end that way, see
+/// [`scriptlet_call_text`]).
+pub fn scriptlet_arg_text(arg: &str) -> Result<String, &'static str> {
+    arg_text(arg, false)
+}
+
+fn arg_text(arg: &str, last: bool) -> Result<String, &'static str> {
+    if arg
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("scriptlet argument contains a control character");
+    }
+    let is_quote = |c: char| matches!(c, '\'' | '"' | '`');
+    let trailing = arg.chars().rev().take_while(|&c| c == '\\').count();
+    let plain = !arg.is_empty()
+        && !arg.starts_with(|c: char| is_quote(c) || c.is_whitespace())
+        && !arg.ends_with(char::is_whitespace)
+        && !arg.contains("\\,")
+        // Nothing follows a last argument, so a trailing backslash escapes nothing; but the
+        // reader drops it once it has had to unescape a comma.
+        && (!arg.ends_with('\\') || (last && trailing % 2 == 1 && !arg.contains(',')));
+    if plain {
+        return Ok(arg.replace(',', "\\,"));
+    }
+    if trailing % 2 == 1 {
+        return Err("scriptlet argument ends in a backslash that cannot be written");
+    }
+    ['\'', '"', '`']
+        .into_iter()
+        .find(|&q| !arg.contains(q))
+        .map(|q| format!("{q}{arg}{q}"))
+        .ok_or("scriptlet argument holds every quote character")
+}
+
+/// `name, arg, ...` for the inside of `+js(...)`, every part written by [`scriptlet_arg_text`]
+/// (the last one may also end in a backslash). A single argument of the form `{...}` is refused
+/// (adblock-rust rejects the object syntax).
+pub fn scriptlet_call_text(name: &str, args: &[String]) -> Result<String, &'static str> {
+    if let [only] = args {
+        if only.starts_with('{') && only.ends_with('}') {
+            return Err("scriptlet object argument syntax is not supported");
+        }
+    }
+    let mut call = arg_text(name.trim(), args.is_empty())?;
+    for (i, a) in args.iter().enumerate() {
+        call.push_str(", ");
+        call.push_str(&arg_text(a, i + 1 == args.len())?);
+    }
+    Ok(call)
+}
+
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if ".*+?^${}()|[]\\/".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// ABP's `json-prune` stack argument is a list of needles separated by spaces, each a string or
+/// `/regex/`; AdGuard takes one string or regular expression. Several needles become one
+/// alternation; a regex needle with flags cannot be joined.
+fn join_stack_needles(raw: &str) -> Result<String, &'static str> {
+    let tokens: Vec<&str> = raw.split(' ').filter(|t| !t.is_empty()).collect();
+    if tokens.len() <= 1 {
+        return Ok(raw.to_string());
+    }
+    let mut parts = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        match t.rfind('/').filter(|&e| t.starts_with('/') && e > 0) {
+            Some(e) if e + 1 < t.len() => {
+                return Err("json-prune: a stack needle with regex flags cannot be joined")
+            }
+            Some(e) => parts.push(t[1..e].to_string()),
+            None => parts.push(regex_escape(t)),
+        }
+    }
+    Ok(format!("/{}/", parts.join("|")))
+}
+
+/// ABP's `override-property-read` value keywords, as the `set-constant` value AdGuard has.
+fn override_value(v: &str) -> Result<String, &'static str> {
+    Ok(match v {
+        "false" | "true" | "null" | "undefined" | "noopFunc" | "trueFunc" | "falseFunc"
+        | "emptyObj" | "yes" | "no" => v.to_string(),
+        "emptyArray" => "emptyArr".to_string(),
+        "" => "''".to_string(),
+        "falseStr" | "trueStr" => return Err(
+            "override-property-read: the strings \"false\" and \"true\" have no set-constant form",
+        ),
+        d if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => d
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n <= 32767)
+            .map(|n| n.to_string())
+            .ok_or("override-property-read: a number above 32767 has no set-constant form")?,
+        _ => return Err("override-property-read: a string value has no set-constant form"),
+    })
+}
+
+/// The arguments of an Adblock Plus snippet call, rewritten for the AdGuard scriptlet it maps to
+/// (`abp-<name>`), or why the call cannot be carried over faithfully. ABP ignores arguments
+/// beyond a snippet's parameters, so those are dropped; a parameter AdGuard's scriptlet reads
+/// at another position or with another meaning is rewritten; one it has no counterpart for
+/// makes the call unsupported. A required argument ABP would throw on is an error here too.
+pub fn translate_snippet_args(name: &str, args: &[String]) -> Result<Vec<String>, &'static str> {
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+    let required = |i: usize, what: &'static str| {
+        if arg(i).is_empty() {
+            Err(what)
+        } else {
+            Ok(arg(i).to_string())
+        }
+    };
+    match name {
+        "abort-current-inline-script" => {
+            let mut out = vec![required(0, "snippet needs an API path")?];
+            if !arg(1).is_empty() {
+                out.push(arg(1).to_string());
+            }
+            Ok(out)
+        }
+        "abort-on-property-read" | "abort-on-property-write" | "override-property-read"
+            if arg(if name == "override-property-read" {
+                2
+            } else {
+                1
+            }) == "false" =>
+        {
+            Err("setConfigurable=false has no AdGuard counterpart")
+        }
+        "abort-on-property-read" | "abort-on-property-write" => {
+            Ok(vec![required(0, "snippet needs a property")?])
+        }
+        "override-property-read" => {
+            let prop = required(0, "snippet needs a property")?;
+            if args.len() < 2 {
+                return Err("override-property-read needs a value");
+            }
+            Ok(vec![prop, override_value(arg(1))?])
+        }
+        "abort-on-stack-trace" => {
+            if args.len() > 2 {
+                return Err("abort-on-stack-trace takes a property and one stack");
+            }
+            Ok(vec![
+                required(0, "snippet needs a property")?,
+                required(1, "snippet needs a stack")?,
+            ])
+        }
+        "json-prune" => {
+            let prune = required(0, "json-prune needs paths to prune")?;
+            if prune.split(' ').any(|t| {
+                t.starts_with("jsonpath(")
+                    || ["[]", "{}", "[-]", "{-}"].iter().any(|p| t.contains(p))
+            }) {
+                return Err(
+                    "json-prune: ABP's placeholder and jsonpath() paths have no AdGuard form",
+                );
+            }
+            let stack = join_stack_needles(arg(2))?;
+            let path_like = {
+                let f = prune.trim();
+                f.starts_with('$') || f.starts_with("[?") || f.starts_with('.')
+            };
+            let mut out = vec![prune, arg(1).to_string(), stack];
+            if path_like {
+                out.push("legacy".to_string());
+            }
+            while out.len() > 1 && out.last().is_some_and(String::is_empty) {
+                out.pop();
+            }
+            Ok(out)
+        }
+        "log" => Ok(args.to_vec()),
+        "prevent-listener" => {
+            let mut out = vec![required(0, "snippet needs an event type")?];
+            let (handler, selector) = (arg(1), arg(2));
+            if !selector.is_empty() {
+                if selector == "window" || selector == "document" {
+                    return Err(
+                        "prevent-listener: the selector would be read as AdGuard's keyword",
+                    );
+                }
+                out.extend([
+                    handler.to_string(),
+                    "elements".to_string(),
+                    selector.to_string(),
+                ]);
+            } else if !handler.is_empty() {
+                out.push(handler.to_string());
+            }
+            Ok(out)
+        }
+        "cookie-remover" => {
+            if !arg(1).is_empty() {
+                return Err("cookie-remover: autoRemoveCookie (repeat every second) has no AdGuard counterpart");
+            }
+            Ok(vec![required(0, "snippet needs a cookie name")?])
+        }
+        "strip-fetch-query-parameter" => {
+            let n = required(0, "snippet needs a parameter name")?;
+            if n.contains(',') || n.starts_with('/') {
+                return Err("strip-fetch-query-parameter: a name with a comma or leading slash would be a list or regex in AdGuard");
+            }
+            let mut out = vec![n];
+            if !arg(1).is_empty() {
+                out.push(arg(1).to_string());
+            }
+            Ok(out)
+        }
+        _ => Err("snippet is not mapped"),
+    }
+}
+
+/// The scriptlet an Adblock Plus snippet maps to, as a `+js()` name for the engine: ABP's name
+/// `X` is AdGuard's `abp-X` (the compatibility aliases in the bundled name table), routed like
+/// any AdGuard scriptlet. `None` when AdGuard has no `abp-X` (uBO has no snippets at all).
+pub(crate) fn snippet_target(name: &str, args: &[String]) -> Option<String> {
+    let abp = format!("abp-{name}");
+    crate::adguard_scriptlets::adguard_canonical(&abp)?;
+    let rest: Vec<&str> = args.iter().map(String::as_str).collect();
+    scriptlet_target(&abp, &rest)
+}
+
+/// Is `name` an Adblock Plus snippet AdGuard has an `abp-` alias for?
+pub fn is_mapped_abp_snippet(name: &str) -> bool {
+    crate::adguard_scriptlets::adguard_canonical(&format!("abp-{name}")).is_some()
+}
+
+/// Is the body of a `#$#` rule AdGuard's CSS injection (`selector { declarations }`) rather than
+/// an ABP snippet? It must end in a `}` after a `{` with a selector in front, and not start with
+/// a snippet name (`override-property-read x {}` is the snippet).
+pub fn is_css_injection(body: &str) -> bool {
+    let b = body.trim();
+    let first = b.split_whitespace().next().unwrap_or("");
+    b.ends_with('}') && b.find('{').is_some_and(|i| i > 0) && !is_mapped_abp_snippet(first)
+}
+
+/// Every Adblock Plus snippet name that maps to a scriptlet: the `abp-` aliases of the bundled
+/// AdGuard name table, without the prefix.
+pub fn mapped_abp_snippet_names() -> Vec<String> {
+    let mut v: Vec<String> = crate::adguard_scriptlets::bundled_adguard_snapshot()
+        .names
+        .iter()
+        .flatten()
+        .filter_map(|n| n.strip_prefix("abp-").map(str::to_string))
+        .collect();
+    v.sort();
+    v
+}
