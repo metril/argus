@@ -421,3 +421,123 @@ pub(crate) fn scriptlet_target(adguard: &str, args: &[&str]) -> Option<String> {
         _ => target,
     }
 }
+
+/// One call of an Adblock Plus snippet rule (`name arg1 arg2`), with its source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetCall {
+    /// The call as written, trimmed (what an unmapped call is handed off as).
+    pub raw: String,
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+/// Split the body of an Adblock Plus snippet rule (`#$#name arg...; name2 arg...`) into calls,
+/// the way eyeo's snippet parser does:
+/// - arguments are separated by whitespace;
+/// - a single- or double-quoted run is one argument and may hold whitespace and `;`;
+/// - `\` makes the next character literal (`\;`, `\ `, `\'`, `\\`), and `\uXXXX` is the
+///   character with that hex code;
+/// - `;` outside quotes ends a call, and an empty call is skipped;
+/// - an unterminated quote or a trailing `\` makes the whole rule invalid.
+pub fn parse_abp_snippets(body: &str) -> Result<Vec<SnippetCall>, &'static str> {
+    let mut calls = Vec::new();
+    let (mut words, mut word, mut started) = (Vec::<String>::new(), String::new(), false);
+    let (mut quote, mut call_start) = (None::<char>, 0usize);
+    let mut chars = body.char_indices();
+    let mut finish = |words: &mut Vec<String>, end: usize, start: &mut usize| {
+        if let Some((name, args)) = words.split_first() {
+            calls.push(SnippetCall {
+                raw: body[*start..end].trim().to_string(),
+                name: name.clone(),
+                args: args.to_vec(),
+            });
+        }
+        words.clear();
+        *start = end + 1;
+    };
+    while let Some((i, c)) = chars.next() {
+        match (c, quote) {
+            ('\\', _) => {
+                let Some((_, n)) = chars.next() else {
+                    return Err("snippet ends in a backslash");
+                };
+                started = true;
+                if n == 'u' {
+                    let hex: String = (0..4).filter_map(|_| chars.next().map(|x| x.1)).collect();
+                    let unit = u32::from_str_radix(&hex, 16)
+                        .ok()
+                        .filter(|_| hex.len() == 4)
+                        .and_then(char::from_u32)
+                        .ok_or("bad \\u escape in snippet")?;
+                    word.push(unit);
+                } else {
+                    word.push(n);
+                }
+            }
+            (q, Some(open)) if q == open => quote = None,
+            (_, Some(_)) => word.push(c),
+            ('\'' | '"', None) => {
+                quote = Some(c);
+                started = true;
+            }
+            (c, None) if c.is_whitespace() || c == ';' => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+                if c == ';' {
+                    finish(&mut words, i, &mut call_start);
+                }
+            }
+            _ => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote in snippet");
+    }
+    if started {
+        words.push(word);
+    }
+    finish(&mut words, body.len(), &mut call_start);
+    Ok(calls)
+}
+
+/// The scriptlet an Adblock Plus snippet maps to, as a `+js()` name for the engine: ABP's name
+/// `X` is AdGuard's `abp-X` (the compatibility aliases in the bundled name table), routed like
+/// any AdGuard scriptlet. `None` when AdGuard has no `abp-X` (uBO has no snippets at all).
+pub(crate) fn snippet_target(name: &str, args: &[String]) -> Option<String> {
+    let abp = format!("abp-{name}");
+    crate::adguard_scriptlets::adguard_canonical(&abp)?;
+    let rest: Vec<&str> = args.iter().map(String::as_str).collect();
+    scriptlet_target(&abp, &rest)
+}
+
+/// Is `name` an Adblock Plus snippet AdGuard has an `abp-` alias for?
+pub fn is_mapped_abp_snippet(name: &str) -> bool {
+    crate::adguard_scriptlets::adguard_canonical(&format!("abp-{name}")).is_some()
+}
+
+/// Is the body of a `#$#` rule AdGuard's CSS injection (`selector { declarations }`) rather than
+/// an ABP snippet? It must end in a `}` after a `{` with a selector in front, and not start with
+/// a snippet name (`override-property-read x {}` is the snippet).
+pub fn is_css_injection(body: &str) -> bool {
+    let b = body.trim();
+    let first = b.split_whitespace().next().unwrap_or("");
+    b.ends_with('}') && b.find('{').is_some_and(|i| i > 0) && !is_mapped_abp_snippet(first)
+}
+
+/// Every Adblock Plus snippet name that maps to a scriptlet: the `abp-` aliases of the bundled
+/// AdGuard name table, without the prefix.
+pub fn mapped_abp_snippet_names() -> Vec<String> {
+    let mut v: Vec<String> = crate::adguard_scriptlets::bundled_adguard_snapshot()
+        .names
+        .iter()
+        .flatten()
+        .filter_map(|n| n.strip_prefix("abp-").map(str::to_string))
+        .collect();
+    v.sort();
+    v
+}

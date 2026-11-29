@@ -1057,6 +1057,50 @@ async fn adguard_scriptlets_run_in_the_page() {
     .await;
 }
 
+// ---- Adblock Plus snippets ----------------------------------------------------------------------------
+
+/// One `#$#` rule with two snippets (`;` between them, one with a quoted argument): each becomes its
+/// own scriptlet call and runs in the page before the page's own scripts. A third snippet nothing
+/// implements is handed off and does nothing, without disturbing the other two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abp_snippets_run_in_the_page() {
+    let rules = [
+        "csp.test#$#abort-on-property-read abpA; json-prune \"pruned.k\"; hide-if-contains x",
+        "csp.test#$#override-property-read abpB false",
+        "csp.test##+js(set-constant, abpC, true)",
+    ];
+    let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
+        return;
+    };
+    run_known("abp_snippets_run_in_the_page", async move {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><script>\
+                 var r = window.__r = {};\
+                 try { window.abpA; r.a = 'read'; } catch (e) { r.a = 'threw'; }\
+                 r.json = JSON.stringify(JSON.parse('{\"pruned\":{\"k\":1,\"j\":2}}'));\
+                 r.b = String(window.abpB); r.c = String(window.abpC);\
+                 </script>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "page script ran",
+            "window.__r && window.__r.b !== undefined",
+        )
+        .await;
+        let r = s.eval("JSON.stringify(window.__r)").await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert_eq!(r["a"], "threw", "abort-on-property-read: {r}");
+        assert_eq!(r["json"], "{\"pruned\":{\"j\":2}}", "json-prune: {r}");
+        assert_eq!(r["b"], "false", "override-property-read: {r}");
+        s.assert_clean().await;
+        s.finish().await;
+    })
+    .await;
+}
+
 // ---- hostile lists ---------------------------------------------------------------------------------------
 
 // An untrusted list cannot loosen the site's own Permissions-Policy (`camera=*` after the site's

@@ -30,8 +30,8 @@ use rayon::prelude::*;
 use crate::compile::{route, Route};
 use crate::domainset::{exact_key, push_ancestors, suffix_key, DomainSet, Scheme};
 use crate::formats::{
-    classify_rejected, convert, convert_line, detect, preprocess_trace, ConvertOptions, ExtKind,
-    ExtRule, ListFormat, Pre, PreTokens, Rule,
+    classify_rejected, convert, convert_line_for, detect, preprocess_trace, ConvertOptions,
+    ExtKind, ExtRule, ListFormat, Pre, PreTokens, Rule,
 };
 use crate::origins::RuleOrigins;
 use crate::pipeline::{
@@ -559,10 +559,19 @@ fn items_of<'a>(
                 match p {
                     Pre::Directive => out.push(one(What::Comment)),
                     Pre::Inactive => out.push(one(What::Inactive)),
-                    Pre::Active => match convert_line(raw, input.allowlist) {
+                    Pre::Active => match convert_line_for(raw, input.allowlist, input.origin()) {
                         None => out.push(one(What::Comment)),
                         Some(Rule::Error(e)) => out.push(one(What::Invalid(e.into()))),
                         Some(Rule::Ext(e)) => out.push(one(What::Ext(Box::new(e)))),
+                        Some(Rule::Split(rules, e)) => {
+                            for rule in rules {
+                                out.push(one(What::Rule {
+                                    rule: Cow::Owned(rule),
+                                    translated: true,
+                                }));
+                            }
+                            out.push(one(What::Ext(Box::new(e))));
+                        }
                         Some(Rule::Emit(rules, translated)) => {
                             for (k, rule) in rules.into_iter().enumerate() {
                                 // Most lines convert to themselves: borrow, drop the copy.
