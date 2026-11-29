@@ -211,13 +211,6 @@ const SECTIONS: &[Section] = &[
                 dep: None,
             },
             Def {
-                key: "close_pop",
-                label: "Close pop-ups and pop-unders that a rule blocks",
-                desc: "Needs the Argus extension. Off: a blocked pop-up shows the block page and pop-unders stay open.",
-                kind: Kind::Switch,
-                dep: None,
-            },
-            Def {
                 key: "browser_like",
                 label: "Browser-like connections",
                 desc: "Connect to sites the way your browser does (same TLS and HTTP/2 fingerprint). Off uses the same client without the browser fingerprint.",
@@ -262,6 +255,13 @@ const SECTIONS: &[Section] = &[
                 desc: "Hosts left alone by the service-worker setting: example.com, or *.example.com for subdomains.",
                 kind: Kind::Hosts,
                 dep: Some("guard_sw"),
+            },
+            Def {
+                key: "close_pop",
+                label: "Close pop-ups and pop-unders that a rule blocks",
+                desc: "Needs the Argus extension. Off: a blocked pop-up shows the block page and pop-unders stay open.",
+                kind: Kind::Switch,
+                dep: None,
             },
         ],
     },
@@ -1818,7 +1818,7 @@ mod tests {
         assert_eq!(keys("userscripts"), ["us_on"]);
         assert_eq!(
             keys("filtering"),
-            ["block_response", "guard_sw", "guard_sw_exempt"]
+            ["block_response", "guard_sw", "guard_sw_exempt", "close_pop"]
         );
         assert!(keys("timeouts").iter().all(|k| *k != "us_on"));
         let ids: Vec<_> = SECTIONS.iter().map(|s| s.id).collect();
