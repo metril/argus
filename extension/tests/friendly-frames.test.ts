@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Bridge } from '../lib/bridge';
 import { attachFriendlyFrame, FriendlyFrames, FRAMES_SCRIPT_FILE, FRAMES_SCRIPT_ID, runInFrame } from '../lib/friendly-frames';
 
-// The runtime lives on a non-enumerable property whose name is random per proxy process.
+// The runtime lives on a non-enumerable property whose name is random per document.
 const win = (href: string, parent?: any, extra: { rt?: object } & Record<string, unknown> = {}) => {
   const { rt, ...rest } = extra;
   const w: any = { location: { href }, document: { documentElement: {} }, ...rest };

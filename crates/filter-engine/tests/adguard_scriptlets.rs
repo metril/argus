@@ -161,15 +161,6 @@ fn call_nothrow_aliases_ubo() {
     assert!(ubo_names().contains("call-nothrow.js"));
 }
 
-/// The guard id in the wrapper (`uniqueId: "<id>"`) of a resource's text.
-fn guard_id(text: &str) -> String {
-    let rest = text
-        .split("uniqueId: \"")
-        .nth(1)
-        .expect("uniqueId in wrapper");
-    rest.split('"').next().unwrap().to_string()
-}
-
 fn resource_text(name: &str) -> String {
     use base64::Engine as _;
     let r = bundled_adguard_snapshot()
@@ -186,8 +177,9 @@ fn resource_text(name: &str) -> String {
 }
 
 /// The wrapper follows AdGuard's injector: `fn(source, args)` with the corelibs `source`. The
-/// function's own once-per-window guard (`if (source.uniqueId)`, injector.ts `addCall`) is kept
-/// with a random per-process id, never a fixed Argus-named one: the guard writes
+/// function's own once-per-window guard (`if (source.uniqueId)`, injector.ts `addCall`) is kept,
+/// with the id taken from a binding of the bundle's scope (`argusGuardId`, defined per run by the
+/// proxy: the document's own random value), never a fixed or per-process text: the guard writes
 /// `Window.prototype.toString[uniqueId + name + "_" + args]`, which a page can list. adblock-rust
 /// de-duplicates identical calls inside one bundle (its `script_injections` is a map keyed by the
 /// call text) but not a bundle injected twice, so the guard stays (the browser test injects the
@@ -207,16 +199,12 @@ fn ag_wrapper_runs_once() {
     ] {
         assert!(text.contains(part), "{part}");
     }
-    let id = guard_id(&text);
-    assert_eq!(id.len(), 32, "{id}");
-    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
-    assert!(!id.to_lowercase().contains("argus"), "{id}");
-    assert_ne!(id, filter_engine::adguard_scriptlets::UID_PLACEHOLDER);
-    // One id for the whole process, in every resource.
+    // The same text in every resource and on every start: the id is the scope's binding.
+    let guard = filter_engine::adguard_scriptlets::GUARD_BINDING;
     for r in &bundled_adguard_snapshot().resources {
         let t = resource_text(&r.name);
-        assert_eq!(guard_id(&t), id, "{}", r.name);
-        assert!(!t.contains(filter_engine::adguard_scriptlets::UID_PLACEHOLDER));
+        assert!(t.contains(&format!("uniqueId: {guard} }}")), "{}", r.name);
+        assert!(!t.contains("__ARGUS_AG_UID__"), "{}", r.name);
     }
     // The bundled function carries AdGuard's guard keyed on `uniqueId + name + args`, skipped
     // when the id is empty.

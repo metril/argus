@@ -30,8 +30,8 @@ use rayon::prelude::*;
 use crate::compile::{route, Route};
 use crate::domainset::{exact_key, push_ancestors, suffix_key, DomainSet, Scheme};
 use crate::formats::{
-    classify_rejected, convert, convert_line, detect, preprocess_trace, ConvertOptions, ExtKind,
-    ExtRule, ListFormat, Pre, PreTokens, Rule,
+    classify_rejected, convert, convert_line_with, detect, preprocess_trace, ConvertOptions,
+    ExtKind, ExtRule, ListFormat, Pre, PreTokens, Rule,
 };
 use crate::origins::RuleOrigins;
 use crate::pipeline::{
@@ -539,6 +539,7 @@ fn items_of<'a>(
         input.format
     };
     let adguard = is_adguard_origin(input);
+    let adguard_syntax = adguard || input.origin() == crate::formats::Origin::AdguardRaw;
     if format.is_abp_family() || format == ListFormat::Auto {
         let pre = preprocess_trace(
             content,
@@ -559,7 +560,7 @@ fn items_of<'a>(
                 match p {
                     Pre::Directive => out.push(one(What::Comment)),
                     Pre::Inactive => out.push(one(What::Inactive)),
-                    Pre::Active => match convert_line(raw, input.allowlist) {
+                    Pre::Active => match convert_line_with(raw, input.allowlist, adguard_syntax) {
                         None => out.push(one(What::Comment)),
                         Some(Rule::Error(e)) => out.push(one(What::Invalid(e.into()))),
                         Some(Rule::Ext(e)) => out.push(one(What::Ext(Box::new(e)))),
@@ -595,6 +596,7 @@ fn items_of<'a>(
             includes: input.includes.clone(),
             trusted: input.trusted,
             origin: input.origin(),
+            adguard_syntax,
             trace: true,
         },
     );

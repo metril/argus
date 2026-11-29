@@ -6,9 +6,10 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const asset = (n: string) => readFileSync(resolve(process.cwd(), '../crates/proxy-core/assets', n), 'utf8');
-// The proxy fills in a random per-process name for the runtime global (`@RT@`); the tests use this one.
+// The boot text is static; the runtime global's name arrives in the page config (`r`, random per
+// document); the tests use this one.
 const RT = 'rtglobal7';
-const BODY = ['procedural.js', 'natives.js', 'boot.js'].map(asset).join('\n').replaceAll('@RT@', RT);
+const BODY = ['procedural.js', 'natives.js', 'boot.js'].map(asset).join('\n');
 const argusBoot: (cfg?: any, nonce?: string, base?: string, css?: string) => void =
   new Function(`return function argusBoot(cfg0,nonce0,base0,css0){\n${BODY}\n}`)();
 
@@ -16,8 +17,7 @@ const w = window as any;
 const tick = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); };
 
 function boot(cfg: object = {}, ...rest: [string?, string?, string?]) {
-  delete (document as any)[Symbol.for(RT)];
-  argusBoot({ t: 'tok', u: 'https://page.test/p', ...cfg }, ...rest);
+  argusBoot({ t: 'tok', u: 'https://page.test/p', r: RT, ...cfg }, ...rest);
 }
 
 function page(classes: string[]) {
@@ -227,9 +227,14 @@ describe('friendly frames', () => {
       expect(code).not.toContain('/__adblock__/panel.js');
       expect(code).not.toContain('"sw"');
       expect(code).toContain('"u":"https://page.test/p"');
-      // Scriptlets run first, the extended-rule script last (after the boot's runtime exists).
-      expect(code.indexOf('window.__sl=1')).toBeLessThan(code.indexOf('function argusBoot'));
-      expect(code.lastIndexOf('window.__xs=1;')).toBeGreaterThan(code.indexOf('function argusBoot'));
+      // The boot makes the runtime first; the bundles that follow find it by the frame's own name.
+      expect(code.indexOf('window.__sl=1')).toBeGreaterThan(code.indexOf('function argusBoot'));
+      expect(code.lastIndexOf('window.__xs=1;')).toBeGreaterThan(code.indexOf('window.__sl=1'));
+      // A name of the frame's own, in its config and in the script's `data-r`; never the page's.
+      expect(s['data-r']).toMatch(/^[a-z][a-z0-9]{10}$/);
+      expect(s['data-r']).not.toBe(RT);
+      expect(code).toContain(`"r":"${s['data-r']}"`);
+      expect(code).not.toContain(RT);
     }
   });
 
@@ -238,7 +243,6 @@ describe('friendly frames', () => {
     const forged: any = document.createElement('a');
     forged.sl = 'x:1/(window.__pwn=1)';
     forged.xs = 'window.__pwn=1;';
-    forged.q = [['scriptlet', 'noeval', []]];
     w[RT] = forged;
     boot({ f: 1 });
     expect(w[RT]).not.toBe(forged);
@@ -247,7 +251,7 @@ describe('friendly frames', () => {
     expect(a.injected().textContent).not.toContain('__pwn');
   });
 
-  it('re-injects a reused window whose document was replaced', () => {
+  it('re-injects a reused window whose document was replaced, under the window\'s one name', () => {
     boot({ f: 1 });
     const a = fakeFrame('about:blank');
     w[RT].frame(a.win);
@@ -255,6 +259,22 @@ describe('friendly frames', () => {
     a.win.document = b.win.document;
     w[RT].frame(a.win);
     expect(b.injected()).toBeTruthy();
+    // The window keeps its name (the scriptlets' once-per-window guard is keyed by it); another window gets another.
+    expect(b.injected()['data-r']).toBe(a.injected()['data-r']);
+    const c = fakeFrame('about:blank');
+    w[RT].frame(c.win);
+    expect(c.injected()['data-r']).not.toBe(a.injected()['data-r']);
+  });
+
+  it('reads the page config once and removes it; the runtime is a non-enumerable property of the given name', () => {
+    document.body.innerHTML = `<script type="application/json" id="__ab_cfg">${JSON.stringify({ t: 'tok', r: RT })}</script>`;
+    argusBoot();
+    expect(document.getElementById('__ab_cfg')).toBeNull();
+    const d = Object.getOwnPropertyDescriptor(w, RT)!;
+    expect(d.enumerable).toBe(false);
+    expect(typeof d.value.run).toBe('function');
+    expect(typeof d.value.frame).toBe('function');
+    expect(Object.getOwnPropertySymbols(document).map(String).join()).not.toContain(RT);
   });
 
   it('does each document once and leaves ordinary documents alone', () => {

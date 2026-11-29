@@ -35,6 +35,22 @@ pub fn new_nonce() -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
+/// A fresh name for the page runtime's `window` property (letter, then ten letters or digits):
+/// drawn per response like the nonce, so nothing a page can read from it repeats in another
+/// document or on another site.
+pub fn new_runtime_name() -> String {
+    use rand::Rng;
+    const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+    const AN: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut r = rand::thread_rng();
+    let mut s = String::with_capacity(11);
+    s.push(A[r.gen_range(0..A.len())] as char);
+    for _ in 0..10 {
+        s.push(AN[r.gen_range(0..AN.len())] as char);
+    }
+    s
+}
+
 /// Wrap a `Full` of bytes as a [`ProxyBody`].
 pub fn full_body(bytes: Bytes) -> ProxyBody {
     Full::new(bytes).map_err(|e| match e {}).boxed_unsync()
@@ -212,6 +228,10 @@ pub struct PageSpec<'a> {
     /// no site of their own). They apply to the page, never inside shadow roots, and do not by
     /// themselves make the page need the `attachShadow` hook.
     pub generic: &'a [std::sync::Arc<std::collections::HashSet<String>>],
+    /// What host-scoped rules give this page among the texts of `generic` (a selector that a site's
+    /// own rule and a generic rule both have): it is the site's, whatever else names it, so it
+    /// goes into shadow roots and turns the hook on. Classified by the rule's origin, not by text.
+    pub specific: &'a std::collections::HashSet<String>,
     pub internal: &'a Internal,
     /// Host name the beacon token is bound to.
     pub host: &'a str,
@@ -240,7 +260,7 @@ pub struct PageSpec<'a> {
 
 impl PageSpec<'_> {
     fn is_generic(&self, s: &str) -> bool {
-        self.generic.iter().any(|g| g.contains(s))
+        self.generic.iter().any(|g| g.contains(s)) && !self.specific.contains(s)
     }
 }
 
@@ -357,14 +377,10 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
                 .put_scriptlet(&wrap_scriptlets(&cos.injected_script))
         });
 
-        // Scriptlets first: they must run before any page script.
-        if let Some(path) = &scriptlet {
-            let _ = write!(
-                head.html,
-                "<script src=\"{path}\" nonce=\"{nonce}\"></script>"
-            );
-            head.has_script = true;
-        }
+        // The runtime's name, random per document: in the config (the boot script makes the
+        // property) and in the `data-r` attribute of each static bundle's own tag (the bundle reads
+        // it and removes the tag), so none of the bundles' text, hashes or paths depend on it.
+        let rname = new_runtime_name();
         // The boot script also carries the page's work into about:blank / srcdoc / blob: frames
         // (never fetched through the proxy), so anything it could carry needs it.
         let frames = scriptlet.is_some() || !plain.is_empty() || !spec.ext_script.is_empty();
@@ -379,6 +395,7 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
                 "p": proc_items,
                 "o": observer,
                 "t": spec.internal.token_for(spec.host),
+                "r": rname,
             });
             if frames || !proc_items.is_empty() || observer {
                 cfg["f"] = serde_json::Value::from(1);
@@ -404,13 +421,15 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
             );
             head.has_script = true;
             head.observer = observer;
-            if !spec.ext_script.is_empty() {
-                let path = spec
-                    .internal
-                    .put_scriptlet(&wrap_ext_script(spec.ext_script));
+            // After the boot script (which makes the runtime) and still before any page script.
+            let ext_path = (!spec.ext_script.is_empty()).then(|| {
+                spec.internal
+                    .put_scriptlet(&wrap_ext_script(spec.ext_script))
+            });
+            for path in scriptlet.iter().chain(ext_path.iter()) {
                 let _ = write!(
                     head.html,
-                    "<script src=\"{path}\" nonce=\"{nonce}\"></script>"
+                    "<script src=\"{path}\" nonce=\"{nonce}\" data-r=\"{rname}\"></script>"
                 );
             }
         }
@@ -447,34 +466,35 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
 /// throw without it). The scope also keeps the helper functions (`safeSelf`, `setConstant`, ...)
 /// off the page's global object.
 ///
+/// The text is the same for every document: the runtime's name (random per document) is read
+/// from the `data-r` attribute of the bundle's own `<script>` tag, which is removed afterwards.
 /// The bundle is a function the boot script can hand to friendly frames (about:blank, srcdoc,
-/// blob:): it is exposed as the runtime's `sl` before it runs.
-///
-/// The page runtime object (a non-enumerable property of `window` under a per-process random
-/// name, see [`ext_rules::runtime_global`]), made fresh when the property is anything but a plain
-/// object (markup can clobber it with an element or collection it controls).
-fn rt_js() -> String {
-    let n = ext_rules::runtime_global();
+/// blob:): it is exposed as the runtime's `sl` before it runs, and finds its frame's name in the
+/// frame script's own `data-r` the same way. AdGuard's once-per-window guard keys
+/// (`argusGuardId + name + args` on `Window.prototype.toString`) use that name as the id: random
+/// per document, one value for all runs in a window, never one that repeats across pages.
+pub(crate) fn wrap_scriptlets(js: &str) -> String {
     format!(
-        "(function(){{var r=self.{n};if(Object.prototype.toString.call(r)==='[object Object]')return r;\
-r={{}};Object.defineProperty(self,'{n}',{{value:r,writable:true,configurable:true}});return r;}})()"
-    )
-}
-
-fn wrap_scriptlets(js: &str) -> String {
-    let rt = rt_js();
-    format!(
-        "(function(){{\nvar sl=function(){{\nconst scriptletGlobals = {{}};\n{js}\n}};\n\
-try{{{rt}.sl=sl;}}catch(e){{}}\nsl();\n}})();"
+        "(function(){{\nvar s=document.currentScript,n=(s&&s.getAttribute('data-r'))||'';\n\
+var sl=function(){{\nconst scriptletGlobals = {{}};\n\
+const argusGuardId = (function(){{var c=document.currentScript;return (c&&c.getAttribute('data-r'))||'';}})();\n{js}\n}};\n\
+try{{self[n].sl=sl;}}catch(e){{}}\n\
+try{{sl();}}finally{{try{{s.remove();}}catch(e){{}}}}\n}})();"
     )
 }
 
 /// The extended-rule script, run as is (global scope, as AdGuard's `#%#` rules expect), with
-/// its text exposed as the runtime's `xs` so friendly frames can run it too.
+/// its text exposed as the runtime's `xs` so friendly frames can run it too. Like the scriptlet
+/// bundle it is static text: the runtime's name comes from its own tag's `data-r` (the tag is
+/// removed once the script has run; the `run` calls of scriptlet and snippet rules read the same
+/// attribute while it executes).
 fn wrap_ext_script(js: &str) -> String {
     let text = json_ascii(&serde_json::Value::from(js).to_string());
-    let rt = rt_js();
-    format!("try{{{rt}.xs={text};}}catch(e){{}}\n{js}")
+    format!(
+        "(function(){{var s=document.currentScript,n=(s&&s.getAttribute('data-r'))||'';\
+try{{self[n].xs={text};}}catch(e){{}}\
+try{{queueMicrotask(function(){{try{{s.remove();}}catch(e){{}}}});}}catch(e){{}}}})();\n{js}"
+    )
 }
 
 #[cfg(test)]
@@ -535,12 +555,19 @@ mod tests {
         assert!(w.trim_end().ends_with("})();"));
     }
 
+    fn no_specific() -> &'static std::collections::HashSet<String> {
+        static E: std::sync::LazyLock<std::collections::HashSet<String>> =
+            std::sync::LazyLock::new(Default::default);
+        &E
+    }
+
     fn spec<'a>(cos: &'a Cosmetics, internal: &'a Internal) -> PageSpec<'a> {
         PageSpec {
             unregister_sw: false,
             sw_guard: false,
             cosmetics: cos,
             generic: &[],
+            specific: no_specific(),
             internal,
             host: "example.test",
             nonce: "NONCE",
@@ -722,9 +749,13 @@ mod tests {
     #[test]
     fn bundles_expose_their_text_for_friendly_frames() {
         let w = wrap_scriptlets("a();");
-        assert!(w.contains("var sl=function(){") && w.contains(".sl=sl;") && w.contains("sl();"));
+        assert!(
+            w.contains("var sl=function(){") && w.contains("[n].sl=sl;") && w.contains("sl();")
+        );
         // Exposed before it runs, so a throwing scriptlet still reaches frames.
-        assert!(w.find(".sl=sl;") < w.find("\nsl();"));
+        assert!(w.find("[n].sl=sl;") < w.find("try{sl();}"));
+        // The id of AdGuard's once-per-window guard and the runtime's name come from the tag.
+        assert!(w.contains("const argusGuardId = ") && w.contains("getAttribute('data-r')"));
         let x = wrap_ext_script("window.q = \"</script>\";");
         assert!(
             x.ends_with("window.q = \"</script>\";"),
@@ -1035,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn scriptlet_is_external_and_first() {
+    fn scriptlet_is_external_and_after_the_boot() {
         let i = Internal::new();
         let cos = Cosmetics {
             hide_selectors: vec![".ad".into()],
@@ -1049,7 +1080,107 @@ mod tests {
         );
         let s = h.find("/__adblock__/s/").expect("scriptlet tag");
         let b = h.find("/__adblock__/boot.").expect("boot tag");
-        assert!(s < b);
+        // The boot script makes the runtime the bundle finds by name; both run before page scripts.
+        assert!(b < s);
+    }
+
+    /// The bundles are static text: only the `data-r` of their tags and the `r` of the config carry
+    /// the runtime's name, and it is new for every document.
+    #[test]
+    fn bundles_are_static_and_the_name_is_per_document() {
+        let i = Internal::new();
+        let cos = Cosmetics {
+            hide_selectors: vec![".ad".into()],
+            injected_script: "window.x=1;".into(),
+            ..Default::default()
+        };
+        let build = || {
+            let mut sp = spec(&cos, &i);
+            sp.ext_script = "window.y=2;";
+            build_head(&sp)
+        };
+        let (a, b) = (build(), build());
+        let paths = |h: &PageHead| -> Vec<String> {
+            h.html
+                .split("src=\"")
+                .skip(1)
+                .map(|r| r.split('"').next().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            paths(&a),
+            paths(&b),
+            "same hashes and paths for the same rules"
+        );
+        assert_eq!(paths(&a).len(), 3, "boot, scriptlets, extended-rule script");
+        let tag_name = |h: &PageHead| -> Vec<String> {
+            h.html
+                .split("data-r=\"")
+                .skip(1)
+                .map(|r| r.split('"').next().unwrap().to_string())
+                .collect()
+        };
+        let (na, nb) = (tag_name(&a), tag_name(&b));
+        assert_eq!(na.len(), 2, "scriptlet and extended-rule tags");
+        assert_eq!(na[0], na[1], "one name in a document");
+        assert_ne!(na[0], nb[0], "a new one for the next");
+        assert_eq!(
+            cfg_of(&a)["r"],
+            na[0].as_str(),
+            "the config carries the same"
+        );
+        assert!(na[0].len() == 11 && na[0].starts_with(|c: char| c.is_ascii_lowercase()));
+        // Neither the name nor anything per document is in a bundle's text.
+        for t in [
+            wrap_scriptlets("window.x=1;"),
+            wrap_ext_script("window.y=2;"),
+            crate::internal::boot_script().to_string(),
+        ] {
+            assert!(!t.contains(&na[0]) && !t.contains(&nb[0]));
+        }
+        assert_eq!(wrap_scriptlets("a();"), wrap_scriptlets("a();"));
+    }
+
+    /// A selector a generic rule and a site's own rule both have is the site's: its tag, the hook.
+    #[test]
+    fn a_selector_a_site_shares_with_a_generic_rule_is_the_sites() {
+        let i = Internal::new();
+        let generic: Vec<std::sync::Arc<std::collections::HashSet<String>>> =
+            vec![std::sync::Arc::new(
+                [".ad-x".to_string()].into_iter().collect(),
+            )];
+        let cos = Cosmetics {
+            hide_selectors: vec![".ad-x".into()],
+            ..Default::default()
+        };
+        let mut sp = spec(&cos, &i);
+        sp.generic = &generic;
+        let h = build_head(&sp);
+        assert!(h.html.contains("id=\"__adblock_generic\""), "{}", h.html);
+        assert!(!h.html.contains("__adblock_cosmetic"), "{}", h.html);
+        let specific: std::collections::HashSet<String> = [".ad-x".to_string()].into();
+        sp.specific = &specific;
+        let h = build_head(&sp);
+        assert!(h.html.contains("id=\"__adblock_cosmetic\""), "{}", h.html);
+        assert_eq!(cfg_of(&h)["h"], 1);
+        // Procedural, the same.
+        let act = r#"{"selector":[{"type":"css-selector","arg":".g"},{"type":"has-text","arg":"x"}],"action":{"type":"hide"}}"#;
+        let generic: Vec<std::sync::Arc<std::collections::HashSet<String>>> =
+            vec![std::sync::Arc::new([act.to_string()].into_iter().collect())];
+        let cos = Cosmetics {
+            procedural_actions: vec![act.to_string()],
+            ..Default::default()
+        };
+        let mut sp = spec(&cos, &i);
+        sp.generic = &generic;
+        let c = cfg_of(&build_head(&sp));
+        assert_eq!(c["p"][0]["gen"], 1);
+        assert!(c.get("h").is_none());
+        let specific: std::collections::HashSet<String> = [act.to_string()].into();
+        sp.specific = &specific;
+        let c = cfg_of(&build_head(&sp));
+        assert!(c["p"][0].get("gen").is_none());
+        assert_eq!(c["h"], 1);
     }
 
     #[test]

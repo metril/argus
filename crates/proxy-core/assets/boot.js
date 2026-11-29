@@ -2,15 +2,21 @@
    this file share one function scope. The page runs it with no arguments (config from the
    `__ab_cfg` element); friendly frames (about:blank, srcdoc, blob:) get the function's source in an
    inline script with the arguments filled in. */
-/* Once per document (a window survives about:blank -> srcdoc; its document does not). A symbol key cannot be clobbered by markup. */
-var BK=Symbol.for('@RT@');if(document[BK])return;try{Object.defineProperty(document,BK,{value:1,configurable:true});}catch(e){}
-var cfg=cfg0||{};if(!cfg0){try{cfg=JSON.parse(document.getElementById('__ab_cfg').textContent)||{};}catch(e){}}
+/* The page's config is an inline JSON element, read once and removed (it holds a page token and the runtime's name); a friendly
+   frame gets the object as an argument. Nothing here is the same in two documents: `cfg.r`, the runtime's name, is random per
+   document (a window that outlives a document keeps its name, see `winNames`). */
+var me=document.currentScript,RAF=Reflect.apply,cry=crypto,gRV=cry.getRandomValues,FTS=Function.prototype.toString;
+var cfg=cfg0||{};if(!cfg0){var ce=document.getElementById('__ab_cfg');try{cfg=JSON.parse(ce.textContent)||{};}catch(e){}try{ce.remove();}catch(e){}}
+/* A page cached from an earlier build has no name in its config: take one. */
+function rnd(){var u=new Uint8Array(11),A='abcdefghijklmnopqrstuvwxyz',AN=A+'0123456789',n;RAF(gRV,cry,[u]);
+n=A.charAt(u[0]%26);for(var i=1;i<11;i++)n+=AN.charAt(u[i]%36);return n;}
+if(!cfg.r)cfg.r=rnd();
 var base=base0||'';
 var pageUrl=cfg.u||location.href;
 /* Runtime for scriptlets/snippets that have no uBO equivalent: run(kind,name,args), on the object that is the
-   non-enumerable `@RT@` property of window (a name that is random per process). Calls made before this script
-   ran may be queued by the page injection in its q=[[kind,name,args],...]. */
-var rt;
+   non-enumerable `cfg.r` property of window (random per document; the injected bundles find the name in the
+   `data-r` attribute of their own <script> tag). */
+var rt={};
 (function(){
 var NATIVE={
 'log':function(a){try{console.log.apply(console,a);}catch(e){}},
@@ -21,19 +27,16 @@ var reported={},pend=[],tm=null;
 function report(name){if(reported[name])return;reported[name]=1;pend.push('unsupported scriptlet '+name);if(!tm)tm=setTimeout(flush,0);}
 function flush(){tm=null;var u=pend;pend=[];
 try{fetch(base+'/__adblock__/cc',{method:'POST',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:pageUrl.slice(0,2000),unsupported:u}),credentials:'omit',cache:'no-store'}).catch(function(){});}catch(e){}}
-/* The runtime is a plain object we or the proxy's own scripts made; markup (DOM clobbering) can make the window property an element or collection whose properties it controls. */
-rt=self['@RT@'];if(Object.prototype.toString.call(rt)!=='[object Object]')rt={};
-var q=Array.isArray(rt.q)?rt.q:[];
 rt.run=function(kind,name,args){var f=Object.prototype.hasOwnProperty.call(NATIVE,name)?NATIVE[name]:null;if(!f){report(String(name).slice(0,64));return;}try{f(args||[]);}catch(e){}};
-rt.q=[];try{Object.defineProperty(self,'@RT@',{value:rt,writable:true,configurable:true});}catch(e){}
-for(var i=0;i<q.length;i++){try{rt.run(q[i][0],q[i][1],q[i][2]);}catch(e){}}
+try{Object.defineProperty(self,cfg.r,{value:rt,writable:true,configurable:true});}catch(e){}
 })();
 /* Sites with a privileged userscript: drop any service worker already registered for this origin (a worker can read the page's bundles and GM traffic). New registrations are refused by the proxy. */
 if(cfg.sw){try{if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations){navigator.serviceWorker.getRegistrations().then(function(rs){for(var i=0;i<rs.length;i++){try{rs[i].unregister();}catch(e){}}}).catch(function(){});}}catch(e){}}
-var me=document.currentScript,nonce=nonce0!==undefined?nonce0:((me&&me.nonce)||'');
+var nonce=nonce0!==undefined?nonce0:((me&&me.nonce)||'');
+if(!cfg0&&me){try{me.remove();}catch(e){}}
 var tt=null;
 try{if(window.trustedTypes&&trustedTypes.createPolicy){tt=trustedTypes.createPolicy('adblock-proxy',{createScriptURL:function(u){if(typeof u==='string'&&u.indexOf('/__adblock__/')===0)return u;throw new TypeError('adblock-proxy: refused');},createScript:function(s){return s;}});}}catch(e){}
-function loadScript(path){var s=document.createElement('script');s.async=false;s.src=tt?tt.createScriptURL(path):path;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);}
+function loadScript(path,tok){var s=document.createElement('script');s.async=false;if(tok)s.setAttribute('data-t',tok);s.src=tt?tt.createScriptURL(path):path;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);}
 /* Two dynamic stylesheets, each adopted by the document: `gen` for the generic selectors the class/id
    observer asks for (document only), `proc` for the procedural engine's token rules (document and shadow
    roots). The text is kept here, not on the sheet, so the page sees a plain CSSStyleSheet. */
@@ -154,7 +157,13 @@ api.watch=function(cb){subs[subs.length]=cb;var l=live();for(var i=0;i<l.length;
 api.qsa=function(r,sel){return RA(qsaF,r,[sel]);};
 api.observe=function(o,r,opts){RA(obs,o,[r,opts]);};
 api.fb=function(css){for(var i=0;i<fbEls.length;i++){var e=RA(wrDeref,fbEls[i],[]);if(e){try{RA(appendC,e,[document.createTextNode(css)]);}catch(x){}}}};
-/* Closed roots made by script: the only ones that cannot be found any other way. */
+/* Closed roots made by script: the only ones that cannot be found any other way.
+   Known exposure (CHANGELOG): the roots themselves only ever pass through the built-ins pinned above, but the elements inside a closed
+   root are handed by the procedural engine to functions a page script that loads late can still patch (matches, querySelector(All),
+   closest, parentElement, the writers of an action; `getComputedStyle` and the `textContent` getter are pinned in procedural.js), and
+   `getRootNode()` on such an element gives that script the closed root. uBO and AdGuard never get there (an isolated world, and they
+   do not enter closed roots), so this is exposure they do not have; it is accepted because closed mode is no security boundary and a
+   script that runs first can wrap `attachShadow` itself. */
 try{
 var d=desc(EP,'attachShadow');
 if(typeof d.value==='function'){
@@ -204,7 +213,11 @@ try{var wo={childList:true,subtree:true,attributes:true,attributeFilter:['class'
 /* Friendly frames: about:blank, srcdoc and blob: documents are never fetched through the proxy,
    so they get this boot (cosmetics, scriptlets, runtime) by reaching them through the parent. */
 var doneDocs=new WeakSet();
-var RTX="(function(){var r=self['@RT@'];if(Object.prototype.toString.call(r)==='[object Object]')return r;r={};Object.defineProperty(self,'@RT@',{value:r,writable:true,configurable:true});return r;})()";
+/* A window keeps one runtime name for all of its documents (a frame's initial document is replaced in the same window, and the
+   AdGuard scriptlets' once-per-window guard is keyed by that name), a new window gets a new one. */
+var winNames=new WeakMap();
+function rname(w){var n=winNames.get(w);if(n)return n;n=rnd();winNames.set(w,n);return n;}
+function rtx(n){var q=JSON.stringify(n);return "(function(){var r=self["+q+"];if(Object.prototype.toString.call(r)==='[object Object]')return r;r={};Object.defineProperty(self,"+q+",{value:r,writable:true,configurable:true});return r;})()";}
 function friendly(w){
 try{var d=w.document;if(!d||doneDocs.has(d))return;
 var h=String(w.location.href);
@@ -212,14 +225,14 @@ if(!(h==='about:blank'||h==='about:srcdoc'||h.indexOf('blob:')===0))return;
 if(!d.documentElement)return;
 doneDocs.add(d);
 var fc={};for(var k in cfg){if(Object.prototype.hasOwnProperty.call(cfg,k)&&k!=='l'&&k!=='k'&&k!=='pn'&&k!=='sw')fc[k]=cfg[k];}
-fc.u=pageUrl;
+fc.u=pageUrl;fc.r=rname(w);
 var se=document.getElementById('__adblock_cosmetic'),ge=document.getElementById('__adblock_generic'),css=css0||((se?se.textContent:'')+(ge?ge.textContent:''));
 fc.sc=cfg.sc!==undefined?cfg.sc:(se?se.textContent:'');
-var code='',fb=base||(/^https?:/.test(location.origin)?location.origin:'');
-if(typeof rt.sl==='function')code+='(function(){var f=('+Function.prototype.toString.call(rt.sl)+');var r='+RTX+';r.sl=f;f();})();\n';
-code+='('+argusBoot.toString()+')('+JSON.stringify(fc)+','+JSON.stringify(nonce)+','+JSON.stringify(fb)+','+JSON.stringify(css)+');\n';
-if(typeof rt.xs==='string')code+='(function(){'+RTX+'.xs='+JSON.stringify(rt.xs)+';})();\n'+rt.xs+'\n';
-var s=d.createElement('script');if(nonce)s.setAttribute('nonce',nonce);
+/* One inline script: the boot (it makes the runtime), then the scriptlet bundle and the extended-rule script, which find the name in this script's `data-r` as the page's bundles do. */
+var code='('+RAF(FTS,argusBoot,[])+')('+JSON.stringify(fc)+','+JSON.stringify(nonce)+','+JSON.stringify(base||(/^https?:/.test(location.origin)?location.origin:''))+','+JSON.stringify(css)+');\n';
+if(typeof rt.sl==='function')code+='(function(){var f=('+RAF(FTS,rt.sl,[])+');var r='+rtx(fc.r)+';r.sl=f;f();})();\n';
+if(typeof rt.xs==='string')code+='(function(){'+rtx(fc.r)+'.xs='+JSON.stringify(rt.xs)+';})();\n'+rt.xs+'\n';
+var s=d.createElement('script');if(nonce)s.setAttribute('nonce',nonce);s.setAttribute('data-r',fc.r);
 s.textContent=tt&&tt.createScript?tt.createScript(code):code;
 (d.head||d.documentElement).appendChild(s);s.remove();}catch(e){}}
 rt.frame=friendly;
@@ -235,4 +248,4 @@ if(css0){try{addCss(css0);}catch(e){}}
 if(cfg.o)observer();
 procedural(cfg.p);
 if(cfg.l){for(var i=0;i<cfg.l.length;i++)loadScript(cfg.l[i]);}
-if(cfg.k){var K=cfg.k,pl=0;addEventListener('keydown',function(e){if(e.isTrusted&&e.altKey==!!K[0]&&e.ctrlKey==!!K[1]&&e.shiftKey==!!K[2]&&e.metaKey==!!K[3]&&e.code===K[4]){e.preventDefault();var t=window[Symbol.for('adblock.panel')];if(t)t();else if(!pl){pl=1;loadScript(cfg.pn);}}},true);}
+if(cfg.k){var K=cfg.k,pl=0;addEventListener('keydown',function(e){if(e.isTrusted&&e.altKey==!!K[0]&&e.ctrlKey==!!K[1]&&e.shiftKey==!!K[2]&&e.metaKey==!!K[3]&&e.code===K[4]){e.preventDefault();var t=window[Symbol.for('adblock.panel')];if(t)t();else if(!pl){pl=1;loadScript(cfg.pn,cfg.t);}}},true);}

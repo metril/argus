@@ -6,9 +6,10 @@
 (function () {
 "use strict";
 var W = window, D = document, KEY = Symbol.for("adblock.panel");
+/* The page token comes in the `data-t` of this script's own tag (the page's config element is gone by now); the tag is removed. */
+var tok = "";
+try { var me = D.currentScript; tok = (me && me.getAttribute("data-t")) || ""; if (me) me.remove(); } catch (e) { /* ignore */ }
 if (W[KEY]) { W[KEY](); return; }
-var cfg = {};
-try { cfg = JSON.parse(D.getElementById("__ab_cfg").textContent) || {}; } catch (e) { /* ignore */ }
 var TTLS = [["5m", "5 minutes"], ["1h", "1 hour"], ["1d", "1 day"], ["restart", "Until restart"], ["forever", "Permanent"]];
 var PRESETS = [["default", "Default"], ["trusted", "Trusted"], ["untrusted", "Untrusted"]];
 var CSS = ":host{all:initial}*{box-sizing:border-box}" +
@@ -41,7 +42,7 @@ function h(tag, props, kids) {
 function b64url(s) { return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
 function fetchState() {
   return fetch("/__adblock__/panel/state", { method: "POST", credentials: "omit", cache: "no-store",
-    headers: { "Content-Type": "application/json", "X-Adblock-Token": cfg.t || "" }, body: JSON.stringify({ url: location.href }) })
+    headers: { "Content-Type": "application/json", "X-Adblock-Token": tok }, body: JSON.stringify({ url: location.href }) })
     .then(function (r) { if (!r.ok) { throw new Error("HTTP " + r.status); } return r.json(); });
 }
 var lastJ = "";

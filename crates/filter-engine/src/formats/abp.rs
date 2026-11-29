@@ -1484,7 +1484,8 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
-fn cosmetic_rule(t: &str, c: &Cosmetic<'_>) -> Rule {
+/// `ag`: the list is AdGuard's (see [`ConvertOptions::adguard_syntax`]).
+fn cosmetic_rule(t: &str, c: &Cosmetic<'_>, ag: bool) -> Rule {
     if c.has_location_modifiers() {
         return Rule::Ext(ExtRule::new(ExtKind::CosmeticLocation, t));
     }
@@ -1493,10 +1494,11 @@ fn cosmetic_rule(t: &str, c: &Cosmetic<'_>) -> Rule {
     if c.is_location() {
         return Rule::Ext(ExtRule::new(ExtKind::CosmeticLocation, t));
     }
-    cosmetic_rule_inner(t, c)
+    cosmetic_rule_inner(t, c, ag, false)
 }
 
-fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
+/// `raw_form`: the body is already in the form to emit (no AdGuard rewrite).
+fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>, ag: bool, raw_form: bool) -> Rule {
     let exception = c.sep.starts_with("#@");
     // AdGuard's old attribute form (`[-ext-has="x"]`) becomes `:has(x)` before anything else looks at the rule.
     if matches!(
@@ -1513,14 +1515,20 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
                 modifiers: c.modifiers.clone(),
                 prefix: c.prefix,
             };
-            return match cosmetic_rule_inner(&t2, &c2) {
+            return match cosmetic_rule_inner(&t2, &c2, ag, raw_form) {
                 Rule::Emit(r, _) => Rule::Emit(r, true),
                 o => o,
             };
         }
     }
-    // AdGuard's extended-CSS rules keep AdGuard's semantics for `:xpath` and `:matches-css`.
-    if matches!(c.sep, "#?#" | "#@?#" | "#$?#" | "#@$?#") && !c.body.starts_with('^') {
+    // AdGuard's `:xpath` and `:matches-css` mean something else than uBO's. The rewrite is written
+    // into the rule so every later stage sees one meaning. It applies to the extended-CSS
+    // separators (`#?#` family: AdGuard syntax by itself) and, in an AdGuard list, to `##` too
+    // (AdGuard lists write most extended rules that way). An exception names a rule by its text,
+    // and the rule it cancels may stand in either form (AdGuard's rewritten, uBO's as written, or
+    // in a user's list typed against the original), so an exception is emitted in both.
+    let ext_sep = matches!(c.sep, "#?#" | "#@?#" | "#$?#" | "#@$?#");
+    if !raw_form && !c.body.starts_with('^') && (ext_sep || ag || exception) {
         if let Some(body) = ag_semantics(c.body) {
             let t2 = format!("{}{}{}{body}", c.prefix, c.domains, c.sep);
             let c2 = Cosmetic {
@@ -1530,9 +1538,19 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
                 modifiers: c.modifiers.clone(),
                 prefix: c.prefix,
             };
-            return match cosmetic_rule_inner(&t2, &c2) {
-                Rule::Emit(r, _) => Rule::Emit(r, true),
-                o => o,
+            let rewritten = cosmetic_rule_inner(&t2, &c2, ag, true);
+            if !exception {
+                return match rewritten {
+                    Rule::Emit(r, _) => Rule::Emit(r, true),
+                    o => o,
+                };
+            }
+            return match (rewritten, cosmetic_rule_inner(t, c, ag, true)) {
+                (Rule::Emit(mut a, _), Rule::Emit(b, _)) => {
+                    a.extend(b);
+                    Rule::Emit(a, true)
+                }
+                (r, _) => r,
             };
         }
     }
@@ -1546,7 +1564,7 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
             modifiers: Vec::new(),
             prefix: "",
         };
-        return match cosmetic_rule(&t2, &c2) {
+        return match cosmetic_rule(&t2, &c2, ag) {
             Rule::Emit(r, _) => Rule::Emit(r, true),
             o => o,
         };
@@ -1622,7 +1640,13 @@ fn to_exception(rule: &str) -> String {
 }
 
 /// Convert one preprocessed line. `None` for blanks, comments and headers.
+#[cfg(test)]
 pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
+    convert_line_with(raw, allowlist, false)
+}
+
+/// [`convert_line`] for a list of AdGuard syntax (`ag`, see [`ConvertOptions::adguard_syntax`]).
+pub(crate) fn convert_line_with(raw: &str, allowlist: bool, ag: bool) -> Option<Rule> {
     let t = raw.trim();
     if t.is_empty() || t.starts_with('!') {
         return None;
@@ -1635,7 +1659,7 @@ pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
         return None; // `# comment`
     }
     let rule = match cosmetic {
-        Some(c) => cosmetic_rule(t, &c),
+        Some(c) => cosmetic_rule(t, &c, ag),
         None => network_rule(t),
     };
     Some(match rule {
@@ -1665,7 +1689,7 @@ pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
         None,
     );
     for (line_no, raw) in lines {
-        let Some(rule) = convert_line(raw, opts.allowlist) else {
+        let Some(rule) = convert_line_with(raw, opts.allowlist, opts.adguard_syntax) else {
             continue;
         };
         match rule {
@@ -1784,7 +1808,11 @@ mod tests {
                 "a.com#?#div:matches-css(content: /^AD$/)",
             ),
             ("a.com#?#:xpath(//div)", "a.com#?#body:xpath(//div)"),
-            ("a.com#@?#:xpath(//div)", "a.com#@?#body:xpath(//div)"),
+            // An exception is emitted in both forms: the rule it cancels may stand in either.
+            (
+                "a.com#@?#:xpath(//div)",
+                "a.com#@?#body:xpath(//div)\na.com#@?#:xpath(//div)",
+            ),
             ("a.com#?#div:xpath(//a)", "a.com#?#div:xpath(//a)"),
             (
                 "a.com#$?#:xpath(//div) { remove: true }",
@@ -1802,6 +1830,43 @@ mod tests {
             let got = got.strip_prefix("emit:").unwrap_or(&got);
             assert_eq!(got, want, "{raw}");
         }
+    }
+
+    /// In an AdGuard list `##` rules read as AdGuard writes them; elsewhere they keep uBO's meaning.
+    /// Exceptions of either separator match the rule in both forms, whatever list they are in.
+    #[test]
+    fn adguard_lists_and_exceptions_in_both_forms() {
+        let emit = |raw: &str, ag: bool| match convert_line_with(raw, false, ag) {
+            Some(Rule::Emit(r, _)) => r.join("\n"),
+            _ => panic!("{raw}: not an emitted rule"),
+        };
+        let raw = "a.com##div:matches-css(content: *AD*)";
+        let rewritten = "a.com##div:matches-css(content: /^.*AD.*$/i)";
+        assert_eq!(emit(raw, false), raw, "uBO list: as written");
+        assert_eq!(
+            emit(raw, true),
+            rewritten,
+            "AdGuard list: AdGuard's meaning"
+        );
+        assert_eq!(
+            emit("a.com##:xpath(//div)", true),
+            "a.com##body:xpath(//div)"
+        );
+        assert_eq!(emit("a.com##:xpath(//div)", false), "a.com##:xpath(//div)");
+        // `#@#` and `#@?#`, in any list: the rewritten and the written form.
+        for sep in ["#@#", "#@?#"] {
+            for ag in [false, true] {
+                let ex = format!("a.com{sep}div:matches-css(content: *AD*)");
+                assert_eq!(
+                    emit(&ex, ag),
+                    format!("a.com{sep}div:matches-css(content: /^.*AD.*$/i)\n{ex}"),
+                    "{sep} ag={ag}"
+                );
+            }
+        }
+        // Nothing to rewrite: one line, as before.
+        assert_eq!(emit("a.com#@#.ad", true), "a.com#@#.ad");
+        assert_eq!(emit("a.com##.ad", true), "a.com##.ad");
     }
 
     #[test]

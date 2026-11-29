@@ -383,6 +383,8 @@ panel_test!(
                 ttl: proxy_core::panel::Ttl::Day1,
             },
         ]);
+        // The page's own token: the config element that held it is gone once boot has read it.
+        let tok = s.proxy.ctx.internal().token_for("sp.test");
         let attack = format!(
             r#"<script>
 (async () => {{
@@ -392,8 +394,7 @@ panel_test!(
   for (const t of ['keydown', 'keyup']) for (const tg of [document, window, document.body]) tg.dispatchEvent(new KeyboardEvent(t, {{altKey: true, shiftKey: true, code: 'KeyA', key: 'A', bubbles: true, composed: true}}));
   out.hostFound = [...document.querySelectorAll('*')].some(e => e.shadowRoot) || document.documentElement.children.length > 2;
   // 2. everything the panel can call, with the page's own token
-  const cfg = JSON.parse(document.getElementById('__ab_cfg').textContent);
-  const st = await fetch('/__adblock__/panel/state', {{method: 'POST', credentials: 'omit', headers: {{'Content-Type': 'application/json', 'X-Adblock-Token': cfg.t}}, body: JSON.stringify({{url: location.href}})}}).then(r => r.json()).catch(e => null);
+  const st = await fetch('/__adblock__/panel/state', {{method: 'POST', credentials: 'omit', headers: {{'Content-Type': 'application/json', 'X-Adblock-Token': {tok:?}}}, body: JSON.stringify({{url: location.href}})}}).then(r => r.json()).catch(e => null);
   out.state = !!st;
   // 3. cross-site fetches to the confirmation origin (opaque, but they are sent)
   const form = 'p=' + p + '&n=ffffffffff.AAAA&pin=' + {PIN:?};

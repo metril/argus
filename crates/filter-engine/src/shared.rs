@@ -105,6 +105,10 @@ pub struct SharedEngine {
     /// What a host with no rules of its own gets (see [`Self::generic_cosmetics`]), with the id
     /// of the generation it was computed from.
     generic_cache: ArcSwap<Option<(u64, Arc<std::collections::HashSet<String>>)>>,
+    /// The engine of the generation's overlap rules (see [`Self::site_overlap`]), with the id of
+    /// the generation it was built from; `None` inside when the build has none.
+    #[allow(clippy::type_complexity)]
+    overlap_cache: ArcSwap<Option<(u64, Option<Arc<AdblockEngine>>)>>,
     /// Serializes writers (install / resource load); never taken on the request path.
     write_lock: Mutex<()>,
     /// Shared, thread-safe blocking statistics.
@@ -304,6 +308,7 @@ impl SharedEngine {
             redirect_store: ArcSwap::new(Arc::new(None)),
             scriptlet_cache: Mutex::default(),
             generic_cache: ArcSwap::new(Arc::new(None)),
+            overlap_cache: ArcSwap::new(Arc::new(None)),
             write_lock: Mutex::new(()),
             stats,
         }
@@ -727,6 +732,42 @@ impl SharedEngine {
         );
         self.generic_cache.store(Arc::new(Some((id, set.clone()))));
         set
+    }
+
+    /// The hide selectors and procedural actions that host-scoped rules give the page at `url`
+    /// among those a generic rule also has (same selector text). adblock-rust returns one merged
+    /// set, so a page cannot tell `##.ad-x` from `site.test##.ad-x` by the selector alone; the
+    /// build keeps the second kind (see [`crate::origins::RuleOrigins::overlap`]) and this asks an
+    /// engine made of just those rules, where the answer is exactly what the site's own rules
+    /// (and its `#@#` exceptions) say. Empty for a build with no such rule.
+    pub fn site_overlap(&self, url: &str) -> Vec<String> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let gen = self.engine.load();
+        let engine = match self.overlap_cache.load().as_ref() {
+            Some((id, e)) if *id == gen.id => e.clone(),
+            _ => {
+                let rules = gen.origins.overlap();
+                let e = (!rules.is_empty()).then(|| {
+                    Arc::new(AdblockEngine::from_rules(
+                        rules,
+                        adblock::lists::ParseOptions::default(),
+                    ))
+                });
+                self.overlap_cache
+                    .store(Arc::new(Some((gen.id, e.clone()))));
+                e
+            }
+        };
+        let Some(e) = engine else {
+            return Vec::new();
+        };
+        let r = e.url_cosmetic_resources(url);
+        r.hide_selectors
+            .into_iter()
+            .chain(r.procedural_actions)
+            .collect()
     }
 
     /// Generic element-hiding selectors triggered by the given class/id tokens on a page.

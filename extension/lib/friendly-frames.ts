@@ -15,7 +15,7 @@ const FRIENDLY = /^(about:(blank|srcdoc)|blob:)/i;
 
 /**
  * The boot script's runtime object on `win`: a non-enumerable data property under a name that is
- * random per proxy process (so it is found by its shape: an object with `run` and `frame`
+ * random per document (so it is found by its shape: an object with `run` and `frame`
  * functions), or null.
  */
 export function findRuntime(win: any): { frame: (w: any) => void } | null {

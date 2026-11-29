@@ -682,6 +682,19 @@ dual_test!(
     }
 );
 
+/// The name of the runtime's window property, found by its shape (a non-enumerable own object with
+/// `run` and `frame` functions: the extension finds it the same way), or null before the boot
+/// script has run. The name is random per document.
+const RT_NAME: &str = r#"(() => { for (const n of Object.getOwnPropertyNames(window)) {
+  const d = Object.getOwnPropertyDescriptor(window, n);
+  if (d && !d.enumerable && 'value' in d && d.value && typeof d.value === 'object'
+      && typeof d.value.run === 'function' && typeof d.value.frame === 'function') return n; }
+  return null; })()"#;
+
+/// Whether `attachShadow` is the hook's Proxy (its text has no name) rather than the native.
+const HOOKED: &str =
+    "/^function \\(/.test(Function.prototype.toString.call(Element.prototype.attachShadow))";
+
 /// Everything the page can look at about the two functions a hook could touch, as JSON.
 const PROBE: &str = r#"(() => {
   const out = {};
@@ -736,14 +749,14 @@ dual_test!(
         let pristine = s.eval(PROBE).await;
         s.goto(&s.url("nohook.test", "/probe")).await;
         // Argus did run here (its config is in the page), and with no site rules it has no hook.
-        s.wait_for("boot ran", "!!document.getElementById('__ab_cfg')")
-            .await;
+        s.wait_for("boot ran", &format!("!!{RT_NAME}")).await;
+        // The config element is gone once boot has read it.
         assert_eq!(
-            s.eval("JSON.parse(document.getElementById('__ab_cfg').textContent).h === undefined")
-                .await,
+            s.eval("!document.getElementById('__ab_cfg')").await,
             true,
             "{br}"
         );
+        assert_eq!(s.eval(HOOKED).await, false, "{br}: no site rules, no hook");
         let diff = probe_diff(&pristine, &s.eval(PROBE).await);
         assert!(
             diff.is_empty(),
@@ -765,13 +778,11 @@ dual_test!(
         s.goto(&s.direct_url("/probe")).await;
         let pristine = s.eval(PROBE).await;
         s.goto(&s.url("hook.test", "/probe")).await;
-        s.wait_for("boot ran", "!!document.getElementById('__ab_cfg')")
-            .await;
+        s.wait_for("boot ran", &format!("!!{RT_NAME}")).await;
         assert_eq!(
-            s.eval("JSON.parse(document.getElementById('__ab_cfg').textContent).h")
-                .await,
-            1,
-            "{br}"
+            s.eval(HOOKED).await,
+            true,
+            "{br}: a site rule installs the hook"
         );
         let diff = probe_diff(&pristine, &s.eval(PROBE).await);
         eprintln!(
@@ -814,11 +825,89 @@ dual_test!(
             s.goto(&s.url(host, "/")).await;
             s.wait_for(
                 "boot ran",
-                "!!document.getElementById('__ab_cfg') || document.readyState === 'complete'",
+                &format!("!!{RT_NAME} || document.readyState === 'complete'"),
             )
             .await;
             assert_eq!(s.eval(NAMES).await, serde_json::json!([]), "{br} {host}");
         }
+        s.assert_clean().await;
+    }
+);
+
+// Nothing a page can read that Argus added may be the same in two documents or on two sites: the
+// own property names and symbol descriptions of `window`, `Window.prototype`, `document` and
+// `Function.prototype.toString` (also of a friendly frame's window), and every attribute value
+// Argus put into the DOM that survives boot. Loaded: a scriptlet site, a hook site, the first
+// again. Anything a direct (unproxied) load of the same page has is no addition; the style tags'
+// fixed ids are names, not random tokens.
+
+dual_test!(
+    nothing_a_page_can_read_repeats_across_loads,
+    [SCRIPTLET, "##.gadget", "hook.test##.ad"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html("<!doctype html><title>t</title><body><p class=gadget>x</p><p class=ad>y</p><iframe></iframe></body>"));
+        const COLLECT: &str = r#"(() => {
+          const tok = new Set();
+          const names = (o, lab) => { try {
+            for (const n of Object.getOwnPropertyNames(o)) tok.add(lab + ':' + n);
+            for (const y of Object.getOwnPropertySymbols(o)) tok.add(lab + ':sym:' + String(y.description)); } catch (e) {} };
+          const one = w => { names(w, 'window'); names(w.Window.prototype, 'Window.prototype');
+            names(w.document, 'document'); names(w.Function.prototype.toString, 'toString'); };
+          one(window);
+          for (const f of document.querySelectorAll('iframe')) { try { one(f.contentWindow); } catch (e) {} }
+          for (const e of document.querySelectorAll('*')) for (const a of e.attributes)
+            if (a.value !== '') tok.add('attr:' + e.localName + ':' + a.name + '=' + a.value);
+          return JSON.stringify([...tok]); })()"#;
+        let collect = |v: serde_json::Value| -> std::collections::HashSet<String> {
+            serde_json::from_str::<Vec<String>>(v.as_str().unwrap())
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        s.goto(&s.direct_url("/")).await;
+        let base = collect(s.eval(COLLECT).await);
+        // Fixed names, and the effect of the scriptlet rule itself (`window.foo`, which it asks for).
+        let fixed = [
+            "attr:style:id=__adblock_cosmetic",
+            "attr:style:id=__adblock_generic",
+            "window:foo",
+        ];
+        let mut loads: Vec<(String, std::collections::HashSet<String>)> = Vec::new();
+        for host in ["csp.test", "hook.test", "csp.test"] {
+            s.goto(&s.url(host, "/")).await;
+            s.wait_for("boot ran", &format!("!!{RT_NAME}")).await;
+            let added: std::collections::HashSet<String> = collect(s.eval(COLLECT).await)
+                .difference(&base)
+                .filter(|t| !fixed.contains(&t.as_str()))
+                .cloned()
+                .collect();
+            assert!(
+                added.iter().any(|t| t.starts_with("window:")),
+                "{br} {host}: the runtime is there: {added:?}"
+            );
+            let mut shown: Vec<&String> = added.iter().collect();
+            shown.sort();
+            eprintln!("{br} {host} adds {shown:?}");
+            loads.push((host.to_string(), added));
+        }
+        for i in 0..loads.len() {
+            for j in i + 1..loads.len() {
+                let shared: Vec<&String> = loads[i].1.intersection(&loads[j].1).collect();
+                assert!(
+                    shared.is_empty(),
+                    "{br}: {} and {} (loads {i}, {j}) share {shared:?}",
+                    loads[i].0,
+                    loads[j].0
+                );
+            }
+        }
+        // The static bundles leave nothing of their own in the DOM either.
+        assert_eq!(
+            s.eval("document.querySelectorAll('script[src*=\"__adblock__\"], script[data-r], #__ab_cfg').length")
+                .await,
+            0,
+            "{br}"
+        );
         s.assert_clean().await;
     }
 );
@@ -1623,16 +1712,19 @@ async fn adguard_scriptlets_run_in_the_page() {
         assert_eq!(r["sc"], "function:true", "{r}");
         // Running the whole scriptlet bundle again must not wrap `JSON.parse` a second time: the
         // functions guard themselves with `uniqueId + name + args` on `Window.prototype`.
+        // The bundle's own tag is gone; a second copy goes in a tag with the same `data-r`.
         let again = s
-            .eval(
-                "fetch(document.querySelector('script[src*=\"__adblock__/s/\"]').src)\
-                 .then(r => r.text()).then(t => { new Function(t)(); \
-                 return JSON.parse('{\"s\":\"a\"}').s })",
-            )
+            .eval(&format!(
+                "(async () => {{ const u = performance.getEntriesByType('resource').map(e => e.name)\
+                 .find(n => n.includes('__adblock__/s/')); const t = await fetch(u).then(r => r.text());\
+                 const sc = document.createElement('script'); sc.setAttribute('data-r', {RT_NAME});\
+                 sc.textContent = t; document.head.appendChild(sc);\
+                 return JSON.parse('{{\"s\":\"a\"}}').s }})()"
+            ))
             .await;
         assert_eq!(again, "aa", "the once-per-document guard");
         // The guard leaves its keys on `Window.prototype.toString`; none may name the product,
-        // here or anywhere on `window`. They carry a random per-process id.
+        // here or anywhere on `window`. They carry the document's random name.
         let own = s
             .eval(
                 "JSON.stringify([].concat(\
@@ -1643,15 +1735,15 @@ async fn adguard_scriptlets_run_in_the_page() {
             )
             .await;
         let own: Vec<String> = serde_json::from_str(own.as_str().unwrap()).unwrap();
-        // `__argusRuntime` is the friendly-frame runtime hook of the boot script (proxy-core
-        // inject.rs `RT_JS`), older than and separate from the scriptlet guard.
         let argus: Vec<&String> = own
             .iter()
-            .filter(|n| n.to_lowercase().contains("argus") && *n != "__argusRuntime")
+            .filter(|n| n.to_lowercase().contains("argus"))
             .collect();
         assert!(argus.is_empty(), "page-visible Argus marker: {argus:?}");
         let keys = s
-            .eval("Object.getOwnPropertyNames(Window.prototype.toString).filter(n => /^[0-9a-f]{32}/.test(n)).length")
+            .eval(&format!(
+                "Object.getOwnPropertyNames(Window.prototype.toString).filter(n => n.startsWith({RT_NAME})).length"
+            ))
             .await;
         assert!(keys.as_u64().unwrap() >= 8, "the guard ran: {keys}");
         assert_eq!(
@@ -1760,16 +1852,20 @@ browser_test!(
             MockResponse::html("<!doctype html><title>t</title><p class=dyn-ad>x</p>"),
         );
         s.goto(&s.url("evil.test", "/")).await;
+        // The page's config (and its token) is gone from the document once boot has read it: the
+        // token a page would hold is the one the proxy issues for its host.
+        let token = s.proxy.ctx.internal().token_for("evil.test");
         let js = "(async () => {
-            const t = JSON.parse(document.getElementById('__ab_cfg').textContent).t;
+            const t = __TOKEN__;
             const ask = async (u, cls) => (await fetch('/__adblock__/cc', {method:'POST',
               headers:{'content-type':'application/json','x-adblock-token':t},
               body: JSON.stringify({url:u, classes:[cls], ids:[]})})).status;
             return JSON.stringify({own: await ask(location.href, 'dyn-ad'),
               other: await ask('https://victim.test/', 'secret')});
-        })()";
+        })()"
+            .replace("__TOKEN__", &format!("{token:?}"));
         let v: serde_json::Value =
-            serde_json::from_str(s.eval(js).await.as_str().unwrap()).unwrap();
+            serde_json::from_str(s.eval(&js).await.as_str().unwrap()).unwrap();
         assert_eq!(v["own"], 200, "{v}");
         assert_eq!(v["other"], 403, "{v}");
     }

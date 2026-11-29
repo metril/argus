@@ -12,6 +12,13 @@ function argusProceduralEngine(window, opts){
 opts = opts || {};
 const document = window.document, self = window, XPathResult = window.XPathResult;
 const MutationObserver = window.MutationObserver;
+/* Argus: the two built-ins the operators call on every element (`:has-text`, `:min-text-length`, `:matches-css*`),
+   inside closed shadow roots too, are taken when the engine is made, before any page script, and called through
+   a captured Reflect.apply: a script that patches them later is not handed an element of a closed root. The other
+   functions the engine calls with such elements (matches, querySelector(All), closest, parentElement, the style and
+   attribute writers of an action) stay page-patchable; closed mode is no security boundary (CHANGELOG). */
+const argusApply = Reflect.apply, argusGCS = window.getComputedStyle,
+    argusText = Object.getOwnPropertyDescriptor(window.Node.prototype, 'textContent').get;
 const nonVisualElements = {
     head: true,
     link: true,
@@ -76,7 +83,7 @@ class PSelectorHasTextTask extends PSelectorTask {
         this.needle = regexFromString(task[1]);
     }
     transpose(node, output) {
-        if ( this.needle.test(node.textContent) ) {
+        if ( this.needle.test(argusApply(argusText, node, [])) ) {
             output.push(node);
         }
     }
@@ -117,7 +124,7 @@ class PSelectorIsTask extends PSelectorTask {
 // element or its descendants. Zero-width characters are not whitespace.
 class PSelectorEmptyTrimmedTask extends PSelectorTask {
     transpose(node, output) {
-        if ( node.textContent.trim() === '' ) { output.push(node); }
+        if ( argusApply(argusText, node, []).trim() === '' ) { output.push(node); }
     }
 }
 
@@ -150,7 +157,7 @@ class PSelectorMatchesCSSTask extends PSelectorTask {
         this.value = new RegExp(arg0, arg1);
     }
     transpose(node, output) {
-        const style = window.getComputedStyle(node, this.pseudo);
+        const style = argusApply(argusGCS, window, [ node, this.pseudo ]);
         if ( style !== null && this.value.test(style[this.name]) ) {
             output.push(node);
         }
@@ -284,7 +291,7 @@ class PSelectorMinTextLengthTask extends PSelectorTask {
         this.min = task[1];
     }
     transpose(node, output) {
-        if ( node.textContent.length >= this.min ) {
+        if ( argusApply(argusText, node, []).length >= this.min ) {
             output.push(node);
         }
     }

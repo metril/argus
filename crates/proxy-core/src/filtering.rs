@@ -2847,16 +2847,36 @@ impl ProxyContext {
                     cos.injected_script = format!("{js}\n{}", cos.injected_script);
                 }
                 // Extended CSS the engine rejected goes to the in-page procedural evaluator.
+                // Rules without a host of their own are generic (no shadow roots, no hook); one that
+                // a site's own rule also gives is that site's.
+                let mut ext_generic: std::collections::HashSet<String> = Default::default();
+                let mut specific: std::collections::HashSet<String> = Default::default();
                 for (selector, style) in &transforms.procedural {
                     let action = match style {
                         Some(s) if is_remove_style(s) => serde_json::json!({"type": "remove"}),
                         Some(s) => serde_json::json!({"type": "style", "arg": s}),
                         None => serde_json::json!({"type": "hide"}),
                     };
-                    cos.procedural_actions.push(
-                        serde_json::json!({"selector": [{"type": "css-selector", "arg": selector}], "action": action})
-                            .to_string(),
-                    );
+                    let item = serde_json::json!({"selector": [{"type": "css-selector", "arg": selector}], "action": action})
+                        .to_string();
+                    if transforms
+                        .procedural_site
+                        .iter()
+                        .any(|(s, st)| s == selector && st == style)
+                    {
+                        specific.insert(item.clone());
+                    } else {
+                        ext_generic.insert(item.clone());
+                    }
+                    cos.procedural_actions.push(item);
+                }
+                {
+                    // Plain-engine rules a site shares with a generic rule (same selector text).
+                    let prof = rctx.profile.load();
+                    specific.extend(prof.engine.site_overlap(&url));
+                    if let Some(ov) = prof.overlay.as_ref().filter(|o| o.is_enabled()) {
+                        specific.extend(ov.site_overlap(&url));
+                    }
                 }
                 // Scriptlet calls from extended rules (generic `##+js()`, AdGuard-only ones): the
                 // resource library's code when it has the scriptlet, else the page runtime's own.
@@ -2943,7 +2963,8 @@ impl ProxyContext {
                         || sw_guard);
                 let generic: Vec<_> = {
                     let prof = rctx.profile.load();
-                    std::iter::once(prof.engine.generic_cosmetics())
+                    std::iter::once(Arc::new(ext_generic))
+                        .chain(std::iter::once(prof.engine.generic_cosmetics()))
                         .chain(
                             prof.overlay
                                 .as_ref()
@@ -2955,6 +2976,7 @@ impl ProxyContext {
                 let head = if enabled || stealth_js.is_some() {
                     build_head(&PageSpec {
                         generic: &generic,
+                        specific: &specific,
                         unregister_sw,
                         sw_guard: sw_guard && !blocks_scripts,
                         userscripts: us_srcs,

@@ -269,14 +269,14 @@ fn js_str(s: &str) -> String {
 
 impl Injection {
     /// JavaScript to put in a `<script>` for script-like injections. Scriptlets and snippets call
-    /// the in-page runtime hook `self[runtime_global()].run(kind, name, args)`; when the hook is
-    /// absent they are no-ops. `ProceduralCss` returns `None` (use the selector data).
+    /// the in-page runtime hook `run(kind, name, args)` of the object on `window` under the name the
+    /// running `<script>` carries in its `data-r` attribute (random per document, so this text is
+    /// the same on every page); when the hook is absent they are no-ops. `ProceduralCss` returns `None` (use the selector data).
     pub fn script_body(&self) -> Option<String> {
         let call = |kind: &str, name: &str, args: &[String]| {
             let a: Vec<String> = args.iter().map(|x| js_str(x)).collect();
             format!(
-                "try{{var r=self.{};r&&r.run({},{},[{}])}}catch(e){{}}",
-                crate::runtime_global(),
+                "(function(){{try{{var r=self[document.currentScript.getAttribute('data-r')];r&&r.run({},{},[{}])}}catch(e){{}}}})()",
                 js_str(kind),
                 js_str(name),
                 a.join(",")
@@ -1382,15 +1382,19 @@ fn parse_cosmetic(
             // The old `[-ext-has="x"]` form means `:has(x)`; rule and exception are compared in that form.
             let converted = filter_engine::formats::legacy_ext_to_pseudo(body_t);
             let body_t = converted.as_deref().unwrap_or(body_t);
-            // AdGuard's own syntax keeps AdGuard's `:xpath` / `:matches-css` meaning (same rewrite as the converter).
-            let ag = if sep.contains('?') {
-                filter_engine::formats::ag_semantics(body_t)
+            // AdGuard's own syntax keeps AdGuard's `:xpath` / `:matches-css` meaning (same rewrite as
+            // the converter). Rule and exception are compared in that form whatever the separator
+            // (`value`), while the selector keeps the meaning its own separator has.
+            let key = filter_engine::formats::ag_semantics(body_t);
+            let key = key.as_deref().unwrap_or(body_t).to_string();
+            let own = if sep.contains('?') {
+                key.as_str()
             } else {
-                None
+                body_t
             };
-            let body_t = ag.as_deref().unwrap_or(body_t);
+            let body_t = own;
             if exception {
-                (Action::Disable { mask: PCSS }, body_t.to_string())
+                (Action::Disable { mask: PCSS }, key)
             } else {
                 let (selector, style) =
                     match (sep.contains('$'), body_t.find('{'), body_t.ends_with('}')) {
@@ -1413,7 +1417,7 @@ fn parse_cosmetic(
                 }
                 (
                     Action::Inject(Injection::ProceduralCss { selector, style }),
-                    body_t.to_string(),
+                    key,
                 )
             }
         }
@@ -1465,6 +1469,21 @@ mod tests {
             sel("a.com##div:matches-css(content: *AD*)"),
             "div:matches-css(content: *AD*)"
         );
+        // An exception typed against the original text, of either separator, matches the AdGuard
+        // rule (rewritten) and the uBO rule (as written) alike.
+        for sep in ["#@#", "#@?#"] {
+            for rule in ["a.com#?#", "a.com##"] {
+                assert_eq!(
+                    p(&format!("a.com{sep}div:matches-css(content: *AD*)"))
+                        .unwrap()
+                        .value,
+                    p(&format!("{rule}div:matches-css(content: *AD*)"))
+                        .unwrap()
+                        .value,
+                    "{sep} {rule}"
+                );
+            }
+        }
         assert_eq!(
             p("a.com#@?#:xpath(//div)").unwrap().value,
             p("a.com#?#:xpath(//div)").unwrap().value

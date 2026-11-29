@@ -21,12 +21,12 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use abp::PreTokens;
-pub(crate) use abp::{convert_line, preprocess_trace, Pre, Rule};
 pub use abp::{
     ag_semantics, find_includes, legacy_ext_to_pseudo, preprocess_and_meta,
     preprocess_and_meta_for, split_cosmetic, split_option_tokens, split_options, split_pipe_tokens,
     Cosmetic, Origin,
 };
+pub(crate) use abp::{convert_line_with, preprocess_trace, Pre, Rule};
 pub(crate) use ext::scriptlet_target;
 pub use ext::{
     classify_rejected, scriptlet_alias_table, scriptlet_arg_shape_names,
@@ -51,7 +51,11 @@ pub use iplist::{IpRange, IpSet};
 ///
 /// 12: AdGuard's old `[-ext-has="…"]` attribute form is rewritten to `:has(…)` and friends;
 /// AdGuard `#?#` rules carry AdGuard's `:xpath` / `:matches-css` semantics in the rule text.
-pub const CONVERTER_VERSION: u32 = 12;
+///
+/// 13: `##` rules of AdGuard's own lists carry them too, and exceptions are emitted in both the
+/// rewritten and the written form; the persisted rule table also lists the host-scoped cosmetic
+/// rules whose selector a generic rule shares (`RuleOrigins::overlap`).
+pub const CONVERTER_VERSION: u32 = 13;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;
@@ -248,6 +252,10 @@ pub struct ConvertOptions {
     pub trusted: bool,
     /// Where the list comes from; decides the `!#if` tokens and whether `!+` hints apply.
     pub origin: Origin,
+    /// The list is AdGuard's own (an `adguard-` list, a forced AdGuard format, or a raw AdGuard
+    /// source: never decided by sniffing the syntax). `##` and `#@#` rules with `:xpath` or
+    /// `:matches-css` then carry AdGuard's meaning, as the `#?#` family always does.
+    pub adguard_syntax: bool,
     /// Record which source line produced each rule, skip and error (non-ABP formats; see
     /// [`crate::inspect`]).
     pub trace: bool,

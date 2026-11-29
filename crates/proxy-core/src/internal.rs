@@ -38,10 +38,12 @@ const TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
 const SCRIPTLET_CACHE: u64 = 2048;
 
 /// The boot script: the procedural engine (`procedural.js`) and the boot logic (`boot.js`) in one
-/// function scope, so neither leaks a global into the page.
+/// function scope, so neither leaks a global into the page. Static text (nothing per process or
+/// per document is templated into it: the runtime's name arrives in the page's own config), so
+/// its hash, and its path, change only with the build.
 /// The page runs `argusBoot()`; friendly frames get the function's own source with their
 /// arguments filled in (see `boot.js`).
-const BOOT_TEMPLATE: &str = concat!(
+const BOOT_JS: &str = concat!(
     "(function(){\nfunction argusBoot(cfg0,nonce0,base0,css0){\n",
     include_str!("../assets/procedural.js"),
     "\n",
@@ -51,12 +53,6 @@ const BOOT_TEMPLATE: &str = concat!(
     "\n}\nargusBoot();\n})();\n"
 );
 
-/// The template with this process's runtime name filled in (`@RT@`): the name of the page global
-/// the injected scripts share, and the key of the once-per-document mark. Random per process, so
-/// the served script (and its hash path) changes with every start.
-static BOOT_JS: LazyLock<String> =
-    LazyLock::new(|| BOOT_TEMPLATE.replace("@RT@", ext_rules::runtime_global()));
-
 static BOOT: LazyLock<(String, String)> = LazyLock::new(|| {
     let hash = short_hash(BOOT_JS.as_bytes());
     let path = format!("{}boot.{hash}.js", crate::csp::INTERNAL_PREFIX);
@@ -65,7 +61,7 @@ static BOOT: LazyLock<(String, String)> = LazyLock::new(|| {
 
 /// The boot script's source (procedural engine + boot logic).
 pub fn boot_script() -> &'static str {
-    &BOOT_JS
+    BOOT_JS
 }
 
 /// Path of the content-hashed `boot.js` for this build.
@@ -102,6 +98,37 @@ static GM_RUNTIME: LazyLock<(String, String)> = LazyLock::new(|| {
 /// userscripts).
 pub fn gm_runtime_path() -> &'static str {
     &GM_RUNTIME.1
+}
+
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+/// The hashed static scripts of this build (`path` is the whole request path, `rest` what follows
+/// the internal prefix) with their `Cache-Control`. A well-formed path with another hash is an
+/// earlier build's: HTML cached by the browser or a service worker's app shell still names it, so
+/// it is answered with the current script (which is what that page needs), revalidated each time.
+fn static_asset(path: &str, rest: &str) -> Option<(Bytes, &'static str)> {
+    let stale = |current: &str, prefix: &str| -> bool {
+        current != path
+            && rest
+                .strip_prefix(prefix)
+                .and_then(|r| r.strip_suffix(".js"))
+                .is_some_and(|h| h.len() == 24 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if path == boot_path() {
+        Some((Bytes::from_static(BOOT_JS.as_bytes()), IMMUTABLE))
+    } else if path == panel_path() {
+        Some((Bytes::from_static(PANEL_JS.as_bytes()), IMMUTABLE))
+    } else if path == gm_runtime_path() {
+        Some((Bytes::from(GM_RUNTIME.0.clone()), IMMUTABLE))
+    } else if stale(boot_path(), "boot.") {
+        Some((Bytes::from_static(BOOT_JS.as_bytes()), "no-cache"))
+    } else if stale(panel_path(), "panel.") {
+        Some((Bytes::from_static(PANEL_JS.as_bytes()), "no-cache"))
+    } else if stale(gm_runtime_path(), "gm.") {
+        Some((Bytes::from(GM_RUNTIME.0.clone()), "no-cache"))
+    } else {
+        None
+    }
 }
 
 fn short_hash(data: &[u8]) -> String {
@@ -170,20 +197,32 @@ pub(crate) fn load_or_create_key(path: &std::path::Path) -> std::io::Result<[u8;
     }
 }
 
-/// Delete files in `dir` not modified for `max_age` (best effort).
-fn prune_dir(dir: &std::path::Path, max_age: Duration) {
+/// Most scriptlet bundles kept on disk (their text no longer depends on the process, so a bundle
+/// is written once per distinct rule combination; this only bounds a long-lived profile).
+const SCRIPTLET_FILES: usize = 4096;
+
+/// Delete files in `dir` not modified for `max_age`, then the oldest beyond `max_files`
+/// (best effort, at startup).
+fn prune_dir(dir: &std::path::Path, max_age: Duration, max_files: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut kept: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
     for e in rd.flatten() {
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
+        let mtime = e.metadata().and_then(|m| m.modified()).ok();
+        let old = mtime
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|a| a > max_age);
         if old {
             let _ = std::fs::remove_file(e.path());
+        } else {
+            kept.push((mtime.unwrap_or(UNIX_EPOCH), e.path()));
+        }
+    }
+    if kept.len() > max_files {
+        kept.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        for (_, p) in kept.drain(max_files..) {
+            let _ = std::fs::remove_file(p);
         }
     }
 }
@@ -263,7 +302,7 @@ impl Internal {
                 let sdir = dir.join("scriptlets");
                 let ok = std::fs::create_dir_all(&sdir).is_ok();
                 if ok {
-                    prune_dir(&sdir, Duration::from_secs(30 * 24 * 3600));
+                    prune_dir(&sdir, Duration::from_secs(30 * 24 * 3600), SCRIPTLET_FILES);
                 }
                 Self::from_key(key, ok.then_some(sdir))
             }
@@ -611,21 +650,16 @@ impl Internal {
                 None => plain(StatusCode::NOT_FOUND, "no-store", "same-origin"),
             };
         }
-        let asset: Option<(Bytes, &'static str)> = if path == boot_path() {
-            Some((Bytes::from_static(BOOT_JS.as_bytes()), "immutable"))
-        } else if path == panel_path() {
-            Some((Bytes::from_static(PANEL_JS.as_bytes()), "immutable"))
-        } else if path == gm_runtime_path() {
-            Some((Bytes::from(GM_RUNTIME.0.clone()), "immutable"))
-        } else if let Some(h) = rest.strip_prefix("s/").and_then(|r| r.strip_suffix(".js")) {
+        let asset: Option<(Bytes, &'static str)> = static_asset(&path, rest).or_else(|| {
+            let h = rest
+                .strip_prefix("s/")
+                .and_then(|r| r.strip_suffix(".js"))?;
             self.scriptlets
                 .get(h)
-                .map(|code| (Bytes::copy_from_slice(code.as_bytes()), "immutable"))
-                .or_else(|| self.stored_scriptlet(h).map(|b| (b, "immutable")))
-        } else {
-            None
-        };
-        let Some((body, _)) = asset else {
+                .map(|code| (Bytes::copy_from_slice(code.as_bytes()), IMMUTABLE))
+                .or_else(|| self.stored_scriptlet(h).map(|b| (b, IMMUTABLE)))
+        });
+        let Some((body, cache)) = asset else {
             return plain(StatusCode::NOT_FOUND, "no-store", "same-origin");
         };
         if method != Method::GET && method != Method::HEAD {
@@ -639,7 +673,7 @@ impl Internal {
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/javascript; charset=utf-8")
-            .header("cache-control", "public, max-age=31536000, immutable")
+            .header("cache-control", cache)
             .header("x-content-type-options", "nosniff")
             .header("cross-origin-resource-policy", "cross-origin")
             .body(full_body(body))
@@ -901,9 +935,87 @@ mod tests {
 
     #[test]
     fn boot_defines_runtime_hook() {
-        assert!(BOOT_JS.contains(ext_rules::runtime_global()));
+        // Static text: the runtime's name is the page's own config (`cfg.r`), never templated in.
+        assert!(BOOT_JS.contains("self,cfg.r,"));
         assert!(!BOOT_JS.contains("@RT@") && !BOOT_JS.contains("__argusRuntime"));
+        assert!(!BOOT_JS.contains("Symbol.for('@"));
         assert!(BOOT_JS.contains("unsupported scriptlet "));
+    }
+
+    /// Nothing per process in the stored bundles: a restart (same key) finds the same file, so the
+    /// directory does not grow with restarts; the cap bounds a long-lived one.
+    #[test]
+    fn scriptlet_dir_does_not_grow_per_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let count = || {
+            std::fs::read_dir(d.path().join("scriptlets"))
+                .unwrap()
+                .count()
+        };
+        let wrapped = crate::inject::wrap_scriptlets("a();");
+        let p1 = Internal::with_state_dir(d.path()).put_scriptlet(&wrapped);
+        assert_eq!(count(), 1);
+        for _ in 0..3 {
+            let i = Internal::with_state_dir(d.path());
+            assert_eq!(i.put_scriptlet(&wrapped), p1, "same path after a restart");
+        }
+        assert_eq!(count(), 1);
+        // The cap keeps the newest files.
+        let sdir = d.path().join("scriptlets");
+        for n in 0..20 {
+            std::fs::write(sdir.join(format!("{n:024x}.js")), "x").unwrap();
+        }
+        prune_dir(&sdir, Duration::from_secs(3600), 5);
+        assert_eq!(count(), 5);
+    }
+
+    #[test]
+    fn an_earlier_builds_script_path_gets_the_current_script() {
+        let rest = |p: &str| {
+            p.strip_prefix(crate::csp::INTERNAL_PREFIX)
+                .unwrap()
+                .to_string()
+        };
+        let ask = |p: &str| static_asset(p, &rest(p));
+        // The current paths: immutable.
+        for p in [boot_path(), panel_path(), gm_runtime_path()] {
+            assert_eq!(ask(p).unwrap().1, IMMUTABLE, "{p}");
+        }
+        // Another well-formed hash: the current script, revalidated.
+        let old = |kind: &str| {
+            format!(
+                "{}{kind}.{}.js",
+                crate::csp::INTERNAL_PREFIX,
+                "ab".repeat(12)
+            )
+        };
+        let (b, c) = (ask(&old("boot")).unwrap(), "no-cache");
+        assert_eq!(b.1, c);
+        assert_eq!(&b.0[..], BOOT_JS.as_bytes());
+        assert_eq!(&ask(&old("panel")).unwrap().0[..], PANEL_JS.as_bytes());
+        assert_eq!(ask(&old("gm")).unwrap().1, c);
+        // Anything not shaped like a build's hash is not one.
+        for bad in [
+            format!(
+                "{}boot.zz{}.js",
+                crate::csp::INTERNAL_PREFIX,
+                "ab".repeat(11)
+            ),
+            format!("{}boot.abab.js", crate::csp::INTERNAL_PREFIX),
+            format!(
+                "{}boot.{}.js.map",
+                crate::csp::INTERNAL_PREFIX,
+                "ab".repeat(12)
+            ),
+            format!("{}boot..js", crate::csp::INTERNAL_PREFIX),
+            format!(
+                "{}other.{}.js",
+                crate::csp::INTERNAL_PREFIX,
+                "ab".repeat(12)
+            ),
+        ] {
+            assert!(ask(&bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

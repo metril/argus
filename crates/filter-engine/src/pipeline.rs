@@ -344,6 +344,7 @@ pub fn build_set_checked(
                     includes: i.includes.clone(),
                     trusted: i.trusted,
                     origin: i.origin(),
+                    adguard_syntax: is_adguard_origin(i) || i.origin() == Origin::AdguardRaw,
                     ..Default::default()
                 },
             )

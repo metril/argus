@@ -570,6 +570,9 @@ impl TransformSource for ExtTransformSource {
             match inj {
                 ext_rules::Injection::ProceduralCss { selector, style } => {
                     t.procedural.push((selector.clone(), style.clone()));
+                    if plan.site_procedural.contains(inj) {
+                        t.procedural_site.push((selector.clone(), style.clone()));
+                    }
                 }
                 ext_rules::Injection::Scriptlet {
                     name,
