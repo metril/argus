@@ -29,6 +29,7 @@ fn engine_with(rules: &str, trusted: bool) -> SharedEngine {
         allowlist: false,
         trusted,
         includes: Default::default(),
+        source_url: None,
     }])
     .install_into(&e);
     e
@@ -115,7 +116,7 @@ fn every_ag_function_injects() {
     let mut rules = String::new();
     for r in &snap.resources {
         let n = r.name.trim_end_matches(".js");
-        rules.push_str(&format!("site.test#%#//scriptlet('{}', 'a')\n", &n[3..]));
+        rules.push_str(&format!("site.test##+js({n}, a)\n"));
     }
     let js = script(&rules, true);
     for r in &snap.resources {
@@ -160,23 +161,40 @@ fn call_nothrow_aliases_ubo() {
     assert!(ubo_names().contains("call-nothrow.js"));
 }
 
-/// The wrapper follows AdGuard's injector: `fn(source, args)` with the corelibs `source`, and the
-/// function's own once-per-window guard keeps a second identical call from running.
-#[test]
-fn ag_wrapper_runs_once() {
-    let snap = bundled_adguard_snapshot();
-    let r = snap
+/// The guard id in the wrapper (`uniqueId: "<id>"`) of a resource's text.
+fn guard_id(text: &str) -> String {
+    let rest = text
+        .split("uniqueId: \"")
+        .nth(1)
+        .expect("uniqueId in wrapper");
+    rest.split('"').next().unwrap().to_string()
+}
+
+fn resource_text(name: &str) -> String {
+    use base64::Engine as _;
+    let r = bundled_adguard_snapshot()
         .resources
         .iter()
-        .find(|r| r.name == "ag:prevent-constructor.js")
+        .find(|r| r.name == name)
         .unwrap();
-    use base64::Engine as _;
-    let text = String::from_utf8(
+    String::from_utf8(
         base64::engine::general_purpose::STANDARD
             .decode(&r.content)
             .unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The wrapper follows AdGuard's injector: `fn(source, args)` with the corelibs `source`. The
+/// function's own once-per-window guard (`if (source.uniqueId)`, injector.ts `addCall`) is kept
+/// with a random per-process id, never a fixed Argus-named one: the guard writes
+/// `Window.prototype.toString[uniqueId + name + "_" + args]`, which a page can list. adblock-rust
+/// de-duplicates identical calls inside one bundle (its `script_injections` is a map keyed by the
+/// call text) but not a bundle injected twice, so the guard stays (the browser test injects the
+/// whole bundle a second time).
+#[test]
+fn ag_wrapper_runs_once() {
+    let text = resource_text("ag:prevent-constructor.js");
     assert!(
         text.starts_with("function argusAg_prevent_constructor() {"),
         "{text:.80}"
@@ -185,14 +203,26 @@ fn ag_wrapper_runs_once() {
         "engine: \"corelibs\"",
         "version: \"2.6.0\"",
         "verbose: false",
-        "uniqueId: \"argus\"",
         "name: \"prevent-constructor\"",
     ] {
         assert!(text.contains(part), "{part}");
     }
-    // The bundled function carries AdGuard's guard keyed on `uniqueId + name + args`.
+    let id = guard_id(&text);
+    assert_eq!(id.len(), 32, "{id}");
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    assert!(!id.to_lowercase().contains("argus"), "{id}");
+    assert_ne!(id, filter_engine::adguard_scriptlets::UID_PLACEHOLDER);
+    // One id for the whole process, in every resource.
+    for r in &bundled_adguard_snapshot().resources {
+        let t = resource_text(&r.name);
+        assert_eq!(guard_id(&t), id, "{}", r.name);
+        assert!(!t.contains(filter_engine::adguard_scriptlets::UID_PLACEHOLDER));
+    }
+    // The bundled function carries AdGuard's guard keyed on `uniqueId + name + args`, skipped
+    // when the id is empty.
     assert!(text.contains("Window.prototype.toString[uniqueIdentifier]"));
-    // Two rules for the same call give two invocations of one function definition.
+    assert!(text.contains("source.uniqueId&&"));
+    // Two rules for the same call give one definition and one invocation.
     let js = script(
         "site.test#%#//scriptlet('prevent-constructor', 'Foo')\nsite.test#%#//scriptlet('prevent-constructor', 'Foo')",
         false,
@@ -201,6 +231,11 @@ fn ag_wrapper_runs_once() {
         js.matches("function argusAg_prevent_constructor()").count(),
         1
     );
+    assert_eq!(
+        js.matches("argusAg_prevent_constructor(\"Foo\")").count(),
+        1
+    );
+    assert!(!js.to_lowercase().contains("\"argus\""), "no fixed marker");
 }
 
 /// `#@%#//scriptlet(...)` cancels an `ag:` scriptlet, also in the empty form that cancels all.
@@ -225,33 +260,366 @@ fn ag_scriptlet_exceptions() {
     assert_eq!(c.ext[0].kind, ExtKind::Scriptlet);
 }
 
-/// A refreshed uBO library does not lose or shadow the pinned AdGuard resources.
+/// A refreshed uBO library does not lose or shadow the pinned AdGuard resources, whether the
+/// shadow is a resource named `ag:...` or any resource carrying an `ag:` alias (any case, with or
+/// without `.js`).
 #[test]
 fn refresh_keeps_the_pinned_adguard_resources() {
     let snap = bundled_adguard_snapshot();
-    // A fetched library without any, and a stale cache holding an older `ag:` entry.
-    let stale = serde_json::json!([{
-        "name": "ag:prevent-constructor.js", "aliases": [],
-        "kind": {"mime": "application/javascript"},
-        "content": "ZnVuY3Rpb24gb2xkKCl7fQ==",
-    }]);
-    for base in [BUNDLED_RESOURCES_JSON.to_string(), stale.to_string()] {
+    let stale_body = "ZnVuY3Rpb24gb2xkKCl7fQ==";
+    let res = |name: &str, aliases: &[&str]| {
+        serde_json::json!({
+            "name": name, "aliases": aliases,
+            "kind": {"mime": "application/javascript"}, "content": stale_body,
+        })
+    };
+    // A fetched library without any, a stale cache holding an older `ag:` entry, and shadows by
+    // alias: an untrusted resource claiming the id of a trusted-only function.
+    let stale = serde_json::json!([res("ag:prevent-constructor.js", &[])]);
+    let by_alias = serde_json::json!([
+        res("x.js", &["ag:trusted-json-set.js"]),
+        res(
+            "y.js",
+            &["AG:Prevent-Constructor", "ag:noeval", "keep-me.js"]
+        ),
+        res("AG:Remove-In-Shadow-Dom.js", &[]),
+    ]);
+    for base in [
+        BUNDLED_RESOURCES_JSON.to_string(),
+        stale.to_string(),
+        by_alias.to_string(),
+    ] {
         let merged = merge_with_bundled_extras(&base).unwrap();
         let v: Vec<serde_json::Value> = serde_json::from_str(&merged).unwrap();
-        let ag: Vec<&serde_json::Value> = v
-            .iter()
-            .filter(|r| r["name"].as_str().unwrap().starts_with("ag:"))
-            .collect();
+        let ag_id = |s: &serde_json::Value| s.as_str().unwrap().to_lowercase().starts_with("ag:");
+        let ag: Vec<&serde_json::Value> = v.iter().filter(|r| ag_id(&r["name"])).collect();
         assert_eq!(ag.len(), snap.resources.len());
-        let pc = ag
-            .iter()
-            .find(|r| r["name"] == "ag:prevent-constructor.js")
-            .unwrap();
-        assert_ne!(
-            pc["content"], "ZnVuY3Rpb24gb2xkKCl7fQ==",
-            "stale entry shadowed the pin"
+        // No resource but the pinned ones answers to an `ag:` id.
+        for r in &v {
+            if !ag_id(&r["name"]) {
+                assert!(
+                    !r["aliases"].as_array().unwrap().iter().any(ag_id),
+                    "shadow alias on {}",
+                    r["name"]
+                );
+            }
+        }
+        for want in snap.resources.iter() {
+            let got = ag.iter().find(|r| r["name"] == want.name.as_str()).unwrap();
+            assert_eq!(
+                got["content"], want.content,
+                "{} is the pinned code",
+                want.name
+            );
+            assert_ne!(got["content"], stale_body, "stale entry shadowed the pin");
+        }
+    }
+    // The trust bit of the pinned function survives a shadow attempt.
+    let merged = merge_with_bundled_extras(&by_alias.to_string()).unwrap();
+    let engine = SharedEngine::new();
+    engine.set_resources_from_json(&merged).unwrap();
+    build_set(&[ListInput {
+        id: "l".into(),
+        content: "site.test#%#//scriptlet('trusted-json-set', 'a.b', 'x', '1')\n".into(),
+        format: ListFormat::Adguard,
+        trusted: false,
+        ..Default::default()
+    }])
+    .install_into(&engine);
+    assert_eq!(
+        engine.cosmetic_for("https://site.test/").injected_script,
+        ""
+    );
+    // The unrelated alias on the same library entry stays.
+    let v: Vec<serde_json::Value> = serde_json::from_str(&merged).unwrap();
+    assert!(v
+        .iter()
+        .any(|r| r["name"] == "y.js" && r["aliases"] == serde_json::json!(["keep-me.js"])));
+}
+
+/// A buffer the tracing subscriber writes to.
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Routing is decided at conversion time against the bundled uBO library: a refreshed library that
+/// lacks a target (here `call-nothrow` and `href-sanitizer` with its `urlskip.fn` dependency, both
+/// endorsed targets) gets it from the bundled one, and each is logged at warn.
+#[test]
+fn refreshed_library_missing_targets_are_filled_and_logged() {
+    let all: Vec<serde_json::Value> = serde_json::from_str(BUNDLED_RESOURCES_JSON).unwrap();
+    let live: Vec<&serde_json::Value> = all
+        .iter()
+        .filter(|r| {
+            !["call-nothrow.js", "href-sanitizer.js", "urlskip.fn"]
+                .contains(&r["name"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(live.len(), all.len() - 3);
+    let base = serde_json::to_string(&live).unwrap();
+    let buf = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer({
+            let b = buf.clone();
+            move || b.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    let merged =
+        tracing::subscriber::with_default(sub, || merge_with_bundled_extras(&base)).unwrap();
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    for t in ["call-nothrow", "href-sanitizer"] {
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains(&format!("`{t}`")))
+            .collect();
+        assert_eq!(lines.len(), 1, "one warn for {t}: {log}");
+    }
+    assert!(!log.contains("`set-constant`"), "{log}");
+    // The dependency came along, and rules for both targets still inject.
+    let v: Vec<serde_json::Value> = serde_json::from_str(&merged).unwrap();
+    assert!(v.iter().any(|r| r["name"] == "urlskip.fn"));
+    let e = SharedEngine::new();
+    e.set_resources_from_json(&merged).unwrap();
+    build_set(&[ListInput {
+        id: "l".into(),
+        content: "a.example#%#//scriptlet('call-nothrow', 'Foo.bar')\n\
+                  a.example#%#//scriptlet('href-sanitizer', 'a[href]', '?u')\n"
+            .into(),
+        format: ListFormat::Adguard,
+        ..Default::default()
+    }])
+    .install_into(&e);
+    let js = e.cosmetic_for("https://a.example/").injected_script;
+    assert!(
+        js.contains("callNothrow(\"Foo.bar\")") || js.contains("(\"Foo.bar\")"),
+        "{js}"
+    );
+    assert!(js.contains("\"a[href]\", \"?u\""), "{js}");
+    let dep = base64_text(v.iter().find(|r| r["name"] == "urlskip.fn").unwrap());
+    let head = dep.lines().next().unwrap();
+    assert!(js.contains(head), "dependency not injected: {head}");
+    // A complete library logs nothing.
+    let buf2 = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer({
+            let b = buf2.clone();
+            move || b.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(sub, || merge_with_bundled_extras(BUNDLED_RESOURCES_JSON))
+        .unwrap();
+    assert!(buf2.0.lock().unwrap().is_empty());
+}
+
+fn base64_text(r: &serde_json::Value) -> String {
+    use base64::Engine as _;
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(r["content"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// The name a converted rule's `+js()` calls.
+fn js_target(rule: &str) -> String {
+    let c = one(rule);
+    assert!(c.ext.is_empty(), "{rule}: handed off {:?}", c.ext);
+    let line = c.rules.lines().next().unwrap_or_default().to_string();
+    let call = line
+        .split("+js(")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{rule}: no +js in {line:?}"));
+    call.split([',', ')']).next().unwrap().trim().to_string()
+}
+
+/// Where AdGuard's scriptlet takes an argument (or a value) its endorsed uBO scriptlet reads
+/// differently, the rule runs AdGuard's code; where they agree it keeps the uBO route. One real
+/// rule per scriptlet from the cached public lists (`real`) or, where no real rule uses the
+/// argument, the same rule with it added (`synth`).
+///
+/// AdGuard (wiki + corelibs function) against uBO (bundled library), by parameter:
+/// - set-constant: property, value, stack, valueWrapper, setProxyTrap | uBO chain, value, then
+///   `as=`/`runAt=` pairs; values noopCallbackFunc/noopPromiseResolve/noopPromiseReject/yes/no unknown
+/// - trusted-set-constant: property, value, stack | chain, value, pairs; values must be `json:`/`{}`
+/// - prevent-fetch: propsToMatch, responseBody (default emptyObj), responseConfig | propsToMatch,
+///   responseBody (default ''), responseType (status 403 only)
+/// - json-prune: props, required, stack, mode | props, needles, stack; no JSONPath in uBO
+/// - json-prune-fetch/xhr-response: props, required, propsToMatch, stack, mode | props, needles,
+///   `propsToMatch=` / `stackToMatch=` pairs
+/// - evaldata-prune: props, required, stack | props, needles
+/// - href-sanitizer: selector, attribute, transform | selector, source
+/// - m3u-prune: props, urlToMatch, verbose | pattern, urlPattern
+/// - xml-prune: props, optionalProp, urlToMatch, verbose | selector, selectorCheck, urlPattern, pairs
+/// - remove-node-text: nodeName, textMatch, parentSelector | nodeName, includes, pairs
+/// - prevent-innerHTML: selector, pattern, replacement | selector, pattern
+/// - prevent-addEventListener: type, listener, `elements`, selector, noProtect | type, pattern,
+///   pairs (`elements=` is the same pair)
+/// - prevent-window-open: match (legacy 0/1), delay, replacement obj|log | pattern, delay, decoy blank|obj
+/// - remove-attr / remove-class: names, selector, applying (default `asap stay`) | token, selector,
+///   behavior (default: one lazy pass)
+/// - set-cookie[-reload]: name, value, path, domain | name, value, path, pairs (`domain=`)
+/// - trusted-set-cookie[-reload]: name, value, offsetExpiresSec, path, domain | same, pairs
+/// - trusted-click-element: selectors, extraMatch, delay, reload, observerTimeoutSec | first three
+/// - trusted-prune-inbound-object: functionName, props, required, stack | entryPoint, argPos, props,
+///   needles, pairs
+/// - trusted-replace-node-text: nodeName, textMatch, pattern, replacement | nodeName, pattern,
+///   replacement, pairs (`includes=`)
+/// - trusted-replace-argument: methodPath, index, value (`replace:/`), pattern, stack, verbose |
+///   propChain, argpos, value (`repl:/`), pairs
+/// - trusted-replace-outbound-text: methodPath, textToReplace, replacement, decodeMethod, stack,
+///   logContent | propChain, pattern, replacement, pairs
+/// - trusted-replace-fetch/xhr-response: pattern, replacement, propsToMatch, verbose | first three, pairs
+#[test]
+fn argument_shape_picks_adguard_code_where_ubo_differs() {
+    // (rule, expected target)
+    let real: &[(&str, &str)] = &[
+        // set-constant: `stack` / `valueWrapper`, and a value uBO does not know
+        ("online.tokyu-dept.co.jp#%#//scriptlet('set-constant', 'addProductClickEventToTemplate', '', '', 'asFunction')", "ag:set-constant"),
+        ("#%#//scriptlet('set-constant', 'navigator.getBattery', 'noopPromiseResolve')", "ag:set-constant"),
+        ("southpark.*,southparkstudios.*#%#//scriptlet('set-constant', 'vtg', 'emptyObj')", "set-constant"),
+        ("globo.com#%#//scriptlet('trusted-set-constant', 'dataLayer', '[{\"bd_suser_provider\": \"1\"}]')", "ag:trusted-set-constant"),
+        ("nbclosangeles.com#%#//scriptlet('trusted-set-constant', 'ns_', '{\"StreamingAnalytics\":{}}')", "trusted-set-constant"),
+        // prevent-fetch: responseConfig, and the `emptyObj` default of the body
+        ("watch.plex.tv#%#//scriptlet('prevent-fetch', '/doubleclick\\.com/ method:HEAD', '', 'opaque')", "ag:prevent-fetch"),
+        ("gamemod.blog.fc2.com#%#//scriptlet('prevent-fetch', 'pagead2.googlesyndication.com', 'true', 'cors')", "ag:prevent-fetch"),
+        ("nicovideo.jp#%#//scriptlet('prevent-fetch', 'stella.nicovideo.jp')", "ag:prevent-fetch"),
+        ("example.org#%#//scriptlet('prevent-fetch', 'pagead2.googlesyndication.com', 'emptyObj')", "no-fetch-if"),
+        // json-prune: JSONPath
+        ("anime3rb.com#%#//scriptlet('json-prune', '[?(@.i && @.b)]$.e')", "ag:json-prune"),
+        ("dzen.ru#%#//scriptlet('json-prune', 'ssrData.exportResponse.feedData.adPixelsLink')", "json-prune"),
+        ("tomshw.it#%#//scriptlet('json-prune-fetch-response', 'components.[-].snapshot.[=]./www\\.amazon\\./', '', 'livewire/update')", "ag:json-prune-fetch-response"),
+        ("player.smotrim.ru#%#//scriptlet('json-prune-fetch-response', 'data.template.disable_registration')", "json-prune-fetch-response"),
+        ("coupang.com#%#//scriptlet('json-prune-xhr-response', 'tracking', 'feeds', 'n-api/recommend/feeds')", "ag:json-prune-xhr-response"),
+        ("idnes.cz#%#//scriptlet('evaldata-prune', 'evilad05', '', 'uni.js')", "ag:evaldata-prune"),
+        ("m.nivod2.com#%#//scriptlet('evaldata-prune', 'entity.commercial')", "evaldata-prune"),
+        ("m.bunjang.co.kr#%#//scriptlet('href-sanitizer', 'a[href^=\"/products/\"]', '?imp_id', 'removeParam')", "ag:href-sanitizer"),
+        ("mashable.com#%#//scriptlet('href-sanitizer', 'a[href^=\"https://zdcs.link/\"]', '?u')", "href-sanitizer"),
+        ("warszawa.in#%#//scriptlet('remove-node-text', '#text', '/^\\s*Reklama\\s*$/', '#sidebar')", "ag:remove-node-text"),
+        ("woman.mynavi.jp#%#//scriptlet('remove-node-text', 'script', 'am_FPID')", "remove-node-text"),
+        ("tap4porn.cc#%#//scriptlet('prevent-innerHTML', 'script', 'popundersPerIP')", "prevent-innerHTML"),
+        ("lewin-brzeski.pl#%#//scriptlet('prevent-addEventListener', 'DOMContentLoaded', 'showCookieModal', '', '', 'true')", "ag:prevent-addEventListener"),
+        ("logitechg.com#%#//scriptlet('prevent-addEventListener', 'click', '', 'elements', 'a.btn')", "addEventListener-defuser"),
+        ("jrhokkaido.co.jp#%#//scriptlet('prevent-addEventListener', 'DOMContentLoaded', 'pt_enable')", "addEventListener-defuser"),
+        ("ebd.cda.pl#%#//scriptlet(\"prevent-window-open\", \"0\", \"cda.pl\")", "ag:prevent-window-open"),
+        ("apkmoddone.com#%#//scriptlet('prevent-window-open', '/jump/next.php?', '10', 'obj')", "window.open-defuser"),
+        ("valleybreeze.com#%#//scriptlet('remove-attr', 'hidden', '#asset-content[hidden]')", "ag:remove-attr"),
+        ("f4scdn.com#%#//scriptlet('remove-attr', 'data-block-adblock', '.player-wrap', 'asap stay')", "remove-attr"),
+        ("hgtv.com#%#//scriptlet('remove-class', 'block-user', '#root.block-user')", "ag:remove-class"),
+        ("sbs.co.kr#%#//scriptlet('set-cookie', '__suuid', '1', '/', '.sbs.co.kr')", "ag:set-cookie"),
+        ("itmedia.co.jp#%#//scriptlet('set-cookie', 'cX_G', '1')", "set-cookie"),
+        ("spb.docdoc.ru#%#//scriptlet('set-cookie-reload', 'UserAgreementWithCookieVersion', '2', '/', 'docdoc.ru')", "ag:set-cookie-reload"),
+        ("pracuj.pl#%#//scriptlet('set-cookie-reload', 'gptrackCookie', '1')", "set-cookie-reload"),
+        ("err.ee#%#//scriptlet('trusted-set-cookie', 'errCookieConsent', 'necessary%2Cembed', '', '/', 'err.ee')", "ag:trusted-set-cookie"),
+        ("globo.com#%#//scriptlet('trusted-set-cookie', '_ga', '1.1')", "trusted-set-cookie"),
+        ("tarifcheck.de#%#//scriptlet('trusted-set-cookie-reload', 'consent', 'false_false_true', '1day', '/', 'tarifcheck.de')", "ag:trusted-set-cookie-reload"),
+        ("sexvideos.xyz#%#//scriptlet('trusted-set-cookie-reload', 'clckcnt', '1')", "trusted-set-cookie-reload"),
+        ("yahoo.com#%#//scriptlet('trusted-click-element', '#didomi-host button', '', '', 'reloadAfterClick:500')", "ag:trusted-click-element"),
+        ("bombuj.si#%#//scriptlet('trusted-click-element', '#players p', '', '300')", "trusted-click-element"),
+        ("kikar.co.il#%#//scriptlet('trusted-prune-inbound-object', 'Object.entries', '*', '300x600')", "ag:trusted-prune-inbound-object"),
+        ("dragonnest.com#%#//scriptlet('trusted-replace-node-text', 'script', 'SetGAOutbound', 'gtag != null', 'false')", "ag:trusted-replace-node-text"),
+        ("bilibili.com#%#//scriptlet('trusted-replace-argument', 'history.pushState', '2', 'replace:/(?<=[?&])spm_id_from=[^&#]*&?//g')", "ag:trusted-replace-argument"),
+        ("cinemar.cc#%#//scriptlet('trusted-replace-argument', 'String.prototype.indexOf', '0', '\"none\"', 'VAST')", "ag:trusted-replace-argument"),
+        // Kept on uBO: every argument is read the same way.
+        ("mtv.fi#%#//scriptlet('m3u-prune', '/https:\\/\\/prism-ads-cdn\\.a2d\\.tv\\//', '.m3u8')", "m3u-prune"),
+        ("serially.it#%#//scriptlet('xml-prune', 'xpath(//*[name()=\"Period\"])', '', '.mpd')", "xml-prune"),
+        ("uploadmall.com#%#//scriptlet('trusted-replace-outbound-text', 'atob', '//pagead2.googlesyndication.com/a.js', 'data:text/javascript;base64,KCk9Pnt9')", "trusted-replace-outbound-text"),
+        ("wirkaufens.de#%#//scriptlet('trusted-replace-fetch-response', '/\"ip\":\".*?\"/', '\"ip\":\"\"', 'api.ipify.org')", "trusted-replace-fetch-response"),
+        ("filext.com#%#//scriptlet('trusted-replace-xhr-response', '/.*_preview_video.*/', '', '/acs')", "trusted-replace-xhr-response"),
+        ("mobile01.com#%#//scriptlet('trusted-replace-node-text', 'script')", "trusted-replace-node-text"),
+    ];
+    // No real rule uses these AdGuard-only arguments (yet): the same shapes with them added.
+    let synth: &[(&str, &str)] = &[
+        (
+            "a.example#%#//scriptlet('m3u-prune', '/x/', '.m3u8', 'true')",
+            "ag:m3u-prune",
+        ),
+        (
+            "a.example#%#//scriptlet('xml-prune', 'xpath(//a)', '', '.mpd', 'true')",
+            "ag:xml-prune",
+        ),
+        (
+            "a.example#%#//scriptlet('prevent-innerHTML', 'script', 'x', '<b></b>')",
+            "ag:prevent-innerHTML",
+        ),
+        (
+            "a.example#%#//scriptlet('trusted-replace-outbound-text', 'atob', 'a', 'b', 'base64')",
+            "ag:trusted-replace-outbound-text",
+        ),
+        (
+            "a.example#%#//scriptlet('trusted-replace-fetch-response', '/a/', 'b', 'x', 'true')",
+            "ag:trusted-replace-fetch-response",
+        ),
+        (
+            "a.example#%#//scriptlet('trusted-replace-xhr-response', '/a/', 'b', 'x', 'true')",
+            "ag:trusted-replace-xhr-response",
+        ),
+        (
+            "a.example#%#//scriptlet('set-constant', 'a.b', 'true', 'stack.js')",
+            "ag:set-constant",
+        ),
+        (
+            "a.example#%#//scriptlet('json-prune', 'a b', '', '', 'legacy')",
+            "ag:json-prune",
+        ),
+        (
+            "a.example#%#//scriptlet('prevent-window-open', 'x', '1', 'log')",
+            "ag:prevent-window-open",
+        ),
+    ];
+    for (rule, want) in real.iter().chain(synth) {
+        assert_eq!(&js_target(rule), want, "{rule}");
+    }
+    // Every scriptlet in the shape table is endorsed, has the function resource, and appears above.
+    let aliases = filter_engine::formats::scriptlet_alias_table();
+    let snap = bundled_adguard_snapshot();
+    for name in filter_engine::formats::scriptlet_arg_shape_names() {
+        assert!(
+            aliases.iter().any(|(a, _)| *a == name),
+            "{name} is not endorsed"
+        );
+        assert!(
+            snap.resources
+                .iter()
+                .any(|r| r.name == format!("ag:{name}.js")),
+            "{name} has no ag: resource"
+        );
+        assert!(
+            real.iter()
+                .chain(synth)
+                .any(|(r, w)| r.contains(&format!("'{name}'")) && *w == format!("ag:{name}")),
+            "{name} has no ag-route case"
         );
     }
+    // uBO's own spellings of an AdGuard scriptlet follow the same shape (AdGuard runs its function).
+    assert_eq!(
+        js_target("a.example#%#//scriptlet('ubo-set-constant.js', 'a.b', 'true', 'stack.js')"),
+        "ag:set-constant"
+    );
+    assert_eq!(
+        js_target("a.example#%#//scriptlet('ubo-set-constant.js', 'a.b', 'true')"),
+        "set-constant"
+    );
+    // Empty arguments keep their position, and reach the function that way.
+    let js = script(
+        "site.test#%#//scriptlet('json-prune-fetch-response', 'a.b', '', 'x/y')",
+        false,
+    );
+    assert!(
+        js.contains("argusAg_json_prune_fetch_response(\"a.b\", \"\", \"x/y\")"),
+        "{js}"
+    );
 }
 
 #[test]

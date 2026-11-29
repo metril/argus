@@ -1175,7 +1175,7 @@ fn network_rule(t: &str) -> Rule {
     Rule::Emit(vec![t.to_string()], false)
 }
 
-/// Split quote-aware, comma-separated scriptlet arguments.
+/// Split quote-aware, comma-separated scriptlet arguments (empty ones keep their position).
 fn split_args(s: &str) -> Vec<String> {
     let (mut args, mut cur, mut quote) = (Vec::new(), String::new(), None::<char>);
     let mut chars = s.chars().peekable();
@@ -1194,7 +1194,11 @@ fn split_args(s: &str) -> Vec<String> {
         }
     }
     args.push(cur.trim().to_string());
-    args.retain(|a| !a.is_empty());
+    // Empty arguments in the middle hold a position (`'x', '', 'url'` leaves the second
+    // parameter at its default); only trailing ones carry nothing.
+    while args.last().is_some_and(String::is_empty) {
+        args.pop();
+    }
     args
 }
 
@@ -1280,7 +1284,8 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
                 return ext(ExtKind::JsInject);
             };
             let args = split_args(inner);
-            let Some(target) = args.first().and_then(|n| scriptlet_target(n)) else {
+            let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+            let Some(target) = args.first().and_then(|n| scriptlet_target(n, &rest)) else {
                 return ext(ExtKind::Scriptlet);
             };
             let mut call = target;

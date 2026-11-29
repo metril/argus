@@ -465,7 +465,13 @@ fn scriptlet_translation() {
     // Every alias in the table is syntactically well-formed.
     for (ag, ubo) in scriptlet_alias_table() {
         let c = one(&format!("a.example#%#//scriptlet('{ag}', 'x')"));
-        assert_eq!(lines(&c), [format!("a.example##+js({ubo}, x)")], "{ag}");
+        // (a name whose one-argument form uBO reads differently runs AdGuard's own code)
+        let target = if filter_engine::formats::scriptlet_needs_adguard_code(ag, &["x"]) {
+            format!("ag:{ag}")
+        } else {
+            ubo.to_string()
+        };
+        assert_eq!(lines(&c), [format!("a.example##+js({target}, x)")], "{ag}");
     }
 }
 

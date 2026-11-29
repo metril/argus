@@ -27,7 +27,10 @@ pub use abp::{
     split_option_tokens, split_options, split_pipe_tokens, Cosmetic, Origin,
 };
 pub(crate) use ext::scriptlet_target;
-pub use ext::{classify_rejected, scriptlet_alias_table, ExtKind, ExtRule};
+pub use ext::{
+    classify_rejected, scriptlet_alias_table, scriptlet_arg_shape_names,
+    scriptlet_needs_adguard_code, ExtKind, ExtRule,
+};
 pub use iplist::{IpRange, IpSet};
 
 /// Bumped whenever conversion output could change for the same input, or what a build stores per
@@ -38,7 +41,9 @@ pub use iplist::{IpRange, IpSet};
 /// raw AdGuard lists: `adguard`, `adguard_app_cli`, `!+ PLATFORM` hints), so stored output changes.
 ///
 /// 10: AdGuard `#%#//scriptlet()` names without an endorsed uBO equivalent are rewritten to
-/// `+js(ag:<name>)` (AdGuard's own code) instead of being handed off as unsupported.
+/// `+js(ag:<name>)` (AdGuard's own code) instead of being handed off as unsupported; endorsed
+/// names switch to it when a rule's arguments use something uBO's scriptlet reads differently
+/// (`scriptlet_arg_shape_names`); empty scriptlet arguments keep their position.
 pub const CONVERTER_VERSION: u32 = 10;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].

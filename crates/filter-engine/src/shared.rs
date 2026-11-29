@@ -415,7 +415,8 @@ impl SharedEngine {
         }
         // An AdGuard spelling the converter did not rewrite (the rule came in as written): the
         // same route as the converter takes (endorsed uBO alias, uBO's own name, else `ag:`).
-        let target = crate::formats::scriptlet_target(name)?;
+        let rest: Vec<&str> = args.iter().map(String::as_str).collect();
+        let target = crate::formats::scriptlet_target(name, &rest)?;
         (target != name.trim()).then(|| self.scriptlet_call(&target, args, trusted))?
     }
 

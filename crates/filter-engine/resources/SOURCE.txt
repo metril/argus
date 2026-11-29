@@ -36,10 +36,12 @@ Version:    2.6.0 (released 2026-11-13; the newest release at least 14 days old 
 Commit:     9e2bdc7750dd72799870e82683f455e60c5805dd (tag v2.6.0)
 Licence:    GPL-3.0 (AdGuard Scriptlets).
 Contents:   `names` (all 101 documented scriptlets, 369 names with aliases: 81 in wiki/about-scriptlets.md,
-            20 `trusted-*` in wiki/about-trusted-scriptlets.md) and `resources` (46 function resources
-            `ag:<name>.js` for the scriptlets uBO has no endorsed equivalent of, each AdGuard's function
+            20 `trusted-*` in wiki/about-trusted-scriptlets.md) and `resources` (73 function resources
+            `ag:<name>.js`: 46 for the scriptlets uBO has no endorsed equivalent of, and 27 for endorsed
+            ones whose arguments uBO reads differently (formats::ext ARG_SHAPES); each AdGuard's function
             unchanged inside a wrapper that calls it as `fn(source, args)` with the corelibs `source`,
-            following src/helpers/injector.ts). `trusted-*` resources carry the trust permission.
+            following src/helpers/injector.ts; the wrapper's `uniqueId` is the placeholder
+            `__ARGUS_AG_UID__`, replaced by a random per-process id when the snapshot is loaded). `trusted-*` resources carry the trust permission.
 Pinned:     the runtime refresh of the uBO library never replaces these; they are re-added from the
             binary on every load (filter_engine::merge_with_bundled_extras).
 

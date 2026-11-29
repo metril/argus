@@ -23,8 +23,14 @@ fn adguard(mut args: impl Iterator<Item = String>) {
         .iter()
         .map(|(a, _)| *a)
         .collect();
-    let c = filter_engine::convert_adguard_scriptlets(&json, &commit, |n| alias.contains(n))
-        .expect("convert");
+    // An endorsed name needs its own function only for argument shapes uBO's scriptlet reads
+    // differently (`formats::scriptlet_arg_shape_names`).
+    let shaped: std::collections::HashSet<&str> =
+        filter_engine::formats::scriptlet_arg_shape_names().collect();
+    let c = filter_engine::convert_adguard_scriptlets(&json, &commit, |n| {
+        alias.contains(n) && !shaped.contains(n)
+    })
+    .expect("convert");
     let text = filter_engine::adguard_snapshot_to_json(&c.snapshot).expect("serialize");
     std::fs::write(&out, &text).expect("write");
     let names: usize = c.snapshot.names.iter().map(Vec::len).sum();

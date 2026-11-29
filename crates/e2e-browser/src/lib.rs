@@ -257,12 +257,14 @@ fn resources_json(which: Resources) -> String {
                 let p = dir.join(n);
                 std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
             };
-            // The uBO library plus AdGuard's `ag:` function resources, as the service loads them.
-            let ag: serde_json::Value =
+            // The uBO library plus AdGuard's `ag:` function resources, as the service loads them
+            // (with this process's random guard id in place of the snapshot's placeholder).
+            let ag: filter_engine::AdguardSnapshot =
                 serde_json::from_str(&read("adguard-scriptlets.json")).expect("adguard snapshot");
+            let ag = ag.with_process_guard_id();
             filter_engine::merge_resources_json(
                 &read("ubo-resources.json"),
-                &ag["resources"].to_string(),
+                &serde_json::to_string(&ag.resources).unwrap(),
             )
             .expect("merge resources")
         }

@@ -962,6 +962,9 @@ async fn adguard_scriptlets_run_in_the_page() {
         "csp.test##+js(ag:trusted-json-set, JSON.parse, s, replace:/a/aa/)",
         "csp.test##+js(ag:noeval)",
         "csp.test##+js(ag:remove-in-shadow-dom, .ad, #host)",
+        // An endorsed name whose argument shape only AdGuard's code reads (`valueWrapper`, with an
+        // empty `stack` before it).
+        "csp.test##+js(ag:set-constant, __sc, true, , asFunction)",
     ];
     let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
         return;
@@ -977,6 +980,7 @@ async fn adguard_scriptlets_run_in_the_page() {
                  r.popads = typeof window.PopAds;\
                  r.s = JSON.parse('{\"s\":\"a\"}').s;\
                  r.eval = String(eval('1+1'));\
+                 r.sc = typeof window.__sc + ':' + (typeof window.__sc === 'function' && window.__sc());\
                  r.ro = 0;\
                  new ResizeObserver(function(){ r.ro++ }).observe(document.body);\
                  var sh = document.getElementById('host').attachShadow({mode:'open'});\
@@ -1008,6 +1012,7 @@ async fn adguard_scriptlets_run_in_the_page() {
         assert_eq!(r["eval"], "undefined", "{r}");
         assert_eq!(r["xhr"], "literal body", "{r}");
         assert_eq!(r["s"], "aa", "{r}");
+        assert_eq!(r["sc"], "function:true", "{r}");
         // Running the whole scriptlet bundle again must not wrap `JSON.parse` a second time: the
         // functions guard themselves with `uniqueId + name + args` on `Window.prototype`.
         let again = s
@@ -1018,6 +1023,29 @@ async fn adguard_scriptlets_run_in_the_page() {
             )
             .await;
         assert_eq!(again, "aa", "the once-per-document guard");
+        // The guard leaves its keys on `Window.prototype.toString`; none may name the product,
+        // here or anywhere on `window`. They carry a random per-process id.
+        let own = s
+            .eval(
+                "JSON.stringify([].concat(\
+                 Object.getOwnPropertyNames(Window.prototype.toString),\
+                 Object.getOwnPropertySymbols(Window.prototype.toString).map(String),\
+                 Object.getOwnPropertyNames(window),\
+                 Object.getOwnPropertyNames(Window.prototype)))",
+            )
+            .await;
+        let own: Vec<String> = serde_json::from_str(own.as_str().unwrap()).unwrap();
+        // `__argusRuntime` is the friendly-frame runtime hook of the boot script (proxy-core
+        // inject.rs `RT_JS`), older than and separate from the scriptlet guard.
+        let argus: Vec<&String> = own
+            .iter()
+            .filter(|n| n.to_lowercase().contains("argus") && *n != "__argusRuntime")
+            .collect();
+        assert!(argus.is_empty(), "page-visible Argus marker: {argus:?}");
+        let keys = s
+            .eval("Object.getOwnPropertyNames(Window.prototype.toString).filter(n => /^[0-9a-f]{32}/.test(n)).length")
+            .await;
+        assert!(keys.as_u64().unwrap() >= 8, "the guard ran: {keys}");
         assert_eq!(
             s.eval("document.getElementById('host').shadowRoot.querySelectorAll('.keep').length")
                 .await,

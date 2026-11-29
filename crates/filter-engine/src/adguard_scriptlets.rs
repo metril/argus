@@ -5,18 +5,21 @@
 //! canonical one) and a self-contained function `function X(source, args) { ... }`. AdGuard's own
 //! injector calls it as `X(source, args)` with `source = {name, args, engine, version, verbose,
 //! uniqueId}` (`src/helpers/injector.ts`: `addCall` / `passSourceAndProps`); the function guards
-//! itself against running twice for one `uniqueId + name + args` per window.
+//! itself against running twice for one `uniqueId + name + args` per window (it skips the guard
+//! when `uniqueId` is empty, see [`UID_PLACEHOLDER`]).
 //!
 //! Entries whose canonical name Argus already aliases to a uBO scriptlet (the endorsed table in
-//! `formats::ext`) keep using the uBO code. The others become function resources named
-//! `ag:<canonical>.js`, wrapped so adblock-rust can call them with the rule's arguments:
+//! `formats::ext`) keep using the uBO code, unless the rule passes something uBO's scriptlet does
+//! not read like AdGuard's (`formats::scriptlet_needs_adguard_code`): those names get a resource
+//! too. The others become function resources named `ag:<canonical>.js`, wrapped so adblock-rust
+//! can call them with the rule's arguments:
 //!
 //! ```js
 //! function argusAg_name() {
 //!     const args = Array.prototype.slice.call(arguments);
 //!     function X(source, args) { /* AdGuard's code, unchanged */ }
 //!     X({ name: "name", args, engine: "corelibs", version: "2.6.0", verbose: false,
-//!         uniqueId: "argus" }, args);
+//!         uniqueId: "<random per process>" }, args);
 //! }
 //! ```
 //!
@@ -31,6 +34,15 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::scriptlet_resources::{validate_resources, DroppedResource, TRUSTED_PERMISSION};
+
+/// What the snapshot holds as the guard id (`source.uniqueId`). The bundled snapshot is loaded with
+/// a random per-process id in its place ([`bundled_adguard_snapshot`]): AdGuard's guard writes
+/// `Window.prototype.toString[uniqueId + name + "_" + args]` (non-enumerable, visible to
+/// `Object.getOwnPropertyNames`), so a fixed id would let a page name the product or pre-set the
+/// key to disable a scriptlet. An empty id would skip the guard (`if (source.uniqueId)`), but
+/// adblock-rust only de-duplicates identical calls within one injected bundle, not a bundle
+/// injected twice into a document, which the guard still has to stop.
+pub const UID_PLACEHOLDER: &str = "__ARGUS_AG_UID__";
 
 /// Prefix of the resource names (`ag:<name>.js`) and of the `+js()` name a rule is rewritten to.
 pub const AG_PREFIX: &str = "ag:";
@@ -94,15 +106,17 @@ fn wrap(canonical: &str, version: &str, func: &str, fname: &str) -> String {
          const args = Array.prototype.slice.call(arguments);\n\
          {func}\n\
          {fname}({{ name: {name}, args: args, engine: \"corelibs\", version: {ver}, verbose: false, \
-         uniqueId: \"argus\" }}, args);\n}}",
+         uniqueId: \"{uid}\" }}, args);\n}}",
         id = wrapper_ident(canonical),
+        uid = UID_PLACEHOLDER,
         name = q(canonical),
         ver = q(version),
     )
 }
 
-/// Convert AdGuard's `scriptlets.corelibs.json`. `endorsed` says whether a canonical name already
-/// has a uBO scriptlet (those entries keep their names but get no resource of their own).
+/// Convert AdGuard's `scriptlets.corelibs.json`. `endorsed` says whether a canonical name needs no
+/// function resource of its own: it has an endorsed uBO scriptlet and no argument shape that only
+/// AdGuard's code reads as documented (those entries keep their names but get no resource).
 pub fn convert_adguard_scriptlets(
     corelibs_json: &str,
     commit: &str,
@@ -168,7 +182,38 @@ pub fn adguard_snapshot_to_json(s: &AdguardSnapshot) -> Result<String, serde_jso
     serde_json::to_string(s)
 }
 
-/// The bundled snapshot (empty when the `bundled-ubo-resources` feature is off).
+/// A random id for this process (see [`UID_PLACEHOLDER`]); `RandomState` is seeded by the OS.
+fn process_unique_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let word = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    format!("{:016x}{:016x}", word(), word())
+}
+
+impl AdguardSnapshot {
+    /// The snapshot with this process's random guard id in place of [`UID_PLACEHOLDER`], the form
+    /// every consumer of the resources must load (the bundled copy is already in it).
+    pub fn with_process_guard_id(mut self) -> Self {
+        let uid = process_unique_id();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        for r in &mut self.resources {
+            if let Some(text) = b64
+                .decode(&r.content)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+            {
+                r.content = b64.encode(text.replace(UID_PLACEHOLDER, &uid));
+            }
+        }
+        self
+    }
+}
+
+/// The bundled snapshot (empty when the `bundled-ubo-resources` feature is off), with this
+/// process's random guard id.
 pub fn bundled_adguard_snapshot() -> &'static AdguardSnapshot {
     static S: OnceLock<AdguardSnapshot> = OnceLock::new();
     S.get_or_init(|| {
@@ -176,8 +221,23 @@ pub fn bundled_adguard_snapshot() -> &'static AdguardSnapshot {
         if json.is_empty() {
             return AdguardSnapshot::default();
         }
-        serde_json::from_str(json).expect("bundled adguard-scriptlets.json is valid")
+        serde_json::from_str::<AdguardSnapshot>(json)
+            .expect("bundled adguard-scriptlets.json is valid")
+            .with_process_guard_id()
     })
+}
+
+/// Does the bundled snapshot hold a function resource for the AdGuard scriptlet `canonical`?
+pub(crate) fn has_adguard_resource(canonical: &str) -> bool {
+    static S: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    S.get_or_init(|| {
+        bundled_adguard_snapshot()
+            .resources
+            .iter()
+            .map(|r| r.name.clone())
+            .collect()
+    })
+    .contains(&format!("{AG_PREFIX}{canonical}.js"))
 }
 
 /// Every AdGuard scriptlet name (canonical or alias, as written) -> its canonical name.
@@ -235,13 +295,96 @@ pub fn bundled_extras_json() -> &'static str {
     })
 }
 
+/// `id` of a resource name or alias for comparisons: no `.js`, as adblock-rust resolves them.
+fn bare(id: &str) -> &str {
+    id.trim_end_matches(".js")
+}
+
+fn is_adguard_id(id: &str) -> bool {
+    id.to_ascii_lowercase().starts_with(AG_PREFIX)
+}
+
+/// The bundled uBO scriptlet library (empty when not bundled).
+fn bundled_ubo_library() -> &'static [Resource] {
+    static L: OnceLock<Vec<Resource>> = OnceLock::new();
+    L.get_or_init(|| {
+        let json = crate::bundled::BUNDLED_RESOURCES_JSON;
+        if json.is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(json).expect("bundled ubo-resources.json is valid")
+    })
+}
+
+/// Add to `all` every scriptlet the converter can route a rule to (an endorsed alias target, or a
+/// uBO scriptlet by its own spelling: any non-`.fn` resource of the bundled uBO library) that the
+/// library lacks, with its `.fn` dependencies. Routing is decided at conversion time against the
+/// bundled library, so a refreshed one that dropped a target would leave converted rules with
+/// nothing to run. Returns the missing targets.
+fn fill_missing_targets(all: &mut Vec<Resource>) -> Vec<String> {
+    let mut have: std::collections::HashSet<String> = all
+        .iter()
+        .flat_map(|r| std::iter::once(&r.name).chain(&r.aliases))
+        .map(|n| bare(n).to_string())
+        .collect();
+    let mut missing = Vec::new();
+    let mut deps: Vec<String> = Vec::new();
+    for r in bundled_ubo_library()
+        .iter()
+        .filter(|r| !r.name.ends_with(".fn"))
+    {
+        let absent: Vec<&String> = std::iter::once(&r.name)
+            .chain(&r.aliases)
+            .filter(|n| !have.contains(bare(n)))
+            .collect();
+        if absent.is_empty() {
+            continue;
+        }
+        missing.extend(absent.iter().map(|n| bare(n).to_string()));
+        let mut add = r.clone();
+        add.aliases.retain(|a| !have.contains(bare(a)));
+        if have.contains(bare(&add.name)) {
+            // Only some spellings are gone: the first absent one carries the code.
+            add.name = add.aliases.remove(0);
+        }
+        have.extend(
+            std::iter::once(&add.name)
+                .chain(&add.aliases)
+                .map(|n| bare(n).to_string()),
+        );
+        deps.extend(add.dependencies.iter().cloned());
+        all.push(add);
+    }
+    while let Some(d) = deps.pop() {
+        if have.contains(bare(&d)) {
+            continue;
+        }
+        if let Some(r) = bundled_ubo_library().iter().find(|r| r.name == d) {
+            have.insert(bare(&r.name).to_string());
+            deps.extend(r.dependencies.iter().cloned());
+            all.push(r.clone());
+        }
+    }
+    missing
+}
+
 /// `base` (a uBO library, fetched or cached) with the bundled extras added: gaps are filled from
-/// the bundled redirects, and the `ag:` resources always come from the bundled snapshot (any
-/// `ag:` entry in `base`, e.g. from an older cache, is dropped), so a refresh can neither lose
-/// nor shadow them.
+/// the bundled redirects, and the `ag:` resources always come from the bundled snapshot (a name or
+/// alias in `base` that is an `ag:` id, in any case and with or without `.js`, is removed), so a
+/// refresh can neither lose nor shadow them. Scriptlets the converter can route to but `base`
+/// lacks come from the bundled uBO library (see [`fill_missing_targets`]); each is logged once at
+/// warn.
 pub fn merge_with_bundled_extras(base: &str) -> Result<String, serde_json::Error> {
     let mut all: Vec<Resource> = serde_json::from_str(base)?;
-    all.retain(|r| !r.name.starts_with(AG_PREFIX));
+    all.retain(|r| !is_adguard_id(&r.name));
+    for r in &mut all {
+        r.aliases.retain(|a| !is_adguard_id(a));
+    }
+    for t in fill_missing_targets(&mut all) {
+        tracing::warn!(
+            "scriptlet library lacks `{t}`: filled from the bundled uBlock Origin snapshot so converted rules still run"
+        );
+    }
     merge_resources_value(all)
 }
 
