@@ -869,7 +869,9 @@ impl ListService {
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);
-            let mut built = pool.install(|| build_set_checked(&list_inputs, Some(&known)));
+            let known_js = filter_engine::known_scriptlet_names(&resources);
+            let mut built =
+                pool.install(|| build_set_checked(&list_inputs, Some(&known), Some(&known_js)));
             drop(list_inputs);
             mark_trusted(&mut built.ext, &trusted_lists);
             // A blob the engine cannot load back (for example more rules than its flatbuffer

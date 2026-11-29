@@ -722,6 +722,11 @@ fn find_firefox() -> Option<PathBuf> {
 impl FfSession {
     /// `None` (after printing why) when there is no Firefox, unless `ARGUS_REQUIRE_BROWSER=1`.
     pub async fn start(rules: &[&str]) -> Option<FfSession> {
+        Self::start_full(rules, Resources::Minimal).await
+    }
+
+    /// As [`Self::start`], with the scriptlet/redirect library `resources` loaded.
+    pub async fn start_full(rules: &[&str], resources: Resources) -> Option<FfSession> {
         let Some(bin) = find_firefox() else {
             let msg = "no Firefox found (set ARGUS_FIREFOX=/path/to/firefox)";
             if common::env::var("REQUIRE_BROWSER").is_some_and(|v| v == "1") {
@@ -736,7 +741,7 @@ impl FfSession {
             .expect("start proxy");
         proxy
             .engine
-            .set_resources_from_json(&resources_json(Resources::Minimal))
+            .set_resources_from_json(&resources_json(resources))
             .expect("load scriptlet resources");
         let profile = tempfile::tempdir().expect("profile dir");
         let mport = std::net::TcpListener::bind("127.0.0.1:0")

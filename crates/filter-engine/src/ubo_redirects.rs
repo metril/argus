@@ -512,6 +512,17 @@ pub fn known_redirect_names(resources: &[Resource]) -> HashSet<String> {
         .collect()
 }
 
+/// Every scriptlet name and alias of the library (without `.js`, as the engine resolves them):
+/// what a `##+js(name)` rule can run. The built-in redirect resources are not scriptlets.
+pub fn known_scriptlet_names(resources: &[Resource]) -> HashSet<String> {
+    resources
+        .iter()
+        .filter(|r| is_scriptlet(r))
+        .flat_map(|r| std::iter::once(&r.name).chain(&r.aliases))
+        .map(|n| n.trim_end_matches(".js").to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

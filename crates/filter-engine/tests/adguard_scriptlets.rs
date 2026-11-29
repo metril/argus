@@ -662,3 +662,50 @@ fn report_and_viewer_show_ag_scriptlets_as_enforced() {
     let kinds: Vec<Kind> = c.records.iter().map(|r| r.kind).collect();
     assert_eq!(kinds, [Kind::Cosmetic, Kind::Extended]);
 }
+
+/// Every one of the 369 names the converter can route (with and without arguments) ends in a
+/// script from the bundled library as the service loads it, and none is reported missing.
+#[test]
+fn every_converted_name_injects_and_resolves() {
+    let snap = bundled_adguard_snapshot();
+    let names: Vec<&String> = snap.names.iter().flatten().collect();
+    let mut rules = String::new();
+    for (i, n) in names.iter().enumerate() {
+        rules.push_str(&format!("h{i}.test#%#//scriptlet('{n}')\n"));
+    }
+    let e = engine_with(&rules, true);
+    let json = merge_with_bundled_extras(BUNDLED_RESOURCES_JSON).unwrap();
+    let res: Vec<adblock::resources::Resource> = serde_json::from_str(&json).unwrap();
+    let known = filter_engine::known_scriptlet_names(&res);
+    let built = filter_engine::build_set_checked(
+        &[ListInput {
+            id: "l".into(),
+            content: rules.clone(),
+            format: ListFormat::Adguard,
+            allowlist: false,
+            trusted: true,
+            includes: Default::default(),
+            source_url: None,
+        }],
+        None,
+        Some(&known),
+    );
+    assert_eq!(
+        built.reports[0].scriptlet_missing_names,
+        Vec::<String>::new()
+    );
+    assert_eq!(built.reports[0].scriptlet_missing, 0);
+    let mut bad = vec![];
+    for (i, n) in names.iter().enumerate() {
+        let js = e
+            .cosmetic_for(&format!("https://h{i}.test/"))
+            .injected_script;
+        if js.is_empty() {
+            bad.push(format!(
+                "{n} => {}",
+                one(&format!("a.test#%#//scriptlet('{n}')")).rules.trim()
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{} fail: {bad:#?}", bad.len());
+}

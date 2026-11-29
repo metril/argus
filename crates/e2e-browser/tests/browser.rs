@@ -28,13 +28,16 @@ macro_rules! browser_test {
 /// `FfSession`, `$br` is `"chromium"` / `"firefox"`); each is skipped without its browser.
 macro_rules! dual_test {
     ($name:ident, $rules:expr, |$s:ident, $br:ident| $body:block) => {
+        dual_test!($name, Resources::Minimal, $rules, |$s, $br| $body);
+    };
+    ($name:ident, $res:expr, $rules:expr, |$s:ident, $br:ident| $body:block) => {
         mod $name {
             use super::*;
             #[allow(unused_variables)]
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             async fn chromium() {
                 let rules: &[&str] = &$rules;
-                let Some($s) = Session::start(rules).await else {
+                let Some($s) = Session::start_full(EntryMode::Explicit, rules, $res).await else {
                     return;
                 };
                 let $br = "chromium";
@@ -48,7 +51,7 @@ macro_rules! dual_test {
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             async fn firefox() {
                 let rules: &[&str] = &$rules;
-                let Some($s) = FfSession::start(rules).await else {
+                let Some($s) = FfSession::start_full(rules, $res).await else {
                     return;
                 };
                 let $br = "firefox";
@@ -1761,16 +1764,18 @@ async fn adguard_scriptlets_run_in_the_page() {
 // that shadows `document.currentScript`; none of the injected code may read the property that way.
 const CLOBBER_FRAME: &str = "<!doctype html><title>t</title><iframe id=f srcdoc=\"<img name=currentScript data-r=evil>\"></iframe>";
 
-// The extended-rule script still runs in the frame (it finds its runtime through the pinned getter).
+// The extended-rule runtime still runs in the frame: a scriptlet AdGuard alone has (`ag:` function
+// resource, so the bundled library is loaded) sets a global in it.
 dual_test!(
     a_named_element_cannot_stand_in_for_the_current_script_in_a_frame,
-    ["csp.test#%#window.__extRan = 'yes';"],
+    Resources::Bundled,
+    ["csp.test#%#//scriptlet('set-popads-dummy')"],
     |s, br| {
         s.origin.route("/", MockResponse::html(CLOBBER_FRAME));
         s.goto(&s.url("csp.test", "/")).await;
         s.wait_for(
-            "the frame's extended-rule script",
-            "(() => { const w = document.getElementById('f').contentWindow; return w && w.__extRan === 'yes'; })()",
+            "the frame's scriptlet",
+            "(() => { const w = document.getElementById('f').contentWindow; return w && typeof w.PopAds === 'object'; })()",
         )
         .await;
         assert_eq!(
