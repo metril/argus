@@ -36,6 +36,12 @@ fn cosmetic_parts(line: &str) -> Option<(usize, &str)> {
     (!sel.is_empty() && !sel.starts_with("+js(")).then_some((at, sel))
 }
 
+/// A rule whose domains are all negated (`~a.com##div[x]`) is a generic rule with exceptions;
+/// adblock-rust keeps it with the generic ones.
+fn only_negated(domains: &str) -> bool {
+    domains.split(',').all(|d| d.trim().starts_with('~'))
+}
+
 fn hash(rule: &str) -> u64 {
     // Stable across builds and platforms (DefaultHasher is not), since the table is persisted.
     let d = Sha256::digest(rule.as_bytes());
@@ -54,7 +60,7 @@ impl RuleOrigins {
                     // adblock-rust keeps a generic selector that starts with `.` or `#` apart (the
                     // page asks for it by class or id, `hidden_class_id_selectors`) and a generic
                     // procedural one nowhere: only the rest merges with a site's own rules.
-                    if at == 0 {
+                    if at == 0 || only_negated(&r.trim()[..at]) {
                         if !sel.starts_with(['.', '#']) {
                             generic.insert(sel);
                         }
@@ -246,5 +252,25 @@ mod tests {
             ]
         );
         assert_eq!(RuleOrigins::from_bytes(&o.to_bytes()).unwrap(), o);
+    }
+
+    /// `~a.test##x` is generic (a hide with an exception for a.test), not a site's own rule.
+    #[test]
+    fn a_rule_with_only_negated_domains_is_generic() {
+        let o = RuleOrigins::build(
+            vec!["a".into()],
+            [
+                (0, "~a.test##div[x]"),
+                (0, "b.test##div[x]"),
+                (0, "~a.test,~c.test##div[y]"),
+                (0, "d.test,~e.test##div[y]"),
+                (0, "~a.test##div[z]"),
+                (0, "f.test##div[w]"),
+            ]
+            .into_iter(),
+        );
+        // `div[x]` and `div[y]` have a generic rule: the site rules that share them are kept; the
+        // negated-only rules are not kept (they are the generic ones); `div[w]` has none.
+        assert_eq!(o.overlap(), ["b.test##div[x]", "d.test,~e.test##div[y]"]);
     }
 }

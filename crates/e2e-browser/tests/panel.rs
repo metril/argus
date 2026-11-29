@@ -251,6 +251,57 @@ panel_test!(
     }
 );
 
+// The page token authorises the panel-state and class/id beacon calls for the host. A page that
+// runs before anything of ours (patched `fetch`, a MutationObserver on the document from its very
+// first script) must never get it: not in a request, an attribute or a script tag's text.
+panel_test!(
+    a_page_that_patches_fetch_and_observes_the_head_never_sees_the_token,
+    PanelAuth::Pin,
+    |s, _sites| {
+        // The page's own first script (anything a page can run comes after our head and boot).
+        let spy = format!(
+            "<script>{}</script>",
+            "(() => { const log = window.__seen = { fetch: [], nodes: [] };                   const of = window.fetch;                   window.fetch = function (u, o) { log.fetch.push(String(u && u.url || u) + ' ' + JSON.stringify(o && o.headers || {})); return of.apply(this, arguments); };                   const grab = (n) => { if (n.nodeType === 1 && n.tagName === 'SCRIPT' && n.getAttribute('data-k')) { const f = window[n.getAttribute('data-k')]; log.taken = typeof f === 'function' ? typeof f() : 'no function'; } if (n.nodeType === 1) log.nodes.push(n.tagName + ' ' + n.getAttributeNames().map(a => a + '=' + n.getAttribute(a)).join(' ') + ' | ' + n.textContent.slice(0, 4000)); };                   new MutationObserver((rs) => { for (const r of rs) { for (const n of r.addedNodes) grab(n); if (r.type === 'attributes') grab(r.target); } })                     .observe(document, { childList: true, subtree: true, attributes: true });                 })();"
+        );
+        routes(&s, &spy);
+        s.goto(&s.url("sp.test", "/")).await;
+        blocked_reported(&s).await;
+        hotkey(&s).await;
+        // The panel got its state, so the token worked for it.
+        wait_text(&s, "the blocked source", "cdn.test").await;
+        let seen = s.eval("JSON.stringify(window.__seen)").await;
+        let seen = seen.as_str().unwrap();
+        assert!(
+            !seen.contains("X-Adblock-Token"),
+            "a request carrying the token reached the page's fetch: {seen}"
+        );
+        assert!(
+            !seen.contains("data-t="),
+            "a tag carried the token as an attribute: {seen}"
+        );
+        // Nothing the page's observer was handed (the config element, the panel's inline script) still holds text with the token.
+        assert!(
+            !seen.contains("\\\"t\\\":") && !seen.contains("argusHand"),
+            "an observer read the config or the panel script: {seen}"
+        );
+        let v: Value = serde_json::from_str(seen).unwrap();
+        assert_eq!(
+            v["fetch"].as_array().map(Vec::len),
+            Some(0),
+            "no request of ours went through the page's fetch: {seen}"
+        );
+        assert_eq!(
+            v["taken"], "undefined",
+            "a page script took the panel's hand-over: {seen}"
+        );
+        assert_eq!(
+            s.eval("document.querySelectorAll('script[data-t], script[data-k], #__ab_cfg').length")
+                .await,
+            0
+        );
+    }
+);
+
 panel_test!(
     allow_flow_through_the_confirmation_origin_ends_with_the_script_running,
     PanelAuth::Pin,

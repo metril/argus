@@ -276,7 +276,7 @@ impl Injection {
         let call = |kind: &str, name: &str, args: &[String]| {
             let a: Vec<String> = args.iter().map(|x| js_str(x)).collect();
             format!(
-                "(function(){{try{{var r=self[document.currentScript.getAttribute('data-r')];r&&r.run({},{},[{}])}}catch(e){{}}}})()",
+                "(function(){{try{{var r=self[Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r')];r&&r.run({},{},[{}])}}catch(e){{}}}})()",
                 js_str(kind),
                 js_str(name),
                 a.join(",")

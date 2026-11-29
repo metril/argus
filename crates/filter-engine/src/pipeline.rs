@@ -31,6 +31,18 @@ pub struct ListInput {
 }
 
 impl ListInput {
+    /// Is the list written in AdGuard syntax: a forced AdGuard format, a raw AdGuard source or an
+    /// AdGuard-product build on `filters.adtidy.org` (see [`crate::formats::url_is_adguard_syntax`]).
+    /// Never decided by the list id or by sniffing the text: AdGuard's `/extension/ublock/` builds
+    /// are uBO syntax whatever their id.
+    pub fn adguard_syntax(&self) -> bool {
+        (!self.allowlist && self.format == ListFormat::Adguard)
+            || self
+                .source_url
+                .as_deref()
+                .is_some_and(crate::formats::url_is_adguard_syntax)
+    }
+
     /// Preprocessor origin of this list.
     pub fn origin(&self) -> Origin {
         self.source_url
@@ -344,7 +356,7 @@ pub fn build_set_checked(
                     includes: i.includes.clone(),
                     trusted: i.trusted,
                     origin: i.origin(),
-                    adguard_syntax: is_adguard_origin(i) || i.origin() == Origin::AdguardRaw,
+                    adguard_syntax: i.adguard_syntax(),
                     ..Default::default()
                 },
             )
@@ -698,6 +710,28 @@ mod tests {
         );
         let l = |id: &str| input(id, "", ListFormat::Auto, false);
         assert!(is_adguard_origin(&l("adguard-base")));
+        // The `##` semantics follow what the list is, not its id.
+        let from = |id: &str, url: &str, f: ListFormat| {
+            let mut i = input(id, "", f, false);
+            i.source_url = Some(url.into());
+            i
+        };
+        let ub = "https://filters.adtidy.org/extension/ublock/filters/2.txt";
+        let ch = "https://filters.adtidy.org/extension/chromium/filters/2.txt";
+        assert!(!from("adguard-base", ub, ListFormat::Ubo).adguard_syntax());
+        assert!(
+            !l("adguard-base").adguard_syntax(),
+            "an id alone is not a signal"
+        );
+        assert!(from("custom-1", ch, ListFormat::Auto).adguard_syntax());
+        assert!(from("adguard-base", ch, ListFormat::Ubo).adguard_syntax());
+        assert!(input("x", "", ListFormat::Adguard, false).adguard_syntax());
+        assert!(from(
+            "x",
+            "https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/a.txt",
+            ListFormat::Auto
+        )
+        .adguard_syntax());
         let forced = input("x", "", ListFormat::Adguard, false);
         assert!(is_adguard_origin(&forced));
         // Auto-detected AdGuard syntax does not count.

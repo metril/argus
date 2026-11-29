@@ -6,9 +6,20 @@
 (function () {
 "use strict";
 var W = window, D = document, KEY = Symbol.for("adblock.panel");
-/* The page token comes in the `data-t` of this script's own tag (the page's config element is gone by now); the tag is removed. */
-var tok = "";
-try { var me = D.currentScript; tok = (me && me.getAttribute("data-t")) || ""; if (me) me.remove(); } catch (e) { /* ignore */ }
+/* The page token never reaches this script: boot (boot.js `openPanel`) names a one-shot function in this tag's `data-k`; it hands back `state(url)` (a POST to /__adblock__/panel/state through boot's captured `fetch`)
+   only while this very tag is the current script. The tag is removed here. Fallbacks for a boot cached from an earlier build (no `data-k`): the `data-t` of this tag, then the `t` of the page's config element (an old
+   boot leaves it in place; the current one removes it, so nothing long-lived is readable by the page). */
+var tok = "", hand = null;
+try {
+  var g = Object.getOwnPropertyDescriptor(Document.prototype, "currentScript"), me = g && g.get ? g.get.call(D) : null;
+  if (me) {
+    var k = me.getAttribute("data-k");
+    if (k && typeof W[k] === "function") { hand = W[k](); }
+    tok = me.getAttribute("data-t") || "";
+    me.remove();
+  }
+  if (!hand && !tok) { var ce = D.getElementById("__ab_cfg"); tok = (ce && JSON.parse(ce.textContent).t) || ""; }
+} catch (e) { /* ignore */ }
 if (W[KEY]) { W[KEY](); return; }
 var TTLS = [["5m", "5 minutes"], ["1h", "1 hour"], ["1d", "1 day"], ["restart", "Until restart"], ["forever", "Permanent"]];
 var PRESETS = [["default", "Default"], ["trusted", "Trusted"], ["untrusted", "Untrusted"]];
@@ -41,9 +52,9 @@ function h(tag, props, kids) {
 }
 function b64url(s) { return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
 function fetchState() {
-  return fetch("/__adblock__/panel/state", { method: "POST", credentials: "omit", cache: "no-store",
-    headers: { "Content-Type": "application/json", "X-Adblock-Token": tok }, body: JSON.stringify({ url: location.href }) })
-    .then(function (r) { if (!r.ok) { throw new Error("HTTP " + r.status); } return r.json(); });
+  var p = hand ? hand.state(location.href) : fetch("/__adblock__/panel/state", { method: "POST", credentials: "omit", cache: "no-store",
+    headers: { "Content-Type": "application/json", "X-Adblock-Token": tok }, body: JSON.stringify({ url: location.href }) });
+  return p.then(function (r) { if (!r.ok) { throw new Error("HTTP " + r.status); } return r.json(); });
 }
 var lastJ = "";
 function refresh() {

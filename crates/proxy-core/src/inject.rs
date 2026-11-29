@@ -470,16 +470,15 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
 /// from the `data-r` attribute of the bundle's own `<script>` tag, which is removed afterwards.
 /// The bundle is a function the boot script can hand to friendly frames (about:blank, srcdoc,
 /// blob:): it is exposed as the runtime's `sl` before it runs, and finds its frame's name in the
-/// frame script's own `data-r` the same way. AdGuard's once-per-window guard keys
+/// frame script's own name, which boot hands to `sl` as its argument (`argusGuardId`). AdGuard's once-per-window guard keys
 /// (`argusGuardId + name + args` on `Window.prototype.toString`) use that name as the id: random
 /// per document, one value for all runs in a window, never one that repeats across pages.
 pub(crate) fn wrap_scriptlets(js: &str) -> String {
     format!(
-        "(function(){{\nvar s=document.currentScript,n=(s&&s.getAttribute('data-r'))||'';\n\
-var sl=function(){{\nconst scriptletGlobals = {{}};\n\
-const argusGuardId = (function(){{var c=document.currentScript;return (c&&c.getAttribute('data-r'))||'';}})();\n{js}\n}};\n\
+        "(function(){{\nvar s=Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document),n=(s&&s.getAttribute('data-r'))||'';\n\
+var sl=function(argusGuardId){{\nconst scriptletGlobals = {{}};\n{js}\n}};\n\
 try{{self[n].sl=sl;}}catch(e){{}}\n\
-try{{sl();}}finally{{try{{s.remove();}}catch(e){{}}}}\n}})();"
+try{{sl(n);}}finally{{try{{s.remove();}}catch(e){{}}}}\n}})();"
     )
 }
 
@@ -491,7 +490,7 @@ try{{sl();}}finally{{try{{s.remove();}}catch(e){{}}}}\n}})();"
 fn wrap_ext_script(js: &str) -> String {
     let text = json_ascii(&serde_json::Value::from(js).to_string());
     format!(
-        "(function(){{var s=document.currentScript,n=(s&&s.getAttribute('data-r'))||'';\
+        "(function(){{var s=Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document),n=(s&&s.getAttribute('data-r'))||'';\
 try{{self[n].xs={text};}}catch(e){{}}\
 try{{queueMicrotask(function(){{try{{s.remove();}}catch(e){{}}}});}}catch(e){{}}}})();\n{js}"
     )
@@ -750,12 +749,15 @@ mod tests {
     fn bundles_expose_their_text_for_friendly_frames() {
         let w = wrap_scriptlets("a();");
         assert!(
-            w.contains("var sl=function(){") && w.contains("[n].sl=sl;") && w.contains("sl();")
+            w.contains("var sl=function(argusGuardId){")
+                && w.contains("[n].sl=sl;")
+                && w.contains("sl(n);")
         );
         // Exposed before it runs, so a throwing scriptlet still reaches frames.
-        assert!(w.find("[n].sl=sl;") < w.find("try{sl();}"));
+        assert!(w.find("[n].sl=sl;") < w.find("try{sl(n);}"));
         // The id of AdGuard's once-per-window guard and the runtime's name come from the tag.
-        assert!(w.contains("const argusGuardId = ") && w.contains("getAttribute('data-r')"));
+        assert!(w.contains("getAttribute('data-r')") && !w.contains("=document.currentScript"));
+        assert!(!wrap_ext_script("x").contains("=document.currentScript"));
         let x = wrap_ext_script("window.q = \"</script>\";");
         assert!(
             x.ends_with("window.q = \"</script>\";"),

@@ -1757,6 +1757,65 @@ async fn adguard_scriptlets_run_in_the_page() {
     .await;
 }
 
+// A friendly frame whose markup is already there when the boot reaches it can hold a named element
+// that shadows `document.currentScript`; none of the injected code may read the property that way.
+const CLOBBER_FRAME: &str = "<!doctype html><title>t</title><iframe id=f srcdoc=\"<img name=currentScript data-r=evil>\"></iframe>";
+
+// The extended-rule runtime still runs in the frame (a scriptlet that only the page runtime has).
+dual_test!(
+    a_named_element_cannot_stand_in_for_the_current_script_in_a_frame,
+    ["csp.test#%#//scriptlet('prevent-popads-net')"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(CLOBBER_FRAME));
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "the frame's scriptlet",
+            "(() => { const w = document.getElementById('f').contentWindow; return w && typeof w.PopAds === 'object'; })()",
+        )
+        .await;
+        assert_eq!(
+            s.eval("!!document.getElementById('f').contentDocument.querySelector('img[name=currentScript]')")
+                .await,
+            true,
+            "{br}: the clobbering element is still there"
+        );
+    }
+);
+
+// AdGuard's once-per-window guard in the same frame keys on the frame's own runtime name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adguard_guard_in_a_clobbered_frame_uses_the_frames_name() {
+    let rules = ["csp.test##+js(ag:trusted-json-set, JSON.parse, s, replace:/a/aa/)"];
+    let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
+        return;
+    };
+    run_known("adguard_guard_in_a_clobbered_frame", async move {
+        s.origin.route("/", MockResponse::html(CLOBBER_FRAME));
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "the frame's guard",
+            "(() => { const w = document.getElementById('f').contentWindow; return w && w.Window.prototype.toString && Object.getOwnPropertyNames(w.Window.prototype.toString).length > 2; })()",
+        )
+        .await;
+        let r = s
+            .eval(
+                "(() => { const w = document.getElementById('f').contentWindow;
+                  const keys = Object.getOwnPropertyNames(w.Window.prototype.toString);
+                  const rt = Object.getOwnPropertyNames(w).find(n => { const d = Object.getOwnPropertyDescriptor(w, n);
+                    return d && !d.enumerable && 'value' in d && d.value && typeof d.value === 'object' && typeof d.value.run === 'function'; });
+                  return JSON.stringify({ own: keys.filter(k => rt && k.startsWith(rt)).length,
+                    evil: keys.filter(k => k.startsWith('evil')).length, s: w.JSON.parse('{\\\"s\\\":\\\"a\\\"}').s }); })()",
+            )
+            .await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert!(r["own"].as_u64().unwrap() >= 1, "{r}");
+        assert_eq!(r["evil"], 0, "the guard key is the frame's own: {r}");
+        assert_eq!(r["s"], "aa", "the scriptlet took effect once: {r}");
+        s.finish().await;
+    })
+    .await;
+}
+
 // ---- hostile lists ---------------------------------------------------------------------------------------
 
 // An untrusted list cannot loosen the site's own Permissions-Policy (`camera=*` after the site's

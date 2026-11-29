@@ -24,7 +24,7 @@ pub(crate) use abp::PreTokens;
 pub use abp::{
     ag_semantics, find_includes, legacy_ext_to_pseudo, preprocess_and_meta,
     preprocess_and_meta_for, split_cosmetic, split_option_tokens, split_options, split_pipe_tokens,
-    Cosmetic, Origin,
+    url_is_adguard_syntax, Cosmetic, Origin,
 };
 pub(crate) use abp::{convert_line_with, preprocess_trace, Pre, Rule};
 pub(crate) use ext::scriptlet_target;
@@ -55,7 +55,11 @@ pub use iplist::{IpRange, IpSet};
 /// 13: `##` rules of AdGuard's own lists carry them too, and exceptions are emitted in both the
 /// rewritten and the written form; the persisted rule table also lists the host-scoped cosmetic
 /// rules whose selector a generic rule shares (`RuleOrigins::overlap`).
-pub const CONVERTER_VERSION: u32 = 13;
+///
+/// 14: whether `##` rules carry AdGuard's semantics follows the list's URL (AdGuard-product builds,
+/// not `/extension/ublock/`) instead of an `adguard-` id; a host-scoped rule whose domains are all
+/// negated is generic and no longer counts for the overlap table.
+pub const CONVERTER_VERSION: u32 = 14;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;
@@ -252,8 +256,8 @@ pub struct ConvertOptions {
     pub trusted: bool,
     /// Where the list comes from; decides the `!#if` tokens and whether `!+` hints apply.
     pub origin: Origin,
-    /// The list is AdGuard's own (an `adguard-` list, a forced AdGuard format, or a raw AdGuard
-    /// source: never decided by sniffing the syntax). `##` and `#@#` rules with `:xpath` or
+    /// The list is written in AdGuard syntax (a forced AdGuard format, a raw AdGuard source or an
+    /// AdGuard-product build on `filters.adtidy.org`; never decided by the id or by sniffing). `##` and `#@#` rules with `:xpath` or
     /// `:matches-css` then carry AdGuard's meaning, as the `#?#` family always does.
     pub adguard_syntax: bool,
     /// Record which source line produced each rule, skip and error (non-ABP formats; see

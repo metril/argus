@@ -32,8 +32,8 @@ try{if(document.featurePolicy&&document.featurePolicy.allowsFeature){var o=docum
 'debug-on-property-read':function(a){if(a[0])trap(a[0],function(){debugger;});},
 'debug-on-property-write':function(a){if(a[0])trap(a[0],null,function(){debugger;});},
 'debug-current-inline-script':function(a){
-if(!a[0])return;var me=document.currentScript;
-trap(a[0],function(){var c=document.currentScript;if(c&&c!==me&&!c.src)debugger;});},
+if(!a[0])return;var me=cs();
+trap(a[0],function(){var c=cs();if(c&&c!==me&&!c.src)debugger;});},
 'set-popads-dummy':function(){['PopAds','popns'].forEach(function(n){try{delete W[n];}catch(e){}def(W,n,{configurable:true,get:function(){return{};},set:noop});});},
 'prevent-popads-net':function(){['PopAds','popns'].forEach(function(n){def(W,n,{configurable:false,get:function(){return{};},set:noop});});},
 'prevent-adfly':function(){

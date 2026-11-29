@@ -642,6 +642,36 @@ impl Origin {
     }
 }
 
+/// Is the list at `url` written in AdGuard syntax (so its `##` / `#@#` rules carry AdGuard's
+/// meaning for `:matches-css` and a target-less `:xpath`, see [`ConvertOptions::adguard_syntax`])?
+/// True for a raw AdGuard source ([`Origin::AdguardRaw`]) and for the `filters.adtidy.org` builds
+/// made for AdGuard's own products (`/extension/{chromium,firefox,edge,opera,safari}/`,
+/// `/windows/`, `/mac/`, `/android/`, `/ios/`, `/linux/`, `/cli/`). `/extension/ublock/` builds are
+/// AdGuard's translation to uBO syntax (extended `#?#` rules come out as `##`, `#$?#{remove}` as
+/// `:remove()`, argument text untouched) and read as uBO's. Anything else is uBO syntax.
+pub fn url_is_adguard_syntax(url: &str) -> bool {
+    if Origin::of_url(url) == Origin::AdguardRaw {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().map(|h| h.trim_end_matches('.')) != Some("filters.adtidy.org")
+    {
+        return false;
+    }
+    let mut seg = u.path_segments().into_iter().flatten();
+    match seg.next() {
+        Some("extension") => matches!(
+            seg.next(),
+            Some("chromium" | "firefox" | "edge" | "opera" | "safari")
+        ),
+        Some("windows" | "mac" | "android" | "ios" | "linux" | "cli") => true,
+        _ => false,
+    }
+}
+
 /// The preprocessor environment of one list.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreTokens {
@@ -2651,6 +2681,42 @@ mod tests {
         // FiltersDownloader `resolveConditionConstant`: anything not defined is false.
         let t = "!#if env_newthing\nyes\n!#else\nelse\n!#endif\n";
         assert_eq!(active(t, Origin::AdguardRaw, false), ["else"]);
+    }
+
+    #[test]
+    fn syntax_family_of_url_table() {
+        // `/extension/ublock/` is AdGuard's translation to uBO syntax; the other product builds and
+        // raw sources are AdGuard syntax. Evidence: the same filter 2 in both builds holds
+        // `site##sel:matches-css(...)` (ublock) where chromium has `site#?#sel:matches-css(...)`.
+        let cases = [
+            ("https://filters.adtidy.org/extension/ublock/filters/2.txt", false),
+            ("https://filters.adtidy.org/extension/ublock/filters/3.txt", false),
+            ("https://filters.adtidy.org/extension/chromium/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/chromium/filters/3.txt", true),
+            ("https://filters.adtidy.org/extension/firefox/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/edge/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/opera/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/safari/filters/2.txt", true),
+            ("https://filters.adtidy.org/windows/filters/2.txt", true),
+            ("https://filters.adtidy.org/mac/filters/2.txt", true),
+            ("https://filters.adtidy.org/android/filters/2.txt", true),
+            ("https://filters.adtidy.org/ios/filters/2.txt", true),
+            ("https://filters.adtidy.org/cli/filters/2.txt", true),
+            ("https://filters.adtidy.org/", false),
+            ("https://filters.adtidy.org/extension/", false),
+            ("https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/BaseFilter/sections/adservers.txt", true),
+            ("https://filters.adguard.com/filters/2.txt", true),
+            ("https://easylist.to/easylist/easylist.txt", false),
+            ("https://ublockorigin.github.io/uAssets/filters/filters.min.txt", false),
+            ("https://example.com/filters.adtidy.org/windows/filters/2.txt", false),
+            ("https://filters.adtidy.org.evil.test/windows/filters/2.txt", false),
+            ("https://evil.test\\@filters.adtidy.org/windows/filters/2.txt", false),
+            ("file:///extension/chromium/filters/2.txt", false),
+            ("not a url", false),
+        ];
+        for (url, want) in cases {
+            assert_eq!(url_is_adguard_syntax(url), want, "{url}");
+        }
     }
 
     #[test]

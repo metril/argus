@@ -198,12 +198,15 @@ describe('friendly frames', () => {
 
   function fakeFrame(href: string) {
     let script: any = null;
+    let seen = '';
+    let view: any = null;
     const doc: any = {
-      documentElement: { appendChild: (s: any) => { script = s; } },
+      documentElement: { appendChild: (s: any) => { script = s; seen = s.textContent; } },
       head: null,
       createElement: (): any => ({ setAttribute(this: any, k: string, v: string) { this[k] = v; }, remove() {} }),
     };
-    return { win: { document: doc, location: { href } } as any, injected: () => script };
+    // The text is what the script held when it was inserted: the boot clears it right after (the page's observers get an empty tag).
+    return { win: { document: doc, location: { href } } as any, injected: () => (script ? (view ||= Object.assign(Object.create(script), { textContent: seen })) : null), left: () => script?.textContent };
   }
 
   it('injects scriptlets, boot and the page config into about:blank, srcdoc and blob: documents', () => {
@@ -212,10 +215,11 @@ describe('friendly frames', () => {
     w[RT].sl = new Function('return function(){window.__sl=1}')();
     w[RT].xs = 'window.__xs=1;';
     for (const href of ['about:blank', 'about:srcdoc', 'blob:https://page.test/1']) {
-      const { win, injected } = fakeFrame(href);
+      const { win, injected, left } = fakeFrame(href);
       w[RT].frame(win);
       const s = injected();
       expect(s, href).toBeTruthy();
+      expect(left(), 'the token is not left in the tag').toBe('');
       const code: string = s.textContent;
       expect(() => new Function(code), href).not.toThrow();
       expect(code).toContain('function argusBoot(cfg0,nonce0,base0,css0)');

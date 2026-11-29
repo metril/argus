@@ -240,6 +240,33 @@ fn generic_hides(
     c.hide_selectors
 }
 
+/// Selectors one of the profile's engines gives the page through a rule of its own host that the
+/// other engine has as a generic rule (a user's `site##div[x]` over a list's `##div[x]`, or the
+/// reverse): the page's own, though neither engine's overlap table (built against its own generic
+/// rules) can tell.
+fn cross_overlap(
+    base: &filter_engine::SharedEngine,
+    overlay: &filter_engine::SharedEngine,
+    url: &str,
+) -> Vec<String> {
+    let own = |e: &filter_engine::SharedEngine, other: &filter_engine::SharedEngine| {
+        let other_g = other.generic_cosmetics();
+        if other_g.is_empty() {
+            return Vec::new();
+        }
+        let g = e.generic_cosmetics();
+        let c = e.cosmetic_for(url);
+        c.hide_selectors
+            .into_iter()
+            .chain(c.procedural_actions)
+            .filter(|s| !g.contains(s) && other_g.contains(s))
+            .collect::<Vec<_>>()
+    };
+    let mut out = own(overlay, base);
+    out.extend(own(base, overlay));
+    out
+}
+
 /// What the engines decided about a request that goes on to a connection of its own.
 #[derive(Default)]
 pub struct UpgradeVerdict {
@@ -2876,6 +2903,7 @@ impl ProxyContext {
                     specific.extend(prof.engine.site_overlap(&url));
                     if let Some(ov) = prof.overlay.as_ref().filter(|o| o.is_enabled()) {
                         specific.extend(ov.site_overlap(&url));
+                        specific.extend(cross_overlap(&prof.engine, ov, &url));
                     }
                 }
                 // Scriptlet calls from extended rules (generic `##+js()`, AdGuard-only ones): the
@@ -3652,6 +3680,23 @@ mod cosmetic_merge_tests {
         let mut other = base.cosmetic_for("https://other.test/");
         merge_cosmetics(&mut other, ov.cosmetic_for("https://other.test/"));
         assert!(other.hide_selectors.is_empty());
+    }
+
+    #[test]
+    fn a_user_site_rule_over_a_list_generic_rule_is_the_sites_own() {
+        use super::cross_overlap;
+        let base = engine("##div[x]\nother.test##div[y]\n");
+        let ov = overlay_from_rules("site.test##div[x]\n##div[y]\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cross_overlap(&base, &ov, "https://site.test/"),
+            ["div[x]"],
+            "the user's site rule matches the list's generic one"
+        );
+        // The other way: a list's site rule matches the user's generic rule.
+        assert_eq!(cross_overlap(&base, &ov, "https://other.test/"), ["div[y]"]);
+        assert!(cross_overlap(&base, &ov, "https://plain.test/").is_empty());
     }
 
     #[test]

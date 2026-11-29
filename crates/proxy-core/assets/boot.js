@@ -5,8 +5,14 @@
 /* The page's config is an inline JSON element, read once and removed (it holds a page token and the runtime's name); a friendly
    frame gets the object as an argument. Nothing here is the same in two documents: `cfg.r`, the runtime's name, is random per
    document (a window that outlives a document keeps its name, see `winNames`). */
-var me=document.currentScript,RAF=Reflect.apply,cry=crypto,gRV=cry.getRandomValues,FTS=Function.prototype.toString;
-var cfg=cfg0||{};if(!cfg0){var ce=document.getElementById('__ab_cfg');try{cfg=JSON.parse(ce.textContent)||{};}catch(e){}try{ce.remove();}catch(e){}}
+var RAF=Reflect.apply,cry=crypto,gRV=cry.getRandomValues,FTS=Function.prototype.toString,FETCH=window.fetch,RDP=Reflect.defineProperty,RDEL=Reflect.deleteProperty;
+/* `document.currentScript` is read only through the native getter: a named element (`<img name=currentScript>`) in a document whose markup is already there (a srcdoc frame) shadows the property. */
+var gCS=Object.getOwnPropertyDescriptor(Document.prototype,'currentScript');
+function cs(){return gCS&&gCS.get?RAF(gCS.get,document,[]):null;}
+var me=cs();
+/* Everything a request that carries the page token goes through is captured here, before any page script: `fetch`, and for the panel the element/DOM built-ins. */
+var mkEl=Document.prototype.createElement,apC=Node.prototype.appendChild,stA=Element.prototype.setAttribute,rmE=Element.prototype.remove,AEL=EventTarget.prototype.addEventListener;
+var cfg=cfg0||{};if(!cfg0){var ce=document.getElementById('__ab_cfg');try{cfg=JSON.parse(ce.textContent)||{};}catch(e){}/* A page's MutationObserver is handed the removed node later: its text must be empty by then. */try{ce.firstChild.data='';}catch(e){}try{ce.remove();}catch(e){}}
 /* A page cached from an earlier build has no name in its config: take one. */
 function rnd(){var u=new Uint8Array(11),A='abcdefghijklmnopqrstuvwxyz',AN=A+'0123456789',n;RAF(gRV,cry,[u]);
 n=A.charAt(u[0]%26);for(var i=1;i<11;i++)n+=AN.charAt(u[i]%36);return n;}
@@ -26,7 +32,7 @@ for(var k in ARGUS_NATIVES){if(Object.prototype.hasOwnProperty.call(ARGUS_NATIVE
 var reported={},pend=[],tm=null;
 function report(name){if(reported[name])return;reported[name]=1;pend.push('unsupported scriptlet '+name);if(!tm)tm=setTimeout(flush,0);}
 function flush(){tm=null;var u=pend;pend=[];
-try{fetch(base+'/__adblock__/cc',{method:'POST',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:pageUrl.slice(0,2000),unsupported:u}),credentials:'omit',cache:'no-store'}).catch(function(){});}catch(e){}}
+try{RAF(FETCH,window,[base+'/__adblock__/cc',{method:'POST',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:pageUrl.slice(0,2000),unsupported:u}),credentials:'omit',cache:'no-store'}]).catch(function(){});}catch(e){}}
 rt.run=function(kind,name,args){var f=Object.prototype.hasOwnProperty.call(NATIVE,name)?NATIVE[name]:null;if(!f){report(String(name).slice(0,64));return;}try{f(args||[]);}catch(e){}};
 try{Object.defineProperty(self,cfg.r,{value:rt,writable:true,configurable:true});}catch(e){}
 })();
@@ -36,7 +42,23 @@ var nonce=nonce0!==undefined?nonce0:((me&&me.nonce)||'');
 if(!cfg0&&me){try{me.remove();}catch(e){}}
 var tt=null;
 try{if(window.trustedTypes&&trustedTypes.createPolicy){tt=trustedTypes.createPolicy('adblock-proxy',{createScriptURL:function(u){if(typeof u==='string'&&u.indexOf('/__adblock__/')===0)return u;throw new TypeError('adblock-proxy: refused');},createScript:function(s){return s;}});}}catch(e){}
-function loadScript(path,tok){var s=document.createElement('script');s.async=false;if(tok)s.setAttribute('data-t',tok);s.src=tt?tt.createScriptURL(path):path;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);}
+function loadScript(path){var s=document.createElement('script');s.async=false;s.src=tt?tt.createScriptURL(path):path;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);}
+/* The page token (`cfg.t`) is host-bound, valid 24 h, and authorises only POST /__adblock__/panel/state (read this host's panel state) and /__adblock__/cc (report classes/ids/unsupported scriptlets for this host).
+   It is sent only by the captured `fetch` above and never leaves this closure: the panel script gets a one-shot function (under a random window property named in its tag's `data-k`, deleted when it has run or failed)
+   that returns `state(url)` only when called while `document.currentScript` is the very tag created here, so no other script can take it. The tag carries nothing else and is removed by the panel (or here when the load fails). */
+var pl=0;
+function openPanel(){
+if(pl)return;pl=1;
+var k=rnd(),s=RAF(mkEl,document,['script']);
+function done(ok){RDEL(window,k);if(!ok){pl=0;try{RAF(rmE,s,[]);}catch(e){}}}
+RDP(window,k,{value:function(){
+if(cs()!==s)return;RDEL(window,k);
+return{state:function(u){return RAF(FETCH,window,['/__adblock__/panel/state',{method:'POST',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:String(u)})}]);}};},configurable:true});
+RAF(AEL,s,['load',function(){done(true);}]);RAF(AEL,s,['error',function(){done(false);}]);
+s.async=false;RAF(stA,s,['data-k',k]);
+try{s.src=tt?tt.createScriptURL(cfg.pn):cfg.pn;}catch(e){done(false);return;}
+if(nonce)RAF(stA,s,['nonce',nonce]);
+try{RAF(apC,document.head||document.documentElement,[s]);}catch(e){done(false);}}
 /* Two dynamic stylesheets, each adopted by the document: `gen` for the generic selectors the class/id
    observer asks for (document only), `proc` for the procedural engine's token rules (document and shadow
    roots). The text is kept here, not on the sheet, so the page sees a plain CSSStyleSheet. */
@@ -195,7 +217,7 @@ function apply(sels){var add=[];sels.forEach(function(s){if(typeof s==='string'&
 if(add.length)addCss(add.join(',')+'{display:none!important}');}
 function post(b,url){
 b.t.forEach(function(t){inflight.add(t);});
-return fetch(base+'/__adblock__/cc',{method:'POST',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:url,classes:b.c,ids:b.i}),credentials:'omit',cache:'no-store'})
+return RAF(FETCH,window,[base+'/__adblock__/cc',{method:'POST',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:url,classes:b.c,ids:b.i}),credentials:'omit',cache:'no-store'}])
 .then(function(r){if(!r.ok)throw new Error('cc '+r.status);return r.json();})
 .then(function(d){b.t.forEach(function(t){inflight.delete(t);seen.add(t);});fails=0;if(d&&d.selectors)apply(d.selectors);return true;})
 .catch(function(){b.t.forEach(function(t){inflight.delete(t);});return false;});}
@@ -230,11 +252,12 @@ var se=document.getElementById('__adblock_cosmetic'),ge=document.getElementById(
 fc.sc=cfg.sc!==undefined?cfg.sc:(se?se.textContent:'');
 /* One inline script: the boot (it makes the runtime), then the scriptlet bundle and the extended-rule script, which find the name in this script's `data-r` as the page's bundles do. */
 var code='('+RAF(FTS,argusBoot,[])+')('+JSON.stringify(fc)+','+JSON.stringify(nonce)+','+JSON.stringify(base||(/^https?:/.test(location.origin)?location.origin:''))+','+JSON.stringify(css)+');\n';
-if(typeof rt.sl==='function')code+='(function(){var f=('+RAF(FTS,rt.sl,[])+');var r='+rtx(fc.r)+';r.sl=f;f();})();\n';
+if(typeof rt.sl==='function')code+='(function(){var f=('+RAF(FTS,rt.sl,[])+');var r='+rtx(fc.r)+';r.sl=f;f('+JSON.stringify(fc.r)+');})();\n';
 if(typeof rt.xs==='string')code+='(function(){'+rtx(fc.r)+'.xs='+JSON.stringify(rt.xs)+';})();\n'+rt.xs+'\n';
 var s=d.createElement('script');if(nonce)s.setAttribute('nonce',nonce);s.setAttribute('data-r',fc.r);
 s.textContent=tt&&tt.createScript?tt.createScript(code):code;
-(d.head||d.documentElement).appendChild(s);s.remove();}catch(e){}}
+/* The frame needs `fc.t` for its own beacons (class/id reports, unsupported scriptlets); the text is gone before anything else can run. */
+try{(d.head||d.documentElement).appendChild(s);}finally{try{s.textContent=tt&&tt.createScript?tt.createScript(''):'';s.remove();}catch(e){}}}catch(e){}}
 rt.frame=friendly;
 if(cfg.f){
 try{var P=HTMLIFrameElement.prototype,gw=Object.getOwnPropertyDescriptor(P,'contentWindow'),gd=Object.getOwnPropertyDescriptor(P,'contentDocument');
@@ -248,4 +271,4 @@ if(css0){try{addCss(css0);}catch(e){}}
 if(cfg.o)observer();
 procedural(cfg.p);
 if(cfg.l){for(var i=0;i<cfg.l.length;i++)loadScript(cfg.l[i]);}
-if(cfg.k){var K=cfg.k,pl=0;addEventListener('keydown',function(e){if(e.isTrusted&&e.altKey==!!K[0]&&e.ctrlKey==!!K[1]&&e.shiftKey==!!K[2]&&e.metaKey==!!K[3]&&e.code===K[4]){e.preventDefault();var t=window[Symbol.for('adblock.panel')];if(t)t();else if(!pl){pl=1;loadScript(cfg.pn,cfg.t);}}},true);}
+if(cfg.k){var K=cfg.k;addEventListener('keydown',function(e){if(e.isTrusted&&e.altKey==!!K[0]&&e.ctrlKey==!!K[1]&&e.shiftKey==!!K[2]&&e.metaKey==!!K[3]&&e.code===K[4]){e.preventDefault();var t=window[Symbol.for('adblock.panel')];if(t)t();else openPanel();}},true);}

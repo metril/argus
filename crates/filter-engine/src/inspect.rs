@@ -539,7 +539,7 @@ fn items_of<'a>(
         input.format
     };
     let adguard = is_adguard_origin(input);
-    let adguard_syntax = adguard || input.origin() == crate::formats::Origin::AdguardRaw;
+    let adguard_syntax = input.adguard_syntax();
     if format.is_abp_family() || format == ListFormat::Auto {
         let pre = preprocess_trace(
             content,
