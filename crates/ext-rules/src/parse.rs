@@ -269,13 +269,14 @@ fn js_str(s: &str) -> String {
 
 impl Injection {
     /// JavaScript to put in a `<script>` for script-like injections. Scriptlets and snippets call
-    /// the in-page runtime hook `self.__argusRuntime.run(kind, name, args)`; when the hook is
+    /// the in-page runtime hook `self[runtime_global()].run(kind, name, args)`; when the hook is
     /// absent they are no-ops. `ProceduralCss` returns `None` (use the selector data).
     pub fn script_body(&self) -> Option<String> {
         let call = |kind: &str, name: &str, args: &[String]| {
             let a: Vec<String> = args.iter().map(|x| js_str(x)).collect();
             format!(
-                "try{{var r=self.__argusRuntime;r&&r.run({},{},[{}])}}catch(e){{}}",
+                "try{{var r=self.{};r&&r.run({},{},[{}])}}catch(e){{}}",
+                crate::runtime_global(),
                 js_str(kind),
                 js_str(name),
                 a.join(",")
@@ -1380,6 +1381,13 @@ fn parse_cosmetic(
             // The old `[-ext-has="x"]` form means `:has(x)`; rule and exception are compared in that form.
             let converted = filter_engine::formats::legacy_ext_to_pseudo(body_t);
             let body_t = converted.as_deref().unwrap_or(body_t);
+            // AdGuard's own syntax keeps AdGuard's `:xpath` / `:matches-css` meaning (same rewrite as the converter).
+            let ag = if sep.contains('?') {
+                filter_engine::formats::ag_semantics(body_t)
+            } else {
+                None
+            };
+            let body_t = ag.as_deref().unwrap_or(body_t);
             if exception {
                 (Action::Disable { mask: PCSS }, body_t.to_string())
             } else {
@@ -1437,6 +1445,29 @@ mod tests {
         assert_eq!(selector, "div:has(.ad)");
         let e = p(r#"a.com#@?#div[-ext-has=".ad"]"#).unwrap();
         assert_eq!(e.value, r.value);
+    }
+
+    /// `#?#` rules carry AdGuard's meaning of `:xpath` and `:matches-css`; `##` rules do not.
+    #[test]
+    fn adguard_syntax_semantics_in_extended_rule() {
+        let sel = |raw: &str| match p(raw).unwrap().action {
+            Action::Inject(Injection::ProceduralCss { selector, .. }) => selector,
+            _ => panic!("not procedural"),
+        };
+        assert_eq!(sel("a.com#?#:xpath(//div)"), "body:xpath(//div)");
+        assert_eq!(sel("a.com##:xpath(//div)"), ":xpath(//div)");
+        assert_eq!(
+            sel("a.com#?#div:matches-css(content: *AD*)"),
+            "div:matches-css(content: /^.*AD.*$/i)"
+        );
+        assert_eq!(
+            sel("a.com##div:matches-css(content: *AD*)"),
+            "div:matches-css(content: *AD*)"
+        );
+        assert_eq!(
+            p("a.com#@?#:xpath(//div)").unwrap().value,
+            p("a.com#?#:xpath(//div)").unwrap().value
+        );
     }
 
     #[test]

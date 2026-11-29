@@ -2746,8 +2746,20 @@ impl ProxyContext {
                                 .blocks_service_workers_in(&ix.load(), &host)
                         }))
                         || sw_guard);
+                let generic: Vec<_> = {
+                    let prof = rctx.profile.load();
+                    std::iter::once(prof.engine.generic_cosmetics())
+                        .chain(
+                            prof.overlay
+                                .as_ref()
+                                .filter(|o| o.is_enabled())
+                                .map(|o| o.generic_cosmetics()),
+                        )
+                        .collect()
+                };
                 let head = if enabled || stealth_js.is_some() {
                     build_head(&PageSpec {
+                        generic: &generic,
                         unregister_sw,
                         sw_guard: sw_guard && !blocks_scripts,
                         userscripts: us_srcs,

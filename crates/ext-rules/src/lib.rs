@@ -56,6 +56,24 @@ pub use parse::{
 pub use removeparam::{apply as apply_removeparam, restore_exempt, RemoveParam};
 pub use replace::{apply_replace, is_textual_content_type, ReplaceSpec, MAX_REPLACE_BYTES};
 pub use style::is_safe_style;
+
+/// Name of the page global our injected scripts share (the scriptlet runtime), random per process
+/// so no fixed name identifies the blocker to a page. Letters and digits, starts with a letter.
+pub fn runtime_global() -> &'static str {
+    static NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use rand::Rng;
+        const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+        const AN: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut r = rand::thread_rng();
+        let mut s = String::with_capacity(11);
+        s.push(A[r.gen_range(0..A.len())] as char);
+        for _ in 0..10 {
+            s.push(AN[r.gen_range(0..AN.len())] as char);
+        }
+        s
+    });
+    &NAME
+}
 pub use types::{
     BodyTransform, CookieTouch, RequestDecision, RequestInfo, ResourceType, ResponseInfo,
     ResponsePlan, RuleId,

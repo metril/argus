@@ -14,8 +14,23 @@ export const FRAMES_SCRIPT_FILE = 'content-scripts/friendly-frames.js';
 const FRIENDLY = /^(about:(blank|srcdoc)|blob:)/i;
 
 /**
+ * The boot script's runtime object on `win`: a non-enumerable data property under a name that is
+ * random per proxy process (so it is found by its shape: an object with `run` and `frame`
+ * functions), or null.
+ */
+export function findRuntime(win: any): { frame: (w: any) => void } | null {
+  for (const name of Object.getOwnPropertyNames(win)) {
+    const d = Object.getOwnPropertyDescriptor(win, name);
+    if (!d || d.enumerable || !('value' in d)) continue;
+    const v = d.value;
+    if (v && typeof v === 'object' && typeof v.frame === 'function' && typeof v.run === 'function') return v;
+  }
+  return null;
+}
+
+/**
  * Runs inside a frame (page world): ask the nearest ancestor that carries Argus's runtime
- * (`__argusRuntime.frame`, set by the boot script) to inject into this window. Returns whether
+ * (its `frame`, set by the boot script) to inject into this window. Returns whether
  * an ancestor took it. A no-op for ordinary documents and for cross-origin parents.
  */
 export function attachFriendlyFrame(win: any = globalThis): boolean {
@@ -26,8 +41,8 @@ export function attachFriendlyFrame(win: any = globalThis): boolean {
       const up = p.parent;
       if (!up || up === p) return false;
       p = up;
-      const rt = p.__argusRuntime;
-      if (rt && typeof rt.frame === 'function') {
+      const rt = findRuntime(p);
+      if (rt) {
         rt.frame(win);
         return true;
       }

@@ -41,7 +41,7 @@ const SCRIPTLET_CACHE: u64 = 2048;
 /// function scope, so neither leaks a global into the page.
 /// The page runs `argusBoot()`; friendly frames get the function's own source with their
 /// arguments filled in (see `boot.js`).
-const BOOT_JS: &str = concat!(
+const BOOT_TEMPLATE: &str = concat!(
     "(function(){\nfunction argusBoot(cfg0,nonce0,base0,css0){\n",
     include_str!("../assets/procedural.js"),
     "\n",
@@ -51,6 +51,12 @@ const BOOT_JS: &str = concat!(
     "\n}\nargusBoot();\n})();\n"
 );
 
+/// The template with this process's runtime name filled in (`@RT@`): the name of the page global
+/// the injected scripts share, and the key of the once-per-document mark. Random per process, so
+/// the served script (and its hash path) changes with every start.
+static BOOT_JS: LazyLock<String> =
+    LazyLock::new(|| BOOT_TEMPLATE.replace("@RT@", ext_rules::runtime_global()));
+
 static BOOT: LazyLock<(String, String)> = LazyLock::new(|| {
     let hash = short_hash(BOOT_JS.as_bytes());
     let path = format!("{}boot.{hash}.js", crate::csp::INTERNAL_PREFIX);
@@ -59,7 +65,7 @@ static BOOT: LazyLock<(String, String)> = LazyLock::new(|| {
 
 /// The boot script's source (procedural engine + boot logic).
 pub fn boot_script() -> &'static str {
-    BOOT_JS
+    &BOOT_JS
 }
 
 /// Path of the content-hashed `boot.js` for this build.
@@ -895,7 +901,8 @@ mod tests {
 
     #[test]
     fn boot_defines_runtime_hook() {
-        assert!(BOOT_JS.contains("__argusRuntime"));
+        assert!(BOOT_JS.contains(ext_rules::runtime_global()));
+        assert!(!BOOT_JS.contains("@RT@") && !BOOT_JS.contains("__argusRuntime"));
         assert!(BOOT_JS.contains("unsupported scriptlet "));
     }
 

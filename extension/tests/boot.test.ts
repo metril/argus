@@ -6,7 +6,9 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const asset = (n: string) => readFileSync(resolve(process.cwd(), '../crates/proxy-core/assets', n), 'utf8');
-const BODY = ['procedural.js', 'natives.js', 'boot.js'].map(asset).join('\n');
+// The proxy fills in a random per-process name for the runtime global (`@RT@`); the tests use this one.
+const RT = 'rtglobal7';
+const BODY = ['procedural.js', 'natives.js', 'boot.js'].map(asset).join('\n').replaceAll('@RT@', RT);
 const argusBoot: (cfg?: any, nonce?: string, base?: string, css?: string) => void =
   new Function(`return function argusBoot(cfg0,nonce0,base0,css0){\n${BODY}\n}`)();
 
@@ -14,7 +16,7 @@ const w = window as any;
 const tick = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); };
 
 function boot(cfg: object = {}, ...rest: [string?, string?, string?]) {
-  delete (document as any)[Symbol.for('argus.boot')];
+  delete (document as any)[Symbol.for(RT)];
   argusBoot({ t: 'tok', u: 'https://page.test/p', ...cfg }, ...rest);
 }
 
@@ -24,14 +26,14 @@ function page(classes: string[]) {
 
 function cosmetic(): string {
   return [...document.querySelectorAll('style')].map((s) => s.textContent).join('\n')
-    + ((document as any).adoptedStyleSheets ?? []).map((s: any) => s.__t ?? '').join('\n');
+    + ((document as any).adoptedStyleSheets ?? []).map((s: any) => [...(s.cssRules ?? [])].map((r: any) => r.cssText.replace(/\s+/g, '').replace(';}', '}')).join('\n')).join('\n');
 }
 
 beforeEach(() => {
   vi.useFakeTimers();
   document.head.innerHTML = '';
   document.body.innerHTML = '';
-  delete w.__argusRuntime;
+  delete w[RT];
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -103,7 +105,7 @@ describe('class/id requests', () => {
 describe('AdGuard-only scriptlets', () => {
   const run = (name: string, ...args: string[]) => {
     boot();
-    w.__argusRuntime.run('scriptlet', name, args);
+    w[RT].run('scriptlet', name, args);
   };
 
   it('prevent-element-src-loading swaps a matching src and leaves the rest', () => {
@@ -180,9 +182,9 @@ describe('AdGuard-only scriptlets', () => {
     const f = vi.fn(async () => ({ ok: true, json: async () => ({}) }));
     vi.stubGlobal('fetch', f);
     boot();
-    w.__argusRuntime.run('scriptlet', 'no-such-scriptlet', []);
-    w.__argusRuntime.run('scriptlet', 'no-such-scriptlet', []);
-    w.__argusRuntime.run('scriptlet', 'noeval', []);
+    w[RT].run('scriptlet', 'no-such-scriptlet', []);
+    w[RT].run('scriptlet', 'no-such-scriptlet', []);
+    w[RT].run('scriptlet', 'noeval', []);
     return tick().then(() => {
       const bodies = f.mock.calls.map((c: any) => JSON.parse(c[1].body));
       expect(bodies).toHaveLength(1);
@@ -207,11 +209,11 @@ describe('friendly frames', () => {
   it('injects scriptlets, boot and the page config into about:blank, srcdoc and blob: documents', () => {
     document.head.innerHTML = '<style id="__adblock_cosmetic">.ad{display:none!important}</style>';
     boot({ f: 1, p: [{ s: '.x', a: 'hide' }], k: [0, 0, 0, 0, 'KeyX'], pn: '/__adblock__/panel.js', sw: 1 }, 'N0NCE');
-    w.__argusRuntime.sl = new Function('return function(){window.__sl=1}')();
-    w.__argusRuntime.xs = 'window.__xs=1;';
+    w[RT].sl = new Function('return function(){window.__sl=1}')();
+    w[RT].xs = 'window.__xs=1;';
     for (const href of ['about:blank', 'about:srcdoc', 'blob:https://page.test/1']) {
       const { win, injected } = fakeFrame(href);
-      w.__argusRuntime.frame(win);
+      w[RT].frame(win);
       const s = injected();
       expect(s, href).toBeTruthy();
       const code: string = s.textContent;
@@ -232,41 +234,41 @@ describe('friendly frames', () => {
   });
 
   it('ignores a runtime forged by DOM clobbering', () => {
-    // Markup can make window.__argusRuntime an element whose properties it controls.
+    // Markup can make window[RT] an element whose properties it controls.
     const forged: any = document.createElement('a');
     forged.sl = 'x:1/(window.__pwn=1)';
     forged.xs = 'window.__pwn=1;';
     forged.q = [['scriptlet', 'noeval', []]];
-    w.__argusRuntime = forged;
+    w[RT] = forged;
     boot({ f: 1 });
-    expect(w.__argusRuntime).not.toBe(forged);
+    expect(w[RT]).not.toBe(forged);
     const a = fakeFrame('about:blank');
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     expect(a.injected().textContent).not.toContain('__pwn');
   });
 
   it('re-injects a reused window whose document was replaced', () => {
     boot({ f: 1 });
     const a = fakeFrame('about:blank');
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     const b = fakeFrame('about:srcdoc');
     a.win.document = b.win.document;
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     expect(b.injected()).toBeTruthy();
   });
 
   it('does each document once and leaves ordinary documents alone', () => {
     boot({ f: 1 });
     const a = fakeFrame('about:blank');
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     const first = a.injected();
-    w.__argusRuntime.frame(a.win);
+    w[RT].frame(a.win);
     expect(a.injected()).toBe(first);
     const real = fakeFrame('https://ads.example/frame.html');
-    w.__argusRuntime.frame(real.win);
+    w[RT].frame(real.win);
     expect(real.injected()).toBeNull();
     const cross: any = { get document() { throw new Error('SecurityError'); } };
-    expect(() => w.__argusRuntime.frame(cross)).not.toThrow();
+    expect(() => w[RT].frame(cross)).not.toThrow();
   });
 
   it('wraps contentWindow / contentDocument so a frame is reached already injected', () => {

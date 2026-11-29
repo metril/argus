@@ -12,10 +12,10 @@ filter-engine = { path = "../filter-engine", default-features = false }
 adblock = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
+rand = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-rand = { workspace = true }
 serde_json = { workspace = true }
 
 [[bench]]

@@ -32,6 +32,13 @@ const regexFromString = (s, exact = false) => {
 
 const triggerDOMChange = ( ) => { opts.onChange && opts.onChange(); };
 
+// The pass's time limit for the selector being run (0 = none): operators check it as they go.
+let opDeadline = 0;
+const overBudget = ( ) => opDeadline !== 0 && Date.now() > opDeadline;
+const BUDGET_ERROR = new Error('over budget');
+// The scope a pass is running in when it is a shadow root, and how to query it.
+let scopeRoot = null, scopeQsa = null;
+
 // 'P' stands for 'Procedural'
 
 class PSelectorTask {
@@ -225,25 +232,36 @@ const propChain = s => {
     return out;
 };
 
+// A regex link looks at no more than this many own property names, and one node costs no more
+// than this many property reads in total (they run the page's own getters).
+const PROP_KEYS_PER_LINK = 64;
+const PROP_VISITS_PER_NODE = 512;
+
 class PSelectorMatchesPropTask extends PSelectorTask {
     constructor(task) {
         super();
+        this.visits = 0;
         this.props = propChain(task[1].attr);
         this.reValue = task[1].value !== ''
             ? regexFromString(task[1].value, true)
             : null;
     }
     walk(value, i) {
-        if ( value === undefined || value === null ) { return false; }
+        if ( value === undefined || value === null || this.visits >= PROP_VISITS_PER_NODE ) { return false; }
         const link = this.props[i];
         const last = i === this.props.length - 1;
         let keys;
         if ( link.k !== undefined ) {
             keys = [ link.k ];
         } else {
-            try { keys = Object.getOwnPropertyNames(value).filter(k => link.re.test(k)); } catch { return false; }
+            try {
+                const names = Object.getOwnPropertyNames(value);
+                if ( names.length > PROP_KEYS_PER_LINK ) { names.length = PROP_KEYS_PER_LINK; }
+                keys = names.filter(k => link.re.test(k));
+            } catch { return false; }
         }
         for ( const k of keys ) {
+            if ( ++this.visits > PROP_VISITS_PER_NODE || ((this.visits & 31) === 0 && overBudget()) ) { return false; }
             let v;
             try { v = value[k]; } catch { continue; }
             if ( last ) {
@@ -255,6 +273,7 @@ class PSelectorMatchesPropTask extends PSelectorTask {
         return false;
     }
     transpose(node, output) {
+        this.visits = 0;
         if ( this.walk(node, 0) ) { output.push(node); }
     }
 }
@@ -486,6 +505,11 @@ class PSelector {
     prime(input) {
         const root = input || document;
         if ( this.selector === '' ) { return [ root ]; }
+        if ( input === scopeRoot && scopeRoot !== null ) {
+            const c0 = this.selector.charCodeAt(0);
+            if ( c0 === 0x2B || c0 === 0x7E || c0 === 0x3E ) { return []; }
+            return Array.from(scopeQsa(input, this.selector));
+        }
         if ( input !== document ) {
             const c0 = this.selector.charCodeAt(0);
             if ( c0 === 0x2B /* + */ || c0 === 0x7E /* ~ */ ) {
@@ -520,7 +544,9 @@ class PSelector {
             if ( nodes.length === 0 ) { break; }
             const transposed = [];
             task.begin();
+            let n = 0;
             for ( const node of nodes ) {
+                if ( (++n & 127) === 0 && overBudget() ) { throw BUDGET_ERROR; }
                 task.transpose(node, transposed);
             }
             task.end(transposed);
@@ -530,7 +556,9 @@ class PSelector {
     }
     test(input) {
         const nodes = this.prime(input);
+        let n = 0;
         for ( const node of nodes ) {
+            if ( (++n & 127) === 0 && overBudget() ) { throw BUDGET_ERROR; }
             let output = [ node ];
             for ( const task of this.tasks ) {
                 const transposed = [];
@@ -581,7 +609,8 @@ class PSelectorRoot extends PSelector {
         this.lastAllowanceTime = 0;
         this.action = o.action;
         // `:others()` is relative to the document's body: not run inside shadow roots.
-        this.inShadow = this.tasks.every(t => t instanceof PSelectorOthersTask === false);
+        // Generic rules (no site of their own) never go into shadow roots.
+        this.inShadow = o.gen !== true && this.tasks.every(t => t instanceof PSelectorOthersTask === false);
     }
     prime(input) {
         try {
@@ -714,8 +743,9 @@ const unquote = s => {
 const patternSource = v => {
     const m = /^\/(.+)\/([imu]*)$/.exec(v);
     if ( m !== null ) { return m[2] ? [ m[1], m[2] ] : m[1]; }
-    // AdGuard: a non-regex pattern is case-insensitive.
-    return [ '^' + v.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i' ];
+    // uBO: a non-regex pattern is a case-sensitive whole-value match. AdGuard's (case-insensitive)
+    // is written into the rule as a `/regex/i` when the rule is converted.
+    return '^' + v.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$';
 };
 
 // A `*` wildcard (not in a `/regex/`) as the regex form the attribute/property operators take.
@@ -837,8 +867,9 @@ const assemble = (tokens, top) => {
         }
     }
     selector = selector.trim();
-    // Without a target, `:xpath()` is relative to the body (AdGuard); anything else to every element.
-    if ( top && selector === '' ) { selector = tasks.length !== 0 && tasks[0][0] === 'xpath' ? 'body' : '*'; }
+    // Without a target, `:xpath()` starts from the document (uBO; an AdGuard rule gets its `body`
+    // target when it is converted), anything else applies to every element.
+    if ( top && selector === '' && (tasks.length === 0 || tasks[0][0] !== 'xpath') ) { selector = '*'; }
     return { selector, tasks, action };
 };
 
@@ -859,6 +890,7 @@ const compileItem = item => {
             c.action = item.a === 'remove' ? [ 'remove' ] : [ item.a, actionArg(item.a, String(item.g === undefined ? '' : item.g)) ];
         }
         c.raw = JSON.stringify([ c.selector, c.tasks, c.action ]);
+        c.gen = item.gen === 1;
         out.push(c);
     }
     return out;
@@ -886,11 +918,12 @@ const start = items => {
 
     const masterToken = randomToken();
     const styleTokenMap = new Map();
-    // Nodes styled by the last pass, per scope (the document, or one shadow root).
-    let styledByScope = new WeakMap();
+    // Nodes styled by the last pass, per scope: here for the document, in the shadow module's
+    // per-root state for a shadow root (a Set or WeakMap keyed by roots would hand every root to
+    // whatever a page patched into them).
+    const docState = { styled: undefined };
     let sheetEl = null;
     const shadow = opts.shadow || null;
-    const dirtyRoots = new Set();
     let allDirty = false;
 
     const addCss = css => {
@@ -964,7 +997,8 @@ const start = items => {
     // A pass over one scope: every selector runs; nodes that no longer match are unstyled (uBO's
     // commitNow). `t0` is the shared clock of the pass.
     const runScope = (scope, clock) => {
-        const toUnstyle = styledByScope.get(scope);
+        const state = scope === document ? docState : shadow.state(scope);
+        const toUnstyle = state.styled;
         const styledNodes = new Set();
         let t0 = clock.t;
         for ( const ps of selectors ) {
@@ -977,7 +1011,12 @@ const start = items => {
             }
             if ( ps.budget <= 0 ) { continue; }
             let nodes = [];
+            scopeRoot = scope === document ? null : scope;
+            scopeQsa = scopeRoot === null ? null : shadow.qsa;
+            opDeadline = Date.now() + ps.budget;
             try { nodes = scope === document ? ps.exec() : ps.exec(scope); } catch { }
+            opDeadline = 0;
+            scopeRoot = scopeQsa = null;
             const t1 = Date.now();
             ps.budget += t0 - t1;
             if ( ps.budget < -500 ) { ps.budget = -0x7FFFFFFF; }
@@ -993,7 +1032,7 @@ const start = items => {
                 node.removeAttribute(masterToken);
             }
         }
-        styledByScope.set(scope, styledNodes);
+        state.styled = styledNodes;
     };
     const commitNow = ( ) => {
         const clock = { t: Date.now() };
@@ -1001,13 +1040,15 @@ const start = items => {
         if ( shadow !== null ) {
             const everything = allDirty;
             allDirty = false;
-            for ( const root of shadow.roots() ) {
-                if ( everything === false && dirtyRoots.has(root) === false ) { continue; }
-                dirtyRoots.delete(root);
+            const roots = shadow.roots();
+            for ( let i = 0; i < roots.length; i++ ) {
+                const root = roots[i];
+                const state = shadow.state(root);
+                if ( everything === false && state.dirty === false ) { continue; }
+                state.dirty = false;
                 try { shadow.adopt(root); } catch { }
                 runScope(root, clock);
             }
-            dirtyRoots.clear();
         }
     };
 
@@ -1036,21 +1077,20 @@ const start = items => {
     };
     opts.onChange = ( ) => { allDirty = true; schedule(); };
 
-    let mo = null, smo = null;
+    let mo = null;
     try {
         mo = new MutationObserver(schedule);
         mo.observe(document, { childList: true, subtree: true });
     } catch { }
     if ( shadow !== null ) {
         try {
-            smo = new MutationObserver(records => {
-                for ( const r of records ) { dirtyRoots.add(r.target.getRootNode()); }
-                schedule();
-            });
-            // Roots that exist already, and every root created from now on.
+            // Roots that exist already, and every root found from now on: one observer each,
+            // so a change marks its own root without asking a node which root it is in.
             shadow.watch(root => {
-                dirtyRoots.add(root);
-                smo.observe(root, { childList: true, subtree: true });
+                const state = shadow.state(root);
+                state.dirty = true;
+                state.mo = new MutationObserver(( ) => { state.dirty = true; schedule(); });
+                shadow.observe(state.mo, root, { childList: true, subtree: true });
                 schedule();
             });
         } catch { }
@@ -1062,7 +1102,15 @@ const start = items => {
         window.addEventListener('load', runNow, { once: true });
     } catch { }
     result.run = runNow;
-    result.stop = ( ) => { stopped = true; if ( mo ) { mo.disconnect(); } if ( smo ) { smo.disconnect(); } clearTimeout(timer); };
+    result.stop = ( ) => {
+        stopped = true;
+        if ( mo ) { mo.disconnect(); }
+        if ( shadow !== null ) {
+            const roots = shadow.roots();
+            for ( let i = 0; i < roots.length; i++ ) { const m = shadow.state(roots[i]).mo; if ( m ) { m.disconnect(); } }
+        }
+        clearTimeout(timer);
+    };
     return result;
 };
 

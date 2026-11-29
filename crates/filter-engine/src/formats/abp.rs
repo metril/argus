@@ -1096,6 +1096,145 @@ fn legacy_bracket(inner: &str) -> Option<String> {
     Some(format!(":{pseudo}({arg})"))
 }
 
+/// What AdGuard's extended-CSS syntax (`#?#`, `#$?#` and their exceptions) means where uBO's `##`
+/// differs, written into the rule itself so every later stage (the engine, the extended index, the
+/// in-page evaluator) sees one meaning: a rule that starts with `:xpath(` is evaluated from `body`
+/// (uBO: from the document), and a `:matches-css` value that is not a `/regex/` is a
+/// case-insensitive whole-value pattern (uBO: case-sensitive), written as `/^...$/i`.
+/// `None` when nothing changed.
+pub fn ag_semantics(body: &str) -> Option<String> {
+    let mut out = body.to_string();
+    let mut changed = false;
+    if out.trim_start().starts_with(":xpath(") {
+        out = format!("body{}", out.trim_start());
+        changed = true;
+    }
+    let mut from = 0;
+    while let Some(rel) = out[from..].find(":matches-css") {
+        let at = from + rel;
+        let mut i = at + ":matches-css".len();
+        for suffix in ["-before", "-after"] {
+            if out[i..].starts_with(suffix) {
+                i += suffix.len();
+                break;
+            }
+        }
+        if !out[i..].starts_with('(') {
+            from = i;
+            continue;
+        }
+        let Some(close) = matching_paren(&out, i) else {
+            break;
+        };
+        if let Some(arg) = css_arg_case_insensitive(&out[i + 1..close]) {
+            out.replace_range(i + 1..close, &arg);
+            changed = true;
+            from = i + 1 + arg.len();
+        } else {
+            from = close;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Index of the `)` closing the `(` at `open` (escapes and quotes honoured).
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut depth, mut i) = (0i32, open);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `[pseudo,] name: value` with a literal or `*` wildcard value as `[pseudo,] name: /^re$/i`.
+fn css_arg_case_insensitive(arg: &str) -> Option<String> {
+    let mut a = arg.trim();
+    let quoted = a
+        .chars()
+        .next()
+        .filter(|c| (*c == '"' || *c == '\'') && a.len() > 1 && a.ends_with(*c));
+    let unescaped;
+    if let Some(q) = quoted {
+        unescaped = a[1..a.len() - 1].replace(&format!("\\{q}"), &q.to_string());
+        a = &unescaped;
+    }
+    let mut pseudo = "";
+    let mut d = a;
+    if let Some((head, rest)) = a.split_once(',') {
+        let h = head.trim().trim_start_matches(':');
+        if !h.is_empty()
+            && h.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-')
+            && rest.contains(':')
+        {
+            pseudo = head.trim();
+            d = rest;
+        }
+    }
+    let (name, value) = d.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut v = value.trim();
+    let vq = v
+        .chars()
+        .next()
+        .filter(|c| (*c == '"' || *c == '\'') && v.len() > 1 && v.ends_with(*c));
+    let vu;
+    if let Some(q) = vq {
+        vu = v[1..v.len() - 1].replace(&format!("\\{q}"), &q.to_string());
+        v = &vu;
+    }
+    // Already a `/regex/flags`: nothing to translate.
+    if let Some(rest) = v.strip_prefix('/') {
+        if let Some(end) = rest.rfind('/') {
+            if end > 0
+                && rest[end + 1..]
+                    .bytes()
+                    .all(|c| matches!(c, b'i' | b'm' | b'u'))
+            {
+                return None;
+            }
+        }
+    }
+    let mut re = String::from("^");
+    for c in v.chars() {
+        match c {
+            '*' => re.push_str(".*"),
+            '.' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\' => {
+                re.push('\\');
+                re.push(c);
+            }
+            _ => re.push(c),
+        }
+    }
+    re.push('$');
+    let head = if pseudo.is_empty() {
+        String::new()
+    } else {
+        format!("{pseudo}, ")
+    };
+    Some(format!("{head}{name}: /{re}/i"))
+}
+
 fn balanced_parens(s: &str) -> bool {
     let (mut depth, mut it) = (0i32, s.chars());
     while let Some(c) = it.next() {
@@ -1148,6 +1287,23 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
     ) && !c.body.starts_with('^')
     {
         if let Some(body) = legacy_ext_to_pseudo(c.body) {
+            let t2 = format!("{}{}{}{body}", c.prefix, c.domains, c.sep);
+            let c2 = Cosmetic {
+                domains: c.domains,
+                sep: c.sep,
+                body: &body,
+                modifiers: c.modifiers.clone(),
+                prefix: c.prefix,
+            };
+            return match cosmetic_rule_inner(&t2, &c2) {
+                Rule::Emit(r, _) => Rule::Emit(r, true),
+                o => o,
+            };
+        }
+    }
+    // AdGuard's extended-CSS rules keep AdGuard's semantics for `:xpath` and `:matches-css`.
+    if matches!(c.sep, "#?#" | "#@?#" | "#$?#" | "#@$?#") && !c.body.starts_with('^') {
+        if let Some(body) = ag_semantics(c.body) {
             let t2 = format!("{}{}{}{body}", c.prefix, c.domains, c.sep);
             let c2 = Cosmetic {
                 domains: c.domains,
@@ -1351,15 +1507,15 @@ mod tests {
             (r#"a.com#?#p[-ext-has-text="x"]"#, "a.com#?#p:has-text(x)"),
             (
                 r#"a.com#?#div[-ext-matches-css="background-image: url(data:*)"]"#,
-                "a.com#?#div:matches-css(background-image: url(data:*))",
+                r"a.com#?#div:matches-css(background-image: /^url\(data:.*\)$/i)",
             ),
             (
                 r#"a.com#?#div[-ext-matches-css-before="content: x"]"#,
-                "a.com#?#div:matches-css-before(content: x)",
+                "a.com#?#div:matches-css-before(content: /^x$/i)",
             ),
             (
                 r#"a.com#?#div[-ext-matches-css-after="content: x"]"#,
-                "a.com#?#div:matches-css-after(content: x)",
+                "a.com#?#div:matches-css-after(content: /^x$/i)",
             ),
             // Several in a row, with CSS between.
             (
@@ -1389,6 +1545,43 @@ mod tests {
             convert_line(r#"a.com##div[-ext-has=".ad"]"#, false),
             Some(Rule::Emit(_, true))
         ));
+    }
+
+    #[test]
+    fn adguard_syntax_keeps_adguard_semantics() {
+        let cases = [
+            // AdGuard: wildcard values are case-insensitive, no target is the body.
+            (
+                "a.com#?#div:matches-css(content: *AD*)",
+                "a.com#?#div:matches-css(content: /^.*AD.*$/i)",
+            ),
+            (
+                r#"a.com#?#div:matches-css(before, content: "x*")"#,
+                "a.com#?#div:matches-css(before, content: /^x.*$/i)",
+            ),
+            (
+                "a.com#?#div:matches-css(content: /^AD$/)",
+                "a.com#?#div:matches-css(content: /^AD$/)",
+            ),
+            ("a.com#?#:xpath(//div)", "a.com#?#body:xpath(//div)"),
+            ("a.com#@?#:xpath(//div)", "a.com#@?#body:xpath(//div)"),
+            ("a.com#?#div:xpath(//a)", "a.com#?#div:xpath(//a)"),
+            (
+                "a.com#$?#:xpath(//div) { remove: true }",
+                "a.com##body:xpath(//div):remove()",
+            ),
+            // uBO syntax is untouched.
+            (
+                "a.com##div:matches-css(content: *AD*)",
+                "a.com##div:matches-css(content: *AD*)",
+            ),
+            ("a.com##:xpath(//div)", "a.com##:xpath(//div)"),
+        ];
+        for (raw, want) in cases {
+            let got = routed(raw);
+            let got = got.strip_prefix("emit:").unwrap_or(&got);
+            assert_eq!(got, want, "{raw}");
+        }
     }
 
     #[test]
