@@ -1989,6 +1989,7 @@ dependencies = [
  "oxc_ast",
  "oxc_parser",
  "oxc_span",
+ "proptest",
  "psl",
  "rayon",
  "regex",

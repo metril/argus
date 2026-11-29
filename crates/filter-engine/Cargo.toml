@@ -73,6 +73,7 @@ bundled-ubo-resources = []
 [dev-dependencies]
 criterion = { workspace = true }
 tracing-subscriber = { workspace = true }
+proptest = "1.5"
 
 [[bench]]
 name = "check"

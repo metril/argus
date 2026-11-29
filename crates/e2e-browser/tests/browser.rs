@@ -1057,6 +1057,98 @@ async fn adguard_scriptlets_run_in_the_page() {
     .await;
 }
 
+// ---- Adblock Plus snippets ----------------------------------------------------------------------------
+
+/// One `#$#` rule with two snippets (`;` between them, one with a quoted argument): each becomes its
+/// own scriptlet call and runs in the page before the page's own scripts. A third snippet nothing
+/// implements is handed off and does nothing, without disturbing the other two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abp_snippets_run_in_the_page() {
+    let rules = [
+        "csp.test#$#abort-on-property-read abpA; json-prune 'pruned.k'; hide-if-contains x",
+        "csp.test#$#override-property-read abpB false",
+        "csp.test##+js(set-constant, abpC, true)",
+    ];
+    let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
+        return;
+    };
+    run_known("abp_snippets_run_in_the_page", async move {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><script>\
+                 var r = window.__r = {};\
+                 try { window.abpA; r.a = 'read'; } catch (e) { r.a = 'threw'; }\
+                 r.json = JSON.stringify(JSON.parse('{\"pruned\":{\"k\":1,\"j\":2}}'));\
+                 r.b = String(window.abpB); r.c = String(window.abpC);\
+                 </script>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "page script ran",
+            "window.__r && window.__r.b !== undefined",
+        )
+        .await;
+        let r = s.eval("JSON.stringify(window.__r)").await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert_eq!(r["a"], "threw", "abort-on-property-read: {r}");
+        assert_eq!(r["json"], "{\"pruned\":{\"j\":2}}", "json-prune: {r}");
+        assert_eq!(r["b"], "false", "override-property-read: {r}");
+        s.assert_clean().await;
+        s.finish().await;
+    })
+    .await;
+}
+
+// AdGuard's CSS injection under a media query (`#$#@media (q) { sel { style } }`): the style
+// applies only while the query matches. Two same-origin frames of different widths stand in for
+// two viewport sizes; each rule applies in one of them only.
+browser_test!(
+    css_injection_applies_only_when_the_media_query_matches,
+    [
+        "csp.test#$#@media (min-width: 700px) { #wide { display: none !important; } }",
+        "csp.test#$#@media (max-width: 500px) { #narrow { margin-top: 33px !important; } }",
+        "csp.test#$#@media (min-width: 700px) { #both { opacity: 0.5 !important; } }",
+    ],
+    |s| {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title>\
+                 <iframe id=n width=400 height=100 src='/f'></iframe>\
+                 <iframe id=w width=900 height=100 src='/f'></iframe>",
+            ),
+        );
+        s.origin.route(
+            "/f",
+            MockResponse::html(
+                "<!doctype html><title>f</title><div id=wide>a</div><div id=narrow>b</div>\
+                 <div id=both>c</div>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        let probe = "(() => { const r = {}; for (const id of ['n', 'w']) { \
+             const d = document.getElementById(id).contentDocument; \
+             if (!d || !d.getElementById('both')) return null; \
+             const c = x => getComputedStyle(d.getElementById(x)); \
+             r[id] = [c('wide').display, c('narrow').marginTop, c('both').opacity]; } \
+             return JSON.stringify(r); })()";
+        s.wait_for(
+            "the wide frame's style applied",
+            &format!("(() => {{ const p = {probe}; return p !== null && JSON.parse(p).w[0] === 'none'; }})()"),
+        )
+        .await;
+        let r = s.eval(probe).await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        // narrow frame: min-width rules do not apply, the max-width rule does.
+        assert_eq!(r["n"], serde_json::json!(["block", "33px", "1"]), "{r}");
+        // wide frame: the min-width rules apply, the max-width one does not.
+        assert_eq!(r["w"], serde_json::json!(["none", "0px", "0.5"]), "{r}");
+        s.assert_clean().await;
+    }
+);
+
 // ---- hostile lists ---------------------------------------------------------------------------------------
 
 // An untrusted list cannot loosen the site's own Permissions-Policy (`camera=*` after the site's
