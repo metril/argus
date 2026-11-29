@@ -17,12 +17,18 @@ const MAX_URL: usize = 2048;
 
 pub struct PageTracker {
     sheets: moka::sync::Cache<String, String>,
+    /// Frame document (its URL and its origin) -> the top-level page it belongs to.
+    docs: moka::sync::Cache<String, String>,
 }
 
 impl Default for PageTracker {
     fn default() -> Self {
         Self {
             sheets: moka::sync::Cache::builder()
+                .max_capacity(16_384)
+                .time_to_idle(TTL)
+                .build(),
+            docs: moka::sync::Cache::builder()
                 .max_capacity(16_384)
                 .time_to_idle(TTL)
                 .build(),
@@ -43,7 +49,45 @@ fn key(dev: &str, url: &str) -> String {
     format!("{dev}\0{}", cut(url))
 }
 
+/// `scheme://authority/` of a URL (the form a cross-origin `Referer` takes), or `None`.
+fn origin_key(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    Some(format!("{scheme}://{authority}/"))
+}
+
 impl PageTracker {
+    /// Remember a frame document with its top-level page: a top-level navigation is its own
+    /// page; a sub-frame inherits the page its parent (named by `source`: `Referer`) belongs to.
+    /// Unknown parent: nothing is recorded. Keyed by URL and by origin, because a cross-origin
+    /// `Referer` carries only the origin.
+    pub fn note_frame(&self, dev: &str, ty: RequestType, url: &str, source: &str) {
+        let top = match ty {
+            RequestType::Document => cut(url).to_string(),
+            RequestType::Subdocument => match self.top_of(dev, source) {
+                Some(t) => t,
+                None => return,
+            },
+            _ => return,
+        };
+        if let Some(o) = origin_key(url) {
+            self.docs.insert(key(dev, &o), top.clone());
+        }
+        self.docs.insert(key(dev, url), top);
+    }
+
+    /// The top-level page of the tab a request with this `source` page belongs to, when known.
+    pub fn top_of(&self, dev: &str, source: &str) -> Option<String> {
+        if source.is_empty() {
+            return None;
+        }
+        self.docs.get(&key(dev, source)).or_else(|| {
+            origin_key(source)
+                .filter(|o| o != source)
+                .and_then(|o| self.docs.get(&key(dev, &o)))
+        })
+    }
+
     /// Record a stylesheet request and return the page a request resolves to when its
     /// `Referer` names a known stylesheet (`None`: the headers alone decide).
     pub fn hint(
@@ -87,6 +131,33 @@ mod tests {
             );
         }
         h
+    }
+
+    #[test]
+    fn frames_resolve_to_the_top_level_page() {
+        let t = PageTracker::default();
+        let top = "https://top.test/page";
+        t.note_frame("d", RequestType::Document, top, top);
+        // A child frame: cross-origin Referer carries only the origin.
+        let child = "https://child.test/f1";
+        t.note_frame("d", RequestType::Subdocument, child, "https://top.test/");
+        assert_eq!(t.top_of("d", child).as_deref(), Some(top));
+        // A grandchild frame inside the child (same-origin Referer: the full URL).
+        let grand = "https://grand.test/f2";
+        t.note_frame("d", RequestType::Subdocument, grand, child);
+        assert_eq!(t.top_of("d", grand).as_deref(), Some(top));
+        // A script the grandchild loads names the grandchild as its Referer (origin only).
+        assert_eq!(t.top_of("d", "https://grand.test/").as_deref(), Some(top));
+        // Unknown parent: nothing is guessed; no Referer; another device.
+        t.note_frame(
+            "d",
+            RequestType::Subdocument,
+            "https://x.test/",
+            "https://unknown.test/",
+        );
+        assert_eq!(t.top_of("d", "https://x.test/"), None);
+        assert_eq!(t.top_of("d", ""), None);
+        assert_eq!(t.top_of("other", child), None);
     }
 
     #[test]

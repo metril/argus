@@ -9,18 +9,16 @@
 use std::sync::Arc;
 
 use api_types::{
-    ImportMyRules, ImportMyRulesResult, MyRulesSettings, MyRulesText, SetSiteSwitch, SiteSwitches,
-    SkippedRule, SwitchKind, SwitchState,
+    ImportMyRules, ImportMyRulesResult, MyRulesSettings, MyRulesText, Scope, SetSiteSwitch,
+    SiteSwitches, SkippedRule, SwitchKind, SwitchState,
 };
 use axum::{extract::State, Extension, Json};
 use common::switches::{self as sw, Settings, Switch};
-use serde::Deserialize;
 use tracing::info;
-use utoipa::IntoParams;
 
-use crate::auth::authz::Principal;
+use crate::auth::authz::{AuditTarget, Principal};
 use crate::auth::profile::{ProfileParam, ProfileQuery};
-use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
+use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
 use crate::state::{blocking, AppState};
 
 /// Largest request body of the text endpoint (the text itself is capped at
@@ -61,7 +59,7 @@ fn site_of(raw: &str) -> ApiResult<String> {
     Ok(host)
 }
 
-fn site_state(settings: &Settings, host: &str) -> SiteSwitches {
+fn site_state(settings: &Settings, host: &str, close_popups: bool) -> SiteSwitches {
     SiteSwitches {
         site: host.to_string(),
         switches: Switch::ALL
@@ -73,6 +71,9 @@ fn site_state(settings: &Settings, host: &str) -> SiteSwitches {
                     on: e.on,
                     explicit: settings.rules.get(host, s),
                     source: e.from,
+                    inert: (s == Switch::Popups && !close_popups).then(|| {
+                        "Close pop-ups is off in Settings, so this switch does nothing".to_string()
+                    }),
                 }
             })
             .collect(),
@@ -81,7 +82,14 @@ fn site_state(settings: &Settings, host: &str) -> SiteSwitches {
 
 async fn read_site(state: &Arc<AppState>, id: u64, host: String) -> ApiResult<SiteSwitches> {
     let st = state.clone();
-    blocking(move || Ok(site_state(&st.profiles.switches().get(id)?, &host))).await
+    blocking(move || {
+        Ok(site_state(
+            &st.profiles.switches().get(id)?,
+            &host,
+            st.proxy_state.config.read().proxy.close_popups,
+        ))
+    })
+    .await
 }
 
 /// The six switches in force for one site: the effective state, the entry set at exactly this
@@ -106,15 +114,22 @@ pub async fn get_site_switches(
 }
 
 /// Turn one switch on or off for a site (the site then sets it, whatever its parents say). The
-/// change is live at once. `*` as the host sets it for every site.
+/// change is live at once. With `rules:write` the host may also be `*` (every site), a parent
+/// domain or any IPv4 prefix, as in uBlock Origin's "My rules"; with `rules:site` alone only a
+/// real site: a full host name that is not a public suffix (`com`, `co.uk`), or a full IPv4
+/// address. The audit entry names the site, the switch and its new state.
 #[utoipa::path(
-    put, path = "/my-rules/switches/site/{host}", tag = "rules",
+    put, path = "/my-rules/switches/site/{host}/{switch}", tag = "rules",
     security(("bearer_auth" = ["rules:site"]), ("bearer_auth" = ["rules:write"])),
-    params(ProfileQuery, ("host" = String, Path, description = "Host name; lowercased, IDNs converted to punycode")),
+    params(ProfileQuery,
+        ("host" = String, Path, description = "Host name; lowercased, IDNs converted to punycode"),
+        ("switch" = SwitchKind, Path, description = "The switch")),
     request_body = SetSiteSwitch,
     responses(
         (status = 200, description = "Switches of the site after the change", body = SiteSwitches),
         (status = 400, description = "Not a plain host name"),
+        (status = 403, description = "The token may only change a real site, not `*`, a public suffix or an IPv4 prefix"),
+        (status = 404, description = "No such profile"),
         (status = 413, description = "Too many sites"),
     )
 )]
@@ -122,50 +137,57 @@ pub async fn put_site_switch(
     State(state): State<Arc<AppState>>,
     Extension(p): Extension<Principal>,
     profile: ProfileParam,
-    ApiPath(host): ApiPath<String>,
+    ApiPath((host, switch)): ApiPath<(String, SwitchKind)>,
     ApiJson(req): ApiJson<SetSiteSwitch>,
-) -> ApiResult<Json<SiteSwitches>> {
+) -> ApiResult<(Extension<AuditTarget>, Json<SiteSwitches>)> {
     let host = site_of(&host)?;
-    change_site(
-        &state,
-        &p,
-        &profile,
-        host,
-        to_switch(req.switch),
-        Some(req.on),
-    )
-    .await
-}
-
-/// `?switch=`: which switch to put back to inheriting.
-#[derive(Debug, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct SwitchQuery {
-    /// `no-popups`, `no-cosmetic-filtering`, `no-remote-fonts`, `no-large-media`,
-    /// `no-csp-reports` or `no-scripting`.
-    pub switch: SwitchKind,
+    change_site(&state, &p, &profile, host, to_switch(switch), Some(req.on)).await
 }
 
 /// Remove the site's own entry for one switch, so it inherits again from its parent domains or
-/// `*`. The change is live at once.
+/// `*`. The change is live at once. The same host rules as for `PUT` apply.
 #[utoipa::path(
-    delete, path = "/my-rules/switches/site/{host}", tag = "rules",
+    delete, path = "/my-rules/switches/site/{host}/{switch}", tag = "rules",
     security(("bearer_auth" = ["rules:site"]), ("bearer_auth" = ["rules:write"])),
-    params(ProfileQuery, SwitchQuery, ("host" = String, Path, description = "Host name; lowercased, IDNs converted to punycode")),
+    params(ProfileQuery,
+        ("host" = String, Path, description = "Host name; lowercased, IDNs converted to punycode"),
+        ("switch" = SwitchKind, Path, description = "The switch")),
     responses(
         (status = 200, description = "Switches of the site after the change", body = SiteSwitches),
         (status = 400, description = "Not a plain host name"),
+        (status = 403, description = "The token may only change a real site, not `*`, a public suffix or an IPv4 prefix"),
+        (status = 404, description = "No such profile"),
     )
 )]
 pub async fn delete_site_switch(
     State(state): State<Arc<AppState>>,
     Extension(p): Extension<Principal>,
     profile: ProfileParam,
-    ApiPath(host): ApiPath<String>,
-    ApiQuery(q): ApiQuery<SwitchQuery>,
-) -> ApiResult<Json<SiteSwitches>> {
+    ApiPath((host, switch)): ApiPath<(String, SwitchKind)>,
+) -> ApiResult<(Extension<AuditTarget>, Json<SiteSwitches>)> {
     let host = site_of(&host)?;
-    change_site(&state, &p, &profile, host, to_switch(q.switch), None).await
+    change_site(&state, &p, &profile, host, to_switch(switch), None).await
+}
+
+/// A principal without `rules:write` may change a real site only: `*` would switch every site
+/// of the profile, a public suffix or an IPv4 prefix a whole registry or network.
+fn require_real_site(p: &Principal, host: &str) -> ApiResult<()> {
+    if p.has(Scope::RulesWrite) {
+        return Ok(());
+    }
+    let numeric = host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let why = if host == "*" {
+        "every site"
+    } else if numeric && host.parse::<std::net::Ipv4Addr>().is_err() {
+        "an address prefix"
+    } else if !numeric && list_service::site_exceptions::is_public_suffix(host) {
+        "a public suffix"
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::AuthorizationFailed(format!(
+        "'{host}' covers {why}; changing it needs the rules:write scope"
+    )))
 }
 
 async fn change_site(
@@ -175,26 +197,34 @@ async fn change_site(
     host: String,
     switch: Switch,
     to: Option<bool>,
-) -> ApiResult<Json<SiteSwitches>> {
+) -> ApiResult<(Extension<AuditTarget>, Json<SiteSwitches>)> {
+    require_real_site(p, &host)?;
     let (st, id, h) = (state.clone(), profile.id, host.clone());
     let out = blocking(move || {
         let sw = st.profiles.switches();
         sw.set_site(id, &h, switch, to)?;
-        Ok(site_state(&sw.get(id)?, &h))
+        Ok(site_state(
+            &sw.get(id)?,
+            &h,
+            st.proxy_state.config.read().proxy.close_popups,
+        ))
     })
     .await?;
+    let what = match to {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "inherit",
+    };
     info!(
-        "{} {} for {host} in profile {} by {}",
+        "{} set to {what} for {host} in profile {} by {}",
         switch.name(),
-        match to {
-            Some(true) => "turned on",
-            Some(false) => "turned off",
-            None => "back to inherited",
-        },
         profile.id,
         p.username
     );
-    Ok(Json(out))
+    Ok((
+        Extension(AuditTarget(format!("{host} {}={what}", switch.name()))),
+        Json(out),
+    ))
 }
 
 /// The profile's switches as uBlock Origin "My rules" text (`name: host true|false`, sorted).

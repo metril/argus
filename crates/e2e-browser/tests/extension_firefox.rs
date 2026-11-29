@@ -728,7 +728,10 @@ async fn popfix_firefox(group: popfix::Group) {
         }
         popfix::Group::Rules => popfix::bridge_down_not_closed(&mut d, &argus, &origin).await,
         popfix::Group::User => {}
-        popfix::Group::Switches => popfix::noscript_content_revealed(&mut d, &argus, &origin).await,
+        popfix::Group::Switches => {
+            popfix::noscript_content_revealed(&mut d, &argus, &origin).await;
+            popfix::no_scripting_stops_every_script(&mut d, &argus, &origin).await;
+        }
     }
 
     let _ = child.kill().await;

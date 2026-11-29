@@ -786,6 +786,35 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_write_after_the_profile_delete_is_refused() {
+        use crate::switches::{Switch, SwitchError};
+        let (_dir, _db, s) = store();
+        let p = s.put(prof("Kids")).unwrap();
+        assert!(s.delete(p.id).unwrap());
+        // the caller resolved the id before the delete committed: the write finds no profile
+        // and stores nothing, and no live cell comes back with it
+        let r = s
+            .switches()
+            .set_site(p.id, "example.com", Switch::Scripting, Some(true));
+        assert!(matches!(r, Err(SwitchError::NoProfile)), "{r:?}");
+        let r = s.switches().import(
+            p.id,
+            "no-popups: a.test true",
+            crate::switches::ImportMode::Merge,
+        );
+        assert!(matches!(r, Err(SwitchError::NoProfile)));
+        assert_eq!(
+            s.switches().get(p.id).unwrap(),
+            crate::switches::Settings::default()
+        );
+        assert!(s.switches().cell(p.id).load().is_none());
+        // the default profile (id 0) is not stored and always accepts
+        s.switches()
+            .set_site(0, "example.com", Switch::Scripting, Some(true))
+            .unwrap();
+    }
+
+    #[test]
     fn token_digest_at_rest_and_reissue() {
         let (dir, _db, s) = store();
         let d = s.put_device(dev("phone", 0, &["192.168.1.9"])).unwrap();

@@ -289,6 +289,11 @@ pub struct AuditMeta {
     pub principal: Option<Principal>,
 }
 
+/// What a handler changed, for the audit entry's `target` (instead of the last path parameter):
+/// a response extension, set by handlers whose change a path parameter does not describe.
+#[derive(Debug, Clone)]
+pub struct AuditTarget(pub String);
+
 /// Actor named by a handler when there is no principal (login, register).
 #[derive(Debug, Clone)]
 pub struct AuditActor {

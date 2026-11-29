@@ -49,8 +49,8 @@ async fn site_switch_with_rules_site_only() {
     assert!(state(&v, "no-scripting").get("source").is_none());
 
     let r = ctx
-        .bearer("PUT", &url, &t)
-        .json(&json!({"switch": "no-scripting", "on": true}))
+        .bearer("PUT", &format!("{url}/no-scripting"), &t)
+        .json(&json!({"on": true}))
         .await;
     r.assert_status_ok();
     let v: Value = r.json();
@@ -76,7 +76,7 @@ async fn site_switch_with_rules_site_only() {
     assert!(st.get("explicit").is_none());
     // clearing it
     let v: Value = ctx
-        .bearer("DELETE", &format!("{url}?switch=no-scripting"), &t)
+        .bearer("DELETE", &format!("{url}/no-scripting"), &t)
         .await
         .json();
     assert_eq!(state(&v, "no-scripting")["on"], false);
@@ -98,11 +98,11 @@ async fn site_switch_with_rules_site_only() {
     // a read-only token reads a site, and cannot flip it
     let ro = token(&admin, &["rules:read"], None).await;
     ctx.bearer("GET", &url, &ro).await.assert_status_ok();
-    ctx.bearer("PUT", &url, &ro)
-        .json(&json!({"switch": "no-popups", "on": true}))
+    ctx.bearer("PUT", &format!("{url}/no-popups"), &ro)
+        .json(&json!({"on": true}))
         .await
         .assert_status(StatusCode::FORBIDDEN);
-    ctx.bearer("DELETE", &format!("{url}?switch=no-popups"), &ro)
+    ctx.bearer("DELETE", &format!("{url}/no-popups"), &ro)
         .await
         .assert_status(StatusCode::FORBIDDEN);
 
@@ -114,21 +114,22 @@ async fn site_switch_with_rules_site_only() {
         .iter()
         .find(|e| {
             e["method"] == "PUT"
-                && e["route"] == "/api/v1/my-rules/switches/site/{host}"
+                && e["route"] == "/api/v1/my-rules/switches/site/{host}/{switch}"
                 && e["status"] == 200
         })
         .unwrap_or_else(|| panic!("no audit entry for the flip: {log}"));
     assert_eq!(put["actor_type"], "token");
-    assert_eq!(put["target"], "www.example.com");
+    // the audit says what changed: site, switch and the new state
+    assert_eq!(put["target"], "www.example.com no-scripting=on");
     assert!(
         put["scope"].as_str().unwrap().contains("rules:site"),
         "{put}"
     );
-    assert!(log["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["method"] == "DELETE" && e["route"] == "/api/v1/my-rules/switches/site/{host}"));
+    assert!(log["items"].as_array().unwrap().iter().any(|e| {
+        e["method"] == "DELETE"
+            && e["route"] == "/api/v1/my-rules/switches/site/{host}/{switch}"
+            && e["target"] == "www.example.com no-scripting=inherit"
+    }));
 }
 
 #[tokio::test]
@@ -179,11 +180,10 @@ async fn profile_restricted_token_scoped() {
     .await;
     let flip = |profile: Option<&str>| {
         let url = match profile {
-            Some(p) => format!("{S}/example.com?profile={p}"),
-            None => format!("{S}/example.com"),
+            Some(p) => format!("{S}/example.com/no-popups?profile={p}"),
+            None => format!("{S}/example.com/no-popups"),
         };
-        ctx.bearer("PUT", &url, &t)
-            .json(&json!({"switch": "no-popups", "on": true}))
+        ctx.bearer("PUT", &url, &t).json(&json!({"on": true}))
     };
     flip(Some(&p1)).await.assert_status_ok();
     for other in [Some(p2.as_str()), Some("0"), None] {
@@ -253,11 +253,11 @@ async fn invalid_host_400() {
     ] {
         for r in [
             admin
-                .put(&format!("{S}/{bad}"))
-                .json(&json!({"switch": "no-popups", "on": true}))
+                .put(&format!("{S}/{bad}/no-popups"))
+                .json(&json!({"on": true}))
                 .await,
             admin.get(&format!("{S}/{bad}")).await,
-            admin.delete(&format!("{S}/{bad}?switch=no-popups")).await,
+            admin.delete(&format!("{S}/{bad}/no-popups")).await,
         ] {
             assert_eq!(
                 r.status_code(),
@@ -268,27 +268,29 @@ async fn invalid_host_400() {
         }
     }
     // unknown switch names are not accepted
+    for m in ["PUT", "DELETE"] {
+        let r = ctx
+            .bearer(m, &format!("{S}/example.com/no-strict-blocking"), "x")
+            .json(&json!({"on": true}))
+            .await;
+        assert_ne!(r.status_code(), StatusCode::OK, "{m}");
+    }
     admin
-        .put(&format!("{S}/example.com"))
-        .json(&json!({"switch": "no-strict-blocking", "on": true}))
-        .await
-        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
-    admin
-        .delete(&format!("{S}/example.com?switch=nope"))
+        .delete(&format!("{S}/example.com/nope"))
         .await
         .assert_status(StatusCode::BAD_REQUEST);
     // nothing was stored
     assert_eq!(admin.get(T).await.json::<Value>()["text"], "");
     // hosts come back normalised: lowercase, IDN as punycode, `*` for every site
     let v: Value = admin
-        .put(&format!("{S}/B%C3%9CCHER.Example."))
-        .json(&json!({"switch": "no-popups", "on": true}))
+        .put(&format!("{S}/B%C3%9CCHER.Example./no-popups"))
+        .json(&json!({"on": true}))
         .await
         .json();
     assert_eq!(v["site"], "xn--bcher-kva.example");
     let v: Value = admin
-        .put(&format!("{S}/*"))
-        .json(&json!({"switch": "no-csp-reports", "on": true}))
+        .put(&format!("{S}/*/no-csp-reports"))
+        .json(&json!({"on": true}))
         .await
         .json();
     assert_eq!(v["site"], "*");
@@ -415,4 +417,100 @@ async fn import_reports_skipped() {
         .any(|e| e["method"] == "PUT"
             && e["route"] == "/api/v1/my-rules/text"
             && e["status"] == 200));
+}
+
+/// A token with `rules:site` only may set or clear a switch for a real site, never for `*`, a
+/// public suffix or an IPv4 prefix; `rules:write` keeps uBO's full freedom.
+#[tokio::test]
+async fn rules_site_may_only_change_a_real_site() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    let site = token(&admin, &["rules:site"], None).await;
+    let write = token(&admin, &["rules:write"], None).await;
+    let put = |host: &str, t: &str| {
+        ctx.bearer("PUT", &format!("{S}/{host}/no-scripting"), t)
+            .json(&json!({"on": true}))
+    };
+    // refused: every site, TLDs, public suffixes, IPv4 prefixes
+    for wide in [
+        "*",
+        "com",
+        "co.uk",
+        "herokuapp.com",
+        "COM",
+        "1",
+        "192.168",
+        "10.1.2",
+    ] {
+        let r = put(wide, &site).await;
+        assert_eq!(
+            r.status_code(),
+            StatusCode::FORBIDDEN,
+            "PUT {wide}: {}",
+            r.text()
+        );
+        let r = ctx
+            .bearer("DELETE", &format!("{S}/{wide}/no-scripting"), &site)
+            .await;
+        assert_eq!(r.status_code(), StatusCode::FORBIDDEN, "DELETE {wide}");
+    }
+    assert_eq!(admin.get(T).await.json::<Value>()["text"], "");
+    // allowed: full host names at any depth, a name no list knows, a full IPv4 address
+    for ok in [
+        "example.com",
+        "a.b.example.co.uk",
+        "localhost",
+        "foo.herokuapp.com",
+        "192.168.1.5",
+    ] {
+        let r = put(ok, &site).await;
+        assert_eq!(r.status_code(), StatusCode::OK, "PUT {ok}: {}", r.text());
+        ctx.bearer("DELETE", &format!("{S}/{ok}/no-scripting"), &site)
+            .await
+            .assert_status_ok();
+    }
+    // a subdomain of a site is a site of its own, and clears like one
+    put("example.com", &site).await.assert_status_ok();
+    put("deep.sub.example.com", &site).await.assert_status_ok();
+    assert_eq!(
+        admin.get(T).await.json::<Value>()["text"],
+        "no-scripting: deep.sub.example.com true\nno-scripting: example.com true\n"
+    );
+    // `rules:write` keeps the whole freedom: the default for every site, a suffix, a prefix
+    for wide in ["*", "com", "192.168"] {
+        let r = put(wide, &write).await;
+        assert_eq!(r.status_code(), StatusCode::OK, "PUT {wide}: {}", r.text());
+        ctx.bearer("DELETE", &format!("{S}/{wide}/no-scripting"), &write)
+            .await
+            .assert_status_ok();
+    }
+}
+
+/// `no-popups` says when it cannot do anything: Settings > Close pop-ups is off.
+#[tokio::test]
+async fn no_popups_reports_when_it_is_inert() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    let v: Value = admin.get(&format!("{S}/a.test")).await.json();
+    assert!(state(&v, "no-popups").get("inert").is_none(), "{v}");
+    let etag = admin
+        .get("/api/v1/config")
+        .await
+        .header("etag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let r = admin
+        .put("/api/v1/config")
+        .add_header("if-match", etag)
+        .json(&json!({"close_popups": false}))
+        .await;
+    r.assert_status_ok();
+    let v: Value = admin.get(&format!("{S}/a.test")).await.json();
+    let reason = state(&v, "no-popups")["inert"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reason.contains("Close pop-ups"), "{reason}");
+    assert!(state(&v, "no-scripting").get("inert").is_none());
 }

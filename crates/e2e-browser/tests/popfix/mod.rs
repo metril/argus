@@ -110,6 +110,55 @@ document.getElementById('go').onclick = () => {
             r#"<!doctype html><html><head><title>plain</title></head><body><noscript><p id="ns">NSMARK</p></noscript><script>document.title = 'ran';</script></body></html>"#,
         ),
     );
+    // `no-scripting`: a page whose every kind of script reports to `/beacon` when it runs
+    let beacon = origin.https_url("beacon.test", "/beacon");
+    origin.route(
+        "/beacon",
+        MockResponse::ok("").header("content-type", "image/gif"),
+    );
+    let b = beacon.clone();
+    origin.route_fn("/bs.js", move |req| {
+        let q = req.path_and_query.split_once('?').map_or("", |(_, q)| q);
+        MockResponse::ok(format!("new Image().src = '{b}?{q}';"))
+            .header("content-type", "application/javascript")
+            // the cached copy must be served from the browser's cache once the switch is on
+            .header("cache-control", "max-age=3600")
+    });
+    let (b, o) = (beacon.clone(), origin.https_url("site-c.test", "/fr"));
+    origin.route_fn("/nsx", move |req| {
+        let c = req
+            .path_and_query
+            .split("c=")
+            .nth(1)
+            .and_then(|v| v.split('&').next())
+            .unwrap_or("");
+        let third = o.replace("site-c.test", "site-b.test").replace("/fr", "/bs.js");
+        MockResponse::html(format!(
+            r#"<!doctype html><html><head><meta name="referrer" content="no-referrer"><title>plain</title></head><body>
+<div class="ad" id="padmark">ADMARK</div>
+<noscript><p id="ns">NSMARK</p></noscript>
+<script>new Image().src = '{b}?c={c}&k=inline';</script>
+<script src="/bs.js?c={c}&k=first"></script>
+<script src="/bs.js?c={c}&k=cached"></script>
+<script src="{third}?c={c}&k=third"></script>
+<img src="x:" onerror="new Image().src = '{b}?c={c}&k=handler'">
+<iframe referrerpolicy="strict-origin-when-cross-origin" src="{o}?c={c}"></iframe>
+</body></html>"#
+        ))
+    });
+    let b = beacon;
+    origin.route_fn("/fr", move |req| {
+        let c = req
+            .path_and_query
+            .split("c=")
+            .nth(1)
+            .and_then(|v| v.split('&').next())
+            .unwrap_or("")
+            .to_string();
+        MockResponse::html(format!(
+            r#"<!doctype html><title>frame</title><body><script>new Image().src = '{b}?c={c}&k=frame';</script></body>"#
+        ))
+    });
     for p in ["/content", "/ad", "/next"] {
         origin.route(
             p,
@@ -501,8 +550,8 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
         argus
             .admin(
                 "PUT",
-                &format!("/api/v1/my-rules/switches/site/{}", k.switch),
-                Some(json!({"switch": "no-popups", "on": true})),
+                &format!("/api/v1/my-rules/switches/site/{}/no-popups", k.switch),
+                Some(json!({"on": true})),
             )
             .await;
     }
@@ -712,10 +761,7 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
         argus
             .admin(
                 "DELETE",
-                &format!(
-                    "/api/v1/my-rules/switches/site/{}?switch=no-popups",
-                    k.switch
-                ),
+                &format!("/api/v1/my-rules/switches/site/{}/no-popups", k.switch),
                 None,
             )
             .await;
@@ -855,8 +901,8 @@ pub async fn noscript_content_revealed<D: Drv>(d: &mut D, argus: &Argus, origin:
     argus
         .admin(
             "PUT",
-            "/api/v1/my-rules/switches/site/site-a.test",
-            Some(json!({"switch": "no-scripting", "on": true})),
+            "/api/v1/my-rules/switches/site/site-a.test/no-scripting",
+            Some(json!({"on": true})),
         )
         .await;
     d.open(&url).await;
@@ -875,10 +921,101 @@ pub async fn noscript_content_revealed<D: Drv>(d: &mut D, argus: &Argus, origin:
     argus
         .admin(
             "DELETE",
-            "/api/v1/my-rules/switches/site/site-a.test?switch=no-scripting",
+            "/api/v1/my-rules/switches/site/site-a.test/no-scripting",
             None,
         )
         .await;
+    cleanup(d, tag).await;
+    eprintln!("CASE {tag} took {:?}", t0.elapsed());
+}
+
+/// Which of the page's scripts reported in, by `k`.
+fn ran(origin: &TestOrigin, tag: &str) -> Vec<String> {
+    let mut v: Vec<String> = origin
+        .requests_for("/beacon")
+        .iter()
+        .filter(|r| r.path_and_query.contains(&format!("c={tag}")))
+        .filter_map(|r| r.path_and_query.split("k=").nth(1).map(str::to_string))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// `no-scripting` stops every kind of script of the page: inline code, event handlers, first-
+/// and third-party files (the third-party one fetched with no `Referer`), a script of a frame
+/// and a script the browser already has cached, while Argus's own procedural cosmetic rule
+/// still hides its element and `<noscript>` content shows.
+pub async fn no_scripting_stops_every_script<D: Drv>(
+    d: &mut D,
+    argus: &Argus,
+    origin: &TestOrigin,
+) {
+    let tag = "no_scripting_stops_every_script";
+    eprintln!("CASE {tag}");
+    let t0 = std::time::Instant::now();
+    let url = origin.https_url("site-a.test", &format!("/nsx?c={tag}"));
+    // the procedural runtime hides a node with a rule in an adopted stylesheet (not in the markup)
+    // keyed by random attributes it sets on the node: `id="padmark" a1b2...=""`
+    let hidden = "id=\"padmark\" a";
+    let all = ["cached", "first", "frame", "handler", "inline", "third"];
+    argus
+        .set_custom_rules("site-a.test##.ad:has-text(ADMARK)")
+        .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await; // the profile rebuilds in the background
+                                                           // control: everything runs, and the procedural rule hides the element
+    d.open(&url).await;
+    until("every script of the control page to run", async || {
+        ran(origin, tag) == all
+    })
+    .await;
+    until("the procedural rule to hide the element", async || {
+        d.page_has(&format!("c={tag}"), hidden).await
+    })
+    .await;
+    cleanup(d, tag).await;
+    // on, and the page loaded again (the cached script is in the browser's cache now)
+    argus
+        .admin(
+            "PUT",
+            "/api/v1/my-rules/switches/site/site-a.test/no-scripting",
+            Some(json!({"on": true})),
+        )
+        .await;
+    let before = origin.requests_for("/beacon").len();
+    d.open(&url).await;
+    until("the noscript content to show", async || {
+        d.page_has(&format!("c={tag}"), "<p id=\"ns\">NSMARK</p>")
+            .await
+    })
+    .await;
+    // Argus's own runtime still works under its policy
+    until(
+        "the procedural rule to still hide the element",
+        async || d.page_has(&format!("c={tag}"), hidden).await,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // late scripts would be in by now
+    let after = origin.requests_for("/beacon").len();
+    assert_eq!(
+        before,
+        after,
+        "{tag}: a script ran under no-scripting: {:?}",
+        origin
+            .requests_for("/beacon")
+            .iter()
+            .skip(before)
+            .map(|r| r.path_and_query.clone())
+            .collect::<Vec<_>>()
+    );
+    argus
+        .admin(
+            "DELETE",
+            "/api/v1/my-rules/switches/site/site-a.test/no-scripting",
+            None,
+        )
+        .await;
+    argus.set_custom_rules("").await;
     cleanup(d, tag).await;
     eprintln!("CASE {tag} took {:?}", t0.elapsed());
 }

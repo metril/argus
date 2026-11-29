@@ -103,6 +103,9 @@ pub enum SwitchError {
     /// The input exceeds a size limit.
     #[error("{0}")]
     TooLarge(String),
+    /// The profile no longer exists (deleted while the change was on its way).
+    #[error("profile not found")]
+    NoProfile,
     #[error(transparent)]
     Db(#[from] DbError),
 }
@@ -203,7 +206,7 @@ fn with_field(entry: u16, sw: Switch, state: Option<bool>) -> u16 {
 /// The hosts to consult for `host`, most specific first: the host, each parent domain (down to
 /// the top-level label), then `*`. An IPv4 address broadens by dropping its last number
 /// (`1.2.3.4`, `1.2.3`, `1.2`, `1`), as uBO's `toBroaderIPv4Address` does; an IPv6 address has no
-/// parents.
+/// parents. (`host_of` strips the brackets of an IPv6 literal, so it is recognised by its colons.)
 struct Scopes<'a> {
     next: Option<&'a str>,
     star: bool,
@@ -219,7 +222,7 @@ impl<'a> Scopes<'a> {
             next: (!host.is_empty()).then_some(host),
             star: !host.is_empty() && host != "*",
             v4,
-            v6: host.starts_with('['),
+            v6: host.contains(':'),
         }
     }
 }
@@ -682,6 +685,19 @@ impl SwitchStore {
     pub fn modify<R>(&self, id: u64, f: impl FnOnce(&mut Settings) -> Result<R>) -> Result<R> {
         let _w = self.write.lock();
         let (out, new) = self.db.write(Durability::Immediate, |txn| {
+            // The profile must still exist in this very transaction: a delete that committed
+            // after the caller resolved the id must not get its row back (id 0, the default
+            // profile, is not stored and cannot be deleted).
+            if id != 0
+                && txn
+                    .open_table(tables::PROFILES)
+                    .map_err(DbError::from)?
+                    .get(id)
+                    .map_err(DbError::from)?
+                    .is_none()
+            {
+                return Err(SwitchError::NoProfile);
+            }
             let mut t = txn.open_table(tables::SWITCHES).map_err(DbError::from)?;
             let old = match t.get(id).map_err(DbError::from)? {
                 Some(v) => decode(v.value())?,
@@ -822,6 +838,18 @@ mod tests {
             t.scope_of("www.example.com", Switch::Scripting),
             "example.com"
         );
+    }
+
+    #[test]
+    fn ipv6_has_no_dotted_parents() {
+        // `host_of` strips the brackets, so a literal is recognised by its colons
+        let r = rules(
+            "no-scripting: 4 true\nno-scripting: 3.4 true\nno-scripting: 2.3.4 true\nno-scripting: 1.2 true\n",
+        );
+        let t = r.compile(50).unwrap();
+        // the dotted tail of a mapped address is no IPv4 prefix
+        assert_eq!(t.eval("::ffff:1.2.3.4", bits::SCRIPTING), 0);
+        assert_eq!(t.eval("1.2.3.4", bits::SCRIPTING), bits::SCRIPTING);
     }
 
     #[test]
@@ -973,11 +1001,11 @@ mod tests {
         {
             let db = Db::open(dir.path()).unwrap();
             let s = SwitchStore::open(&db);
-            s.set_site(7, "WWW.Example.com", Switch::Scripting, Some(true))
+            s.set_site(0, "WWW.Example.com", Switch::Scripting, Some(true))
                 .unwrap();
-            s.set_large_media_kib(7, 200).unwrap();
+            s.set_large_media_kib(0, 200).unwrap();
             // the live cell followed the write
-            let c = s.cell(7);
+            let c = s.cell(0);
             assert_eq!(
                 c.load()
                     .as_ref()
@@ -988,10 +1016,10 @@ mod tests {
         }
         let db = Db::open(dir.path()).unwrap();
         let s = SwitchStore::open(&db);
-        let got = s.get(7).unwrap();
+        let got = s.get(0).unwrap();
         assert_eq!(got.rules.to_text(), "no-scripting: www.example.com true\n");
         assert_eq!(got.large_media_kib, 200);
-        let c = s.cell(7);
+        let c = s.cell(0);
         assert_eq!(c.load().as_ref().unwrap().large_media_kib, 200);
         assert!(s.cell(8).load().is_none());
         assert_eq!(s.get(8).unwrap(), Settings::default());
@@ -1017,27 +1045,27 @@ mod tests {
     fn import_modes() {
         let (_d, _db, s) = store();
         s.import(
-            1,
+            0,
             "no-popups: a.test true\nno-scripting: a.test true\n",
             ImportMode::Replace,
         )
         .unwrap();
         let rep = s
             .import(
-                1,
+                0,
                 "no-scripting: a.test false\nno-popups: b.test true\n* * * noop\n",
                 ImportMode::Merge,
             )
             .unwrap();
         assert_eq!((rep.applied, rep.skipped_count), (2, 1));
         assert_eq!(
-            s.get(1).unwrap().rules.to_text(),
+            s.get(0).unwrap().rules.to_text(),
             "no-popups: a.test true\nno-scripting: a.test false\nno-popups: b.test true\n"
         );
-        s.import(1, "no-popups: c.test true\n", ImportMode::Replace)
+        s.import(0, "no-popups: c.test true\n", ImportMode::Replace)
             .unwrap();
         assert_eq!(
-            s.get(1).unwrap().rules.to_text(),
+            s.get(0).unwrap().rules.to_text(),
             "no-popups: c.test true\n"
         );
     }

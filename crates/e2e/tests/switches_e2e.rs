@@ -15,15 +15,15 @@ fn js(body: &str) -> MockResponse {
 
 async fn flip(api: &TestApi, host: &str, switch: &str, on: bool) {
     let r = api
-        .put(&format!("/my-rules/switches/site/{host}"))
-        .json(&json!({"switch": switch, "on": on}))
+        .put(&format!("/my-rules/switches/site/{host}/{switch}"))
+        .json(&json!({"on": on}))
         .await;
     assert_eq!(r.status_code(), 200, "{}", r.text());
 }
 
 async fn unflip(api: &TestApi, host: &str, switch: &str) {
     let r = api
-        .delete(&format!("/my-rules/switches/site/{host}?switch={switch}"))
+        .delete(&format!("/my-rules/switches/site/{host}/{switch}"))
         .await;
     assert_eq!(r.status_code(), 200, "{}", r.text());
 }
@@ -52,6 +52,28 @@ async fn sub(
         .header("referer", format!("https://{page}/p"))
         .send()
         .await
+}
+
+/// Like [`sub`], with the page named by its full URL (host and the test origin's port), as a
+/// browser's `Referer` spells it.
+async fn sub_ref(
+    env: &TestEnv,
+    host: &str,
+    path: &str,
+    dest: &str,
+    referer: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    env.client()
+        .request(reqwest::Method::GET, &env.origin.https_url(host, path))
+        .header("sec-fetch-dest", dest)
+        .header("referer", referer)
+        .send()
+        .await
+}
+
+/// Exactly one policy: `script-src 'nonce-...'` (the page carries Argus's own script).
+fn nonce_only(v: &[String]) -> bool {
+    v.len() == 1 && v[0].starts_with("script-src 'nonce-") && v[0].ends_with('\'')
 }
 
 fn csp(r: &reqwest::Response) -> Vec<String> {
@@ -145,7 +167,13 @@ e2e_test!(
         assert!(text(before).await.contains("<noscript>"));
         flip(&api, "rw.test", "no-scripting", true).await;
         let r = doc(&env, H, "/p").await;
-        assert_eq!(csp(&r), vec!["script-src http: https:".to_string()]);
+        // nothing of Argus's is a script on this page (hiding is CSS): nothing may run
+        // Argus's own runtime is the one script admitted (its nonce)
+        let v = csp(&r);
+        assert!(
+            v.len() == 1 && v[0].starts_with("script-src 'nonce-") && v[0].ends_with('\''),
+            "{v:?}"
+        );
         let html = text(r).await;
         assert!(
             !html.contains("<noscript>") && !html.contains("</noscript>"),
@@ -164,7 +192,10 @@ e2e_test!(
         );
         let r = doc(&env, H, "/c").await;
         let v = csp(&r);
-        assert!(v.contains(&"script-src http: https:".to_string()), "{v:?}");
+        assert!(
+            v.iter().any(|p| p.starts_with("script-src 'nonce-")),
+            "{v:?}"
+        );
         assert!(v.iter().any(|p| p.contains("img-src 'self'")), "{v:?}");
     }
 );
@@ -174,8 +205,11 @@ e2e_test!(no_scripting_blocks_and_sets_csp, rules = [], |env| {
     env.origin.route("/p", MockResponse::html(PAGE));
     env.origin.route("/app.js", js("1"));
     flip(&api, "*", "no-scripting", true).await;
+    // the runtime Argus injects is the one script admitted (the nonce)
+    let v = csp(&doc(&env, "any.test", "/p").await);
     assert!(
-        csp(&doc(&env, "any.test", "/p").await).contains(&"script-src http: https:".to_string())
+        v.len() == 1 && v[0].starts_with("script-src 'nonce-") && v[0].ends_with("'"),
+        "{v:?}"
     );
     assert!(was_blocked(
         &sub(&env, "any.test", "/app.js", "script", "any.test").await
@@ -222,13 +256,16 @@ e2e_test!(
             &sub(&env, "cdn.test", "/f.woff2", "font", "other.test").await
         ));
         let r = doc(&env, H, "/p").await;
-        assert_eq!(csp(&r), vec!["font-src *".to_string()]);
+        assert_eq!(csp(&r), vec!["font-src 'none'".to_string()]);
         assert!(text(r).await.contains("<noscript>"), "scripting stays on");
         // both on: one header carrying both policies
         flip(&api, H, "no-scripting", true).await;
-        assert_eq!(
-            csp(&doc(&env, H, "/p").await),
-            vec!["script-src http: https:, font-src *".to_string()]
+        let v = csp(&doc(&env, H, "/p").await);
+        assert!(
+            v.len() == 1
+                && v[0].starts_with("script-src 'nonce-")
+                && v[0].ends_with("', font-src 'none'"),
+            "{v:?}"
         );
     }
 );
@@ -402,8 +439,10 @@ e2e_test!(profile_switches_apply_to_its_devices, rules = [], |env| {
     h.sync().await;
     env.origin.route("/app.js", js("1"));
     let r = api
-        .put(&format!("/my-rules/switches/site/{H}?profile={p}"))
-        .json(&json!({"switch": "no-scripting", "on": true}))
+        .put(&format!(
+            "/my-rules/switches/site/{H}/no-scripting?profile={p}"
+        ))
+        .json(&json!({"on": true}))
         .await;
     assert_eq!(r.status_code(), 200, "{}", r.text());
     let kid = env.client_as(&ClientOpts::source("127.0.0.2"));
@@ -491,5 +530,275 @@ e2e_test!(
         )
         .await;
         assert!(!was_blocked(&go(url).await));
+    }
+);
+
+/// The nonce of the first script tag Argus put in `html`.
+fn injected_nonce(html: &str) -> String {
+    let i = html
+        .find("src=\"/__adblock__/")
+        .expect("an injected script");
+    let tag = &html[i..html[i..].find('>').unwrap() + i];
+    let n = tag.find("nonce=\"").expect("a nonce") + 7;
+    tag[n..n + tag[n..].find('"').unwrap()].to_string()
+}
+
+e2e_test!(
+    no_scripting_csp_admits_only_argus_scripts,
+    rules = [
+        "rw.test#%#window.__sw_marker=1;",
+        "rw.test##.ad:has-text(zzz)"
+    ],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route(
+            "/p",
+            MockResponse::html(
+                "<!DOCTYPE html><html><head><title>t</title></head><body><div class=\"ad\">x</div>\
+                 <script>window.page=1</script><script src=\"/own.js\"></script></body></html>",
+            ),
+        );
+        flip(&api, H, "no-scripting", true).await;
+        let r = doc(&env, H, "/p").await;
+        let v = csp(&r);
+        let html = text(r).await;
+        // Argus's scriptlet and runtime tags carry the document's nonce, and only that nonce
+        // is admitted: no inline script, no host source, no `strict-dynamic`
+        let n = injected_nonce(&html);
+        assert_eq!(v, vec![format!("script-src 'nonce-{n}'")], "{html}");
+        let tags = html.matches("src=\"/__adblock__/").count();
+        assert!(tags >= 2, "scriptlet and runtime: {html}");
+        assert_eq!(
+            html.matches(&format!("nonce=\"{n}\"")).count(),
+            tags + html.matches("<style id=\"__adblock_cosmetic\"").count(),
+            "every injected tag has it: {html}"
+        );
+        assert!(!v[0].contains("strict-dynamic") && !v[0].contains("unsafe"));
+        // the page's own tags have none
+        assert!(html.contains("<script>window.page=1</script>"));
+        assert!(html.contains("<script src=\"/own.js\"></script>"));
+        // a second load gets its own nonce
+        let again = text(doc(&env, H, "/p").await).await;
+        assert_ne!(injected_nonce(&again), n);
+    }
+);
+
+e2e_test!(
+    switches_follow_the_top_page_into_nested_frames,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/p", MockResponse::html(PAGE));
+        env.origin.route("/f", MockResponse::html(PAGE));
+        env.origin.route("/app.js", js("1"));
+        flip(&api, H, "no-scripting", true).await;
+        flip(&api, H, "no-cosmetic-filtering", true).await;
+        // the page, a frame it embeds (Referer: the page), and a frame inside that frame
+        // (Referer: the child's origin only, as a cross-origin Referer is sent)
+        let page = env.origin.https_url(H, "/p");
+        let child_origin = env.origin.https_url("child.test", "/");
+        let grand_origin = env.origin.https_url("grand.test", "/");
+        doc(&env, H, "/p").await;
+        let child = sub_ref(&env, "child.test", "/f", "iframe", &page)
+            .await
+            .unwrap();
+        assert!(nonce_only(&csp(&child)), "{:?}", csp(&child));
+        let grand = sub_ref(&env, "grand.test", "/f", "iframe", &child_origin)
+            .await
+            .unwrap();
+        assert!(
+            nonce_only(&csp(&grand)),
+            "the grandchild is judged by the tab, not by its parent: {:?}",
+            csp(&grand)
+        );
+        // its scripts, which name the grandchild as their page, are the tab's too
+        assert!(was_blocked(
+            &sub_ref(&env, "grand.test", "/app.js", "script", &grand_origin).await
+        ));
+        // a frame nothing is known about is judged by its own parent only
+        let unseen = env.origin.https_url("unseen.test", "/");
+        assert!(csp(&sub_ref(&env, "lone.test", "/f", "iframe", &unseen)
+            .await
+            .unwrap())
+        .is_empty());
+        assert!(!was_blocked(
+            &sub_ref(&env, "unseen.test", "/app.js", "script", &unseen).await
+        ));
+    }
+);
+
+e2e_test!(
+    service_worker_guard_and_gate_agree_on_the_page,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/p", MockResponse::html(PAGE));
+        env.origin.route("/f", MockResponse::html(PAGE));
+        env.origin.route("/sw.js", js("self.x=1"));
+        let worker = |host: &'static str, page: &'static str| {
+            let c = env.client();
+            let url = env.origin.https_url(host, "/sw.js");
+            let page = env.origin.https_url(page, "/");
+            async move {
+                c.request(reqwest::Method::GET, &url)
+                    .header("service-worker", "script")
+                    .header("sec-fetch-dest", "serviceworker")
+                    .header("referer", page)
+                    .send()
+                    .await
+            }
+        };
+        // without the switch the guard swaps the script for the neutral worker
+        let r = worker("child.test", "child.test").await.unwrap();
+        assert_eq!(
+            r.headers()
+                .get("x-adblock-note")
+                .map(|v| v.to_str().unwrap()),
+            Some("service worker neutralised")
+        );
+        flip(&api, H, "no-scripting", true).await;
+        doc(&env, H, "/p").await;
+        sub_ref(
+            &env,
+            "child.test",
+            "/f",
+            "iframe",
+            &env.origin.https_url(H, "/p"),
+        )
+        .await
+        .unwrap();
+        // the worker of a frame of the page: blocked like any script, never neutralised-and-
+        // installed and never passed through either
+        let r = worker("child.test", "child.test").await;
+        assert!(was_blocked(&r), "{r:?}");
+        // an unrelated site's worker is still neutralised
+        let r = worker("other.test", "other.test").await.unwrap();
+        assert_eq!(
+            r.headers()
+                .get("x-adblock-note")
+                .map(|v| v.to_str().unwrap()),
+            Some("service worker neutralised")
+        );
+    }
+);
+
+/// A document the origin validates by entity tag, recording what it was asked.
+fn validated(env: &TestEnv) {
+    env.origin.route_fn("/v", |req| {
+        let inm = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+            .map(|(_, v)| v.trim_start_matches("W/").to_string());
+        if inm.as_deref() == Some("\"v1\"") {
+            MockResponse::new(304, "").header("etag", "\"v1\"")
+        } else {
+            MockResponse::html(PAGE)
+                .header("etag", "\"v1\"")
+                .header("cache-control", "max-age=3600")
+        }
+    });
+}
+
+async fn cond(env: &TestEnv, etag: &str) -> reqwest::Response {
+    env.client()
+        .request(reqwest::Method::GET, &env.origin.https_url(H, "/v"))
+        .header("sec-fetch-dest", "document")
+        .header("sec-fetch-mode", "navigate")
+        .header("accept", "text/html")
+        .header("if-none-match", etag)
+        .send()
+        .await
+        .expect("conditional document")
+}
+
+fn header(r: &reqwest::Response, name: &str) -> String {
+    r.headers()
+        .get(name)
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default()
+}
+
+e2e_test!(
+    switch_flip_never_keeps_or_misses_the_policy_on_a_cached_document,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        validated(&env);
+        let asked = |env: &TestEnv| {
+            env.origin
+                .requests()
+                .iter()
+                .rev()
+                .find(|r| r.path() == "/v")
+                .map(|r| {
+                    r.headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+                })
+                .unwrap()
+        };
+        // off: the origin's own validators and freshness pass through
+        let r = doc(&env, H, "/v").await;
+        assert_eq!(
+            (header(&r, "etag"), header(&r, "cache-control")),
+            ("W/\"v1\"".into(), "max-age=3600".into())
+        );
+        assert!(csp(&r).is_empty());
+        let r = cond(&env, "\"v1\"").await;
+        assert_eq!(r.status().as_u16(), 304);
+
+        // on: the copy the browser holds (made without the switch) must not be revalidated into
+        // a page without the policy
+        flip(&api, H, "no-scripting", true).await;
+        let r = cond(&env, "\"v1\"").await;
+        assert_eq!(
+            r.status().as_u16(),
+            200,
+            "the origin was not even asked: it would say 304"
+        );
+        assert!(!asked(&env));
+        assert!(nonce_only(&csp(&r)), "{:?}", csp(&r));
+        let marked = header(&r, "etag");
+        assert!(
+            marked.starts_with("W/\"v1~argus") && marked.ends_with('"'),
+            "{marked}"
+        );
+        // the stored copy is revalidated on every use, so a later flip shows at once
+        assert_eq!(header(&r, "cache-control"), "private, no-cache");
+        // a copy made under the same switches revalidates against the origin: 304
+        let r = cond(&env, &marked).await;
+        assert_eq!(r.status().as_u16(), 304);
+        assert!(asked(&env));
+        assert_eq!(header(&r, "etag"), marked);
+
+        // off again: the copy carrying the policy is not revalidated into itself
+        unflip(&api, H, "no-scripting").await;
+        let r = cond(&env, &marked).await;
+        assert_eq!(r.status().as_u16(), 200);
+        assert!(!asked(&env));
+        assert!(csp(&r).is_empty());
+        assert_eq!(header(&r, "etag"), "W/\"v1\"");
+        assert_eq!(header(&r, "cache-control"), "max-age=3600");
+        let r = cond(&env, "\"v1\"").await;
+        assert_eq!(r.status().as_u16(), 304);
+        assert!(asked(&env));
+    }
+);
+
+e2e_test!(
+    no_scripting_policy_is_none_without_injection,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route(
+            "/s",
+            MockResponse::ok("<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+                .header("content-type", "image/svg+xml"),
+        );
+        flip(&api, H, "no-scripting", true).await;
+        // no Argus tag in it, so no nonce is admitted: nothing runs, whatever the request said
+        let r = doc(&env, H, "/s").await;
+        assert_eq!(csp(&r), vec!["script-src 'none'".to_string()]);
     }
 );

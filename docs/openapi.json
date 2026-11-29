@@ -6757,17 +6757,13 @@
         "type": "object"
       },
       "SetSiteSwitch": {
-        "description": "Turn one switch on or off for a site (a switch the site sets, whatever its parents say).",
+        "description": "Turn the switch named in the path on or off for a site (the site then sets it, whatever its\nparents say).",
         "properties": {
           "on": {
             "type": "boolean"
-          },
-          "switch": {
-            "$ref": "#/components/schemas/SwitchKind"
           }
         },
         "required": [
-          "switch",
           "on"
         ],
         "type": "object"
@@ -7523,6 +7519,13 @@
             "description": "The entry set at exactly this site; absent when the site inherits.",
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "inert": {
+            "description": "Why the switch does nothing at the moment, when it cannot: `no-popups` while Settings\nhas \"Close pop-ups\" off. Absent when the switch works.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -17554,119 +17557,6 @@
       }
     },
     "/api/v1/my-rules/switches/site/{host}": {
-      "delete": {
-        "operationId": "delete_site_switch",
-        "parameters": [
-          {
-            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
-            "in": "query",
-            "name": "profile",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`no-popups`, `no-cosmetic-filtering`, `no-remote-fonts`, `no-large-media`,\n`no-csp-reports` or `no-scripting`.",
-            "in": "query",
-            "name": "switch",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/SwitchKind"
-            }
-          },
-          {
-            "description": "Host name; lowercased, IDNs converted to punycode",
-            "in": "path",
-            "name": "host",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SiteSwitches"
-                }
-              }
-            },
-            "description": "Switches of the site after the change"
-          },
-          "400": {
-            "description": "Not a plain host name"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Missing, invalid, expired or revoked credentials"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Missing scope, or CSRF check failed"
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Rate limit exceeded"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Internal error"
-          }
-        },
-        "security": [
-          {
-            "bearer_auth": [
-              "rules:site"
-            ]
-          },
-          {
-            "bearer_auth": [
-              "rules:write"
-            ]
-          },
-          {
-            "cookie_auth": [
-              "rules:site"
-            ]
-          },
-          {
-            "cookie_auth": [
-              "rules:write"
-            ]
-          }
-        ],
-        "summary": "Remove the site's own entry for one switch, so it inherits again from its parent domains or\n`*`. The change is live at once.",
-        "tags": [
-          "rules"
-        ]
-      },
       "get": {
         "operationId": "get_site_switches",
         "parameters": [
@@ -17780,6 +17670,117 @@
         "tags": [
           "rules"
         ]
+      }
+    },
+    "/api/v1/my-rules/switches/site/{host}/{switch}": {
+      "delete": {
+        "operationId": "delete_site_switch",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Host name; lowercased, IDNs converted to punycode",
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The switch",
+            "in": "path",
+            "name": "switch",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SwitchKind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteSwitches"
+                }
+              }
+            },
+            "description": "Switches of the site after the change"
+          },
+          "400": {
+            "description": "Not a plain host name"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "description": "The token may only change a real site, not `*`, a public suffix or an IPv4 prefix"
+          },
+          "404": {
+            "description": "No such profile"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Remove the site's own entry for one switch, so it inherits again from its parent domains or\n`*`. The change is live at once. The same host rules as for `PUT` apply.",
+        "tags": [
+          "rules"
+        ]
       },
       "put": {
         "operationId": "put_site_switch",
@@ -17800,6 +17801,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "The switch",
+            "in": "path",
+            "name": "switch",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SwitchKind"
             }
           }
         ],
@@ -17838,14 +17848,10 @@
             "description": "Missing, invalid, expired or revoked credentials"
           },
           "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Missing scope, or CSRF check failed"
+            "description": "The token may only change a real site, not `*`, a public suffix or an IPv4 prefix"
+          },
+          "404": {
+            "description": "No such profile"
           },
           "413": {
             "description": "Too many sites"
@@ -17893,7 +17899,7 @@
             ]
           }
         ],
-        "summary": "Turn one switch on or off for a site (the site then sets it, whatever its parents say). The\nchange is live at once. `*` as the host sets it for every site.",
+        "summary": "Turn one switch on or off for a site (the site then sets it, whatever its parents say). The\nchange is live at once. With `rules:write` the host may also be `*` (every site), a parent\ndomain or any IPv4 prefix, as in uBlock Origin's \"My rules\"; with `rules:site` alone only a\nreal site: a full host name that is not a public suffix (`com`, `co.uk`), or a full IPv4\naddress. The audit entry names the site, the switch and its new state.",
         "tags": [
           "rules"
         ]

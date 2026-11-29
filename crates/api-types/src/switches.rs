@@ -37,6 +37,10 @@ pub struct SwitchState {
     /// nothing sets the switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Why the switch does nothing at the moment, when it cannot: `no-popups` while Settings
+    /// has "Close pop-ups" off. Absent when the switch works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inert: Option<String>,
 }
 
 /// The six switches in force for one site.
@@ -48,11 +52,11 @@ pub struct SiteSwitches {
     pub switches: Vec<SwitchState>,
 }
 
-/// Turn one switch on or off for a site (a switch the site sets, whatever its parents say).
+/// Turn the switch named in the path on or off for a site (the site then sets it, whatever its
+/// parents say).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct SetSiteSwitch {
-    pub switch: SwitchKind,
     pub on: bool,
 }
 

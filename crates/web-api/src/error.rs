@@ -245,6 +245,7 @@ impl From<common::switches::SwitchError> for ApiError {
         match e {
             E::Invalid(m) => ApiError::ValidationError(m),
             E::TooLarge(m) => ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, "too_large", m),
+            E::NoProfile => ApiError::NotFound("profile not found".into()),
             E::Db(e) => e.into(),
         }
     }

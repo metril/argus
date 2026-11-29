@@ -89,27 +89,49 @@ An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `
 * `no-popups`: every pop-up the site opens is closed, with or without a `$popup` rule and before
   any exception is looked at; links you click still open, pop-unders are left to `$popunder`
   rules. It needs the browser extension and the `close_popups` setting, which stays the master
-  switch for all closing.
-* `no-scripting`: the page runs no script: script and worker requests are blocked (whatever the
-  filters say), the document gets `Content-Security-Policy: script-src http: https:` (no inline
-  script, no `eval`; the site's own policy stays) and `<noscript>` content shows. Argus's own
-  injected scripts (element hiding by procedural selectors, scriptlets, userscripts) do not run
-  either.
+  switch for all closing: with "Close pop-ups" off in Settings the switch does nothing, and
+  `GET /my-rules/switches/site/{host}` says so in an `inert` field next to `no-popups`.
+* `no-scripting`: the page runs no script. Script and worker requests are blocked (whatever the
+  filters say), and the document (every sub-frame document too) gets a separate
+  `Content-Security-Policy: script-src 'nonce-<n>'`, where `<n>` is the nonce of the script tags
+  Argus put in that document, or `script-src 'none'` when it put none. So inline code, event
+  handlers, `eval`, scripts of third-party frames, scripts fetched without a `Referer` and scripts
+  from the browser cache all stop, which the request block alone cannot do (uBO's
+  `script-src http: https:` leaves those open). Argus's own scripts (procedural cosmetic
+  filters, scriptlets, the in-page panel, userscripts) keep working, as uBO's content scripts do
+  under its switch; they and anything they load carry the nonce, and `'strict-dynamic'` is never
+  used, so a script the page inserts cannot ride along. The site's own policy stays; `<noscript>`
+  content shows.
 * `no-remote-fonts`: font requests are blocked, first and third party, and the document gets
-  `font-src *` (no `data:` fonts).
+  `font-src 'none'`: no remote font, even from the browser cache, and no `data:` font (uBO gets
+  the same from `font-src *` plus its request block).
 * `no-cosmetic-filtering`: nothing is hidden on the page (as `$elemhide`); scriptlets and HTML
   filters stay on.
 * `no-csp-reports`: CSP violation reports (a `POST` with `application/csp-report` or
   `application/reports+json`) are blocked. As in uBO the switch is looked up by the report's own
   host, not the page's.
 
+A switch is judged by the page of the tab: the top-level page when the proxy has seen it, else
+the request's own `Referer`, so a frame inside a frame follows the tab. A fully qualified name
+(`example.com.`) is the same site as `example.com`. A document served under `no-scripting`,
+`no-remote-fonts` or `no-cosmetic-filtering` gets an entity tag that carries the set of those
+switches that apply, `Cache-Control: private, no-cache` (kept as `no-store` when the site says
+so) and no `Last-Modified` without a tag, and a conditional request made under another set is
+answered with the full page: a flip shows on the next load, and an unchanged page still costs
+only a `304`.
+
 A site Argus is switched off for (the per-site "ad blocking off", or an `@@...$document`
 exception) is left alone by every switch. A flip is saved and live on the next request: the
 switches live in their own table, so no engine or profile is rebuilt, and a profile without
 switches costs one atomic read per request. Deleting a profile deletes its switches.
 
-The API is `GET`/`PUT`/`DELETE /my-rules/switches/site/{host}` (the extension's `rules:site` is
-enough; hosts are lowercase, IDNs as punycode, no port or path), `GET`/`PUT /my-rules/text` (uBO
+The API is `GET /my-rules/switches/site/{host}` and `PUT`/`DELETE
+/my-rules/switches/site/{host}/{switch}` (`PUT` body `{"on": true|false}`; `DELETE` puts the
+switch back to inheriting; hosts are lowercase, IDNs as punycode, no port or path). The
+extension's `rules:site` is enough for a real site (a full host name that is not a public
+suffix, or a full IPv4 address); `*`, a public suffix such as `com` or `co.uk` and an IPv4 prefix
+need `rules:write`. The audit entry names the site, the switch and its new state
+(`example.com no-scripting=on`, `=off`, `=inherit`). Also `GET`/`PUT /my-rules/text` (uBO
 "My rules" text, import as merge or replace; dynamic filtering lines, URL rules and unsupported
 switches are reported as skipped; `behind-the-scene` lines are kept and never apply; at most
 256 KiB and 4096 sites) and `GET`/`PUT /my-rules/settings` (`large_media_kib`, default 50). Each

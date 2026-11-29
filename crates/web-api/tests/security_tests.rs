@@ -257,9 +257,10 @@ fn switch_routes_declare_site_and_whole_text_scopes() {
             .collect()
     };
     let site = "/api/v1/my-rules/switches/site/{host}";
+    let one = "/api/v1/my-rules/switches/site/{host}/{switch}";
     // one site's switch: the extension's `rules:site` is enough; the whole text is not
-    assert_eq!(scopes("put", site), ["rules:site", "rules:write"]);
-    assert_eq!(scopes("delete", site), ["rules:site", "rules:write"]);
+    assert_eq!(scopes("put", one), ["rules:site", "rules:write"]);
+    assert_eq!(scopes("delete", one), ["rules:site", "rules:write"]);
     assert_eq!(
         scopes("get", site),
         ["rules:site", "rules:write", "rules:read"]
@@ -269,8 +270,8 @@ fn switch_routes_declare_site_and_whole_text_scopes() {
     assert_eq!(scopes("get", "/api/v1/my-rules/settings"), ["rules:read"]);
     assert_eq!(scopes("put", "/api/v1/my-rules/settings"), ["rules:write"]);
     for (m, p) in [
-        ("PUT", site),
-        ("DELETE", site),
+        ("PUT", one),
+        ("DELETE", one),
         ("GET", "/api/v1/my-rules/text"),
         ("PUT", "/api/v1/my-rules/text"),
     ] {
