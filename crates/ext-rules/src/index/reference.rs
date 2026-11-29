@@ -142,8 +142,9 @@ impl ExtIndex {
             return out;
         }
         idx.candidates(ctx, |i| {
-            if let Some(n) = &self.rules[i as usize].net {
-                if ctx.matches(n) && !out.contains(&i) {
+            let r = &self.rules[i as usize];
+            if let Some(n) = &r.net {
+                if ctx.kind_ok(r, n) && ctx.matches(n) && !out.contains(&i) {
                     out.push(i);
                 }
             }

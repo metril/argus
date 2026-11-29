@@ -1,0 +1,760 @@
+//! Shared pop-up / pop-under scenarios for the Chromium and Firefox extension suites. Each browser
+//! implements `Drv` (open a tab, a trusted click, a typed-style navigation, the extension's API);
+//! the cases and their expectations are the same.
+#![allow(dead_code, async_fn_in_trait)]
+
+use std::time::Duration;
+
+use e2e::{MockResponse, TestOrigin};
+use e2e_browser::argus::Argus;
+use serde_json::{json, Value};
+
+pub const GUARD_ID: &str = "argus-popup-guard";
+
+struct Timed(&'static str, std::time::Instant);
+impl Drop for Timed {
+    fn drop(&mut self) {
+        eprintln!("  {} took {:?}", self.0, self.1.elapsed());
+    }
+}
+
+pub trait Drv {
+    /// A new tab in the normal window on `url`.
+    async fn open(&mut self, url: &str);
+    /// A trusted click on `sel` in the tab whose URL contains `needle`.
+    async fn click(&mut self, needle: &str, sel: &str);
+    /// Whether the tab whose URL contains `needle` shows a document whose markup contains `text`.
+    async fn page_has(&mut self, needle: &str, text: &str) -> bool;
+    /// Whether `goto` produces a `typed` transition in this browser.
+    fn can_type_a_url(&self) -> bool {
+        true
+    }
+    /// Navigate the tab whose URL contains `needle` the way an address-bar load goes.
+    async fn goto(&mut self, needle: &str, url: &str);
+    /// Evaluate an async function body in the extension page. `api` is `chrome` / `browser`;
+    /// wrap object arguments in `J(..)`. The result must be JSON.
+    async fn ext_eval(&mut self, body: &str) -> Value;
+    /// Reload the extension (its background script restarts and forgets everything in memory) and
+    /// reopen the extension page for `ext_eval`. False when this browser cannot do that.
+    async fn restart_extension(&mut self) -> bool {
+        false
+    }
+}
+
+pub fn routes(origin: &TestOrigin) {
+    origin.route(
+        "/pu",
+        MockResponse::html(
+            r#"<!doctype html><title>opener</title><button id=go>go</button>
+<a id=lk target=_blank href="" >link</a> <a id=rl href="/redir">redirector</a>
+<form id=fm method=get><input type=hidden name=c><button id=fs>submit</button></form>
+<script>
+const q = new URLSearchParams(location.search), m = q.get('m'), c = q.get('c'), P = location.port;
+const pop = 'https://pop.test:' + P + '/pop?c=' + c + '#frag';
+document.getElementById('lk').href = pop;
+// a link through a redirector (302 to the ad): its handler opens the content in a new tab
+document.getElementById('rl').onclick = () => { window.open('https://site-a.test:' + P + '/content?c=' + c); };
+// a form whose GET submit goes to the ad while its handler opens the content in a new tab
+const fm = document.getElementById('fm');
+fm.action = 'https://ads.test:' + P + '/ad';
+fm.elements.c.value = c;
+fm.onsubmit = () => { window.open('https://site-a.test:' + P + '/content?c=' + c); };
+// a custom element whose CLOSED shadow root holds the ad link (pop-under shape: the link opens
+// the content in a new tab, and following it moves the opener to the ad)
+if (m && m.startsWith('shadow')) {
+  customElements.define('x-ad', class extends HTMLElement {
+    constructor() {
+      super();
+      const r = this.attachShadow({ mode: 'closed' });
+      const a = document.createElement('a');
+      a.href = 'https://' + q.get('ad') + ':' + P + '/ad?c=' + c;
+      a.textContent = 'ad';
+      a.style.cssText = 'display:block;width:160px;height:50px;background:#ccc';
+      a.onclick = () => { window.open('https://site-a.test:' + P + '/content?c=' + c); };
+      r.appendChild(a);
+    }
+  });
+  const h = document.createElement('x-ad');
+  h.id = 'sh';
+  h.style.cssText = 'display:block;width:160px;height:50px';
+  document.body.appendChild(h);
+}
+document.getElementById('go').onclick = () => {
+  if (m === 'popup') window.open(pop);
+  if (m === 'blank') { const w = window.open('about:blank'); setTimeout(() => { w.location = pop; }, 100); }
+  if (m === 'popunder' || m === 'popunder_idle' || m === 'shadow_under') {
+    window.open('https://site-a.test:' + P + '/content?c=' + c);
+    if (m === 'popunder' || m === 'shadow_under') location.href = 'https://' + q.get('ad') + ':' + P + '/ad?c=' + c;
+  }
+};
+</script>"#,
+        ),
+    );
+    origin.route(
+        "/redir",
+        MockResponse::new(302, "")
+            .header("location", "/ad?c=popunder_clicked_redirector_link_kept"),
+    );
+    // the pop-up carries a link the user can click inside it
+    origin.route(
+        "/pop",
+        MockResponse::html(
+            r#"<!doctype html><title>pop</title><a id=nx href="">next</a>
+<script>document.getElementById('nx').href = 'https://other.test:' + location.port + '/next' + location.search;</script>"#,
+        ),
+    );
+    for p in ["/content", "/ad", "/next"] {
+        origin.route(
+            p,
+            MockResponse::html(format!("<!doctype html><title>{p}</title><body>{p}</body>")),
+        );
+    }
+}
+
+async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
+    for _ in 0..200 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Diagnostics for a timed-out case: the tabs and the TAB events.
+pub async fn diag<D: Drv>(d: &mut D, argus: &Argus) -> String {
+    let ext = d
+        .ext_eval("const p = await api.permissions.getAll(); const r = await api.scripting.getRegisteredContentScripts(); const t = (await api.tabs.query(J({}))).find(t => (t.url||'').includes('/pu')); let ex = null; try { ex = await api.scripting.executeScript(J({ target: { tabId: t.id }, files: ['content-scripts/popup-guard.js'] })); } catch (e) { ex = String(e); } return { origins: p.origins, reg: r.map(x => x.id), ex };")
+        .await;
+    format!(
+        "tabs {:?}; TAB events {:?}; ext {ext}",
+        tabs(d).await,
+        argus.tab_events().await.len()
+    )
+}
+
+pub async fn tabs<D: Drv>(d: &mut D) -> Vec<String> {
+    d.ext_eval("return (await api.tabs.query(J({}))).map(t => t.url || '');")
+        .await
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
+pub async fn has<D: Drv>(d: &mut D, needles: &[&str]) -> bool {
+    tabs(d)
+        .await
+        .iter()
+        .any(|u| needles.iter().all(|n| u.contains(n)))
+}
+
+/// Settings, then wait until the bridge is up, the proxy is active and the guard is registered.
+pub async fn connect<D: Drv>(d: &mut D, argus: &Argus) {
+    let t0 = std::time::Instant::now();
+    let _g = Timed("connect", t0);
+    d.ext_eval(&format!(
+        "await api.storage.local.set(J({{ argusUrl: {:?}, token: {:?}, argusProxy: {{ enabled: true, stores: {{}} }}, granted: [] }})); return true;",
+        argus.web_url(),
+        argus.token
+    ))
+    .await;
+    until("the bridge", async || {
+        d.ext_eval(
+            "return (await api.runtime.sendMessage(J({type:'bridge-status'}))).connected === true;",
+        )
+        .await
+            == true
+    })
+    .await;
+    until("the proxy", async || {
+        d.ext_eval("return (await api.runtime.sendMessage(J({type:'proxy-get'}))).active === true;")
+            .await
+            == true
+    })
+    .await;
+    until("the guard script", async || {
+        d.ext_eval(&format!(
+            "return (await api.scripting.getRegisteredContentScripts(J({{ids:['{GUARD_ID}']}}))).length === 1;"
+        ))
+        .await
+            == true
+    })
+    .await;
+}
+
+async fn cleanup<D: Drv>(d: &mut D, tag: &str) {
+    d.ext_eval(&format!(
+        "for (const t of await api.tabs.query(J({{}}))) if ((t.url||'').includes('c={tag}')) await api.tabs.remove(t.id); return true;"
+    ))
+    .await;
+}
+
+/// Wait (up to 10 s) for the TAB event the extension's `popclosed` produces: the close happened.
+async fn blocked_event_since(argus: &Argus, n0: usize) {
+    for _ in 0..200 {
+        if argus.tab_events().await.len() > n0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Expect {
+    PopupClosed,
+    OpenerClosed,
+    Kept,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Special {
+    None,
+    /// The guard script is unregistered while the opener loads.
+    Unguarded,
+    SiteOff,
+    SettingOff,
+    /// The opener navigates by an address-bar style load.
+    Typed,
+    /// The user clicks a `target=_blank` link.
+    LinkClick,
+    /// The user clicks a link whose navigation goes through a 302 to the ad.
+    RedirectClick,
+    /// The user submits a form whose GET action is the ad.
+    FormSubmit,
+    /// The user clicks a link inside a closed shadow root.
+    ShadowClick,
+    /// The user clicks a link inside the pop-up tab itself.
+    ClickInPopup,
+}
+
+/// Which test of a browser runs a case (each test starts one browser and one Argus).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Group {
+    /// A rule matches and the tab closes; the guard's lifecycle.
+    Closes,
+    /// A rule matches but the user's own action keeps the tab.
+    User,
+    /// Rules, exceptions and settings keep the tab.
+    Rules,
+}
+
+impl Case {
+    /// The case's rule matches, so the extension's local refusal is logged as an allowed TAB event.
+    fn logs_kept(&self) -> bool {
+        self.expect == Expect::Kept && self.group == Group::User
+    }
+}
+
+pub struct Case {
+    pub group: Group,
+    pub name: &'static str,
+    pub rules: &'static str,
+    pub host: &'static str,
+    pub mode: &'static str,
+    pub ad: &'static str,
+    pub expect: Expect,
+    pub special: Special,
+}
+
+const POPUP: &str = "||pop.test^$popup";
+const UNDER3P: &str = "*$popunder,3p,domain=site-a.test";
+
+pub fn cases(group: Group) -> Vec<Case> {
+    let c = |name, rules, mode, ad, expect, special| Case {
+        group: match (expect, special) {
+            (
+                Expect::Kept,
+                Special::LinkClick
+                | Special::RedirectClick
+                | Special::FormSubmit
+                | Special::ShadowClick
+                | Special::ClickInPopup
+                | Special::Unguarded
+                | Special::Typed,
+            ) => Group::User,
+            (Expect::Kept, _) => Group::Rules,
+            _ => Group::Closes,
+        },
+        name,
+        rules,
+        host: "site-a.test",
+        mode,
+        ad,
+        expect,
+        special,
+    };
+    use Expect::*;
+    use Special::*;
+    vec![
+        c("popup_closed", POPUP, "popup", "", PopupClosed, None),
+        c(
+            "popup_about_blank_then_navigate_closed",
+            POPUP,
+            "blank",
+            "",
+            PopupClosed,
+            None,
+        ),
+        c(
+            "popunder_closes_opener_keeps_content",
+            UNDER3P,
+            "popunder",
+            "ads.test",
+            OpenerClosed,
+            None,
+        ),
+        c(
+            "shadow_page_script_popunder_without_click_on_it_closes_opener",
+            UNDER3P,
+            "shadow_under",
+            "ads.test",
+            OpenerClosed,
+            None,
+        ),
+        c(
+            "popunder_same_site_without_3p_closes_opener",
+            "*$popunder,domain=site-a.test",
+            "popunder",
+            "site-a.test",
+            OpenerClosed,
+            None,
+        ),
+        c(
+            "popunder_same_site_with_3p_rule_kept",
+            UNDER3P,
+            "popunder",
+            "site-a.test",
+            Kept,
+            None,
+        ),
+        c(
+            "clicked_target_blank_link_not_closed",
+            POPUP,
+            "link",
+            "",
+            Kept,
+            LinkClick,
+        ),
+        c(
+            "unguarded_opener_popup_not_closed",
+            POPUP,
+            "popup",
+            "",
+            Kept,
+            Unguarded,
+        ),
+        c(
+            "site_switch_off_not_closed",
+            POPUP,
+            "popup",
+            "",
+            Kept,
+            SiteOff,
+        ),
+        c(
+            "exception_rule_not_closed",
+            "||pop.test^$popup\n@@||pop.test^$popup",
+            "popup",
+            "",
+            Kept,
+            None,
+        ),
+        c(
+            "user_exception_rule_not_closed",
+            "*$popunder,3p,domain=site-a.test\n@@||ads.test^$popunder",
+            "popunder",
+            "ads.test",
+            Kept,
+            None,
+        ),
+        c(
+            "popup_rule_does_not_close_popunder",
+            "||ads.test^$popup",
+            "popunder",
+            "ads.test",
+            Kept,
+            None,
+        ),
+        c(
+            "popunder_typed_navigation_kept",
+            UNDER3P,
+            "popunder_idle",
+            "ads.test",
+            Kept,
+            Typed,
+        ),
+        c(
+            "popunder_clicked_redirector_link_kept",
+            "*$popunder,domain=site-a.test",
+            "redirect",
+            "",
+            Kept,
+            RedirectClick,
+        ),
+        c(
+            "form_submit_counts",
+            "*$popunder,domain=site-a.test",
+            "form",
+            "",
+            Kept,
+            FormSubmit,
+        ),
+        c(
+            "closed_shadow_click_keeps_opener",
+            UNDER3P,
+            "shadow",
+            "ads.test",
+            Kept,
+            ShadowClick,
+        ),
+        c(
+            "click_inside_popup_keeps_it",
+            "||other.test^$popup",
+            "link",
+            "",
+            Kept,
+            ClickInPopup,
+        ),
+        c(
+            "setting_off_not_closed",
+            POPUP,
+            "popup",
+            "",
+            Kept,
+            SettingOff,
+        ),
+    ]
+    .into_iter()
+    .filter(|k| k.group == group)
+    .collect()
+}
+
+/// One case; panics with the case name on a failed expectation.
+pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, port: u16, k: &Case) {
+    if k.special == Special::Typed && !d.can_type_a_url() {
+        eprintln!(
+            "CASE {} SKIPPED: this browser cannot drive a typed load",
+            k.name
+        );
+        return;
+    }
+    eprintln!("CASE {}", k.name);
+    let t0 = std::time::Instant::now();
+    let tag = k.name;
+    argus.set_custom_rules(k.rules).await;
+    if k.special == Special::SettingOff {
+        argus.set_close_popups(false).await;
+    }
+    if k.special == Special::SiteOff {
+        argus
+            .admin("PUT", "/api/v1/rules/site-exceptions/site-a.test", None)
+            .await;
+    }
+    if k.special == Special::Unguarded {
+        d.ext_eval(&format!(
+            "await api.scripting.unregisterContentScripts(J({{ids:['{GUARD_ID}']}})); return true;"
+        ))
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let url = origin.https_url(k.host, &format!("/pu?m={}&c={tag}&ad={}", k.mode, k.ad));
+    let _ = port;
+    d.open(&url).await;
+    until("the opener to load", async || {
+        has(d, &[&format!("c={tag}"), "/pu"]).await
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await; // the guard says hello
+    let sel = match k.special {
+        Special::LinkClick | Special::ClickInPopup => "#lk",
+        Special::RedirectClick => "#rl",
+        Special::FormSubmit => "#fs",
+        Special::ShadowClick => "#sh",
+        _ => "#go",
+    };
+    if k.special == Special::Typed {
+        d.ext_eval("globalThis.__nav = []; api.webNavigation.onCommitted.addListener(e => { if (e.frameId === 0) globalThis.__nav.push([e.url, e.transitionType, e.transitionQualifiers]); }); return true;").await;
+    }
+    let n0 = argus.tab_events().await.len();
+    d.click(&format!("c={tag}"), sel).await;
+    if k.special == Special::Typed {
+        until("the content tab", async || {
+            has(d, &["/content", &format!("c={tag}")]).await
+        })
+        .await;
+        d.goto(
+            &format!("/pu?m={}&c={tag}", k.mode),
+            &origin.https_url("ads.test", &format!("/ad?c={tag}")),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let nav = d
+            .ext_eval("return globalThis.__nav.filter(n => n[0].includes('/ad?')) ;")
+            .await;
+        eprintln!("TRANSITION of the address-bar style load ({tag}): {nav}");
+    }
+    if k.special == Special::ClickInPopup {
+        until("the pop-up tab", async || {
+            has(d, &["pop.test", &format!("c={tag}")]).await
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(800)).await; // its guard script is running
+        d.click(&format!("/pop?c={tag}"), "#nx").await;
+        until("the click inside the pop-up to navigate it", async || {
+            has(d, &["/next?c=", tag]).await
+        })
+        .await;
+        settle().await; // longer than the verdict timeout: a wrong close would have happened
+    }
+    if k.special == Special::LinkClick {
+        // The user's link: the page itself is served, not the block page.
+        until("the clicked link's own page", async || {
+            d.page_has(&format!("/pop?c={tag}"), "<title>pop</title>")
+                .await
+        })
+        .await;
+    }
+    let content = format!("c={tag}");
+    match k.expect {
+        Expect::PopupClosed => {
+            until("the pop-up tab to close", async || {
+                !has(d, &["pop.test", &content]).await
+            })
+            .await;
+            assert!(
+                has(d, &["/pu", &content]).await,
+                "{tag}: the opener must stay"
+            );
+        }
+        Expect::OpenerClosed => {
+            until("the opener to close", async || {
+                !has(d, &["/ad?", &content]).await && !has(d, &["/pu", &content]).await
+            })
+            .await;
+            assert!(
+                has(d, &["/content", &content]).await,
+                "{tag}: the content tab must stay"
+            );
+        }
+        Expect::Kept => {
+            // The proxy logs a refusal for a matched rule within milliseconds (`popclosed kept`):
+            // wait for that signal. With no rule matched or the setting off nothing is ever sent, so
+            // one short bounded wait (longer than the extension's own 1.5 s verdict timeout).
+            if k.logs_kept() {
+                for _ in 0..100 {
+                    if argus.tab_events().await.len() > n0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(1700)).await;
+            }
+            match k.mode {
+                "popunder" | "popunder_idle" | "redirect" | "form" | "shadow" => {
+                    assert!(has(d, &["/content", &content]).await, "{tag}: content tab");
+                    assert!(
+                        has(d, &["/ad?", &content]).await,
+                        "{tag}: the opener (now on the ad) must stay"
+                    );
+                }
+                _ => assert!(
+                    has(
+                        d,
+                        &[
+                            if k.special == Special::ClickInPopup {
+                                "other.test"
+                            } else {
+                                "pop.test"
+                            },
+                            &content
+                        ]
+                    )
+                    .await,
+                    "{tag}: the pop-up tab must stay"
+                ),
+            }
+        }
+    }
+    // (popclosed follows the removal, so the event can lag it)
+    let mut ev: Vec<Value> = vec![];
+    for _ in 0..100 {
+        // (the log keeps no query string: the events of this case are the ones added since the click)
+        let all = argus.tab_events().await;
+        ev = all[..all.len().saturating_sub(n0)].to_vec();
+        let want = match k.expect {
+            Expect::Kept => k.logs_kept(),
+            _ => true,
+        };
+        if !want || !ev.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    match k.expect {
+        Expect::Kept => assert!(
+            ev.iter().all(|e| e["action"] != "blocked"),
+            "{tag}: no block event for a kept tab: {ev:?}"
+        ),
+        _ => {
+            if !ev.iter().any(|e| e["action"] == "blocked") {
+                let all = argus
+                    .admin("GET", "/api/v1/logs/requests?limit=40", None)
+                    .await;
+                let lines: Vec<String> = all["entries"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{} {} {} {}",
+                            e["method"], e["action"], e["request_type"], e["url"]
+                        )
+                    })
+                    .collect();
+                panic!("{tag}: a Blocked TAB event, got {ev:?}; log {lines:#?}");
+            }
+            let e = ev.iter().find(|e| e["action"] == "blocked").unwrap();
+            assert!(e["rule"].is_string(), "{tag}: {e}");
+            let u = e["url"].as_str().unwrap_or_default();
+            assert!(
+                !u.contains(['#', '?']),
+                "{tag}: logged URL has no fragment or query: {u}"
+            );
+            assert_eq!(
+                e["request_type"],
+                if k.expect == Expect::OpenerClosed {
+                    "popunder"
+                } else {
+                    "popup"
+                },
+                "{tag}"
+            );
+        }
+    }
+    if k.logs_kept() {
+        assert!(
+            ev.iter().any(|e| e["action"] == "allowed"),
+            "{tag}: logged as kept (clicked): {ev:?}"
+        );
+    }
+    // restore
+    if k.special == Special::SettingOff {
+        argus.set_close_popups(true).await;
+    }
+    if k.special == Special::SiteOff {
+        argus
+            .admin("DELETE", "/api/v1/rules/site-exceptions/site-a.test", None)
+            .await;
+    }
+    if k.special == Special::Unguarded {
+        d.ext_eval(&format!("await api.scripting.registerContentScripts(J([{{ id: '{GUARD_ID}', js: ['content-scripts/popup-guard.js'], matches: ['http://*/*','https://*/*'], allFrames: true, runAt: 'document_start', persistAcrossSessions: true }}])); return true;")).await;
+    }
+    cleanup(d, tag).await;
+    eprintln!("CASE {} took {:?}", k.name, t0.elapsed());
+    let _ = json!(null);
+}
+
+/// An opener loaded before the extension connected is guarded by the injection at connect.
+pub async fn already_open_tab_is_guarded<D: Drv>(
+    d: &mut D,
+    argus: &Argus,
+    origin: &TestOrigin,
+    early: &str,
+) {
+    eprintln!("CASE already_open_tab_is_guarded_after_connect");
+    let t0 = std::time::Instant::now();
+    argus.set_custom_rules(POPUP).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let n0 = argus.tab_events().await.len();
+    d.click(&format!("c={early}"), "#go").await;
+    blocked_event_since(argus, n0).await;
+    assert!(
+        !has(d, &["pop.test", &format!("c={early}")]).await,
+        "the pop-up of the already-open tab must close: {}",
+        diag(d, argus).await
+    );
+    assert!(has(d, &["/pu", &format!("c={early}")]).await);
+    eprintln!("CASE already_open took {:?}", t0.elapsed());
+    cleanup(d, early).await;
+    let _ = origin;
+}
+
+/// The extension is signed out: no verdict can arrive, so the pop-up stays.
+pub async fn bridge_down_not_closed<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin) {
+    eprintln!("CASE bridge_down_not_closed");
+    argus.set_custom_rules(POPUP).await;
+    d.ext_eval("await api.runtime.sendMessage(J({type:'sign-out'})); return true;")
+        .await;
+    until("the bridge to be down", async || {
+        d.ext_eval(
+            "return (await api.runtime.sendMessage(J({type:'bridge-status'}))).connected !== true;",
+        )
+        .await
+            == true
+    })
+    .await;
+    let tag = "bridge_down_not_closed";
+    d.open(&origin.https_url("site-a.test", &format!("/pu?m=popup&c={tag}&ad=")))
+        .await;
+    until("the opener to load", async || {
+        has(d, &[&format!("c={tag}"), "/pu"]).await
+    })
+    .await;
+    d.click(&format!("c={tag}"), "#go").await;
+    until("the pop-up tab", async || {
+        has(d, &["pop.test", &format!("c={tag}")]).await
+    })
+    .await;
+    settle().await;
+    assert!(
+        has(d, &["pop.test", &format!("c={tag}")]).await,
+        "{tag}: nothing closes without a verdict"
+    );
+}
+
+/// The background restarted and forgot every tab: tabs that already run the guard are greeted
+/// again on connect, with no navigation, and a pop-up is closed again.
+pub async fn popup_closed_after_background_restart<D: Drv>(
+    d: &mut D,
+    argus: &Argus,
+    origin: &TestOrigin,
+) {
+    let tag = "popup_closed_after_background_restart";
+    eprintln!("CASE {tag}");
+    let t0 = std::time::Instant::now();
+    argus.set_custom_rules(POPUP).await;
+    d.open(&origin.https_url("site-a.test", &format!("/pu?m=popup&c={tag}&ad=")))
+        .await;
+    until("the opener to load", async || {
+        has(d, &[&format!("c={tag}"), "/pu"]).await
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await; // the guard says hello
+    if !d.restart_extension().await {
+        eprintln!("CASE {tag} SKIPPED: this browser cannot restart the extension here");
+        cleanup(d, tag).await;
+        return;
+    }
+    connect(d, argus).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // injection and hello
+    let n0 = argus.tab_events().await.len();
+    d.click(&format!("c={tag}"), "#go").await;
+    blocked_event_since(argus, n0).await;
+    assert!(
+        !has(d, &["pop.test", &format!("c={tag}")]).await,
+        "the pop-up of the already-open tab must close after the background restarted: {}",
+        diag(d, argus).await
+    );
+    assert!(has(d, &["/pu", &format!("c={tag}")]).await);
+    cleanup(d, tag).await;
+    eprintln!("CASE {tag} took {:?}", t0.elapsed());
+}

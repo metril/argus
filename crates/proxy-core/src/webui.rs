@@ -72,6 +72,10 @@ impl web_api::ExtBridge for crate::ext_bridge::ExtHub {
         crate::ext_bridge::ExtHub::open(self, ident)
     }
 
+    fn session_count(&self) -> usize {
+        crate::ext_bridge::ExtHub::session_count(self)
+    }
+
     fn resume(
         &self,
         ident: &api_types::ExtIdent,
@@ -98,6 +102,10 @@ impl web_api::ExtBridge for crate::ext_bridge::ExtHub {
 
     fn proxy_msg(&self) -> String {
         crate::ext_bridge::ExtHub::proxy_msg(self)
+    }
+
+    fn close_popups(&self) -> bool {
+        crate::ext_bridge::ExtHub::close_popups(self)
     }
 
     fn close_token(&self, token_id: &str) {

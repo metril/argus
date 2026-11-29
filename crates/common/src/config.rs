@@ -475,6 +475,10 @@ pub struct ProxySettings {
     /// How a blocked subresource is answered (see [`BlockResponse`]).
     #[serde(default)]
     pub block_response: BlockResponse,
+    /// Close the tab of a pop-up or pop-under a `$popup` / `$popunder` rule blocks (needs the
+    /// Argus browser extension). Applied live.
+    #[serde(default = "default_true")]
+    pub close_popups: bool,
     /// Settings of the explicit-proxy listener (`[proxy.explicit]`). A key left out falls back
     /// to the global setting (`mitm.enabled`, `proxy.enable_http2`, `proxy.enable_websockets`,
     /// `adblock.enabled`).
@@ -1056,6 +1060,7 @@ impl Default for ProxyConfig {
                 transparent_port: None,
                 ext_port: None,
                 block_response: BlockResponse::default(),
+                close_popups: true,
                 explicit: ListenerOverrides::default(),
                 transparent: ListenerOverrides::default(),
                 tls_passthrough_hosts: Vec::new(),

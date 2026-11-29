@@ -40,11 +40,14 @@ pub use iplist::{IpRange, IpSet};
 /// 9: `!#if` tokens follow the list's origin (uBO: `cap_ipaddress` and `env_chromium` now true;
 /// raw AdGuard lists: `adguard`, `adguard_app_cli`, `!+ PLATFORM` hints), so stored output changes.
 ///
-/// 10: AdGuard `#%#//scriptlet()` names without an endorsed uBO equivalent are rewritten to
+/// 10: `$popunder` rules are parsed and stored as enforced extended rules (judged through the
+/// extension bridge), so stored extended-rule states change.
+///
+/// 11: AdGuard `#%#//scriptlet()` names without an endorsed uBO equivalent are rewritten to
 /// `+js(ag:<name>)` (AdGuard's own code) instead of being handed off as unsupported; endorsed
 /// names switch to it when a rule's arguments use something uBO's scriptlet reads differently
 /// (`scriptlet_arg_shape_names`); empty scriptlet arguments keep their position.
-pub const CONVERTER_VERSION: u32 = 10;
+pub const CONVERTER_VERSION: u32 = 11;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

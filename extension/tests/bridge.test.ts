@@ -65,8 +65,9 @@ describe('Bridge', () => {
     await b.reportPopup('about:blank', 1);
     await b.reportPopup('https://pop.test/y', 2); // opener not http(s)
     await b.reportPopup('https://pop.test/z', 9); // tab gone
+    await b.reportPopup('https://pop.test/c#f', 1, true);
     const t = ws.texts().slice(before);
-    expect(t).toEqual([{ t: 'popup', url: 'https://pop.test/x', opener: 'https://opener.test/p' }]);
+    expect(t).toEqual([{ t: 'popup', url: 'https://pop.test/x', opener: 'https://opener.test/p' }, { t: 'popup', url: 'https://pop.test/c', opener: 'https://opener.test/p', clicked: true }]);
   });
 
   it('sends hello first, then perms after welcome; token not in URL', async () => {
