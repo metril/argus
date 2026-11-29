@@ -371,7 +371,7 @@ fn TempCard(reload: RwSignal<u32>) -> impl IntoView {
                                     <span class="mono th" title=title>{what}</span>
                                     <span class="tm dim">{fmt_remaining(g.remaining_secs)}</span>
                                     <ConfirmButton no_icon=true
-                                        label="Revoke"
+                                        label="Revoke" confirm_label="Revoke grant?"
                                         on_confirm=Callback::new(move |()| {
                                             let id = id.clone();
                                             run(&app, async move {
@@ -679,7 +679,9 @@ fn SitesCard(reload: RwSignal<u32>) -> impl IntoView {
                             value=q.get_untracked()
                             on:input=move |ev| {
                                 let v = event_target_value(&ev);
-                                debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                                debounce.set_value(Some(Timeout::new(150, move || {
+                                    q.try_set(v);
+                                })));
                             }
                         />
                     </div>
@@ -833,7 +835,7 @@ fn SiteRow(
                 value=cur
                 on_change=Callback::new(move |k: String| change(k))
             />
-            <ConfirmButton label="Delete" confirm_label="Delete?" on_confirm=remove />
+            <ConfirmButton label="Delete" confirm_label="Delete rule?" on_confirm=remove />
         </div>
     }
 }
@@ -954,7 +956,7 @@ fn SourceMatrix(page_scope: String) -> impl IntoView {
                                                 <td>
                                                     <ConfirmButton
                                                         label="Remove"
-                                                        confirm_label="Remove?"
+                                                        confirm_label="Remove rule?"
                                                         on_confirm=Callback::new(move |()| {
                                                             let rid = rid_del.clone();
                                                             run(&app_del, async move {

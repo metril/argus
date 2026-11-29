@@ -23,6 +23,8 @@ pub enum Ev {
     OutsidePress,
     /// The 4 s window ran out.
     Timeout,
+    /// A key held down auto-repeats; it is never a fresh activation.
+    Repeat,
 }
 
 /// Result of an event: the new armed state and what to do about it.
@@ -43,6 +45,7 @@ pub fn step(armed: bool, ev: Ev) -> Out {
         focus_confirm,
     };
     match (armed, ev) {
+        (s, Ev::Repeat) => out(s, false, false),
         (false, Ev::Activate) => out(true, false, true),
         (true, Ev::Activate) => out(false, true, false),
         (true, Ev::Escape | Ev::Cancel) => out(false, false, true),
@@ -63,9 +66,10 @@ pub fn ConfirmButton(
     #[prop(optional)]
     large: bool,
     #[prop(into, optional)] disabled: Signal<bool>,
-    /// While armed, show a Cancel button right after this one.
+    /// Leave out the Cancel button that normally follows the armed button. Only for a place that
+    /// has no room for it; Escape and blur still disarm.
     #[prop(optional)]
-    cancel: bool,
+    no_cancel: bool,
     /// Let the parent arm (and read) the button, e.g. from a menu item. Arming from outside
     /// moves focus to the button and starts the 4 s revert.
     #[prop(optional)]
@@ -82,7 +86,7 @@ pub fn ConfirmButton(
     let btn: NodeRef<leptos::html::Button> = NodeRef::new();
     let cancel_btn: NodeRef<leptos::html::Button> = NodeRef::new();
     let focus_confirm = move || {
-        if let Some(b) = btn.get_untracked() {
+        if let Some(b) = btn.try_get_untracked().flatten() {
             let _ = b.focus();
         }
     };
@@ -105,7 +109,8 @@ pub fn ConfirmButton(
                 .and_then(|w| w.document())
                 .and_then(|d| d.active_element());
             let on_cancel = cancel_btn
-                .get_untracked()
+                .try_get_untracked()
+                .flatten()
                 .map(web_sys::Element::from)
                 .is_some_and(|c| active == Some(c));
             if armed.try_get_untracked().unwrap_or(false) && on_cancel {
@@ -132,7 +137,12 @@ pub fn ConfirmButton(
         if now && !was.unwrap_or(false) {
             start_timer();
             // Arming from outside (a menu item) hands focus to the button.
-            Timeout::new(0, focus_confirm).forget();
+            Timeout::new(0, move || {
+                if armed.try_get_untracked().unwrap_or(false) {
+                    focus_confirm();
+                }
+            })
+            .forget();
         }
         now
     });
@@ -171,17 +181,15 @@ pub fn ConfirmButton(
             start_timer();
         }
     };
-    let confirm_label = confirm_label.unwrap_or_else(|| "Confirm".to_string());
+    // The armed label names the action ("Delete user?"), never a bare "Confirm".
+    let confirm_label = confirm_label.unwrap_or_else(|| format!("{label}?"));
     let l1 = label.clone();
-    // "Confirm" alone says nothing, so it gets the action; a descriptive label ("Revoke?") stands.
-    let armed_name = if confirm_label == "Confirm" {
-        format!("Confirm {label}")
-    } else {
-        confirm_label.clone()
-    };
+    let armed_name = format!("Confirm {}", confirm_label.trim_end_matches('?'));
+    let space_down = StoredValue::new(false);
     let cancel_name = format!("Cancel {label}");
     let sr = format!("{label}: press again to confirm, or Escape to cancel");
     view! {
+        <span class="cfm">
         <button
             type="button"
             node_ref=btn
@@ -194,14 +202,36 @@ pub fn ConfirmButton(
             aria-label=move || armed.get().then(|| armed_name.clone())
             disabled=move || disabled.get()
             on:click=move |_| apply(Ev::Activate)
-            on:keydown=escape
+            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                let k = ev.key();
+                if matches!(k.as_str(), "Enter" | " ") {
+                    if ev.repeat() {
+                        // A held key must never arm and then confirm.
+                        ev.prevent_default();
+                        apply(Ev::Repeat);
+                    } else if k == " " {
+                        space_down.set_value(true);
+                    }
+                }
+                escape(ev);
+            }
+            on:keyup=move |ev: web_sys::KeyboardEvent| {
+                if ev.key() == " " {
+                    // Space clicks on keyup; one whose keydown was elsewhere (it armed the
+                    // button from a menu) is not a new activation.
+                    if !space_down.get_value() {
+                        ev.prevent_default();
+                    }
+                    space_down.set_value(false);
+                }
+            }
             on:focusin=focus_in
             on:focusout=focus_out
         >
             <Show when=move || !armed.get() && !no_icon><Icon name=icon.clone().unwrap_or_else(|| "trash".to_string()) /></Show>
             {move || if armed.get() { confirm_label.clone() } else { l1.clone() }}
         </button>
-        {cancel.then(|| view! {
+        {(!no_cancel).then(|| view! {
             <Show when=move || armed.get()>
                 <button
                     type="button"
@@ -217,6 +247,7 @@ pub fn ConfirmButton(
             </Show>
         })}
         <span class="sr-only" aria-live="polite" aria-atomic="true">{move || if armed.get() { sr.clone() } else { String::new() }}</span>
+        </span>
     }
 }
 
@@ -280,6 +311,7 @@ mod tests {
             Ev::FocusLeft,
             Ev::OutsidePress,
             Ev::Timeout,
+            Ev::Repeat,
         ] {
             assert_eq!(
                 step(false, ev),
@@ -290,6 +322,30 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_held_key_never_arms_then_confirms() {
+        // Activate arms; every auto-repeat after it changes nothing and never confirms.
+        let o = step(false, Ev::Activate);
+        assert!(o.armed && !o.confirm);
+        let mut armed = o.armed;
+        for _ in 0..50 {
+            let r = step(armed, Ev::Repeat);
+            assert!(r.armed && !r.confirm && !r.focus_confirm);
+            armed = r.armed;
+        }
+        // Idle: a repeat does not arm either.
+        assert_eq!(
+            step(false, Ev::Repeat),
+            Out {
+                armed: false,
+                confirm: false,
+                focus_confirm: false
+            }
+        );
+        // A fresh activation after the hold confirms exactly once.
+        assert!(step(armed, Ev::Activate).confirm);
     }
 
     #[test]

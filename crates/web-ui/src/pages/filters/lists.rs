@@ -114,10 +114,10 @@ fn apply_update(feed: Feed<FilterList>, updated: FilterList) {
     let mode = query_get("fm").unwrap_or_default();
     let gone = (mode == "on" && !updated.enabled) || (mode == "off" && updated.enabled);
     if gone {
-        feed.items.update(|v| v.retain(|x| x.id != updated.id));
-        feed.total.update(|t| *t = t.saturating_sub(1));
+        feed.items.try_update(|v| v.retain(|x| x.id != updated.id));
+        feed.total.try_update(|t| *t = t.saturating_sub(1));
     } else {
-        feed.items.update(|v| {
+        feed.items.try_update(|v| {
             if let Some(x) = v.iter_mut().find(|x| x.id == updated.id) {
                 *x = updated;
             }
@@ -200,7 +200,7 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                 match ApiClient::new().delete_filter_list(&id).await {
                     Ok(_) => {
                         nudge_build_poll();
-                        ctx.counts.update(|c| {
+                        ctx.counts.try_update(|c| {
                             if let Some(c) = c {
                                 c.all = c.all.saturating_sub(1);
                                 if f.enabled {
@@ -210,8 +210,8 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                                 }
                             }
                         });
-                        feed.items.update(|v| v.retain(|x| x.id != f.id));
-                        feed.total.update(|t| *t = t.saturating_sub(1));
+                        feed.items.try_update(|v| v.retain(|x| x.id != f.id));
+                        feed.total.try_update(|t| *t = t.saturating_sub(1));
                         let msg = removed_toast(&f.name, ctx.store.has_entry(&f.id));
                         let (app2, f2) = (app.clone(), f.clone());
                         app.show_toast(Toast::success(msg).with_action(
@@ -220,7 +220,9 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                                 restore_list(
                                     app2.clone(),
                                     f2.clone(),
-                                    Callback::new(move |()| ctx.reload.update(|n| *n += 1)),
+                                    Callback::new(move |()| {
+                                        ctx.reload.try_update(|n| *n += 1);
+                                    }),
                                 )
                             }),
                         ));
@@ -252,7 +254,8 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                             .is_none_or(|e| e.offset_parent().is_none())
                     });
                 let menu = row
-                    .get_untracked()
+                    .try_get_untracked()
+                    .flatten()
                     .and_then(|li| li.query_selector(".menu-wrap > button").ok().flatten())
                     .and_then(|b| b.dyn_into::<web_sys::HtmlElement>().ok());
                 if let (true, Some(b)) = (lost, menu) {
@@ -293,7 +296,7 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
             <div class="flr-u dim num">{move || ago_rfc3339(r.with(|f| f.last_updated.clone()).as_deref())}</div>
             <div class="flr-a">
                 <span class="flr-rv">
-                    <ConfirmButton armed=arm cancel=true label="Remove list" confirm_label="Remove list?" on_confirm=remove />
+                    <ConfirmButton armed=arm label="Remove list" confirm_label="Remove list?" on_confirm=remove />
                 </span>
                 <Menu label=menu_label icon="dots" fixed=true>
                     <MenuItem on_select=update_now>"Update now"</MenuItem>
@@ -361,16 +364,18 @@ fn AddListModal(open: RwSignal<bool>, on_added: Callback<()>) -> impl IntoView {
                 Ok(_) => {
                     nudge_build_poll();
                     app.success(format!("Added {n}"));
-                    url.set(String::new());
-                    name.set(String::new());
-                    allow.set(false);
-                    trusted.set(false);
-                    open.set(false);
+                    url.try_set(String::new());
+                    name.try_set(String::new());
+                    allow.try_set(false);
+                    trusted.try_set(false);
+                    open.try_set(false);
                     on_added.run(());
                 }
-                Err(e) => error.set(Some(e.text())),
+                Err(e) => {
+                    error.try_set(Some(e.text()));
+                }
             }
-            busy.set(false);
+            busy.try_set(false);
         });
     };
     view! {
@@ -446,7 +451,10 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
     let collapsed = app.collapsed;
     Effect::new(move |_| {
         collapsed.track();
-        Timeout::new(250, move || narrow.set(list_narrow())).forget();
+        Timeout::new(250, move || {
+            narrow.try_set(list_narrow());
+        })
+        .forget();
     });
 
     // Cursor-paged feed of lists.
@@ -604,7 +612,9 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
                     value=q.get_untracked()
                     on:input=move |ev| {
                         let v = event_target_value(&ev);
-                        debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                        debounce.set_value(Some(Timeout::new(150, move || {
+                            q.try_set(v);
+                        })));
                     }
                 />
             </div>

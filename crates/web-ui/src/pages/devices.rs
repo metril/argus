@@ -313,7 +313,9 @@ pub fn DevicesPage() -> impl IntoView {
                                 value=q.get_untracked()
                                 on:input=move |ev| {
                                     let v = event_target_value(&ev);
-                                    debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                                    debounce.set_value(Some(Timeout::new(150, move || {
+                                        q.try_set(v);
+                                    })));
                                 } />
                         </div>
                         <Select label="Filter by profile"
@@ -355,17 +357,21 @@ pub fn DevicesPage() -> impl IntoView {
                                         </div>
                                         <span class="dim">{token_state(&d)}</span>
                                         <span class="dim">{d.last_seen.clone().unwrap_or_else(|| "never".to_string())}</span>
-                                        <div class="acts">
-                                            <button class="btn sm" on:click=move |_| issue(di.clone())>
+                                        <div class="acts rowacts arm">
+                                            <button class="btn sm" on:click=move |_| open_edit(de.clone())>"Edit"</button>
+                                            <span class="ra ra-del">
+                                                <ConfirmButton label="Delete" confirm_label="Delete device?"
+                                                    on_confirm=Callback::new(move |()| delete(dd.clone())) />
+                                            </span>
+                                            <button class="btn sm ra-tok" on:click=move |_| issue(di.clone())>
                                                 {if has_token { "Reissue token" } else { "Issue token" }}
                                             </button>
-                                            {has_token.then(|| view! {
-                                                <ConfirmButton no_icon=true label="Revoke token" confirm_label="Revoke?"
-                                                    on_confirm=Callback::new(move |()| revoke(dr.clone())) />
-                                            })}
-                                            <ConfirmButton label="Delete" confirm_label="Delete?"
-                                                on_confirm=Callback::new(move |()| delete(dd.clone())) />
-                                            <button class="btn sm" on:click=move |_| open_edit(de.clone())>"Edit"</button>
+                                            <span class="ra ra-rev">
+                                                {has_token.then(|| view! {
+                                                    <ConfirmButton no_icon=true label="Revoke token" confirm_label="Revoke token?"
+                                                        on_confirm=Callback::new(move |()| revoke(dr.clone())) />
+                                                })}
+                                            </span>
                                         </div>
                                     </div>
                                 }.into_any()
@@ -420,7 +426,7 @@ pub fn DevicesPage() -> impl IntoView {
                 <div class="field">
                     <label>"Addresses"</label>
                     <textarea class="input" rows="4" spellcheck="false"
-                        placeholder="192.168.1.20&#10;192.168.2.0/24"
+                        placeholder="192.168.1.20\n192.168.2.0/24"
                         prop:value=move || addresses.get()
                         on:input=move |ev| addresses.set(event_target_value(&ev))></textarea>
                     <p class="hint">

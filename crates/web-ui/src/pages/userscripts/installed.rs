@@ -325,7 +325,9 @@ pub fn InstalledPanel(ctx: Ctx) -> impl IntoView {
                                 prop:value=move || q.get()
                                 on:input=move |ev| {
                                     let v = event_target_value(&ev);
-                                    debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                                    debounce.set_value(Some(Timeout::new(150, move || {
+                                        q.try_set(v);
+                                    })));
                                 } />
                         </div>
                         <div class="seg" role="radiogroup" aria-label="Filter by status">

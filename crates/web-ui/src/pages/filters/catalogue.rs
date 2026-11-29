@@ -294,7 +294,7 @@ fn CollectionCard(id: String, store: CatalogueStore, on_changed: Callback<()>) -
                             <button type="button" class="btn" disabled=move || busy.get() || preview.get().is_some() on:click=open_preview>{label}</button>
                         })}
                         {card.can_turn_off.then(|| view! {
-                            <ConfirmButton large=true no_icon=true label="Turn all off" confirm_label="Turn all off?" cancel=true on_confirm=turn_off />
+                            <ConfirmButton large=true no_icon=true label="Turn all off" confirm_label="Turn all off?" on_confirm=turn_off />
                         })}
                         {card.all_on.then(|| view! { <span class="muted">"All on."</span> })}
                     }

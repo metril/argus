@@ -224,7 +224,9 @@ fn UsersInner() -> impl IntoView {
                 <input class="input" id="userQ" placeholder="Search users" prop:value=move || search.get() on:input=move |ev| {
                     let v = event_target_value(&ev);
                     search.set(v.clone());
-                    debounce.set_value(Some(gloo_timers::callback::Timeout::new(250, move || q.set(v))));
+                    debounce.set_value(Some(gloo_timers::callback::Timeout::new(250, move || {
+                        q.try_set(v);
+                    })));
                 } />
             </div>
             <div class="chips" role="group" aria-label="Role filter">
@@ -272,10 +274,7 @@ fn UsersInner() -> impl IntoView {
                                             <td role="cell" class="r num" data-label="Sessions">{u.session_count}</td>
                                             <td role="cell" class="num" data-label="Last sign-in">{u.last_login.as_deref().map(fmt_ago).unwrap_or_else(|| "never".into())}</td>
                                             <td role="cell" class="r">
-                                                <div class="acts">
-                                                {(!is_me).then(|| view! {
-                                                    <ConfirmButton label="Delete" on_confirm=Callback::new(move |_| delete(id_d.clone())) />
-                                                })}
+                                                <div class="acts rowacts arm">
                                                 <button class="btn sm" type="button" on:click=move |_| {
                                                     editing.set(Some(u2.clone()));
                                                     f_name.set(u2.username.clone());
@@ -285,6 +284,11 @@ fn UsersInner() -> impl IntoView {
                                                     f_err.set(None);
                                                     open.set(true);
                                                 }>"Edit"</button>
+                                                <span class="ra ra-del">
+                                                {(!is_me).then(|| view! {
+                                                    <ConfirmButton label="Delete" confirm_label="Delete user?" on_confirm=Callback::new(move |_| delete(id_d.clone())) />
+                                                })}
+                                                </span>
                                                 </div>
                                             </td>
                                         </tr>

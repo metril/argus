@@ -207,6 +207,34 @@ fn settle(list: &web_sys::HtmlElement, active: Option<web_sys::HtmlElement>) {
     }
 }
 
+/// Which option is highlighted: the one the user moved to if it is still there and choosable,
+/// else the selected one, else the first choosable one. Tracking by value keeps the highlight
+/// on the same option when the list changes underneath it.
+pub fn resolve_active(
+    opts: &[SelectOption],
+    highlighted: Option<&str>,
+    selected: &str,
+) -> Option<usize> {
+    let find = |v: &str| opts.iter().position(|o| o.value == v && !o.disabled);
+    highlighted
+        .and_then(find)
+        .or_else(|| find(selected))
+        .or_else(|| opts.iter().position(|o| !o.disabled))
+}
+
+/// DOM id of one option: stable across list changes because it follows the value, not the index.
+pub fn opt_id(base: &str, value: &str) -> String {
+    let mut s = format!("{base}-o");
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("_{b:02x}"));
+        }
+    }
+    s
+}
+
 /// A select. `value` is the chosen option's value; `on_change` runs when the user picks a
 /// different one. Name it with `label` (aria-label), `labelled_by` (an element id) or a
 /// `<label for=id>` and `id`.
@@ -231,13 +259,20 @@ pub fn Select(
 ) -> impl IntoView {
     let base = StoredValue::new(select_id());
     let open = RwSignal::new(false);
-    let act = RwSignal::new(0usize);
+    // The option the user moved to, by value; `active` is what is actually highlighted.
+    let hl = RwSignal::new(None::<String>);
+    let active: Memo<Option<String>> = Memo::new(move |_| {
+        let h = hl.get();
+        let v = value.get();
+        options.with(|o| {
+            resolve_active(o, h.as_deref(), &v).and_then(|i| o.get(i).map(|x| x.value.clone()))
+        })
+    });
     let pos = RwSignal::new(String::new());
     let typed = StoredValue::new(TypeBuf::default());
     let root: NodeRef<leptos::html::Div> = NodeRef::new();
     let btn: NodeRef<leptos::html::Button> = NodeRef::new();
     let list: NodeRef<leptos::html::Ul> = NodeRef::new();
-    let oid = move |i: usize| format!("{}-{i}", base.get_value());
 
     let cur = move || {
         let v = value.get();
@@ -251,8 +286,19 @@ pub fn Select(
         let v = value.get_untracked();
         options.with_untracked(|o| o.iter().position(|x| x.value == v))
     };
+    // Index of the highlighted option in the current list.
+    let act_idx = move || {
+        let h = hl.get_untracked();
+        let v = value.get_untracked();
+        options.with_untracked(|o| resolve_active(o, h.as_deref(), &v))
+    };
+    let highlight = move |i: usize| {
+        if let Some(v) = options.with_untracked(|o| o.get(i).map(|x| x.value.clone())) {
+            hl.set(Some(v));
+        }
+    };
     let focus_btn = move || {
-        if let Some(b) = btn.get_untracked() {
+        if let Some(b) = btn.try_get_untracked().flatten() {
             let _ = b.focus();
         }
     };
@@ -263,10 +309,7 @@ pub fn Select(
         }
         let Some(b) = btn.get_untracked() else { return };
         pos.set(popup_style(&b.get_bounding_client_rect()));
-        let start = cur_untracked()
-            .or_else(|| edge(&flags(), false))
-            .unwrap_or(0);
-        act.set(start);
+        hl.set(None);
         open.set(true);
     };
     let close = move |refocus: bool| {
@@ -289,15 +332,16 @@ pub fn Select(
         close(true);
     };
 
-    // Keep the active option in view and the popup inside the viewport once it is rendered.
+    // Show the highlighted option and keep the popup inside the viewport when it opens or the
+    // highlight moves; unrelated option updates do not re-run this.
     Effect::new(move |_| {
         if open.get() {
-            let i = act.get();
+            let oid = active.get().map(|v| opt_id(&base.get_value(), &v));
             gloo_timers::callback::Timeout::new(0, move || {
-                if let Some(l) = list.get_untracked() {
+                if let Some(l) = list.try_get_untracked().flatten() {
                     let l: web_sys::HtmlElement = l.into();
-                    let li = doc()
-                        .and_then(|d| d.get_element_by_id(&oid(i)))
+                    let li = oid
+                        .and_then(|id| doc().and_then(|d| d.get_element_by_id(&id)))
                         .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
                     settle(&l, li);
                 }
@@ -306,7 +350,7 @@ pub fn Select(
         }
     });
 
-    // Window listeners: outside press, scroll of any ancestor, resize, and `<label for>` clicks.
+    // Window listeners: outside press, scroll of an ancestor, resize, and `<label for>` clicks.
     let undo = StoredValue::new_local(Vec::<Undo>::new());
     let inside = move |t: Option<web_sys::EventTarget>| {
         let (Some(r), Some(t)) = (root.get_untracked(), t) else {
@@ -322,7 +366,14 @@ pub fn Select(
         }
     }));
     hs.extend(listen("scroll", move |ev| {
-        if open.try_get_untracked().unwrap_or(false) && !inside(ev.target()) {
+        // The page or an ancestor of this select scrolled (the popup is fixed to the viewport);
+        // the list's own scroll, or an unrelated box scrolling, leaves it open.
+        let moved = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+            .zip(root.try_get_untracked().flatten())
+            .is_some_and(|(n, r)| n.contains(Some(&r)));
+        if moved && open.try_get_untracked().unwrap_or(false) {
             close(false);
         }
     }));
@@ -353,6 +404,11 @@ pub fn Select(
 
     let on_key = move |ev: web_sys::KeyboardEvent| {
         let key = ev.key();
+        // A held Enter or Space must not open and then pick.
+        if ev.repeat() && matches!(key.as_str(), "Enter" | " ") {
+            ev.prevent_default();
+            return;
+        }
         let now = js_sys::Date::now();
         let is_open = open.get_untracked();
         let n = options.with_untracked(|o| o.len());
@@ -367,14 +423,10 @@ pub fn Select(
             let ch = key.chars().next().unwrap_or(' ');
             let mut buf = String::new();
             typed.update_value(|t| buf = t.push(ch, now).to_string());
-            let from = if is_open {
-                Some(act.get_untracked())
-            } else {
-                cur_untracked()
-            };
+            let from = if is_open { act_idx() } else { cur_untracked() };
             if let Some(i) = type_ahead(&labels(), &flags(), from, &buf) {
                 if is_open {
-                    act.set(i);
+                    highlight(i);
                 } else if let Some(o) = options.with_untracked(|o| o.get(i).cloned()) {
                     if value.get_untracked() != o.value {
                         on_change.run(o.value);
@@ -394,20 +446,22 @@ pub fn Select(
             "ArrowDown" | "ArrowUp" => {
                 ev.prevent_default();
                 let d = if key == "ArrowDown" { 1 } else { -1 };
-                if let Some(i) = step(&flags(), Some(act.get_untracked()), d) {
-                    act.set(i);
+                if let Some(i) = step(&flags(), act_idx(), d) {
+                    highlight(i);
                 }
             }
             "Home" | "End" => {
                 ev.prevent_default();
                 if let Some(i) = edge(&flags(), key == "End") {
-                    act.set(i);
+                    highlight(i);
                 }
             }
             "Enter" | " " => {
                 ev.prevent_default();
                 if n > 0 {
-                    pick(act.get_untracked());
+                    if let Some(i) = act_idx() {
+                        pick(i);
+                    }
                 }
             }
             "Escape" => {
@@ -429,15 +483,19 @@ pub fn Select(
                 role="combobox" aria-haspopup="listbox"
                 aria-label=name aria-labelledby=named_by
                 aria-expanded=move || open.get().to_string()
-                aria-controls=move || format!("{}-l", base.get_value())
-                aria-activedescendant=move || open.get().then(|| oid(act.get()))
+                aria-controls=move || open.get().then(|| format!("{}-l", base.get_value()))
+                aria-activedescendant=move || if open.get() { active.get().map(|v| opt_id(&base.get_value(), &v)) } else { None }
                 disabled=move || disabled.get()
-                on:click=move |ev: web_sys::MouseEvent| {
-                    // detail 0 is a keyboard- or label-made click; those are handled elsewhere.
-                    if ev.detail() == 0 { return }
+                on:click=move |_: web_sys::MouseEvent| {
+                    // Keyboard activation is made on keydown (and its click suppressed), so a
+                    // click here is a pointer, assistive-technology or script activation.
                     if open.get_untracked() { close(true) } else { show() }
                 }
-                on:keydown=on_key>
+                on:keydown=on_key
+                on:keyup=move |ev: web_sys::KeyboardEvent| {
+                    // Some browsers click on Space keyup even when keydown was prevented.
+                    if ev.key() == " " { ev.prevent_default(); }
+                }>
                 <span class="sel-v">
                     {move || cur().and_then(|i| options.with(|o| o.get(i).map(|x| x.label.clone()))).unwrap_or_default()}
                 </span>
@@ -450,20 +508,25 @@ pub fn Select(
                     aria-label=label.clone() aria-labelledby=labelled_by.clone()
                     style=move || pos.get() node_ref=list
                     on:mousedown=|ev: web_sys::MouseEvent| ev.prevent_default()>
-                    {move || {
-                        let sel = cur();
-                        options.get().into_iter().enumerate().map(|(i, o)| {
+                    <For
+                        each=move || options.get()
+                        key=|o| (o.value.clone(), o.label.clone(), o.disabled)
+                        children=move |o| {
                             let dis = o.disabled;
+                            let (v1, v2, v3, v4) = (o.value.clone(), o.value.clone(), o.value.clone(), o.value.clone());
                             view! {
-                                <li id=oid(i) role="option" data-value=o.value.clone()
-                                    aria-selected=(sel == Some(i)).to_string()
+                                <li id=opt_id(&base.get_value(), &o.value) role="option" data-value=o.value.clone()
+                                    aria-selected=move || (value.get() == v1).to_string()
                                     aria-disabled=dis.then_some("true")
-                                    class=move || if act.get() == i { "act" } else { "" }
-                                    on:pointermove=move |ev: web_sys::PointerEvent| if !dis && (ev.movement_x() != 0 || ev.movement_y() != 0) { act.set(i) }
-                                    on:click=move |_| pick(i)>{o.label}</li>
+                                    class=move || if active.get().as_deref() == Some(v2.as_str()) { "act" } else { "" }
+                                    on:pointermove=move |ev: web_sys::PointerEvent| if !dis && (ev.movement_x() != 0 || ev.movement_y() != 0) { hl.set(Some(v3.clone())) }
+                                    on:click=move |_| {
+                                        let i = options.with_untracked(|o| o.iter().position(|x| x.value == v4));
+                                        if let Some(i) = i { pick(i) }
+                                    }>{o.label}</li>
                             }
-                        }).collect_view()
-                    }}
+                        }
+                    />
                 </ul>
             </Show>
         </div>
@@ -558,5 +621,52 @@ mod tests {
         assert_eq!(o[1], SelectOption::new("b", "Beta"));
         assert_eq!(plain_options(&["x"])[0].label, "x");
         assert!(SelectOption::new("a", "A").disabled(true).disabled);
+    }
+
+    fn opts(v: &[(&str, bool)]) -> Vec<SelectOption> {
+        v.iter()
+            .map(|(x, d)| SelectOption::new(*x, *x).disabled(*d))
+            .collect()
+    }
+
+    #[test]
+    fn highlight_follows_the_value_when_an_option_is_inserted_above() {
+        let before = opts(&[("b", false), ("c", false), ("d", false)]);
+        assert_eq!(resolve_active(&before, Some("c"), ""), Some(1));
+        let after = opts(&[("a", false), ("b", false), ("c", false), ("d", false)]);
+        assert_eq!(resolve_active(&after, Some("c"), ""), Some(2), "still c");
+    }
+
+    #[test]
+    fn highlight_falls_back_to_selected_then_first_enabled_when_removed() {
+        let o = opts(&[("a", true), ("b", false), ("c", false)]);
+        assert_eq!(resolve_active(&o, Some("gone"), "c"), Some(2));
+        assert_eq!(resolve_active(&o, Some("gone"), "nope"), Some(1));
+        assert_eq!(resolve_active(&o, None, ""), Some(1));
+        assert_eq!(
+            resolve_active(&o, Some("a"), "c"),
+            Some(2),
+            "disabled skipped"
+        );
+        assert_eq!(resolve_active(&opts(&[("a", true)]), None, ""), None);
+        assert_eq!(resolve_active(&[], Some("a"), "a"), None);
+    }
+
+    #[test]
+    fn highlight_follows_the_value_when_the_list_is_reordered() {
+        let o = opts(&[("c", false), ("a", false), ("b", false)]);
+        assert_eq!(resolve_active(&o, Some("b"), "a"), Some(2));
+        let r = opts(&[("a", false), ("b", false), ("c", false)]);
+        assert_eq!(resolve_active(&r, Some("b"), "a"), Some(1));
+    }
+
+    #[test]
+    fn option_ids_follow_the_value_and_are_dom_safe() {
+        assert_eq!(opt_id("sel3", "abc1"), "sel3-oabc1");
+        assert_eq!(opt_id("sel3", ""), "sel3-o");
+        assert_ne!(opt_id("s", "a b"), opt_id("s", "a_b"));
+        assert!(opt_id("s", "10.0.0.1 \"x\"")
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     }
 }

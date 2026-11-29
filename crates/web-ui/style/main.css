@@ -148,7 +148,8 @@ kbd{font:500 var(--fs-11)/1 var(--font-mono);padding:3px 5px;border:1px solid va
 .screen{padding:var(--s5);display:flex;flex-direction:column;gap:var(--s4);max-width:1240px}
 .screen[hidden]{display:none}
 .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2)}
-.audbar>.input,.audbar>.sel{flex:1 1 170px;width:auto;min-width:0}
+.audbar>.input{flex:1 1 170px;width:auto;min-width:0}
+.audbar>.sel{flex:0 0 auto;min-width:0}
 .toolbar .grow{flex:1 1 180px;min-width:0}
 .sec-title{display:flex;align-items:center;gap:var(--s2);font:600 var(--fs-11)/1 var(--font-head);text-transform:uppercase;letter-spacing:.09em;color:var(--text-3);margin:0}
 .sec-title .r{margin-left:auto;text-transform:none;letter-spacing:0;font:400 var(--fs-12)/1 var(--font-ui)}
@@ -379,8 +380,9 @@ table.tbl{width:100%;border-collapse:collapse;font-size:var(--fs-13)}
 .explain-out{display:grid;gap:6px;padding:var(--s3);background:var(--bg-sunk);border:1px solid var(--line);border-radius:var(--r-ctl);font-size:var(--fs-12)}
 
 /* policy */
-.siterow{display:grid;grid-template-columns:minmax(0,1fr) auto 72px;gap:var(--s3);align-items:center;padding:8px var(--s4);border-top:1px solid var(--line)}
+.siterow{display:grid;grid-template-columns:minmax(0,1fr) auto 176px;gap:var(--s3);align-items:center;padding:8px var(--s4);border-top:1px solid var(--line)}
 .siterow:first-child{border-top:0}
+.siterow>.cfm{justify-self:start}
 .siterow .h{display:flex;flex-direction:column;min-width:0}
 .siterow .h b{font:400 12px var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .siterow .h small{color:var(--text-3);font-size:var(--fs-11)}
@@ -494,7 +496,7 @@ table.tbl{width:100%;border-collapse:collapse;font-size:var(--fs-13)}
   .irow-act{justify-content:flex-start}
   .irow:not(.dirty) .irow-act{display:none}
   .flist li{grid-template-columns:30px 84px minmax(0,1fr) 64px;column-gap:var(--s3)}
-  .flist li>div:nth-child(2){grid-column:2/4}
+  .flist li:not(.flr)>div:nth-child(2){grid-column:2/4}
   .flist.bpsubs li{grid-template-columns:30px 84px minmax(0,1fr) auto}
   .flist .act,.flist .acts{grid-column:4;grid-row:1}
   .flist .pill{grid-column:2}
@@ -504,6 +506,10 @@ table.tbl{width:100%;border-collapse:collapse;font-size:var(--fs-13)}
   .siterow .seg button{padding:0 4px}
   .siterow{grid-template-columns:minmax(0,1fr) 72px;row-gap:var(--s2);padding:10px var(--s4)}
   .siterow>:first-child{grid-column:1/-1;overflow:hidden;text-overflow:ellipsis}
+  .siterow>.cfm{justify-self:end}
+  .siterow:has(.btn.danger.armed){grid-template-columns:minmax(0,1fr) auto}
+  .siterow:has(.btn.danger.armed)>.seg{display:none}
+  .siterow:has(.btn.danger.armed)>.cfm{grid-column:1/-1}
   .trow{grid-template-columns:minmax(0,1fr) auto}
   .trow .tm{grid-column:1;grid-row:2;white-space:normal}
   .trow .btn{grid-column:2;grid-row:1/3}
@@ -660,12 +666,12 @@ body.noscroll,body.noscroll .main{overflow:hidden}
 .us-danger,.us-warn{padding:var(--s3);border-radius:var(--r-ctl);border:1px solid var(--block);background:var(--block-soft);display:flex;flex-direction:column;gap:var(--s2)}
 .us-warn{border-color:var(--error);background:var(--error-soft)}
 .us-badge{display:inline-flex;align-items:center;height:18px;padding:0 8px;border-radius:var(--r-pill);border:1px solid var(--line-strong);background:none;color:var(--text-2);font:500 11px var(--font-mono)}
-.devrow{display:grid;grid-template-columns:minmax(0,1fr) 150px 110px 372px;gap:var(--s3);align-items:center;padding:8px var(--s4);border-top:1px solid var(--line)}
+.devrow{display:grid;grid-template-columns:minmax(0,1fr) 150px 110px 548px;gap:var(--s3);align-items:center;padding:8px var(--s4);border-top:1px solid var(--line)}
 .devrow .h{display:flex;flex-direction:column;min-width:0}
 .devrow .h b,.devrow .h small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .devrow .h small{color:var(--text-3);font-size:var(--fs-11)}
 .devrow .dim{font-size:var(--fs-12);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@media (max-width:760px){.devrow{grid-template-columns:minmax(0,1fr) minmax(0,1fr);row-gap:var(--s2)}.devrow .acts{grid-column:1/-1;justify-content:flex-start!important}}
+@media (max-width:760px){.devrow{grid-template-columns:minmax(0,1fr) minmax(0,1fr);row-gap:var(--s2)}.devrow .acts{grid-column:1/-1;justify-content:flex-start!important}.devrow .rowacts{flex-wrap:wrap!important}.devrow .rowacts .ra,.devrow .rowacts .ra-tok{min-width:0}}
 
 /* bypass */
 .bpstrip{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s4);padding:var(--s3) var(--s4)}
@@ -885,7 +891,7 @@ a.btn{text-decoration:none}
 .ask{flex:1 1 100%;display:flex;gap:var(--s3);align-items:flex-start;padding:var(--s2) var(--s3);border:1px solid var(--line-strong);border-radius:var(--r-ctl);background:var(--surface-2);text-align:left}
 @media (max-width:760px){
   .us-bar .seg{flex:1 1 100%;flex-wrap:wrap}
-  .us-bar .sel{flex:1 1 100%}
+  .us-bar .sel{flex:0 0 auto}
 }
 @media (max-width:480px){
   li.usrow:has(.pill) .hd{flex-wrap:wrap;row-gap:0}
@@ -908,6 +914,15 @@ a.btn{text-decoration:none}
 .it.md>svg.i,.banner>svg.i,.callout>svg.i,.risk .rv>svg.i,.warnitem .wt>svg.i{width:16px;height:16px;margin-top:1px;flex:none}
 .sfx{margin-left:6px}
 .tbl td.r>.acts,.devrow .acts{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:flex-end}
+/* Row actions (Users, Profiles, Devices): Edit, then Delete in a slot sized for its armed pair (Delete?, Cancel), then optional actions, so every action keeps one x on every row and arming moves nothing. */
+.cfm{display:inline-flex;align-items:center;gap:8px;vertical-align:middle;max-width:100%}
+.rowacts{flex-wrap:nowrap!important;justify-content:flex-start!important}
+.rowacts .ra{display:inline-flex;align-items:center;gap:8px}
+.rowacts.arm .ra-del{min-width:var(--ra-del-w,170px)}
+.devrow .rowacts{--ra-del-w:176px}
+.devrow .rowacts .ra-tok{min-width:112px;justify-content:center}
+.devrow .rowacts .ra-rev{min-width:var(--ra-rev-w,184px)}
+@media (max-width:640px){.tbl.rc td.r:last-child:has(.rowacts){justify-content:flex-start}}
 
 /* ---------- banner (one component: left rule, icon, text, optional action at the right) ---------- */
 .banner{--c:var(--pass);--soft:var(--pass-soft);display:flex;gap:8px;align-items:flex-start;line-height:1.45;padding:8px 12px;border-radius:var(--r-ctl);background:var(--soft);border:1px solid color-mix(in srgb,var(--c) 35%,transparent);border-left:3px solid var(--c);flex-wrap:wrap}
@@ -1276,7 +1291,7 @@ input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-
 .cat-out .bt{display:flex;flex-direction:column;gap:2px}
 .cat-out b{font-weight:600}
 .cat-line{font-weight:400}
-.cat-filters .sel{flex:1 1 140px;width:auto}
+.cat-filters .sel{flex:0 0 auto;width:auto}
 @media (max-width:1100px){
   .flp .toolbar{grid-template-columns:minmax(0,1fr) auto auto}
   .flp .toolbar .search.grow,.flp .toolbar .seg.flt{grid-column:1/-1}
@@ -1284,7 +1299,7 @@ input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-
   .flp .goto .input{width:100%}
 }
 @media (max-width:700px){
-  .flp .toolbar>.sel{grid-column:1/-1;justify-self:start}
+  .flp .toolbar>.sel{order:99;grid-column:1/-1;justify-self:start}
   .toasts,body:has(.drawer) .toasts{top:auto;bottom:calc(var(--s3) + env(safe-area-inset-bottom,0px))}
 }
 .toast .x{display:inline-grid;place-items:center;width:32px;height:32px;margin:-8px -8px -8px var(--s2);padding:0;border-radius:var(--r-ctl);color:var(--text-2)}
@@ -1315,7 +1330,7 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 .set-intro p{max-width:none}
 .card:has(>.tbl-wrap>table.tbl),.tk-tw{border:0;box-shadow:0 0 0 1px var(--line)}
 .tbl td.wrapc{white-space:normal;min-width:180px}
-@media (max-width:1100px){.devrow{grid-template-columns:minmax(0,1fr) 150px 110px auto}}
+@media (min-width:761px) and (max-width:1320px){.devrow{grid-template-columns:minmax(0,1fr) 150px 110px}.devrow .acts{grid-column:1/-1}}
 /* R5: tables become stacked cards below 640px, every cell and action still reachable */
 @media (max-width:640px){
   .tbl.rc,.tbl.rc tbody{display:block}
@@ -1333,7 +1348,7 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 @media (max-width:560px){
   .tiles .tile:last-child:nth-child(odd){grid-column:1/-1}
   .logbar .search{flex:1 1 100%}
-  .logbar .sel{flex:1 1 0;min-width:0}
+  .logbar .sel{flex:0 1 auto;min-width:0}
   .srow.cat .cnt{width:auto;white-space:normal;text-align:left}
 }
 .cardnote{padding:var(--s3) var(--s4);border-top:1px solid var(--line)}
@@ -1372,7 +1387,9 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 }
 
 /* ===== Traffic page (.trp) ===== */
-.trp .ph .acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto}
+.trp .ph{align-items:flex-start}
+/* centre the actions on the h1 (26px line plus its .67em top margin) */
+.trp .ph .acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto;margin-top:21px}
 .trp .streamstate .live-dot{margin-left:0}
 .trp .streamstate{min-width:19ch;box-sizing:content-box}
 .trp .trtiles .v{white-space:nowrap}
@@ -1412,8 +1429,9 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 .trp .rv{display:inline-block;width:4.2ch;text-align:right;font-variant-numeric:tabular-nums}
 .trp .ru{display:inline-block;width:4.2ch;text-align:left;color:var(--text-2);font-size:var(--fs-12)}
 .trp .ru.b{width:3ch}
-.trp .rate .idle{position:relative;display:inline-flex;gap:4px;color:var(--text-3)}
-.trp .rate .idle i{position:absolute;top:0;right:0;font-style:normal}
+.trp .rate .idle{display:inline-block;width:calc(8.4ch + 4px);text-align:right;color:var(--text-3)}
+.trp .rate .idle .rv,.trp .rate .idle .ru{display:none}
+.trp .rate .idle i{font-style:normal}
 .trp .c-down .bar{margin-left:auto;margin-top:5px}
 .trp .c-down .bar i{background:var(--accent);transition:width 300ms ease-out}
 .trp .nm{display:flex;align-items:baseline;gap:var(--s2);min-width:0}
@@ -1480,6 +1498,6 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
   .trp .trtbl td.c-dn{justify-content:flex-start}
   .trp .trtbl td.c-dn::before{margin-right:auto}
   .trp .trtbl td.c-dn .mu{margin-left:4px}
-  .trp .ph .acts{flex:1 1 100%}
+  .trp .ph .acts{flex:1 1 100%;margin-top:0}
 }
 .trp .ph .acts .btn[aria-pressed]{min-width:96px;justify-content:center}

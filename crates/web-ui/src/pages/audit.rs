@@ -38,7 +38,9 @@ fn debounced(
     move |ev| {
         let v = event_target_value(&ev);
         raw.set(v.clone());
-        t.set_value(Some(Timeout::new(300, move || out.set(v))));
+        t.set_value(Some(Timeout::new(300, move || {
+            out.try_set(v);
+        })));
     }
 }
 

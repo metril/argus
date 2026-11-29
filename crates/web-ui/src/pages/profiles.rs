@@ -251,15 +251,17 @@ pub fn ProfilesPage() -> impl IntoView {
                                                 view! { <span class="muted">"Built-in, read-only"</span> }.into_any()
                                             } else {
                                                 view! {
-                                                    <div class="acts">
-                                                        <button
-                                                            class="btn danger sm"
-                                                            on:click=move |_| open_delete(pd.clone())
-                                                        ><Icon name="trash" />"Delete"</button>
+                                                    <div class="acts rowacts">
                                                         <button
                                                             class="btn sm"
                                                             on:click=move |_| open_edit(pe.clone())
                                                         >"Edit"</button>
+                                                        <span class="ra ra-del">
+                                                            <button
+                                                                class="btn danger sm"
+                                                                on:click=move |_| open_delete(pd.clone())
+                                                            ><Icon name="trash" />"Delete"</button>
+                                                        </span>
                                                     </div>
                                                 }.into_any()
                                             }}
