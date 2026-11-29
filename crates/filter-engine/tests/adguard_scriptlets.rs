@@ -631,14 +631,17 @@ fn generic_ag_rule_resolves_through_scriptlet_script() {
     let e = engine_with("", false);
     let js = e
         .scriptlet_script("ag:prevent-constructor", &["Foo".into()], false)
+        .script()
         .expect("resolves");
     assert!(js.contains("argusAg_prevent_constructor(\"Foo\")"));
     let args = ["a".to_string()];
     assert!(e
         .scriptlet_script("ag:trusted-json-set", &args, false)
+        .script()
         .is_none());
     assert!(e
         .scriptlet_script("ag:trusted-json-set", &args, true)
+        .script()
         .is_some());
 }
 

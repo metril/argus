@@ -683,3 +683,92 @@ async fn an_old_cache_without_redirects_is_filled_from_the_bundle_and_refreshed(
     let cached = std::fs::read_to_string(e2.dir.path().join("resources.json")).unwrap();
     assert!(cached.contains("fixture-r.js") && cached.contains("googlesyndication"));
 }
+
+/// A cached library with a scriptlet the bundled one lacks (so its policy differs from the
+/// bundled one's), and a redirect resource so the cache counts as complete.
+const CACHED_LIBRARY: &str = r#"[
+  {"name":"zz-extra.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"ZnVuY3Rpb24genpFeHRyYSgpIHt9"},
+  {"name":"googlesyndication_adsbygoogle.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"KGZ1bmN0aW9uKCl7fSkoKTs="}]"#;
+
+#[tokio::test]
+async fn a_persisted_engine_is_reused_under_a_cached_library_without_refetching_lists() {
+    let f = Arc::new(Files::default());
+    f.set(
+        "/l",
+        "# Expires: 2 days\n||ads.test^\nsite.test##+js(zz-extra)\n",
+    );
+    let addr = serve(f.clone()).await;
+    let e = env(one(addr, "/l"), |c| {
+        c.scriptlet_resources_url = format!("http://{addr}/res/resources.json");
+    });
+    std::fs::write(e.dir.path().join("resources.json"), CACHED_LIBRARY).unwrap();
+    e.svc.ensure_scriptlet_resources().await;
+    e.svc.reload_now().await;
+    assert!(
+        e.engine
+            .cosmetic_for("https://site.test/")
+            .injected_script
+            .contains("zzExtra"),
+        "the cached library's scriptlet is compiled in"
+    );
+    assert_eq!(e.svc.compile_count(), 1, "one compile on the first run");
+    assert!(e.dir.path().join("engine.bin").exists());
+    let list_hits = f.hits("/l");
+
+    // Restart: same data dir, same lists, the cached library (whose policy is not the bundled
+    // one's). The persisted engine is reused: nothing recompiled, nothing downloaded again.
+    let engine2 = Arc::new(SharedEngine::new());
+    let mut c2 = cfg(e.dir.path());
+    c2.scriptlet_resources_url = format!("http://{addr}/res/resources.json");
+    let svc2 = ListService::new(
+        c2,
+        e.svc.store().clone(),
+        engine2.clone(),
+        reqwest::Client::new(),
+    );
+    // Same start as `start()` makes, without its forced revalidation of every list.
+    svc2.trigger_due();
+    svc2.ensure_scriptlet_resources().await;
+    svc2.wait_idle().await;
+    assert!(svc2.summary().from_persisted);
+    assert_eq!(svc2.compile_count(), 0, "no compile");
+    assert_eq!(f.hits("/l"), list_hits, "no list download");
+    assert_eq!(f.hits("/res/resources.json"), 0, "no library download");
+    assert!(engine2
+        .cosmetic_for("https://site.test/")
+        .injected_script
+        .contains("zzExtra"));
+    assert!(blocked(&engine2, "http://ads.test/x.js"));
+}
+
+#[tokio::test]
+async fn a_library_that_changes_the_policy_rebuilds_from_the_stored_lists() {
+    let f = Arc::new(Files::default());
+    f.set(
+        "/l",
+        "# Expires: 2 days\n||ads.test^\nsite.test##+js(zz-extra)\n",
+    );
+    f.set("/res/resources.json", CACHED_LIBRARY);
+    let addr = serve(f.clone()).await;
+    let e = env(one(addr, "/l"), |c| {
+        c.scriptlet_resources_url = format!("http://{addr}/res/resources.json");
+    });
+    // The first build runs before the library is fetched: its policy refuses the scriptlet.
+    e.svc.reload_now().await;
+    assert!(!e
+        .engine
+        .cosmetic_for("https://site.test/")
+        .injected_script
+        .contains("zzExtra"));
+    assert_eq!((f.hits("/l"), e.svc.compile_count()), (1, 1));
+    // The library arrives: the lists are compiled again under its policy, from the store (they are
+    // within their `Expires`, so nothing is downloaded again).
+    e.svc.ensure_scriptlet_resources().await;
+    assert!(e
+        .engine
+        .cosmetic_for("https://site.test/")
+        .injected_script
+        .contains("zzExtra"));
+    assert_eq!(f.hits("/l"), 1, "no list download for a policy rebuild");
+    assert_eq!(e.svc.compile_count(), 2);
+}

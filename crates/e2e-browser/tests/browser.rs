@@ -1762,6 +1762,9 @@ async fn adguard_scriptlets_run_in_the_page() {
 
 // uBO runs its text `$redirect` resources as scriptlets too: `+js(nofab)` defines the FuckAdBlock
 // stubs before the page's own scripts look for them (the same script `$redirect=nofab.js` serves).
+// This guards that the library the page runs from holds uBO's redirect resources next to its
+// scriptlets (the harness installs engine rules without the compile gate, so it does not test the
+// trust or scriptlet gate; the two tests below do, through the extended-rule path).
 dual_test!(
     a_text_redirect_resource_runs_as_a_scriptlet,
     Resources::Bundled,
@@ -1785,6 +1788,38 @@ dual_test!(
             "function,object,function,function",
             "{br}"
         );
+    }
+);
+
+// `google-ima-dai` is a redirect resource uBO marks `requiresTrust`. A generic `##+js()` reaches the
+// page through the extended-rule index, which applies the same scriptlet policy as the compiler
+// with the trust of the rule's own list.
+const IMA_PROBE: &str = "<!doctype html><title>t</title><script>\
+    window.__r = typeof (window.google && window.google.ima);</script>";
+
+dual_test!(
+    a_requires_trust_scriptlet_does_not_run_from_an_untrusted_list,
+    Resources::Bundled,
+    ["!untrusted", "##+js(google-ima-dai)"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(IMA_PROBE));
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for("the page's probe", "window.__r !== undefined")
+            .await;
+        assert_eq!(s.eval("window.__r").await, "undefined", "{br}");
+    }
+);
+
+dual_test!(
+    a_requires_trust_scriptlet_runs_from_a_trusted_list,
+    Resources::Bundled,
+    ["##+js(google-ima-dai)"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(IMA_PROBE));
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for("the page's probe", "window.__r !== undefined")
+            .await;
+        assert_eq!(s.eval("window.__r").await, "object", "{br}");
     }
 );
 

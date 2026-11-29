@@ -155,18 +155,21 @@ impl ListService {
             return;
         }
         // Bundled snapshot (if any) first, so scriptlets work before and without the network;
-        // a cached or fetched copy then replaces it.
-        self.load_bundled_resources().await;
+        // the cached copy then replaces it (the first build waits for both).
+        self.load_initial_resources().await;
         let mut delay = self.cfg.scriptlet_retry_initial;
         loop {
             match self.load_scriptlets_once().await {
                 Ok(()) => {
                     // The compiler drops `+js()` rules the library's policy refuses, so lists
-                    // built under the bundled library are rebuilt when the loaded one differs.
+                    // built under another library are rebuilt when the loaded one differs: from
+                    // the stored lists, without downloading them again.
                     self.wait_idle().await;
                     if self.policy_is_stale() {
-                        self.reload_now().await;
+                        self.rebuild_now().await;
                     }
+                    // Profile engines are built from the same library.
+                    self.refresh_sets().await;
                     self.scriptlets_tx.send_replace(true);
                     return;
                 }
@@ -184,13 +187,25 @@ impl ListService {
         }
     }
 
-    /// Apply the bundled snapshot unless disabled (empty URL) or a fetched copy already won.
-    /// Runs once, before the first build installs an engine, so the install is a cheap rebuild.
-    pub(crate) async fn load_bundled_resources(&self) {
-        if !filter_engine::BUNDLED_AVAILABLE
-            || self.cfg.scriptlet_resources_url.trim().is_empty()
-            || self.bundled_tried.swap(true, Ordering::AcqRel)
-        {
+    /// Put the resource library in place before anything is built: the bundled snapshot, then the
+    /// cached `resources.json`. Every build and the resource loader call this, and it runs once:
+    /// a second caller waits for the first, so no engine is keyed, compiled or served under a
+    /// library that is still loading (an empty policy would drop every `+js()` rule).
+    pub(crate) async fn load_initial_resources(&self) {
+        if self.cfg.scriptlet_resources_url.trim().is_empty() {
+            return;
+        }
+        self.library_init
+            .get_or_init(|| async {
+                self.load_bundled_resources().await;
+                self.load_cached_resources().await;
+            })
+            .await;
+    }
+
+    /// Apply the bundled snapshot unless unavailable or a fetched copy already won.
+    async fn load_bundled_resources(&self) {
+        if !filter_engine::BUNDLED_AVAILABLE {
             return;
         }
         let engine = self.engine.clone();
@@ -233,28 +248,38 @@ impl ListService {
         .map_err(|e| e.to_string())?
     }
 
+    /// Apply `<data_dir>/resources.json` if it is there and valid; records whether it is complete.
+    async fn load_cached_resources(&self) {
+        let cache = self.cfg.data_dir.join("resources.json");
+        let Ok(json) = tokio::fs::read_to_string(&cache).await else {
+            return;
+        };
+        // A cache written before redirect resources were fetched has none: fill the gap
+        // from the bundled snapshot now and refresh from the source later.
+        let has_redirects = json.contains("googlesyndication_adsbygoogle.js");
+        let json = filter_engine::merge_with_bundled_extras(&json).unwrap_or(json);
+        match self.set_resources(json).await {
+            Ok(n) => {
+                info!("Loaded {n} scriptlet resources from cache");
+                if has_redirects && self.engine.resource_report().dropped.is_empty() {
+                    self.cache_complete.store(true, Ordering::Release);
+                } else {
+                    // The cache (e.g. written by an older converter) held resources that fail
+                    // validation: they are not served; the source is asked for a refresh.
+                    warn!("Cached resources.json had invalid entries; refreshing");
+                    self.cache_partial.store(true, Ordering::Release);
+                }
+            }
+            Err(e) => warn!("Cached resources.json invalid ({e}); re-fetching"),
+        }
+    }
+
     async fn load_scriptlets_once(&self) -> Result<(), String> {
         let cache = self.cfg.data_dir.join("resources.json");
-        let mut cached = false;
-        if let Ok(json) = tokio::fs::read_to_string(&cache).await {
-            // A cache written before redirect resources were fetched has none: fill the gap
-            // from the bundled snapshot now and refresh from the source below.
-            let has_redirects = json.contains("googlesyndication_adsbygoogle.js");
-            let json = filter_engine::merge_with_bundled_extras(&json).unwrap_or(json);
-            match self.set_resources(json).await {
-                Ok(n) => {
-                    info!("Loaded {n} scriptlet resources from cache");
-                    if has_redirects && self.engine.resource_report().dropped.is_empty() {
-                        return Ok(());
-                    }
-                    // The cache (e.g. written by an older converter) held resources that fail
-                    // validation: they are not served; try to refresh from the source.
-                    warn!("Cached resources.json had invalid entries; refreshing");
-                    cached = true;
-                }
-                Err(e) => warn!("Cached resources.json invalid ({e}); re-fetching"),
-            }
+        if self.cache_complete.load(Ordering::Acquire) {
+            return Ok(());
         }
+        let cached = self.cache_partial.load(Ordering::Acquire);
         let json = match self
             .fetch_resources_json(&self.cfg.scriptlet_resources_url)
             .await
@@ -289,7 +314,10 @@ impl ListService {
     async fn fetch_resources_json(&self, url: &str) -> Result<String, String> {
         let url = normalize_resources_url(url);
         if url.ends_with(".json") {
-            return self.get_text(&url).await;
+            // A ready library nobody converted from uBO's map is no authority on which resources
+            // run as scriptlets: its scriptlet marks are held to the bundled map's.
+            let text = self.get_text(&url).await?;
+            return filter_engine::restrict_library_flags(&text).map_err(|e| e.to_string());
         }
         let url = self.pin_commit(&url).await?;
         let sources: Vec<String> = if url.ends_with(".js") {

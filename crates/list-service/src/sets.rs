@@ -138,9 +138,10 @@ impl ListService {
 
     /// Signature of the stored state of each member list.
     fn current_sig(&self, key: &SetKey) -> Vec<String> {
-        key.ids()
-            .iter()
-            .map(|id| match self.store().get(id) {
+        // The scriptlet policy of the loaded library is part of what a set was built from: the
+        // compiler drops the `+js()` rules it refuses.
+        std::iter::once(format!("policy:{:016x}", self.policy_digest()))
+            .chain(key.ids().iter().map(|id| match self.store().get(id) {
                 Ok(Some(l)) => {
                     let sha = self
                         .store()
@@ -157,7 +158,7 @@ impl ListService {
                     )
                 }
                 _ => format!("{id}|missing"),
-            })
+            }))
             .collect()
     }
 
@@ -182,7 +183,9 @@ impl ListService {
             .filter(|i| i.trusted)
             .map(|i| i.id.clone())
             .collect();
-        let resources = target.resources();
+        // Set engines run under the service's library, like the global one.
+        let resources = self.engine.resources();
+        target.adopt_library(&self.engine);
         let pool = self.build_pool();
         let (built, engine, index) = tokio::task::spawn_blocking(move || {
             let list_inputs: Vec<ListInput> = inputs
@@ -391,5 +394,37 @@ mod tests {
         s.reload_now().await;
         assert_eq!(s.set_build_count(), 3);
         assert!(blocked(&e, "hinted.test"));
+    }
+
+    const LIBRARY: &str = r#"[{"name":"zz-extra.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"ZnVuY3Rpb24genpFeHRyYSgpIHt9"}]"#;
+
+    fn injects(e: &SharedEngine) -> bool {
+        e.cosmetic_for("https://site.test/")
+            .injected_script
+            .contains("zzExtra")
+    }
+
+    #[tokio::test]
+    async fn set_engines_run_under_the_services_library_and_follow_its_policy() {
+        let (_d, s) = svc(&[("a", "site.test##+js(zz-extra)\n||a.test^\n")]);
+        // No library yet: the policy refuses the scriptlet, so the set engine has no such rule.
+        let e = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(!injects(&e));
+        assert_eq!(s.set_build_count(), 1);
+        // The library arrives: the set is rebuilt in place (its lists did not change), and the
+        // scriptlet's code comes from that library.
+        s.engine().set_resources_from_json(LIBRARY).unwrap();
+        s.refresh_sets().await;
+        assert_eq!(s.set_build_count(), 2, "rebuilt for the new policy");
+        assert!(injects(&e));
+        // Nothing changed since: no rebuild.
+        s.refresh_sets().await;
+        assert_eq!(s.set_build_count(), 2);
+        // A set first built after the library is loaded gets it as well.
+        let b = s.engine_for(&ids(&["a", "a"])).await.unwrap();
+        assert!(Arc::ptr_eq(&e, &b));
+        drop((e, b));
+        let fresh = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(injects(&fresh));
     }
 }

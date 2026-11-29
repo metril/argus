@@ -198,7 +198,15 @@ pub struct ListService {
     pub(crate) scriptlets_tx: watch::Sender<bool>,
     /// `true` once a fetched/cached resource library was applied (it then outranks the bundled one).
     fetched_resources: Arc<Mutex<bool>>,
-    pub(crate) bundled_tried: AtomicBool,
+    /// Runs once: the bundled library, then the cached one, are in place before the first engine
+    /// key is computed or anything is compiled (see [`ListService::load_initial_resources`]).
+    pub(crate) library_init: tokio::sync::OnceCell<()>,
+    /// A cached `resources.json` was applied and is complete (nothing to fetch).
+    pub(crate) cache_complete: AtomicBool,
+    /// A cached `resources.json` was applied but is incomplete or had invalid entries.
+    pub(crate) cache_partial: AtomicBool,
+    /// Compiles run so far (initial builds and rebuilds of the global engine).
+    compiles: AtomicU64,
     /// Wait requested by the last 403/429 response (`Retry-After` / `x-ratelimit-reset`).
     pub(crate) rate_limit_hint: Mutex<Option<Duration>>,
     /// Live auto-update schedule: `(auto_update, interval)`.
@@ -467,7 +475,10 @@ impl ListService {
             last_cycle: Mutex::new((None, 0)),
             scriptlets_tx: watch::channel(false).0,
             fetched_resources: Arc::new(Mutex::new(false)),
-            bundled_tried: AtomicBool::new(false),
+            library_init: tokio::sync::OnceCell::new(),
+            cache_complete: AtomicBool::new(false),
+            cache_partial: AtomicBool::new(false),
+            compiles: AtomicU64::new(0),
             rate_limit_hint: Mutex::new(None),
             #[cfg(test)]
             panic_next: AtomicBool::new(false),
@@ -510,6 +521,12 @@ impl ListService {
 
     pub(crate) fn fetched_resources_handle(&self) -> Arc<Mutex<bool>> {
         self.fetched_resources.clone()
+    }
+
+    /// Number of compiles of the global engine so far (a persisted engine that is reused, or lists
+    /// found unchanged, compile nothing).
+    pub fn compile_count(&self) -> u64 {
+        self.compiles.load(Ordering::Acquire)
     }
 
     /// Number of build cycles started so far.
@@ -701,6 +718,14 @@ impl ListService {
         }
     }
 
+    /// Rebuild without forcing a re-download (lists within their `! Expires:` interval are not
+    /// fetched) and wait until the service is idle again. For rebuilds the installed library
+    /// asks for, not new list content.
+    pub(crate) async fn rebuild_now(self: &Arc<Self>) {
+        self.trigger_with(false);
+        self.wait_idle().await;
+    }
+
     /// Trigger a rebuild and wait until the service is idle again.
     pub async fn reload_now(self: &Arc<Self>) {
         self.trigger();
@@ -852,6 +877,7 @@ impl ListService {
     /// Convert and compile `inputs` off the async threads, install the result and persist it.
     async fn compile_install(&self, inputs: Vec<BuildInput>) -> Result<()> {
         self.set_state(BuildState::Compiling);
+        self.compiles.fetch_add(1, Ordering::AcqRel);
         let resources = self.engine.resources();
         let policy = filter_engine::ScriptletPolicy::from_resources(&resources);
         let policy_digest = policy.digest();
@@ -1102,7 +1128,7 @@ impl ListService {
             panic!("injected build panic");
         }
         self.builds.fetch_add(1, Ordering::AcqRel);
-        self.load_bundled_resources().await;
+        self.load_initial_resources().await;
         let enabled: Vec<FilterList> = self
             .store
             .get_all()?
@@ -1674,5 +1700,28 @@ mod tests {
         svc.reload_now().await;
         assert_eq!(svc.summary().state, BuildState::Idle);
         assert!(blocked("https://new-ad.test/a.js"));
+    }
+
+    #[cfg(feature = "bundled-ubo-resources")]
+    #[tokio::test]
+    async fn no_caller_gets_past_the_library_load_with_an_empty_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ListStore::open(dir.path()).unwrap();
+        let cfg = ListServiceConfig {
+            data_dir: dir.path().to_path_buf(),
+            persist_engine: false,
+            scriptlet_resources_url: "http://127.0.0.1:1/resources.json".into(),
+            ..Default::default()
+        };
+        let engine = Arc::new(SharedEngine::new());
+        let svc = ListService::new(cfg, store, engine.clone(), reqwest::Client::new());
+        // Two callers at once (the resource loader and the first build): the second must wait for
+        // the first instead of returning while the library is still loading.
+        let late = async {
+            svc.load_initial_resources().await;
+            engine.resources().len()
+        };
+        let (_, loaded) = tokio::join!(svc.load_initial_resources(), late);
+        assert!(loaded > 0, "the second caller saw an empty library");
     }
 }

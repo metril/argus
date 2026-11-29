@@ -580,25 +580,70 @@ fn has_flag(r: &Resource, prefix: &str) -> bool {
     r.aliases.iter().any(|a| a.starts_with(prefix))
 }
 
-/// A library converted before the marks existed has none: give its resources the marks the bundled
-/// redirect library holds for the same name (a library with any mark is current and left alone).
+/// A resource of the library with the reserved marks left off its aliases: what the engine is
+/// given, so a mark is never a name `+js()` or `$redirect=` can resolve.
+pub(crate) fn without_flags(resources: &[Resource]) -> Vec<Resource> {
+    resources
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            r.aliases.retain(|a| !a.starts_with(FLAG_PREFIX));
+            r
+        })
+        .collect()
+}
+
+fn bundled_library() -> Vec<Resource> {
+    serde_json::from_str(crate::bundled::BUNDLED_REDIRECTS_JSON).unwrap_or_default()
+}
+
+/// Trust fails closed. Marks are inherited per resource and per kind: a resource that lacks a mark
+/// the bundled uBO map holds for the same name gets it (a library converted before the marks
+/// existed, a refreshed map or a custom `.json` that dropped some). So a library can never make a
+/// resource the bundled map marks `requiresTrust` runnable from an untrusted list by leaving the
+/// mark out.
 pub(crate) fn inherit_flags(all: &mut [Resource]) {
-    if all.iter().any(|r| has_flag(r, FLAG_PREFIX)) {
-        return;
-    }
-    let bundled: Vec<Resource> =
-        serde_json::from_str(crate::bundled::BUNDLED_REDIRECTS_JSON).unwrap_or_default();
+    let bundled = bundled_library();
     for r in all.iter_mut() {
-        if let Some(b) = bundled.iter().find(|b| b.name == r.name) {
+        let Some(b) = bundled.iter().find(|b| b.name == r.name) else {
+            continue;
+        };
+        for kind in [FLAG_SCRIPTLET, FLAG_TRUST] {
+            if has_flag(r, kind) {
+                continue;
+            }
             let marks: Vec<String> = b
                 .aliases
                 .iter()
-                .filter(|a| a.starts_with(FLAG_PREFIX))
+                .filter(|a| a.starts_with(kind))
                 .cloned()
                 .collect();
             r.aliases.extend(marks);
         }
     }
+}
+
+/// A library nobody converted from uBO's map (a ready `.json` the user points the resource source
+/// at) is not an authority on which resources run as scriptlets: the scriptlet mark is kept only
+/// where the bundled uBO map holds it for the same name, and is removed elsewhere (so it cannot
+/// turn a JavaScript resource into an injectable scriptlet). The trust mark is never removed.
+///
+/// Authoritative sources: the bundled uBO snapshot (pinned, reviewed) and the library the
+/// converter builds from the configured upstream's own map (the marks come from that map, not
+/// from library text). This is for everything else.
+pub fn restrict_library_flags(json: &str) -> Result<String, serde_json::Error> {
+    let mut all: Vec<Resource> = serde_json::from_str(json)?;
+    let bundled = bundled_library();
+    for r in all.iter_mut() {
+        let granted = bundled
+            .iter()
+            .find(|b| b.name == r.name)
+            .is_some_and(|b| has_flag(b, FLAG_SCRIPTLET));
+        if !granted {
+            r.aliases.retain(|a| !a.starts_with(FLAG_SCRIPTLET));
+        }
+    }
+    serde_json::to_string(&all)
 }
 
 /// What a `##+js(name)` rule can do, decided once for the build report and the rule itself (the
@@ -637,7 +682,11 @@ impl ScriptletPolicy {
                 continue;
             }
             let trust = r.permission.to_bits() != 0 || has_flag(r, FLAG_TRUST);
-            for id in std::iter::once(&r.name).chain(&r.aliases) {
+            // The marks are not names: `argus-flag:scriptlet:x.js` is never a scriptlet.
+            for id in std::iter::once(&r.name)
+                .chain(&r.aliases)
+                .filter(|id| !id.starts_with(FLAG_PREFIX))
+            {
                 let Some(bare) = id.strip_suffix(".js") else {
                     continue;
                 };
@@ -662,17 +711,23 @@ impl ScriptletPolicy {
         }
     }
 
-    /// A fingerprint of what the policy lets lists run and which names need trust: a list engine
+    /// A fingerprint (SHA-256, so stable across Rust releases: it is part of the persisted engine key) of
+    /// what the policy lets lists run and which names need trust: a list engine
     /// built under one policy is stale under another (the compiler drops what the policy refuses).
     pub fn digest(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
         for set in [&self.injectable, &self.trusted_only] {
             let mut v: Vec<&String> = set.iter().collect();
             v.sort();
-            v.hash(&mut h);
+            for n in v {
+                h.update(n.as_bytes());
+                h.update([0]);
+            }
+            h.update([1]);
         }
-        h.finish()
+        let d = h.finalize();
+        u64::from_be_bytes(d[..8].try_into().expect("sha256 has 32 bytes"))
     }
 
     /// Every name the policy lets some list run.
@@ -917,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn a_library_converted_before_the_marks_inherits_the_bundled_ones() {
+    fn marks_are_inherited_per_resource_and_per_kind() {
         let old = r#"[{"name":"nofab.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"d2luZG93LkY9MTs="},
             {"name":"amazon_apstag.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"d2luZG93LkE9MTs="}]"#;
         let mut v: Vec<Resource> = serde_json::from_str(old).unwrap();
@@ -928,16 +983,46 @@ mod tests {
             p.verdict("amazon_apstag", false),
             ScriptletVerdict::Unsupported
         );
-        // A library that has marks is current: nothing is added to it.
-        let mut again: Vec<Resource> = serde_json::from_str(old).unwrap();
-        again.push(plain(
-            "x.js",
-            &["argus-flag:scriptlet:x.js"],
+        // A library with some marks is not "current": each resource still gets the marks the
+        // bundled map holds for it and it lacks, and none it already has twice.
+        let mut some: Vec<Resource> = serde_json::from_str(old).unwrap();
+        some[0].aliases.push("argus-flag:scriptlet:nofab.js".into());
+        inherit_flags(&mut some);
+        assert_eq!(some[0].aliases, ["argus-flag:scriptlet:nofab.js"]);
+        let mut ima = vec![plain(
+            "google-ima-dai.js",
+            &["argus-flag:scriptlet:google-ima-dai.js"],
             ResourceType::Mime(MimeType::ApplicationJavascript),
             "x",
-        ));
-        inherit_flags(&mut again);
-        assert!(again[0].aliases.is_empty());
+        )];
+        inherit_flags(&mut ima);
+        let p = ScriptletPolicy::from_resources(&ima);
+        assert_eq!(
+            p.verdict("google-ima-dai", false),
+            ScriptletVerdict::NeedsTrust
+        );
+    }
+
+    #[test]
+    fn reserved_marks_are_not_names() {
+        let lib = vec![plain(
+            "nofab.js",
+            &["argus-flag:scriptlet:nofab.js", "argus-flag:trust:nofab.js"],
+            ResourceType::Mime(MimeType::ApplicationJavascript),
+            "x",
+        )];
+        let p = ScriptletPolicy::from_resources(&lib);
+        let names: Vec<&String> = p.names().collect();
+        assert_eq!(names, ["nofab"]);
+        assert_eq!(
+            p.verdict("argus-flag:scriptlet:nofab", true),
+            ScriptletVerdict::Unsupported
+        );
+        let served = without_flags(&lib);
+        assert!(served[0].aliases.is_empty());
+        assert!(!known_redirect_names(&served)
+            .iter()
+            .any(|n| n.starts_with(FLAG_PREFIX)));
     }
 
     #[test]

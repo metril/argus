@@ -26,6 +26,39 @@ use crate::matcher::{MatchResult, RequestMatcher};
 use crate::precheck;
 use crate::redirect_resources::builtin_redirect_resources;
 use crate::stats::FilterStats;
+use crate::ubo_redirects::{ScriptletPolicy, ScriptletVerdict};
+
+/// What the resource library says about a scriptlet call an extended rule makes (see
+/// [`SharedEngine::scriptlet_script`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtScriptlet {
+    /// The code to inject.
+    Script(String),
+    /// The library has the scriptlet but the rule's list is not trusted: inject nothing, and do
+    /// not fall back to the page runtime either.
+    NeedsTrust,
+    /// Not a scriptlet the library lets a list run (unknown, or a resource uBO does not run as
+    /// one): the page runtime may still know it.
+    Missing,
+}
+
+impl ExtScriptlet {
+    fn of(js: &str) -> Self {
+        if js.is_empty() {
+            Self::Missing
+        } else {
+            Self::Script(js.to_string())
+        }
+    }
+
+    /// The code, if any.
+    pub fn script(self) -> Option<String> {
+        match self {
+            Self::Script(s) => Some(s),
+            _ => None,
+        }
+    }
+}
 
 /// Cosmetic resources for a page: element-hiding selectors + scriptlet JS to inject.
 #[derive(Debug, Clone, Default)]
@@ -93,6 +126,8 @@ pub struct SharedEngine {
     enabled: Arc<AtomicBool>,
     /// User-loaded scriptlet/redirect resource library (overrides built-ins by name).
     resources: ArcSwap<Vec<Resource>>,
+    /// What the library lets lists run (see [`ScriptletPolicy`]); swapped with `resources`.
+    policy: ArcSwap<ScriptletPolicy>,
     /// What the last [`Self::set_resources_from_json`] kept and dropped.
     resource_report: ArcSwap<ResourceReport>,
     /// The redirect resources (user library plus built-ins) as the engine serves them, for
@@ -184,7 +219,8 @@ pub fn try_build_engine(
 }
 
 fn merged_resources(user_resources: &[Resource]) -> Vec<Resource> {
-    let mut all: Vec<Resource> = user_resources.to_vec();
+    // The reserved marks are policy data, never names the engine can resolve.
+    let mut all: Vec<Resource> = crate::ubo_redirects::without_flags(user_resources);
     for mut b in builtin_redirect_resources() {
         // The library wins by name and alias; a built-in only loses the aliases it clashes
         // with (a name clash would make the engine reject the whole resource).
@@ -304,6 +340,7 @@ impl SharedEngine {
             block_log: log,
             enabled,
             resources: ArcSwap::new(Arc::new(Vec::new())),
+            policy: ArcSwap::new(Arc::new(ScriptletPolicy::default())),
             resource_report: ArcSwap::new(Arc::new(ResourceReport::default())),
             redirect_store: ArcSwap::new(Arc::new(None)),
             scriptlet_cache: Mutex::default(),
@@ -341,6 +378,8 @@ impl SharedEngine {
             loaded: n,
             dropped: v.dropped,
         }));
+        self.policy
+            .store(Arc::new(ScriptletPolicy::from_resources(&resources)));
         self.resources.store(Arc::new(resources));
         self.scriptlet_cache
             .lock()
@@ -414,24 +453,43 @@ impl SharedEngine {
     }
 
     /// JavaScript for one scriptlet call (`name` and its arguments, uBO spelling) from the loaded
-    /// resource library, as the engine would emit it for a rule on a host; `None` when the
-    /// library has no such scriptlet. Used for rules the engine cannot hold (generic
-    /// `##+js(...)`). Trust is the caller's business: the extended-rule index only hands over
-    /// `trusted-*` scriptlets from trusted lists.
-    pub fn scriptlet_script(&self, name: &str, args: &[String], trusted: bool) -> Option<String> {
-        if let Some(js) = self.scriptlet_call(name, args, trusted) {
-            return Some(js);
+    /// resource library, as the engine would emit it for a rule on a host. Used for rules the
+    /// engine cannot hold (generic `##+js(...)`, rules with modifiers, AdGuard spellings).
+    ///
+    /// This is a second door into injection next to the compile gate, so it applies the same
+    /// [`ScriptletPolicy::verdict`] with the trust of the rule's own list (`trusted`): a name the
+    /// policy refuses is never returned, whatever the resource's own permission says.
+    pub fn scriptlet_script(&self, name: &str, args: &[String], trusted: bool) -> ExtScriptlet {
+        let first = self.scriptlet_call(name, args, trusted);
+        if let ExtScriptlet::Script(_) = first {
+            return first;
         }
         // An AdGuard spelling the converter did not rewrite (the rule came in as written): the
         // same route as the converter takes (endorsed uBO alias, uBO's own name, else `ag:`).
         let rest: Vec<&str> = args.iter().map(String::as_str).collect();
-        let target = crate::formats::scriptlet_target(name, &rest)?;
-        (target != name.trim()).then(|| self.scriptlet_call(&target, args, trusted))?
+        let second = match crate::formats::scriptlet_target(name, &rest) {
+            Some(target) if target != name.trim() => self.scriptlet_call(&target, args, trusted),
+            _ => ExtScriptlet::Missing,
+        };
+        match (first, second) {
+            (_, s @ ExtScriptlet::Script(_)) => s,
+            (ExtScriptlet::NeedsTrust, _) | (_, ExtScriptlet::NeedsTrust) => {
+                ExtScriptlet::NeedsTrust
+            }
+            _ => ExtScriptlet::Missing,
+        }
     }
 
-    fn scriptlet_call(&self, name: &str, args: &[String], trusted: bool) -> Option<String> {
-        let call =
-            crate::formats::scriptlet_call_text(name.trim().trim_end_matches(".js"), args).ok()?;
+    fn scriptlet_call(&self, name: &str, args: &[String], trusted: bool) -> ExtScriptlet {
+        let bare = name.trim().trim_end_matches(".js");
+        match self.policy.load().verdict(bare, trusted) {
+            ScriptletVerdict::Runs => {}
+            ScriptletVerdict::NeedsTrust => return ExtScriptlet::NeedsTrust,
+            ScriptletVerdict::Unsupported => return ExtScriptlet::Missing,
+        }
+        let Ok(call) = crate::formats::scriptlet_call_text(bare, args) else {
+            return ExtScriptlet::Missing;
+        };
         let key = format!("{}{call}", if trusted { "T" } else { "U" });
         {
             let c = self
@@ -439,7 +497,7 @@ impl SharedEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(v) = c.get(&key) {
-                return (!v.is_empty()).then(|| v.to_string());
+                return ExtScriptlet::of(v);
             }
         }
         let rule = format!("argus-scriptlet.invalid##+js({call})");
@@ -461,7 +519,7 @@ impl SharedEngine {
             .ok()
             .map(|_| {
                 let mut e = AdblockEngine::from_filter_set(set, false);
-                e.use_resources(self.resources.load().iter().cloned());
+                e.use_resources(merged_resources(&self.resources.load()));
                 e.url_cosmetic_resources("https://argus-scriptlet.invalid/")
                     .injected_script
             })
@@ -473,8 +531,26 @@ impl SharedEngine {
         if c.len() >= 1024 {
             c.clear();
         }
-        c.insert(key, Arc::from(js.as_str()));
-        (!js.is_empty()).then_some(js)
+        let js: Arc<str> = Arc::from(js.as_str());
+        c.insert(key, js.clone());
+        ExtScriptlet::of(&js)
+    }
+
+    /// Serve `source`'s resource library (the list service's, for the engines of list sets): the
+    /// code `+js()` resolves from, and the policy that decides what runs. No rebuild: the caller
+    /// installs an engine built from [`source.resources()`](Self::resources).
+    pub fn adopt_library(&self, source: &SharedEngine) {
+        let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let library = source.resources.load_full();
+        self.policy
+            .store(Arc::new(ScriptletPolicy::from_resources(&library)));
+        self.resources.store(library);
+        self.resource_report
+            .store(source.resource_report.load_full());
+        self.scriptlet_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// What the last resource-library load kept and dropped.
