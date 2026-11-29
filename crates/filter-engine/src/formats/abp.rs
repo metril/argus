@@ -1,10 +1,13 @@
 //! ABP / uBlock Origin / AdGuard filter syntax: preprocessor directives, header metadata,
 //! translation of AdGuard-only constructs, and classification of rules the engine cannot run.
 //!
-//! Preprocessor environment (this is a proxy, not a browser extension): `ext_ublock` is true;
-//! `adguard`, `ext_abp`, `ext_ubol`, `env_chromium`, `env_firefox`, `env_edge`, `env_safari`,
-//! `env_mobile` and every unknown token are false. `cap_html_filtering` is true for trusted lists
-//! only (they run HTML filtering and `$replace`; an untrusted list keeps its `!#else` branch).
+//! Preprocessor environment (this is a proxy, not a browser extension), per list [`Origin`]:
+//! uBO-origin lists (the default) see uBO's own flavour: `ext_ublock`, `cap_ipaddress`,
+//! `env_chromium` and, as uBO maps them, `adguard_ext_chromium` / `adguard_ext_opera` are true;
+//! `cap_html_filtering` is true for trusted lists only (they run HTML filtering and `$replace`; an
+//! untrusted list keeps its `!#else` branch); every other token is false. Raw AdGuard lists see
+//! AdGuard for Linux: `adguard`, `adguard_app_cli` and `cap_html_filtering` are true and
+//! `!+ PLATFORM(..)` / `!+ NOT_PLATFORM(..)` hints are evaluated for platform `cli`.
 
 use std::collections::HashMap;
 
@@ -593,11 +596,108 @@ pub(crate) fn scan_meta(content: &str) -> ListMeta {
 
 // ---- preprocessor ------------------------------------------------------------------------------
 
+/// Where a list comes from, which decides the preprocessor tokens (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Origin {
+    /// uBO flavour (every list that is not a raw AdGuard source, compiled AdGuard builds
+    /// included: AdGuard's compiler already resolved their conditions and hints).
+    #[default]
+    Ubo,
+    /// A raw AdGuard source: tokens and `!+` hints are those of AdGuard for Linux.
+    AdguardRaw,
+}
+
+impl Origin {
+    /// The origin of a list fetched from `url`. Raw AdGuard sources are the AdguardTeam
+    /// repositories on GitHub, `adguardteam` Pages and `adguard.com` / `adguard.org` hosts;
+    /// everything else, notably the per-product builds on `filters.adtidy.org`, is [`Origin::Ubo`].
+    pub fn of_url(url: &str) -> Origin {
+        let rest = url.trim();
+        let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host.rsplit('@').next().unwrap_or(host);
+        let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        let team = path
+            .split('/')
+            .next()
+            .is_some_and(|o| o.eq_ignore_ascii_case("adguardteam"));
+        let domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+        let raw = match host.as_str() {
+            "raw.githubusercontent.com" | "github.com" => team,
+            "adguardteam.github.io" => true,
+            _ => domain("adguard.com") || domain("adguard.org"),
+        };
+        if raw {
+            Origin::AdguardRaw
+        } else {
+            Origin::Ubo
+        }
+    }
+}
+
+/// The preprocessor environment of one list.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreTokens {
+    pub origin: Origin,
+    /// The list is trusted (uBO origin: `cap_html_filtering`).
+    pub trusted: bool,
+}
+
+impl PreTokens {
+    pub(crate) fn new(origin: Origin, trusted: bool) -> Self {
+        PreTokens { origin, trusted }
+    }
+
+    fn value(&self, name: &[u8]) -> bool {
+        match self.origin {
+            // uBO's preparser (static-filtering-parser.js `preparserTokens`) against the
+            // flavour soup of vapi-common.js: `ublock` and `ipaddress` always, `chromium` here.
+            Origin::Ubo => match name {
+                b"ext_ublock" | b"cap_ipaddress" | b"env_chromium" => true,
+                b"adguard_ext_chromium" | b"adguard_ext_opera" => true,
+                b"cap_html_filtering" => self.trusted,
+                _ => false,
+            },
+            Origin::AdguardRaw => matches!(
+                name,
+                b"adguard" | b"adguard_app_cli" | b"cap_html_filtering"
+            ),
+        }
+    }
+
+    /// Whether `!+ PLATFORM(..)` hints apply.
+    fn hints(&self) -> bool {
+        self.origin == Origin::AdguardRaw
+    }
+}
+
+/// Platform AdGuard calls this product (AdGuard for Linux, the CoreLibs CLI).
+const HINT_PLATFORM: &str = "cli";
+
+/// Whether the rule after the `!+` hint line `t` is kept: every `PLATFORM(..)` must list the
+/// platform and every `NOT_PLATFORM(..)` must not (`corelibs` stands for windows, mac, cli, android).
+fn hint_keeps_rule(t: &str) -> bool {
+    let list_has = |args: &str| {
+        args.split(',')
+            .map(str::trim)
+            .any(|p| p.eq_ignore_ascii_case(HINT_PLATFORM) || p.eq_ignore_ascii_case("corelibs"))
+    };
+    let mut keep = true;
+    let mut rest = t.trim_start_matches("!+");
+    while let Some(at) = rest.find("PLATFORM(") {
+        let negated = rest[..at].ends_with("NOT_");
+        let args = &rest[at + "PLATFORM(".len()..];
+        let (list, after) = args.split_once(')').unwrap_or((args, ""));
+        keep &= list_has(list) != negated;
+        rest = after;
+    }
+    keep
+}
+
 struct Cond<'a> {
     s: &'a [u8],
     i: usize,
-    /// Value of `cap_html_filtering`.
-    html: bool,
+    tokens: PreTokens,
 }
 
 impl Cond<'_> {
@@ -657,19 +757,15 @@ impl Cond<'_> {
             self.i = (self.i + 1).min(self.s.len()); // garbage: consume to guarantee progress
             return false;
         }
-        match &self.s[st..self.i] {
-            b"ext_ublock" => true,
-            b"cap_html_filtering" => self.html,
-            _ => false,
-        }
+        self.tokens.value(&self.s[st..self.i])
     }
 }
 
-fn eval_cond(expr: &str, html: bool) -> bool {
+fn eval_cond(expr: &str, tokens: PreTokens) -> bool {
     Cond {
         s: expr.as_bytes(),
         i: 0,
-        html,
+        tokens,
     }
     .or()
 }
@@ -702,13 +798,15 @@ fn preprocess_into<'a>(
     depth: usize,
     budget: &mut usize,
     base_line: Option<usize>,
-    html: bool,
+    tokens: PreTokens,
     out: &mut Vec<(usize, &'a str)>,
     mut trace: Option<&mut Vec<(usize, &'a str, Pre)>>,
 ) {
     // Stack of (this branch active, any branch taken, parent active).
     let mut stack: Vec<(bool, bool, bool)> = Vec::new();
     let active = |s: &Vec<(bool, bool, bool)>| s.last().is_none_or(|t| t.0);
+    // Whether the rule after the last `!+` hint lines is kept (raw AdGuard lists only).
+    let mut keep_next = true;
     for (n, line) in content.lines().enumerate() {
         let t = line.trim();
         if base_line.is_none() {
@@ -727,7 +825,7 @@ fn preprocess_into<'a>(
         }
         if let Some(rest) = t.strip_prefix("!#if") {
             let parent = active(&stack);
-            let v = parent && eval_cond(rest, html);
+            let v = parent && eval_cond(rest, tokens);
             stack.push((v, v, parent));
         } else if t.starts_with("!#else") {
             if let Some(top) = stack.last_mut() {
@@ -746,13 +844,24 @@ fn preprocess_into<'a>(
                         depth + 1,
                         budget,
                         Some(base_line.unwrap_or(n + 1)),
-                        html,
+                        tokens,
                         out,
                         trace.as_deref_mut(),
                     );
                 }
             }
+        } else if active(&stack) && tokens.hints() && t.starts_with("!+") {
+            keep_next &= hint_keeps_rule(t);
         } else if active(&stack) {
+            // A hint applies to the next rule line only.
+            if !t.is_empty() && !t.starts_with('!') && !std::mem::replace(&mut keep_next, true) {
+                if base_line.is_none() {
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.push((n + 1, line, Pre::Inactive));
+                    }
+                }
+                continue;
+            }
             let at = base_line.unwrap_or(n + 1);
             out.push((at, line));
             if let Some(tr) = trace.as_deref_mut() {
@@ -768,7 +877,7 @@ fn preprocess_into<'a>(
 pub(crate) fn preprocess_trace<'a>(
     content: &'a str,
     includes: &'a HashMap<String, String>,
-    trusted: bool,
+    tokens: PreTokens,
 ) -> Vec<(usize, &'a str, Pre)> {
     let mut out = Vec::new();
     let mut trace = Vec::new();
@@ -778,7 +887,7 @@ pub(crate) fn preprocess_trace<'a>(
         0,
         &mut { MAX_INCLUDES },
         None,
-        trusted,
+        tokens,
         &mut out,
         Some(&mut trace),
     );
@@ -791,14 +900,16 @@ pub fn preprocess_and_meta(
     content: &str,
     includes: &HashMap<String, String>,
 ) -> (String, ListMeta) {
-    preprocess_and_meta_for(content, includes, false)
+    preprocess_and_meta_for(content, includes, false, Origin::Ubo)
 }
 
-/// Like [`preprocess_and_meta`]; `trusted` lists see `cap_html_filtering` as true.
+/// Like [`preprocess_and_meta`] for a list of `origin`; `trusted` lists see `cap_html_filtering`
+/// as true (uBO origin).
 pub fn preprocess_and_meta_for(
     content: &str,
     includes: &HashMap<String, String>,
     trusted: bool,
+    origin: Origin,
 ) -> (String, ListMeta) {
     let mut lines = Vec::new();
     preprocess_into(
@@ -807,7 +918,7 @@ pub fn preprocess_and_meta_for(
         0,
         &mut { MAX_INCLUDES },
         None,
-        trusted,
+        PreTokens::new(origin, trusted),
         &mut lines,
         None,
     );
@@ -1141,7 +1252,7 @@ pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
         0,
         &mut { MAX_INCLUDES },
         None,
-        opts.trusted,
+        PreTokens::new(opts.origin, opts.trusted),
         &mut lines,
         None,
     );
@@ -1719,6 +1830,148 @@ mod tests {
             .rules
         };
         assert_eq!(c(true), c(false));
+    }
+
+    /// Active lines of `list` for a list of `origin`.
+    fn active(list: &str, origin: Origin, trusted: bool) -> Vec<String> {
+        preprocess_and_meta_for(list, &HashMap::new(), trusted, origin)
+            .0
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    // Real text from uBO's filters.min.txt.
+    const IPADDRESS: &str = "!#if cap_ipaddress\n\
+        *$strict3p,ipaddress=0.0.0.0,domain=~0.0.0.0|~127.0.0.1|~[::1]|~[::]|~local|~localhost\n\
+        !#endif\n";
+    const CHROMIUM: &str =
+        "||vidtech.cbsinteractive.com^*/tracking/$script,redirect=noop.js,important\n\
+        !#if env_chromium\n\
+        ||carsensor.net/usedcar/modules/clicklog_$xhr,1p,important,redirect=noop.txt\n\
+        !#endif\n\
+        /analytics/analytics.$~xmlhttprequest,3p\n";
+    const FIREFOX: &str = "!#if env_firefox\n\
+        forum.blu-ray.com##a[href][onclick*=\"this.href\"]:remove-attr(/^on(?:click|contextmenu|mouseover)$/)\n\
+        !#else\n\
+        forum.blu-ray.com##+js(ra, onclick|oncontextmenu|onmouseover, a[href][onclick*=\"this.href\"], stay)\n\
+        !#endif\n";
+    // Real text from AdGuard's base filter (hints kept in the raw source).
+    const AG_HINTS: &str = "!+ NOT_PLATFORM(windows, mac, android, cli)\n\
+        kinopoisk.ru##.block_social\n\
+        !+ NOT_PLATFORM(windows, mac, android, cli)\n\
+        !+ PLATFORM(ext_ublock)\n\
+        @@||rpc.meituan.com/api/foodorder$removeparam,xhr,domain=awp.meituan.com\n\
+        !+ NOT_OPTIMIZED PLATFORM(ext_ff, ext_opera, ios, ext_android_cb, ext_ublock)\n\
+        popsugar.com,popsugar.com.au,popsugar.co.uk#@##_evidon_banner\n\
+        !+ PLATFORM(windows, mac, android, cli, ext_chromium, ext_ff, ext_opera)\n\
+        ||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=noopjs,important,domain=radiotunes.com\n\
+        ||plain.example^\n";
+
+    #[test]
+    fn ubo_cap_ipaddress_on() {
+        assert_eq!(active(IPADDRESS, Origin::Ubo, false).len(), 1);
+        assert!(active(IPADDRESS, Origin::AdguardRaw, false).is_empty());
+    }
+
+    #[test]
+    fn env_chromium_block_active() {
+        let got = active(CHROMIUM, Origin::Ubo, false);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[1].starts_with("||carsensor.net"));
+        assert_eq!(active(CHROMIUM, Origin::AdguardRaw, false).len(), 2);
+    }
+
+    #[test]
+    fn firefox_else_branch_applies_to_chromium() {
+        let got = active(FIREFOX, Origin::Ubo, false);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("+js(ra,"), "{got:?}");
+        // uBO maps AdGuard's browser tokens to the flavour: chromium and opera are true here.
+        let ag = "!#if adguard_ext_chromium\na\n!#endif\n!#if adguard_ext_opera\nb\n!#endif\n\
+                  !#if adguard_ext_firefox\nc\n!#endif\n!#if adguard\nd\n!#endif\n\
+                  !#if env_mobile || env_mv3 || ext_ubol || env_safari\ne\n!#endif\n";
+        assert_eq!(active(ag, Origin::Ubo, false), ["a", "b"]);
+    }
+
+    #[test]
+    fn raw_ag_list_sees_adguard_app_cli() {
+        let list = "!#if adguard_app_cli\ncli\n!#endif\n!#if adguard\nag\n!#endif\n\
+                    !#if ext_ublock\nubo\n!#endif\n!#if adguard_app_windows\nwin\n!#endif\n\
+                    !#if adguard && !adguard_ext_chromium\nnot_ext\n!#endif\n\
+                    !#if cap_html_filtering\nhtml\n!#endif\n!#if env_chromium\nchrome\n!#endif\n";
+        assert_eq!(
+            active(list, Origin::AdguardRaw, false),
+            ["cli", "ag", "not_ext", "html"]
+        );
+    }
+
+    #[test]
+    fn raw_ag_platform_hint() {
+        let got = active(AG_HINTS, Origin::AdguardRaw, false);
+        // Dropped: NOT_PLATFORM(.. cli), the stacked NOT_PLATFORM + PLATFORM(ext_ublock), and
+        // PLATFORM(ext_ff, .., ext_ublock). Kept: PLATFORM(.. cli ..) and the unhinted rule
+        // (a hint covers the next rule line only).
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].starts_with("||pagead2"));
+        assert_eq!(got[1], "||plain.example^");
+        // `corelibs` stands for windows, mac, cli, android.
+        assert_eq!(
+            active(
+                "!+ PLATFORM(corelibs)\na\n!+ NOT_PLATFORM(corelibs)\nb\n",
+                Origin::AdguardRaw,
+                false
+            ),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn compiled_build_hints_ignored() {
+        let compiled = Origin::of_url(
+            "https://filters.adtidy.org/extension/ublock/filters/2_without_easylist.txt",
+        );
+        assert_eq!(compiled, Origin::Ubo);
+        let rules = |o, trusted| {
+            let all = active(AG_HINTS, o, trusted);
+            all.into_iter().filter(|l| !l.starts_with('!')).count()
+        };
+        assert_eq!(rules(compiled, false), 5);
+        // Same for a uBO-origin list that happens to carry a hint.
+        assert_eq!(rules(Origin::Ubo, true), 5);
+        assert_eq!(rules(Origin::AdguardRaw, false), 2);
+    }
+
+    #[test]
+    fn origin_of_url_table() {
+        use Origin::{AdguardRaw as Ag, Ubo};
+        let cases = [
+            // The catalogue (crates/list-service/assets/catalogue/filters.json).
+            ("https://easylist.to/easylist/easylist.txt", Ubo),
+            ("https://easylist-downloads.adblockplus.org/easyprivacy.txt", Ubo),
+            ("https://ublockorigin.github.io/uAssets/filters/filters.min.txt", Ubo),
+            ("https://filters.adtidy.org/extension/ublock/filters/2_without_easylist.txt", Ubo),
+            ("https://filters.adtidy.org/extension/ublock/filters/3.txt", Ubo),
+            ("https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt", Ubo),
+            ("https://raw.githubusercontent.com/metril/argus-lists/main/filters/argus-base.txt", Ubo),
+            ("https://secure.fanboy.co.nz/fanboy-social.txt", Ubo),
+            // Raw AdGuard sources a user may add.
+            ("https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/BaseFilter/sections/adservers.txt", Ag),
+            ("https://raw.githubusercontent.com/adguardteam/AdGuardSDNSFilter/master/Filters/filter.txt", Ag),
+            ("https://github.com/AdguardTeam/AdguardFilters/raw/master/SpywareFilter/sections/tracking_servers.txt", Ag),
+            ("https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt", Ag),
+            ("https://filters.adguard.com/filters/2.txt", Ag),
+            ("https://cdn.adguard.org/public/Adguard/Filters/filter_2.txt", Ag),
+            // Compiled AdGuard builds and look-alikes are not raw.
+            ("https://filters.adtidy.org/windows/filters/2.txt", Ubo),
+            ("https://raw.githubusercontent.com/notadguardteam/x/master/a.txt", Ubo),
+            ("https://example.com/adguard.com/list.txt", Ubo),
+            ("https://notadguard.com/list.txt", Ubo),
+            ("not a url", Ubo),
+        ];
+        for (url, want) in cases {
+            assert_eq!(Origin::of_url(url), want, "{url}");
+        }
     }
 
     #[test]

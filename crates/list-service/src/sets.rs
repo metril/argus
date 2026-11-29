@@ -188,6 +188,7 @@ impl ListService {
                     allowlist: i.allowlist,
                     trusted: i.trusted,
                     includes: i.includes,
+                    source_url: i.source_url,
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);

@@ -293,6 +293,7 @@ mod tests {
             allowlist: false,
             trusted: false,
             includes: Default::default(),
+            source_url: None,
         };
         let built = filter_engine::build_set(&[list]);
         let k = key(3);

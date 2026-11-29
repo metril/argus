@@ -74,6 +74,7 @@ pub fn classify_text(text: &str, format: ListFormat, allowlist: bool, trusted: b
             allowlist,
             trusted,
             includes: HashMap::new(),
+            source_url: None,
         },
         None,
         &judge_ext,
@@ -341,6 +342,7 @@ impl ListService {
             allowlist: false,
             trusted: true,
             includes: HashMap::new(),
+            source_url: None,
         };
         let pool = self.build_pool();
         let mut done = tokio::task::spawn_blocking(move || {
@@ -390,6 +392,7 @@ impl ListService {
                 allowlist: false,
                 trusted: true,
                 includes: HashMap::new(),
+                source_url: None,
             }));
         }
         let Some(list) = self.store().get(id)? else {
@@ -406,6 +409,7 @@ impl ListService {
             allowlist: list.allowlist,
             trusted: list.trusted,
             includes,
+            source_url: Some(list.url),
         }))
     }
 }

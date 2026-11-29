@@ -122,6 +122,8 @@ pub(crate) struct BuildInput {
     pub(crate) content: String,
     pub(crate) includes: HashMap<String, String>,
     pub(crate) digest: String,
+    /// URL the list is fetched from (decides its preprocessor tokens); `None` for custom rules.
+    pub(crate) source_url: Option<String>,
 }
 
 /// Stamp [`ExtRule::trusted`] on every rule of a trusted list.
@@ -782,6 +784,7 @@ impl ListService {
             digest: Self::custom_digest(Some(&c)),
             content: c,
             includes: HashMap::new(),
+            source_url: None,
         })
     }
 
@@ -807,6 +810,7 @@ impl ListService {
             content,
             includes,
             digest,
+            source_url: Some(list.url.clone()),
         }
     }
 
@@ -849,6 +853,7 @@ impl ListService {
                     allowlist: i.allowlist,
                     trusted: i.trusted,
                     includes: i.includes,
+                    source_url: i.source_url,
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);
