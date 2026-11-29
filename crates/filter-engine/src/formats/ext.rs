@@ -136,6 +136,8 @@ pub fn classify_rejected(raw: &str) -> Option<ExtRule> {
 }
 
 /// AdGuard scriptlet name -> uBO scriptlet name. Names equal in both are listed with themselves.
+/// Every target must exist in the bundled uBO library (a test checks it); AdGuard names whose uBO
+/// counterpart is gone (`log-eval`, `no-topics`, ...) run AdGuard's own code instead (`ag:`).
 const ALIASES: &[(&str, &str)] = &[
     ("abort-current-inline-script", "abort-current-script"),
     ("abort-on-property-read", "abort-on-property-read"),
@@ -143,6 +145,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("abort-on-stack-trace", "abort-on-stack-trace"),
     ("adjust-setInterval", "nano-setInterval-booster"),
     ("adjust-setTimeout", "nano-setTimeout-booster"),
+    ("call-nothrow", "call-nothrow"),
     ("close-window", "close-window"),
     ("disable-newtab-links", "disable-newtab-links"),
     ("evaldata-prune", "evaldata-prune"),
@@ -150,11 +153,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("json-prune", "json-prune"),
     ("json-prune-fetch-response", "json-prune-fetch-response"),
     ("json-prune-xhr-response", "json-prune-xhr-response"),
-    ("log-addEventListener", "addEventListener-logger"),
-    ("log-eval", "log-eval"),
-    ("log-on-stack-trace", "log-on-stack-trace"),
     ("m3u-prune", "m3u-prune"),
-    ("no-topics", "no-topics"),
     ("nowebrtc", "nowebrtc"),
     ("prevent-addEventListener", "addEventListener-defuser"),
     ("prevent-bab", "prevent-bab"),
@@ -236,16 +235,189 @@ pub fn scriptlet_alias_table() -> &'static [(&'static str, &'static str)] {
     ALIASES
 }
 
-/// uBO scriptlet name for an AdGuard one. `ubo-<name>[.js]` is AdGuard's compatibility prefix
-/// for uBO's own names and goes through unprefixed. `None` for AdGuard scriptlets uBO has no
-/// equivalent of: the page runtime (`assets/natives.js`) implements those.
-pub(crate) fn ubo_scriptlet_name(adguard: &str) -> Option<std::borrow::Cow<'static, str>> {
-    let n = adguard.trim().trim_end_matches(".js");
-    if let Some(u) = n.strip_prefix("ubo-").filter(|u| !u.is_empty()) {
-        return Some(std::borrow::Cow::Owned(u.to_string()));
+/// An argument the uBO scriptlet reads differently from AdGuard's, or does not read at all.
+/// `canonical` is the AdGuard scriptlet name and `differs` gets the rule's arguments (after the
+/// name); when it says `true` the rule runs AdGuard's own function (`ag:<canonical>`) instead of
+/// the endorsed uBO one. Built by comparing, per pair, AdGuard's parameter list (wiki and the
+/// function in `scriptlets.corelibs.json`) with the uBO scriptlet's parameters in the bundled
+/// library; each predicate's comment says which parameter differs.
+type Differs = fn(&[&str]) -> bool;
+
+/// uBO's `validateConstantFn` (set-constant, trusted-set-constant, trusted-replace-argument)
+/// accepts only these; anything else makes the scriptlet a no-op there, while AdGuard sets it.
+fn ubo_constant(raw: &str, trusted: bool) -> bool {
+    match raw {
+        "undefined" | "false" | "true" | "null" | "" | "''" | "[]" | "emptyArr" | "{}"
+        | "emptyObj" | "noopFunc" | "trueFunc" | "falseFunc" | "throwFunc" => true,
+        _ if raw
+            .strip_prefix('-')
+            .unwrap_or(raw)
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            && !raw.trim_start_matches('-').is_empty() =>
+        {
+            raw.parse::<i64>().is_ok_and(|n| n.abs() <= 0x7FFF)
+        }
+        _ => trusted && (raw.starts_with("json:") || (raw.starts_with('{') && raw.ends_with('}'))),
     }
-    ALIASES
+}
+
+/// AdGuard's `json-prune*` switch to JSONPath for `$...`, `[?...` and `.` expressions (uBO has none).
+fn jsonpath(arg: Option<&&str>) -> bool {
+    arg.is_some_and(|a| {
+        let a = a.trim();
+        a.starts_with('$') || a.starts_with("[?") || a.starts_with('.')
+    })
+}
+
+/// Only `asap` and `stay` mean the same in both; AdGuard's default (`asap stay`) is not uBO's
+/// (omitted: one lazy pass), and `complete` is AdGuard's own.
+fn applying_same(a: &[&str]) -> bool {
+    a.len() == 3
+        && !a[2].trim().is_empty()
+        && a[2].split_whitespace().all(|f| f == "asap" || f == "stay")
+}
+
+const ARG_SHAPES: &[(&str, Differs)] = &[
+    // AdGuard `stack` (3rd) / `valueWrapper` (4th) / `setProxyTrap`: uBO reads 3rd+ as key/value
+    // pairs (`as`, `runAt`); values uBO's validateConstantFn rejects (noopCallbackFunc,
+    // noopPromiseResolve, noopPromiseReject, yes, no) make it a no-op there.
+    ("set-constant", |a| {
+        a.len() > 2 || a.get(1).is_some_and(|v| !ubo_constant(v, false))
+    }),
+    ("trusted-set-constant", |a| {
+        a.len() > 2 || a.get(1).is_some_and(|v| !ubo_constant(v, true))
+    }),
+    // AdGuard: (propsToMatch, responseBody = emptyObj, responseConfig). uBO: (propsToMatch,
+    // responseBody = '', responseType): its default and `''` body is an empty string, not `{}`,
+    // and responseType takes fewer properties (status 403 only, no `redirected`/`opaqueredirect`).
+    ("prevent-fetch", |a| {
+        a.len() == 1 || a.len() > 2 || (a.len() == 2 && a[1].is_empty())
+    }),
+    // AdGuard: `stack` (3rd) of evaldata-prune; `transform` (3rd) of href-sanitizer; `verbose`
+    // (3rd) of m3u-prune; `parentSelector` (3rd) of remove-node-text; `replacement` (3rd) of
+    // prevent-innerHTML. uBO's have two parameters (remove-node-text: a pair of extra args).
+    ("evaldata-prune", |a| a.len() > 2),
+    ("href-sanitizer", |a| a.len() > 2),
+    ("m3u-prune", |a| a.len() > 2),
+    ("remove-node-text", |a| a.len() > 2),
+    ("prevent-innerHTML", |a| a.len() > 2),
+    // 4th `mode` (and JSONPath detection) of json-prune; 3rd `propsToMatch` and 4th `stack` of
+    // the fetch/xhr variants, which uBO only takes as `propsToMatch=` / `stackToMatch=` options.
+    ("json-prune", |a| a.len() > 3 || jsonpath(a.first())),
+    ("json-prune-fetch-response", |a| {
+        a.len() > 2 || jsonpath(a.first())
+    }),
+    ("json-prune-xhr-response", |a| {
+        a.len() > 2 || jsonpath(a.first())
+    }),
+    // 3rd/4th are `elements` + selector in both; the 5th (`noProtect`) is AdGuard's.
+    ("prevent-addEventListener", |a| {
+        a.len() > 4 || (a.len() > 2 && a[2] != "elements")
+    }),
+    // AdGuard: `log` replacement, and the legacy `0`/`1` first argument; uBO's `decoy` is
+    // `blank`/`obj`.
+    ("prevent-window-open", |a| {
+        a.len() > 3
+            || a.first().is_some_and(|m| *m == "0" || *m == "1")
+            || a.get(2).is_some_and(|r| *r != "obj")
+    }),
+    ("remove-attr", |a| !applying_same(a)),
+    ("remove-class", |a| !applying_same(a)),
+    // `domain` is the 4th (5th) argument for AdGuard, an option (`domain=`) for uBO.
+    ("set-cookie", |a| a.len() > 3),
+    ("set-cookie-reload", |a| a.len() > 3),
+    ("trusted-set-cookie", |a| a.len() > 4),
+    ("trusted-set-cookie-reload", |a| a.len() > 4),
+    // AdGuard's `reload` and `observerTimeoutSec`.
+    ("trusted-click-element", |a| a.len() > 3),
+    // uBO's second parameter is `argPos` / `pattern` where AdGuard has `propsToRemove` /
+    // `textMatch`: the arguments shift.
+    ("trusted-prune-inbound-object", |a| a.len() > 1),
+    ("trusted-replace-node-text", |a| a.len() > 1),
+    // AdGuard: `pattern`, `stack`, `verbose` after the value, and `replace:/re/x/` where uBO
+    // writes `repl:/re/x/`.
+    ("trusted-replace-argument", |a| {
+        a.len() > 3 || a.get(2).is_some_and(|v| !ubo_constant(v, true))
+    }),
+    // AdGuard's `decodeMethod`, `stack`, `logContent`; `verbose`.
+    ("trusted-replace-outbound-text", |a| a.len() > 3),
+    ("trusted-replace-fetch-response", |a| a.len() > 3),
+    ("trusted-replace-xhr-response", |a| a.len() > 3),
+    ("xml-prune", |a| a.len() > 3),
+];
+
+/// AdGuard scriptlets that have an endorsed uBO equivalent but also need their own function
+/// resource (`ag:<name>`): some argument shapes only AdGuard's code reads as documented.
+pub fn scriptlet_arg_shape_names() -> impl Iterator<Item = &'static str> {
+    ARG_SHAPES.iter().map(|(n, _)| *n)
+}
+
+/// Does `args` (everything after the scriptlet name) use something the uBO scriptlet behind the
+/// AdGuard scriptlet `canonical` does not do the way AdGuard documents?
+pub fn scriptlet_needs_adguard_code(canonical: &str, args: &[&str]) -> bool {
+    ARG_SHAPES
         .iter()
-        .find(|(a, _)| *a == n)
-        .map(|(_, u)| std::borrow::Cow::Borrowed(*u))
+        .find(|(n, _)| *n == canonical)
+        .is_some_and(|(_, differs)| differs(args))
+}
+
+/// The `+js()` name an AdGuard scriptlet name (`#%#//scriptlet('name', args...)`) is rewritten to,
+/// in this order:
+/// 1. the endorsed alias table (`ALIASES`: names AdGuard itself lists as equivalent to uBO's);
+/// 2. a uBO scriptlet by its own spelling (`ubo-<name>[.js]`, `aopr.js`, ...) when the bundled uBO
+///    library has it (never for AdGuard's canonical names: AdGuard's `noeval` is not uBO's);
+/// 3. AdGuard's own function, `ag:<canonical name>` (resources from `adguard-scriptlets.json`),
+///    for every other name AdGuard documents, including its `ubo-` / `abp-` / `.js` spellings of
+///    scriptlets whose code differs from uBO's (`ubo-googletagservices_gpt.js` is AdGuard's stub).
+///
+/// A result of kind 1 or 2 is replaced by 3 when `args` use something uBO's scriptlet does not
+/// read like AdGuard's (see `ARG_SHAPES`): the rule must behave as AdGuard documents.
+///
+/// `None` for a name nothing knows: the rule is handed off as an unsupported scriptlet.
+pub(crate) fn scriptlet_target(adguard: &str, args: &[&str]) -> Option<String> {
+    use crate::adguard_scriptlets::{
+        adguard_canonical, has_adguard_resource, is_native_ubo_name, AG_PREFIX,
+    };
+    let n = adguard.trim();
+    let bare = n.trim_end_matches(".js");
+    let endorsed = |c: &str| {
+        ALIASES
+            .iter()
+            .find(|(a, _)| *a == c)
+            .map(|(_, u)| (*u).to_string())
+    };
+    let canonical = adguard_canonical(n).or_else(|| adguard_canonical(bare));
+    let target = 'route: {
+        if let Some(u) = endorsed(bare) {
+            break 'route Some(u);
+        }
+        if canonical.is_none_or(|c| c != bare) {
+            let own = bare
+                .strip_prefix("ubo-")
+                .filter(|u| !u.is_empty())
+                .unwrap_or(bare);
+            if is_native_ubo_name(own) {
+                break 'route Some(own.to_string());
+            }
+        }
+        match canonical {
+            Some(c) => Some(endorsed(c).unwrap_or_else(|| format!("{AG_PREFIX}{c}"))),
+            // Not in AdGuard's list (or the snapshot is not bundled): `ubo-` passes through.
+            None => bare
+                .strip_prefix("ubo-")
+                .filter(|u| !u.is_empty())
+                .map(str::to_string),
+        }
+    };
+    match (&target, canonical) {
+        (Some(t), Some(c))
+            if !t.starts_with(AG_PREFIX)
+                && scriptlet_needs_adguard_code(c, args)
+                && has_adguard_resource(c) =>
+        {
+            Some(format!("{AG_PREFIX}{c}"))
+        }
+        _ => target,
+    }
 }

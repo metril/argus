@@ -26,7 +26,11 @@ pub use abp::{
     find_includes, preprocess_and_meta, preprocess_and_meta_for, split_cosmetic,
     split_option_tokens, split_options, split_pipe_tokens, Cosmetic, Origin,
 };
-pub use ext::{classify_rejected, scriptlet_alias_table, ExtKind, ExtRule};
+pub(crate) use ext::scriptlet_target;
+pub use ext::{
+    classify_rejected, scriptlet_alias_table, scriptlet_arg_shape_names,
+    scriptlet_needs_adguard_code, ExtKind, ExtRule,
+};
 pub use iplist::{IpRange, IpSet};
 
 /// Bumped whenever conversion output could change for the same input, or what a build stores per
@@ -38,7 +42,12 @@ pub use iplist::{IpRange, IpSet};
 ///
 /// 10: `$popunder` rules are parsed and stored as enforced extended rules (judged through the
 /// extension bridge), so stored extended-rule states change.
-pub const CONVERTER_VERSION: u32 = 10;
+///
+/// 11: AdGuard `#%#//scriptlet()` names without an endorsed uBO equivalent are rewritten to
+/// `+js(ag:<name>)` (AdGuard's own code) instead of being handed off as unsupported; endorsed
+/// names switch to it when a rule's arguments use something uBO's scriptlet reads differently
+/// (`scriptlet_arg_shape_names`); empty scriptlet arguments keep their position.
+pub const CONVERTER_VERSION: u32 = 11;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;
