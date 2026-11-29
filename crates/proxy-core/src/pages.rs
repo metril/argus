@@ -7,11 +7,14 @@
 //! * per-site switches a frame inherits: origin of a frame document -> the document switches that
 //!   were in force for it (one `u8`, only ever OR-ed), plus a per-device register for frames the
 //!   browser sent no `Referer` for. Bounded in bytes and expiring when idle.
-//! * the last document switches served per origin, so `Clear-Site-Data: "cache"` goes out once
-//!   when a switch turns on.
+//! * which origins `Clear-Site-Data: "cache"` already went out for ([`Cleared`]): a fixed-size
+//!   bit set, saved to the state directory, so it survives a restart and cannot be evicted.
 
 use crate::request_type::RequestType;
 use hyper::header::{HeaderMap, REFERER};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const TTL: Duration = Duration::from_secs(30 * 60);
@@ -21,8 +24,11 @@ const MAX_URL: usize = 2048;
 /// strings, so a client that rotates source addresses or opens many long URLs fills this budget
 /// and no more.
 const FRAMES_BUDGET: u64 = 32 * 1024 * 1024;
-/// Origins the clear-once record keeps (least recently used out first).
-const CLEARED_MAX: u64 = 16_384;
+/// Bits in the clear-once record (a power of two): 512 KiB in memory and in the file, however
+/// many origins there are.
+const CLEARED_BITS: usize = 1 << 22;
+/// Shortest wait between two saves of the record.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
 
 /// The switches recorded for an origin: the union of what was in force for its frame documents,
 /// and the pages that contributed (for the log text, at most [`crate::switches::MAX_HOSTS`]).
@@ -45,13 +51,143 @@ pub struct PageTracker {
     /// `dev\0origin` (and `dev\0*`, the no-referrer register) -> switches recorded. One cache for
     /// every device, bounded in bytes.
     frames: moka::sync::Cache<String, Entry>,
-    /// `profile\0dev\0origin\0kind` -> the document switches last served there.
-    cleared: moka::sync::Cache<String, u8>,
+    cleared: Arc<Cleared>,
+}
+
+/// The origins `Clear-Site-Data: "cache"` already went out for, as a bit set indexed by a salted
+/// hash of `profile, epoch, device, origin, kind of document`. Nothing is ever evicted, so framing
+/// any number of other origins cannot make Argus clear a victim's cache again; the set is
+/// bounded (fixed size), saved to a file (the salt too, so what is marked stays marked across a
+/// restart, and an attacker who does not know the salt cannot aim at a bit). A collision means
+/// one origin that never gets its one clear: the residual of a copy stored before the profile
+/// had switches (see docs/PROFILES.md), at a rate of `marked / 4M` per origin.
+struct Cleared {
+    salt: [u8; 8],
+    bits: Box<[AtomicU64]>,
+    path: Option<PathBuf>,
+    dirty: AtomicBool,
+    saving: AtomicBool,
+    /// Held for the whole of a save, so a save that finds nothing dirty still waits for the one
+    /// in flight (a drop must not return before the file is complete).
+    io: std::sync::Mutex<()>,
+}
+
+const CLEARED_MAGIC: &[u8; 8] = b"ARGUSCL1";
+
+impl Cleared {
+    fn new(path: Option<PathBuf>) -> Self {
+        let words = CLEARED_BITS / 64;
+        let mut salt = [0u8; 8];
+        let mut bits: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+        let stored = path.as_deref().and_then(|p| std::fs::read(p).ok());
+        match stored.filter(|b| b.len() == 8 + 8 + words * 8 && &b[..8] == CLEARED_MAGIC) {
+            Some(b) => {
+                salt.copy_from_slice(&b[8..16]);
+                for (w, c) in bits.iter_mut().zip(b[16..].chunks_exact(8)) {
+                    *w = AtomicU64::new(u64::from_le_bytes(c.try_into().expect("8 bytes")));
+                }
+            }
+            None => rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt),
+        }
+        Self {
+            salt,
+            bits: bits.into_boxed_slice(),
+            path,
+            dirty: AtomicBool::new(false),
+            saving: AtomicBool::new(false),
+            io: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn index(&self, key: &str) -> usize {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from_le_bytes(self.salt);
+        for b in key.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        ((h ^ (h >> 29)) as usize) & (CLEARED_BITS - 1)
+    }
+
+    /// Mark `key`; true when it was not marked before.
+    fn mark(self: &Arc<Self>, key: &str) -> bool {
+        let i = self.index(key);
+        let bit = 1u64 << (i % 64);
+        let was = self.bits[i / 64].fetch_or(bit, Ordering::Relaxed);
+        if was & bit != 0 {
+            return false;
+        }
+        self.dirty.store(true, Ordering::Release);
+        self.save_soon();
+        true
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.bits.len() * 8);
+        out.extend_from_slice(CLEARED_MAGIC);
+        out.extend_from_slice(&self.salt);
+        for w in self.bits.iter() {
+            out.extend_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
+        }
+        out
+    }
+
+    fn save(&self) {
+        let Some(p) = &self.path else {
+            return;
+        };
+        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            if let Err(e) = crate::internal::write_private(p, &self.snapshot()) {
+                tracing::warn!("clear-once record not saved: {e}");
+                self.dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Save on a short-lived thread: one at a time, at most every [`SAVE_EVERY`], and again
+    /// until nothing is left unsaved.
+    fn save_soon(self: &Arc<Self>) {
+        if self.path.is_none() || self.saving.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cleared-save".into())
+            .spawn(move || {
+                loop {
+                    me.save();
+                    std::thread::sleep(SAVE_EVERY);
+                    if !me.dirty.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                me.saving.store(false, Ordering::Release);
+                // a mark between the last check and the flag
+                if me.dirty.load(Ordering::Acquire) {
+                    me.save_soon();
+                }
+            });
+        if spawned.is_err() {
+            self.saving.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for PageTracker {
+    fn drop(&mut self) {
+        self.cleared.save();
+    }
 }
 
 impl Default for PageTracker {
     fn default() -> Self {
         Self::with_limits(FRAMES_BUDGET, TTL)
+    }
+}
+
+impl PageTracker {
+    /// A tracker whose clear-once record lives in `path`.
+    pub fn persistent(path: PathBuf) -> Self {
+        Self::with_parts(FRAMES_BUDGET, TTL, Cleared::new(Some(path)))
     }
 }
 
@@ -78,6 +214,10 @@ fn origin_key(url: &str) -> Option<String> {
 
 impl PageTracker {
     fn with_limits(bytes: u64, ttl: Duration) -> Self {
+        Self::with_parts(bytes, ttl, Cleared::new(None))
+    }
+
+    fn with_parts(bytes: u64, ttl: Duration, cleared: Cleared) -> Self {
         Self {
             sheets: moka::sync::Cache::builder()
                 .max_capacity(16_384)
@@ -88,9 +228,7 @@ impl PageTracker {
                 .max_capacity(bytes)
                 .time_to_idle(ttl)
                 .build(),
-            cleared: moka::sync::Cache::builder()
-                .max_capacity(CLEARED_MAX)
-                .build(),
+            cleared: Arc::new(cleared),
         }
     }
 
@@ -140,24 +278,20 @@ impl PageTracker {
         }
     }
 
-    /// Is `Clear-Site-Data: "cache"` due on this frame response (A6)? `h` is the document
-    /// switches of the response's own host; `top` tells a top-level document from a frame (a
-    /// browser may keep separate caches for the two). True once per change of `h` to a non-zero
-    /// value; a change to zero is remembered and needs no clear (switched documents are never
-    /// stored). A forgotten entry only costs one more clear.
-    pub fn clear_due(&self, profile: u64, dev: &str, url: &str, top: bool, h: u8) -> bool {
+    /// Is `Clear-Site-Data: "cache"` due on this document response (A6)? Call it only for a
+    /// response served under `no-scripting`. True once per `(profile, epoch, device, origin,
+    /// top|frame)` ever: `top` tells a top-level document from a frame (a browser may keep
+    /// separate caches for the two); `epoch` is the profile's switch epoch, which moves when its
+    /// last switch goes off (pages are then served as without the feature and may be stored
+    /// fresh). A restart, an eviction or a flood of other origins never makes it due again.
+    pub fn clear_due(&self, profile: u64, epoch: u64, dev: &str, url: &str, top: bool) -> bool {
         let Some(o) = origin_key(url) else {
             return false;
         };
-        let k = format!("{profile}\0{dev}\0{o}\0{}", u8::from(top));
-        match self.cleared.get(&k) {
-            Some(prev) if prev == h => false,
-            None if h == 0 => false,
-            _ => {
-                self.cleared.insert(k, h);
-                h != 0
-            }
-        }
+        self.cleared.mark(&format!(
+            "{profile}\0{epoch}\0{dev}\0{o}\0{}",
+            u8::from(top)
+        ))
     }
 
     /// Record a stylesheet request and return the page a request resolves to when its
@@ -287,31 +421,52 @@ mod tests {
         assert!(t.frames.entry_count() < 8_000);
     }
 
-    /// A6: once per switch turning on, per origin, per profile, device and kind of document.
+    /// A6: once per profile epoch, device, origin and kind of document.
     #[test]
-    fn clear_site_data_is_due_once_per_transition() {
+    fn clear_site_data_is_due_once() {
         let t = PageTracker::default();
         let u = "https://a.test/p";
-        assert!(
-            !t.clear_due(0, "d", u, true, 0),
-            "nothing on: no record, no clear"
+        assert!(t.clear_due(0, 0, "d", u, true));
+        assert!(!t.clear_due(0, 0, "d", "https://a.test/other", true));
+        assert!(!t.clear_due(0, 0, "d", u, true), "never again");
+        // separate records for a frame, another device, another profile, another origin
+        assert!(t.clear_due(0, 0, "d", u, false));
+        assert!(t.clear_due(0, 0, "e", u, true));
+        assert!(t.clear_due(7, 0, "d", u, true));
+        assert!(t.clear_due(0, 0, "d", "https://b.test/", true));
+        // the last switch going off moves the epoch: a copy stored since may be fresh
+        assert!(t.clear_due(0, 1, "d", u, true));
+        assert!(!t.clear_due(0, 1, "d", u, true));
+        assert!(!t.clear_due(0, 0, "d", "not a url", true));
+    }
+
+    /// A restart (a new tracker over the same file) clears nothing again, and a flood of other
+    /// origins cannot make the record forget a victim.
+    #[test]
+    fn the_clear_once_record_survives_restarts_and_floods() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cleared.bits");
+        let t = PageTracker::persistent(path.clone());
+        assert!(t.clear_due(0, 0, "d", "https://victim.test/", true));
+        for i in 0..50_000 {
+            t.clear_due(0, 0, "d", &format!("https://sub{i}.evil.test/"), false);
+        }
+        assert!(!t.clear_due(0, 0, "d", "https://victim.test/", true));
+        drop(t); // saves
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len() as usize,
+            16 + CLEARED_BITS / 8,
+            "fixed size"
         );
-        assert!(t.clear_due(0, "d", u, true, 1));
-        assert!(!t.clear_due(0, "d", "https://a.test/other", true, 1));
-        assert!(
-            t.clear_due(0, "d", u, true, 3),
-            "another mask is another transition"
-        );
-        assert!(
-            !t.clear_due(0, "d", u, true, 0),
-            "turning off needs no clear"
-        );
-        assert!(t.clear_due(0, "d", u, true, 1), "turning on again does");
-        // separate records for a frame, another device, another profile
-        assert!(t.clear_due(0, "d", u, false, 1));
-        assert!(t.clear_due(0, "e", u, true, 1));
-        assert!(t.clear_due(7, "d", u, true, 1));
-        assert!(!t.clear_due(0, "d", "not a url", true, 1));
+        let t = PageTracker::persistent(path.clone());
+        assert!(!t.clear_due(0, 0, "d", "https://victim.test/", true));
+        assert!(!t.clear_due(0, 0, "d", "https://sub7.evil.test/", false));
+        assert!(t.clear_due(0, 0, "d", "https://fresh.test/", true));
+        // a damaged file starts empty
+        drop(t);
+        std::fs::write(&path, b"junk").unwrap();
+        let t = PageTracker::persistent(path);
+        assert!(t.clear_due(0, 0, "d", "https://victim.test/", true));
     }
 
     #[test]

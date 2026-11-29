@@ -268,7 +268,7 @@ fn removal_replacement_and_extra_injections() {
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} added")))),
         policy: None,
         unwrap_noscript: false,
-        withholds_referer: None,
+        referer_lost: None,
     };
     let input = "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"a\"></head><body><div class=\"ad\">no</div><p>a secret and another secret</p></body></html>";
     for sizes in [&[usize::MAX][..], &[1], &[7]] {
@@ -305,7 +305,7 @@ fn meta_csp_with_character_references_is_decoded_and_encoded() {
         })),
         policy: None,
         unwrap_noscript: false,
-        withholds_referer: None,
+        referer_lost: None,
     };
     let input = "<html><head><meta http-equiv=\"content-security-policy\" content=\"default-src &#39;none&#39;; script-src &#39;nonce-x&#39; a&amp;b\"></head><body></body></html>";
     let out = String::from_utf8(run_chunked(
@@ -338,7 +338,7 @@ fn meta_csp_encoded_http_equiv_and_breakout_stay_inert() {
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} x")))),
         policy: None,
         unwrap_noscript: false,
-        withholds_referer: None,
+        referer_lost: None,
     };
     let input = "<html><head><meta http-equiv=\"content-security-p&#111;licy\" content=\"a &quot;&gt;&lt;script&gt;bad()&lt;/script&gt;\"></head><body></body></html>";
     let out = String::from_utf8(run_chunked(
@@ -579,4 +579,51 @@ fn unwrap_noscript_keeps_content_and_nothing_else() {
         "<html><head><style>.a{}</style></head><body><p>x</p><img src=\"a.png\"><b>no js</b></body></html>"
     );
     assert!(HtmlPlan::default().is_empty());
+}
+
+/// B4: the markup that makes a frame request go out with no `Referer` of the page calls back; a
+/// `srcdoc` frame (its children carry the page's origin: measured) and an ordinary frame do not.
+#[test]
+fn referer_losing_markup_calls_back() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cases: &[(&str, bool)] = &[
+        (
+            "<iframe src=\"data:text/html,<iframe src=x>\"></iframe>",
+            true,
+        ),
+        ("<IFRAME SRC=\" DATA:text/html,x\"></IFRAME>", true),
+        (
+            "<frameset><frame src=\"data:text/html,x\"></frameset>",
+            true,
+        ),
+        ("<meta name=\"referrer\" content=\"no-referrer\">", true),
+        ("<meta name=\"referrer\" content=\"no-referrer, x\">", true),
+        (
+            "<iframe referrerpolicy=\"same-origin\" src=\"/f\"></iframe>",
+            true,
+        ),
+        ("<iframe srcdoc=\"<iframe src=x>\"></iframe>", false),
+        ("<iframe src=\"https://a.test/data:\"></iframe>", false),
+        ("<iframe src=\"about:blank\"></iframe>", false),
+        ("<meta name=\"referrer\" content=\"origin\">", false),
+    ];
+    for (html, want) in cases {
+        let n = Arc::new(AtomicUsize::new(0));
+        let k = n.clone();
+        let plan = HtmlPlan {
+            referer_lost: Some(Arc::new(move || {
+                k.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+        run_chunked(
+            &plan,
+            encoding_rs::UTF_8,
+            false,
+            0,
+            html.as_bytes(),
+            &[5, 3, 64],
+        );
+        assert_eq!(n.load(Ordering::SeqCst) > 0, *want, "{html}");
+    }
 }

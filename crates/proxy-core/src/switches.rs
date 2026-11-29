@@ -172,6 +172,51 @@ pub(crate) fn document_mask(on: u8) -> u8 {
     on & (bits::SCRIPTING | bits::REMOTE_FONTS | bits::COSMETIC)
 }
 
+/// The part of the document switches that is a security boundary: only `no-scripting` stops
+/// code, so only it gets the rules that need a page to be fetched whole, never stored, and its
+/// workers replaced (A1, A3, A6, A7, A8, B4). `no-remote-fonts` and `no-cosmetic-filtering` shape
+/// a page too, but a stale copy of one only shows a font or an ad: they get A2 (nothing fresh)
+/// and take effect when the browser next receives a full copy of the page.
+pub(crate) const BOUNDARY: u8 = bits::SCRIPTING;
+
+/// Is `no-scripting` on for some site of this profile (so a worker script, a prefetch or an
+/// unshaped document may matter to it)? One atomic load.
+pub(crate) fn scripting_in_use(profile: &Profile) -> bool {
+    profile.switches.as_ref().is_some_and(|c| {
+        c.load()
+            .as_ref()
+            .is_some_and(|t| t.any_on() & BOUNDARY != 0)
+    })
+}
+
+/// The switch epoch of a profile (see `common::switches::SwitchCell::epoch`).
+pub(crate) fn epoch(profile: &Profile) -> u64 {
+    profile.switches.as_ref().map_or(0, |c| c.epoch())
+}
+
+/// Does a response of this status render a body as a document? A redirect without a usable
+/// `Location` (missing, empty or repeated) does: the browser shows its body.
+pub(crate) fn renders_body(status: hyper::StatusCode, headers: &HeaderMap) -> bool {
+    if status.is_informational() || matches!(status.as_u16(), 204 | 205 | 304) {
+        return false;
+    }
+    if !status.is_redirection() {
+        return true;
+    }
+    let mut it = headers.get_all(hyper::header::LOCATION).iter();
+    !matches!((it.next(), it.next()), (Some(v), None) if !v.as_bytes().trim_ascii().is_empty())
+}
+
+/// Does a `src` attribute name a `data:` document? A cross-origin frame nested in one is
+/// requested with no `Referer` and `Sec-Fetch-Site: cross-site` (measured in Chromium and
+/// Firefox), so it cannot be tied to its page. (A `srcdoc` frame is not like that: its children
+/// carry the page's origin as `Referer`, measured the same way. `blob:`, `about:` and
+/// `javascript:` frames need a script to have any child.)
+pub(crate) fn data_frame_src(src: &str) -> bool {
+    let s = src.trim_start_matches(|c: char| c.is_ascii_whitespace() || c.is_ascii_control());
+    s.len() >= 5 && s.as_bytes()[..5].eq_ignore_ascii_case(b"data:")
+}
+
 /// Take every validator and range off a request for a document that is about to be shaped by
 /// switches (A1): the origin must send the page itself, never a `304` or a part of it, so no
 /// stored or partial copy can ever stand in for a shaped one.
@@ -211,9 +256,14 @@ pub(crate) fn strips_on_304(name: &hyper::header::HeaderName) -> bool {
     )
 }
 
-/// The `Referrer-Policy` of a response (header value, or a `<meta name=referrer>` content): does
-/// it stop a cross-origin frame request from carrying a `Referer`? The last token the browser
-/// recognises wins.
+/// The `Referrer-Policy` of a response, every header line (browsers join them) or a
+/// `<meta name=referrer>` content: does it stop a cross-origin frame request from carrying a
+/// `Referer`? The last token the browser recognises wins, across lines.
+pub(crate) fn withholds_referer_in<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
+    withholds_referer(&lines.into_iter().collect::<Vec<_>>().join(","))
+}
+
+/// One policy value (see [`withholds_referer_in`]).
 pub(crate) fn withholds_referer(value: &str) -> bool {
     const KNOWN: &[&str] = &[
         "no-referrer",
@@ -248,12 +298,13 @@ pub(crate) enum CacheRule {
     Untouched,
 }
 
-/// The rule for a document-like response: `shaped` when a document switch shaped it for this
-/// request (a frame request with `E != 0`), `h` the switches of the request URL's own host,
-/// `prefetch` when the browser asked ahead of need for something that is not a navigation, and
-/// `origin` the response's `Cache-Control` values.
-pub(crate) fn cache_rule(shaped: bool, h: u8, prefetch: bool, origin: &[&str]) -> CacheRule {
-    if shaped || h != 0 || prefetch {
+/// The rule for a document-like response: `shaped` when `no-scripting` shaped it for this
+/// request (a frame request whose switches include it), `h` when `no-scripting` is on for the
+/// request URL's own host, `prefetch` when the browser asked ahead of need for something that is
+/// not a navigation (while `no-scripting` is in use), and `origin` the response's
+/// `Cache-Control` values. Fonts and cosmetics alone only ever get A2.
+pub(crate) fn cache_rule(shaped: bool, h: bool, prefetch: bool, origin: &[&str]) -> CacheRule {
+    if shaped || h || prefetch {
         CacheRule::NoStore
     } else {
         stale_cache_control(origin).map_or(CacheRule::Untouched, CacheRule::Stale)
@@ -467,6 +518,23 @@ mod tests {
         time("no cell", &none);
         time("cell, no switch on (the usual profile)", &empty);
         time("switches on, none for this request type", &off);
+        // what a request on a profile with no table pays beyond `lookup`: the worker gate and
+        // the validator check are behind it
+        for (name, p) in [
+            ("no cell", &none),
+            ("cell, nothing on", &empty),
+            ("scripting on", &on),
+        ] {
+            let t = Instant::now();
+            let mut hits = 0u32;
+            for _ in 0..n {
+                hits += scripting_in_use(black_box(p)) as u32;
+            }
+            println!(
+                "GATE worker gate, {name}: {:.1} ns/request ({hits} hits)",
+                t.elapsed().as_nanos() as f64 / n as f64
+            );
+        }
         time("switches on, walk and hit", &on);
     }
 
@@ -558,7 +626,7 @@ mod tests {
     #[test]
     fn cache_rule_for_every_shaping_and_origin_header() {
         for shaped in [false, true] {
-            for h in [0u8, 1, 3] {
+            for h in [false, true] {
                 for prefetch in [false, true] {
                     for origin in [
                         &[][..],
@@ -568,7 +636,7 @@ mod tests {
                         &["no-cache, max-age=3"],
                     ] {
                         let r = cache_rule(shaped, h, prefetch, origin);
-                        if shaped || h != 0 || prefetch {
+                        if shaped || h || prefetch {
                             assert_eq!(r, CacheRule::NoStore, "{shaped} {h} {prefetch} {origin:?}");
                         } else if origin.iter().any(|v| v.contains("no-store")) {
                             assert_eq!(r, CacheRule::Untouched);
@@ -582,6 +650,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The browser joins every `Referrer-Policy` line and takes the last token it knows.
+    #[test]
+    fn every_referrer_policy_line_counts() {
+        assert!(withholds_referer_in(["no-referrer"]));
+        assert!(
+            withholds_referer_in(["no-referrer", "x"]),
+            "an unknown later line does not lift it"
+        );
+        assert!(withholds_referer_in(["origin", "no-referrer"]));
+        assert!(!withholds_referer_in(["no-referrer", "origin"]));
+        assert!(!withholds_referer_in([]));
+    }
+
+    /// The gate every worker script, prefetch and shaping decision starts from: one atomic load,
+    /// false unless `no-scripting` is on for some site.
+    #[test]
+    fn scripting_in_use_only_when_no_scripting_is_on_somewhere() {
+        assert!(!scripting_in_use(&Profile::new(
+            0,
+            0,
+            Arc::new(filter_engine::SharedEngine::new())
+        )));
+        assert!(!scripting_in_use(&profile("")));
+        assert!(!scripting_in_use(&profile(
+            "no-popups: a.test true\nno-remote-fonts: * true\nno-scripting: a.test false\n"
+        )));
+        assert!(scripting_in_use(&profile("no-scripting: a.test true\n")));
+        assert_eq!(epoch(&profile("no-scripting: a.test true\n")), 0);
+    }
+
+    #[test]
+    fn data_frame_sources() {
+        for s in ["data:text/html,x", " DATA:text/html,x", "\n\tdata:,"] {
+            assert!(data_frame_src(s), "{s}");
+        }
+        for s in [
+            "https://a.test/data:",
+            "/data:x",
+            "",
+            "dat",
+            "http://a.test/",
+            "about:srcdoc",
+            "blob:https://a/1",
+        ] {
+            assert!(!data_frame_src(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_without_a_usable_location_renders_its_body() {
+        use hyper::StatusCode as S;
+        let none = HeaderMap::new();
+        assert!(renders_body(S::OK, &none));
+        assert!(renders_body(S::NOT_FOUND, &none));
+        for s in [
+            S::NO_CONTENT,
+            S::RESET_CONTENT,
+            S::NOT_MODIFIED,
+            S::CONTINUE,
+        ] {
+            assert!(!renders_body(s, &none), "{s}");
+        }
+        assert!(renders_body(S::FOUND, &none));
+        assert!(renders_body(S::MULTIPLE_CHOICES, &none));
+        assert!(renders_body(S::FOUND, &hm(&[("location", "  ")])));
+        assert!(!renders_body(S::FOUND, &hm(&[("location", "/next")])));
+        let mut two = hm(&[("location", "/a")]);
+        two.append("location", "/b".parse().unwrap());
+        assert!(
+            renders_body(S::FOUND, &two),
+            "two locations: the browser refuses it"
+        );
     }
 
     #[test]

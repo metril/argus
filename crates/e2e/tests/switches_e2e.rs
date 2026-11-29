@@ -981,8 +981,8 @@ e2e_test!(
     }
 );
 
-// A3, I5: a `304` to a request Argus sent with no validators is never passed on, and the origin
-// is asked once.
+// A3, I5: a `304` to a request whose validators Argus took off is never passed on, and the origin
+// is asked once. A request that carried none is not Argus's doing: its `304` is the origin's.
 e2e_test!(
     a_304_to_a_request_that_asked_about_nothing_becomes_a_502,
     rules = [],
@@ -1013,9 +1013,12 @@ e2e_test!(
         .await;
         assert_eq!(r.status().as_u16(), 502);
         assert_eq!(asked_with_conditions(&env, "/h"), vec![false, false]);
-        // any other request on such a profile that asked about nothing: also 502
+        // a request Argus took nothing off (no validators sent): the origin's own answer, even a
+        // `304` to a plain GET (an API that says "no change")
         let r = get(&env, "other.test", "/h", "empty", &[]).await;
-        assert_eq!(r.status().as_u16(), 502);
+        assert_eq!(r.status().as_u16(), 304);
+        let r = doc(&env, H, "/h").await;
+        assert_eq!(r.status().as_u16(), 304, "nothing was stripped from it");
         // a request that did ask is answered as the origin answered
         let r = cond_to(&env, "other.test", "/h", "\"x\"").await;
         assert_eq!(r.status().as_u16(), 304);
@@ -1035,7 +1038,7 @@ e2e_test!(
         );
         assert_eq!(
             asked_with_conditions(&env, "/h"),
-            vec![false, false, false, true, true]
+            vec![false, false, false, false, true, true]
         );
     }
 );
@@ -1342,19 +1345,35 @@ e2e_test!(
                 "{body}"
             );
         }
-        // a font switch alone is a document switch too; a pop-up switch is not
+        // only `no-scripting` is a boundary: a font or cosmetic switch, or a pop-up one, leaves
+        // the worker alone
         flip(&api, "fonts.test", "no-remote-fonts", true).await;
+        flip(&api, "cosm.test", "no-cosmetic-filtering", true).await;
         flip(&api, "pop.test", "no-popups", true).await;
         env.proxy.ctx.set_guard_service_workers(false);
-        assert!(neutral(&worker("fonts.test", "fonts.test").await));
-        let r = worker("pop.test", "pop.test").await;
-        assert!(!neutral(&r));
-        assert_eq!(r.text().await.unwrap(), "self.real=1");
-        // a worker of a frame of the switched page (recorded for its origin)
+        for h in ["fonts.test", "cosm.test", "pop.test"] {
+            let r = worker(h, h).await;
+            assert!(!neutral(&r), "{h}");
+            assert_eq!(r.text().await.unwrap(), "self.real=1", "{h}");
+        }
+        // the `Referer` page's own switch counts (Chromium sends it)
+        assert!(neutral(&worker("other.test", H).await));
+        // nothing recorded from other pages does: a site framed by the switched page (recorded for
+        // its origin) keeps its own top-level worker
         env.origin.route("/f", MockResponse::html(PAGE));
         let page = env.origin.https_url(H, "/p");
-        frame(&env, "child.test", "/f", Some(&page), "cross-site", &[]).await;
-        assert!(neutral(&worker("child.test", "child.test").await));
+        assert!(nonce_only(&csp(&frame(
+            &env,
+            "yt.test",
+            "/f",
+            Some(&page),
+            "cross-site",
+            &[]
+        )
+        .await)));
+        let r = worker("yt.test", "yt.test").await;
+        assert!(!neutral(&r), "a top-level site's worker is its own");
+        assert_eq!(r.text().await.unwrap(), "self.real=1");
         // an unrelated site's worker passes, with its freshness removed (updateViaCache: all)
         let r = worker("other.test", "other.test").await;
         assert!(!neutral(&r));
@@ -1429,26 +1448,33 @@ e2e_test!(
             csd(&frame(&env, H, "/p", Some(&page), "cross-site", &[]).await),
             ""
         );
-        // a frame that is only shaped by its parent (no switch of its own host) clears nothing
-        let r = frame(
-            &env,
-            "child.test",
-            "/p",
-            Some(&env.origin.https_url(H, "/p")),
-            "cross-site",
-            &[],
-        )
-        .await;
+        // a frame that is only shaped by its parent (no switch of its own host) is cleared too:
+        // a copy of it stored before any switch would be used without asking, under the policy
+        // of no page
+        let parent = env.origin.https_url(H, "/p");
+        let r = frame(&env, "child.test", "/p", Some(&parent), "cross-site", &[]).await;
         assert!(nonce_only(&csp(&r)));
-        assert_eq!(csd(&r), "");
+        assert_eq!(csd(&r), "\"cache\"");
+        let r = frame(&env, "child.test", "/p", Some(&parent), "cross-site", &[]).await;
+        assert_eq!(csd(&r), "", "once per origin and kind of document");
         // a subresource never does
         assert_eq!(csd(&get(&env, H, "/p", "empty", &[]).await), "");
-        // another mask is another transition; off needs none, on again clears again
-        flip(&api, H, "no-remote-fonts", true).await;
-        assert_eq!(csd(&doc(&env, H, "/p").await), "\"cache\"");
+        // a font or cosmetic switch alone clears nothing (it is not a boundary)
+        flip(&api, "fonts.test", "no-remote-fonts", true).await;
+        flip(&api, "cosm.test", "no-cosmetic-filtering", true).await;
+        assert_eq!(csd(&doc(&env, "fonts.test", "/p").await), "");
+        assert_eq!(csd(&doc(&env, "cosm.test", "/p").await), "");
+        // off and on again while other switches keep the table: copies stored in between are
+        // never fresh, so nothing is cleared again
         unflip(&api, H, "no-scripting").await;
-        unflip(&api, H, "no-remote-fonts").await;
-        flip(&api, "elsewhere.test", "no-popups", true).await;
+        assert_eq!(csd(&doc(&env, H, "/p").await), "");
+        flip(&api, H, "no-scripting", true).await;
+        assert_eq!(csd(&doc(&env, H, "/p").await), "");
+        // the last switch off: pages are served as without the feature (and stored fresh); on
+        // again, the origin is cleared once more
+        unflip(&api, H, "no-scripting").await;
+        unflip(&api, "fonts.test", "no-remote-fonts").await;
+        unflip(&api, "cosm.test", "no-cosmetic-filtering").await;
         assert_eq!(csd(&doc(&env, H, "/p").await), "");
         flip(&api, H, "no-scripting", true).await;
         let r = doc(&env, H, "/p").await;
@@ -1526,5 +1552,509 @@ e2e_test!(
             csp(&r),
             vec!["script-src 'none'; object-src 'none'".to_string()]
         );
+    }
+);
+
+// ---------------------------------------------------------------------------------------------
+// Scope: only `no-scripting` is a security boundary; the master switch outranks every switch.
+// ---------------------------------------------------------------------------------------------
+
+/// Is a `Referer`-less cross-site frame shaped (is the device's register set)?
+async fn referless_frame_is_shaped(env: &TestEnv) -> bool {
+    !csp(&frame(env, "w.test", "/f", None, "cross-site", &[]).await).is_empty()
+}
+
+fn worker_request(env: &TestEnv, url: String, referer: String) -> reqwest::RequestBuilder {
+    env.client()
+        .request(reqwest::Method::GET, &url)
+        .header("service-worker", "script")
+        .header("sec-fetch-dest", "serviceworker")
+        .header("referer", referer)
+}
+
+// A fonts switch and a cosmetic switch, even for every site, get A2 only: never fresh, validators
+// kept, `304`s allowed (with the browser-merged lines stripped); no `no-store`, no
+// `Clear-Site-Data`, no unregistering, no neutral worker, no own-host policy on a fetch.
+e2e_test!(
+    a_fonts_or_cosmetic_switch_gets_only_a_never_fresh_copy,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.proxy.ctx.set_guard_service_workers(false);
+        flip(&api, "*", "no-remote-fonts", true).await;
+        flip(&api, "*", "no-cosmetic-filtering", true).await;
+        page_with_cache(&env, "/v", Some("public, max-age=3600"));
+        env.origin
+            .route("/c", MockResponse::new(304, "").header("etag", "\"v1\""));
+        env.origin.route(
+            "/i.svg",
+            MockResponse::ok("<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+                .header("content-type", "image/svg+xml")
+                .header("cache-control", "max-age=600")
+                .header("etag", "\"s\""),
+        );
+        env.origin.route(
+            "/sw.js",
+            js("self.real=1").header("cache-control", "max-age=86400"),
+        );
+        let page = env.origin.https_url(H, "/p");
+        // top-level document and a frame: the policies of the switches, a never-fresh copy
+        let r = doc(&env, H, "/v").await;
+        assert_eq!(csp(&r), vec!["font-src 'none'".to_string()]);
+        assert_eq!(header(&r, "cache-control"), "public, no-cache");
+        assert!(has_header(&r, "etag") && has_header(&r, "last-modified"));
+        assert!(!has_header(&r, "expires") && !has_header(&r, "clear-site-data"));
+        let r = frame(&env, "child.test", "/v", Some(&page), "cross-site", &[]).await;
+        assert_eq!(header(&r, "cache-control"), "public, no-cache");
+        assert!(!has_header(&r, "clear-site-data"));
+        assert!(
+            !text(r).await.contains("\"sw\":1"),
+            "no worker is unregistered for a font or cosmetic switch"
+        );
+        // the validators go upstream and a `304` is allowed
+        let r = cond_to(&env, H, "/c", "\"v1\"").await;
+        assert_eq!(r.status().as_u16(), 304);
+        let r = frame(
+            &env,
+            "child.test",
+            "/c",
+            Some(&page),
+            "cross-site",
+            &[("if-none-match", "\"v1\"")],
+        )
+        .await;
+        assert_eq!(r.status().as_u16(), 304);
+        assert_eq!(asked_with_conditions(&env, "/c"), vec![true, true]);
+        // an `<img>` SVG, a prefetch and a `fetch` of a document: never fresh, never `no-store`
+        let r = get(&env, H, "/i.svg", "image", &[]).await;
+        assert_eq!(header(&r, "cache-control"), "no-cache");
+        assert_eq!(header(&r, "etag"), "\"s\"");
+        let r = get(&env, H, "/v", "empty", &[("sec-purpose", "prefetch")]).await;
+        assert_eq!(header(&r, "cache-control"), "public, no-cache");
+        assert!(has_header(&r, "etag"));
+        assert!(csp(&r).is_empty(), "no own-host policy: {:?}", csp(&r));
+        // the worker is the site's own, as it sent it
+        let r = worker_request(
+            &env,
+            env.origin.https_url(H, "/sw.js"),
+            env.origin.https_url(H, "/p"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(!has_header(&r, "x-adblock-note"));
+        assert_eq!(header(&r, "cache-control"), "max-age=86400");
+        assert_eq!(r.text().await.unwrap(), "self.real=1");
+    }
+);
+
+// `no-scripting` for every site (what uBO's "My rules" can say): every origin is cleared once,
+// every worker is replaced, every document unregisters; and a flood of other origins, or the
+// restart a `PageTracker` test covers, never makes the record forget one.
+e2e_test!(
+    a_scripting_switch_for_every_site_clears_each_origin_once,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.proxy.ctx.set_guard_service_workers(false);
+        env.origin.route("/p", MockResponse::html(PAGE));
+        env.origin.route("/sw.js", js("self.real=1"));
+        flip(&api, "*", "no-scripting", true).await;
+        let csd = |r: &reqwest::Response| header(r, "clear-site-data");
+        for h in ["a.test", "b.test", "victim.test"] {
+            assert_eq!(csd(&doc(&env, h, "/p").await), "\"cache\"", "{h}");
+        }
+        // framing many other origins does not make a victim's record go
+        for i in 0..300 {
+            let r = frame(
+                &env,
+                &format!("s{i}.evil.test"),
+                "/p",
+                Some("https://evil.test/"),
+                "cross-site",
+                &[],
+            )
+            .await;
+            assert_eq!(csd(&r), "\"cache\"");
+        }
+        for h in ["a.test", "b.test", "victim.test"] {
+            assert_eq!(csd(&doc(&env, h, "/p").await), "", "{h} again");
+        }
+        // every document unregisters, every worker is the neutral one
+        assert!(text(doc(&env, "a.test", "/p").await)
+            .await
+            .contains("\"sw\":1"));
+        for h in ["a.test", "victim.test"] {
+            let r = worker_request(
+                &env,
+                env.origin.https_url(h, "/sw.js"),
+                env.origin.https_url(h, "/p"),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(
+                header(&r, "x-adblock-note"),
+                "service worker neutralised by a site switch",
+                "{h}"
+            );
+        }
+        // every document-like response of every host is never stored (an `<img>` SVG too)
+        env.origin.route(
+            "/i.svg",
+            MockResponse::ok("<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+                .header("content-type", "image/svg+xml")
+                .header("etag", "\"s\""),
+        );
+        let r = get(&env, "a.test", "/i.svg", "image", &[]).await;
+        assert_eq!(header(&r, "cache-control"), "no-store");
+        assert!(!has_header(&r, "etag"));
+    }
+);
+
+// F2: a page that sends more than one `Referrer-Policy` line is judged as the browser judges it:
+// the lines are joined and the last token it recognises wins.
+e2e_test!(every_referrer_policy_line_counts, rules = [], |env| {
+    let api = env.proxy.api().await;
+    env.origin.route("/f", MockResponse::html(PAGE));
+    flip(&api, "t.test", "no-scripting", true).await;
+    let body = "<!doctype html><title>t</title><iframe src=\"/f\"></iframe>";
+    // "origin" last: the page sends its Referer; nothing registers
+    env.origin.route(
+        "/o",
+        MockResponse::html(body)
+            .header("referrer-policy", "no-referrer")
+            .header("referrer-policy", "origin"),
+    );
+    doc(&env, "t.test", "/o").await;
+    assert!(
+        !referless_frame_is_shaped(&env).await,
+        "the last line (origin) wins"
+    );
+    // an unknown last line does not lift the earlier no-referrer
+    env.origin.route(
+        "/x",
+        MockResponse::html(body)
+            .header("referrer-policy", "no-referrer")
+            .header("referrer-policy", "bogus"),
+    );
+    doc(&env, "t.test", "/x").await;
+    assert!(
+        referless_frame_is_shaped(&env).await,
+        "no-referrer then an unknown line"
+    );
+});
+
+// F3(a): a cross-origin frame inside a `data:` frame is requested with no `Referer` (measured in
+// Chromium and Firefox), so a page that has one registers; one with only a `srcdoc` frame does not
+// (its children carry the page's origin, measured the same way).
+e2e_test!(
+    a_data_frame_registers_the_page_a_srcdoc_frame_does_not,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/f", MockResponse::html(PAGE));
+        flip(&api, "t.test", "no-scripting", true).await;
+        let w = env.origin.https_url("w.test", "/f");
+        env.origin.route(
+            "/sd",
+            MockResponse::html(format!(
+                "<!doctype html><iframe srcdoc=\"<iframe src='{w}'></iframe>\"></iframe>"
+            )),
+        );
+        doc(&env, "t.test", "/sd").await;
+        assert!(
+            !referless_frame_is_shaped(&env).await,
+            "srcdoc frames carry the Referer"
+        );
+        env.origin.route(
+            "/dt",
+            MockResponse::html(format!(
+                "<!doctype html><iframe src=\"data:text/html,<iframe src='{w}'></iframe>\"></iframe>"
+            )),
+        );
+        doc(&env, "t.test", "/dt").await;
+        assert!(
+            referless_frame_is_shaped(&env).await,
+            "a data: frame sends none"
+        );
+    }
+);
+
+// F3(b): a switched page whose body Argus does not scan registers whatever it says: its static
+// `iframe[referrerpolicy]` is not seen (`no-transform` with the setting on; a coding it cannot
+// read). The register's reach is observable only on a device with nothing else registered: one
+// test per way, each its own environment.
+async fn registers_after(env: &TestEnv, path: &str, extra: &[(&str, &str)], respect: bool) -> bool {
+    let api = env.proxy.api().await;
+    env.proxy.ctx.set_respect_no_transform(respect);
+    env.origin.route("/f", MockResponse::html(PAGE));
+    let body = "<!doctype html><title>t</title><iframe referrerpolicy=\"no-referrer\" src=\"/f\"></iframe>";
+    let mut r = MockResponse::html(body);
+    for (k, v) in extra {
+        r = r.header(k, v);
+    }
+    env.origin.route(path, r);
+    flip(&api, "t.test", "no-scripting", true).await;
+    assert!(
+        !referless_frame_is_shaped(env).await,
+        "control: nothing registered yet"
+    );
+    let page = doc(env, "t.test", path).await;
+    assert!(!csp(&page).is_empty());
+    referless_frame_is_shaped(env).await
+}
+
+e2e_test!(
+    a_no_transform_switched_page_with_a_no_referrer_frame_registers,
+    rules = [],
+    |env| {
+        assert!(
+            registers_after(&env, "/nt", &[("cache-control", "no-transform")], true).await,
+            "its iframe[referrerpolicy] was never scanned"
+        );
+    }
+);
+
+e2e_test!(
+    a_switched_page_in_a_coding_argus_cannot_read_registers,
+    rules = [],
+    |env| {
+        assert!(registers_after(&env, "/enc", &[("content-encoding", "x-weird")], false).await);
+    }
+);
+
+e2e_test!(
+    a_scanned_page_with_the_attribute_registers_and_one_without_does_not,
+    rules = [],
+    |env| {
+        assert!(registers_after(&env, "/ok", &[], false).await);
+    }
+);
+
+e2e_test!(a_clean_scanned_page_registers_nothing, rules = [], |env| {
+    let api = env.proxy.api().await;
+    env.origin.route("/f", MockResponse::html(PAGE));
+    env.origin.route(
+        "/clean",
+        MockResponse::html("<!doctype html><title>t</title><iframe src=\"/f\"></iframe>"),
+    );
+    flip(&api, "t.test", "no-scripting", true).await;
+    doc(&env, "t.test", "/clean").await;
+    let r = frame(&env, "w.test", "/f", None, "cross-site", &[]).await;
+    assert!(csp(&r).is_empty(), "{:?}", csp(&r));
+});
+
+// F6: Argus switched off for a site (`@@...$document`) or a host forwarded as-is: nothing of the
+// switches touches the response (no Cache-Control, no Clear-Site-Data, no 502, no stripped lines,
+// no stripped validators, no neutral worker), whatever `no-scripting: *` says.
+e2e_test!(
+    argus_off_or_a_bypassed_host_is_never_shaped,
+    rules = ["@@||doc.test^$document"],
+    |env| {
+        let api = env.proxy.api().await;
+        env.proxy.ctx.set_guard_service_workers(false);
+        env.proxy
+            .ctx
+            .bypass()
+            .update(|s| {
+                s.entries.push(common::bypass::Entry {
+                    id: common::bypass::new_id(),
+                    pattern: "bank.test".into(),
+                    mode: common::bypass::BypassMode::Full,
+                    source: "custom".into(),
+                    note: None,
+                    updated_at: 0,
+                });
+                Ok(())
+            })
+            .unwrap();
+        env.origin.route_fn("/g", |req| {
+            if req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+            {
+                let mut r = MockResponse::new(304, "").header("etag", "\"g1\"");
+                for (k, v) in ALL_304_HEADERS {
+                    r = r.header(k, v);
+                }
+                r
+            } else {
+                MockResponse::html(PAGE)
+                    .header("etag", "\"g1\"")
+                    .header("cache-control", "public, max-age=3600")
+                    .header("expires", "Wed, 21 Oct 2037 07:28:00 GMT")
+            }
+        });
+        env.origin.route("/n", MockResponse::new(304, ""));
+        env.origin.route("/sw.js", js("self.real=1"));
+        flip(&api, "*", "no-scripting", true).await;
+        flip(&api, "*", "no-remote-fonts", true).await;
+        // control: a host Argus is on for is shaped
+        let r = doc(&env, "other.test", "/g").await;
+        assert_eq!(header(&r, "cache-control"), "no-store");
+        for host in ["doc.test", "bank.test"] {
+            let https = host == "doc.test";
+            let url = |p: &str| {
+                if https {
+                    env.origin.https_url(host, p)
+                } else {
+                    env.origin.http_url(host, p)
+                }
+            };
+            let req = |p: &str, dest: &str| {
+                env.client()
+                    .request(reqwest::Method::GET, &url(p))
+                    .header("sec-fetch-dest", dest)
+                    .header("referer", url("/p"))
+            };
+            for dest in ["document", "iframe", "empty", "image"] {
+                let r = req("/g", dest).send().await.unwrap();
+                assert_eq!(
+                    header(&r, "cache-control"),
+                    "public, max-age=3600",
+                    "{host} {dest}"
+                );
+                assert_eq!(header(&r, "expires"), "Wed, 21 Oct 2037 07:28:00 GMT");
+                assert!(!has_header(&r, "clear-site-data"), "{host} {dest}");
+                assert!(csp(&r).is_empty(), "{host} {dest}: {:?}", csp(&r));
+                // a validator reaches the origin and its `304` reaches the browser whole
+                let r = req("/g", dest)
+                    .header("if-none-match", "\"g1\"")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status().as_u16(), 304, "{host} {dest}");
+                for (k, v) in ALL_304_HEADERS {
+                    assert_eq!(header(&r, k), v, "{host} {dest} {k}");
+                }
+                // a `304` nobody asked for is the origin's
+                let r = req("/n", dest).send().await.unwrap();
+                assert_eq!(r.status().as_u16(), 304, "{host} {dest}");
+            }
+            let r = req("/g", "iframe")
+                .header("if-none-match", "\"g1\"")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 304);
+            // its worker is its own
+            let r = worker_request(&env, url("/sw.js"), url("/p"))
+                .send()
+                .await
+                .unwrap();
+            assert!(!has_header(&r, "x-adblock-note"), "{host}");
+            assert_eq!(r.text().await.unwrap(), "self.real=1");
+        }
+        assert!(
+            asked_with_conditions(&env, "/g")
+                .iter()
+                .filter(|c| **c)
+                .count()
+                >= 8,
+            "the validators went upstream"
+        );
+    }
+);
+
+// F7: a redirect with no usable `Location` renders its body: it gets the cache rule (never fresh
+// elsewhere, never stored on a switched host); one with a `Location` is left alone.
+e2e_test!(
+    a_redirect_without_a_location_gets_the_cache_rule,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        flip(&api, H, "no-scripting", true).await;
+        env.origin.route(
+            "/r",
+            MockResponse::new(302, "<!doctype html><title>moved</title>")
+                .header("content-type", "text/html")
+                .header("cache-control", "max-age=600")
+                .header("etag", "\"r\""),
+        );
+        let r = doc(&env, "other.test", "/r").await;
+        assert_eq!(r.status().as_u16(), 302);
+        assert_eq!(header(&r, "cache-control"), "no-cache");
+        let r = doc(&env, H, "/r").await;
+        assert_eq!(header(&r, "cache-control"), "no-store");
+        assert!(!has_header(&r, "etag"));
+        env.origin.route(
+            "/rl",
+            MockResponse::new(302, "<!doctype html>")
+                .header("content-type", "text/html")
+                .header("location", "/r")
+                .header("cache-control", "max-age=600"),
+        );
+        let r = doc(&env, "other.test", "/rl").await;
+        assert_eq!(header(&r, "cache-control"), "max-age=600");
+    }
+);
+
+// Item 7: a document of a `no-scripting` host that does not arrive as a frame (Firefox's
+// `fetch(event.request)` navigation in a worker is `Sec-Fetch-Dest: empty`) carries the host's own
+// policy; a host with only fonts or cosmetics does not, and neither does a non-document.
+e2e_test!(
+    a_fetched_document_of_a_scripting_host_carries_its_own_policy,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        flip(&api, H, "no-scripting", true).await;
+        flip(&api, "fonts.test", "no-remote-fonts", true).await;
+        page_with_cache(&env, "/v", None);
+        env.origin.route(
+            "/j",
+            MockResponse::ok("{}").header("content-type", "application/json"),
+        );
+        let nav_fetch = [
+            ("sec-fetch-mode", "same-origin"),
+            ("upgrade-insecure-requests", "1"),
+        ];
+        let r = get(&env, H, "/v", "empty", &nav_fetch).await;
+        assert_eq!(
+            csp(&r),
+            vec!["script-src 'none'; object-src 'none'".to_string()]
+        );
+        assert!(csp(&get(&env, "fonts.test", "/v", "empty", &nav_fetch).await).is_empty());
+        assert!(csp(&get(&env, "other.test", "/v", "empty", &nav_fetch).await).is_empty());
+        assert!(csp(&get(&env, H, "/j", "empty", &[]).await).is_empty());
+        // a `304` carries none (nothing is merged into a stored entry)
+        env.origin
+            .route("/c", MockResponse::new(304, "").header("etag", "\"c\""));
+        let r = get(&env, H, "/c", "empty", &[("if-none-match", "\"c\"")]).await;
+        assert_eq!(r.status().as_u16(), 304);
+        assert!(csp(&r).is_empty());
+    }
+);
+
+// F9: the I1 golden test also covers a worker script and a plain `304`: a profile with no table
+// is served as without the feature.
+e2e_test!(
+    a_profile_without_a_table_leaves_workers_and_plain_304s_alone,
+    rules = [],
+    |env| {
+        let _api = env.proxy.api().await;
+        env.proxy.ctx.set_guard_service_workers(false);
+        env.origin.route(
+            "/sw.js",
+            js("self.real=1")
+                .header("cache-control", "max-age=86400")
+                .header("etag", "\"w\""),
+        );
+        env.origin.route("/n", MockResponse::new(304, ""));
+        let r = worker_request(
+            &env,
+            env.origin.https_url(H, "/sw.js"),
+            env.origin.https_url(H, "/p"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(!has_header(&r, "x-adblock-note"));
+        assert_eq!(header(&r, "cache-control"), "max-age=86400");
+        assert_eq!(r.text().await.unwrap(), "self.real=1");
+        let r = get(&env, H, "/n", "empty", &[]).await;
+        assert_eq!(r.status().as_u16(), 304);
+        assert_eq!(walks(&env), 0, "no table: not one lookup");
     }
 );

@@ -567,12 +567,22 @@ impl SwitchTable {
 pub struct SwitchCell {
     table: ArcSwapOption<SwitchTable>,
     walks: AtomicU64,
+    /// How many times the profile went from "some switch on" to none (stored, so it survives a
+    /// restart). While there is no table the proxy serves pages as without the feature, so a
+    /// copy of a page stored then may be fresh: whatever was done for an origin before such a
+    /// change (`Clear-Site-Data`) does not hold after it.
+    epoch: AtomicU64,
 }
 
 impl SwitchCell {
     /// The live table, `None` while no switch is on.
     pub fn load(&self) -> arc_swap::Guard<Option<Arc<SwitchTable>>> {
         self.table.load()
+    }
+
+    /// The profile's switch epoch (see the field).
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
     }
 
     /// Count one walk of the table (a diagnostic; see [`Self::walks`]).
@@ -634,6 +644,9 @@ fn decode(b: &[u8]) -> Result<Settings> {
     })
 }
 
+/// The key a profile's epoch is stored under, next to its settings (profile ids stay far below).
+const EPOCH_KEY: u64 = 1 << 63;
+
 /// Persistent per-profile switches (table `SWITCHES`, key: profile id, 0 is the default
 /// profile) and their live cells. Writes are `Immediate` commits; the live cell is swapped after
 /// the commit.
@@ -660,6 +673,17 @@ impl SwitchStore {
             return c.clone();
         }
         let cell = Arc::new(SwitchCell::default());
+        match self.db.read(|r| {
+            let t = r.open_table(tables::SWITCHES).map_err(DbError::from)?;
+            let v = t.get(id ^ EPOCH_KEY).map_err(DbError::from)?;
+            Ok::<_, SwitchError>(
+                v.and_then(|v| v.value().try_into().ok())
+                    .map_or(0, u64::from_le_bytes),
+            )
+        }) {
+            Ok(e) => cell.epoch.store(e, Ordering::Relaxed),
+            Err(e) => tracing::warn!("switch epoch of profile {id} could not be read: {e}"),
+        }
         match self.get(id) {
             Ok(s) => cell.install(s.rules.compile(s.large_media_kib)),
             Err(e) => tracing::warn!("switches of profile {id} could not be read: {e}"),
@@ -705,6 +729,21 @@ impl SwitchStore {
             };
             let mut new = old.clone();
             let out = f(&mut new)?;
+            // The last switch went off: pages are served as without the feature from now on.
+            let mut epoch = None;
+            if new != old
+                && old.rules.compile(old.large_media_kib).is_some()
+                && new.rules.compile(new.large_media_kib).is_none()
+            {
+                let cur = t
+                    .get(id ^ EPOCH_KEY)
+                    .map_err(DbError::from)?
+                    .and_then(|v| <[u8; 8]>::try_from(v.value()).ok())
+                    .map_or(0, u64::from_le_bytes);
+                t.insert(id ^ EPOCH_KEY, (cur + 1).to_le_bytes().as_slice())
+                    .map_err(DbError::from)?;
+                epoch = Some(cur + 1);
+            }
             if new != old {
                 if new == Settings::default() {
                     t.remove(id).map_err(DbError::from)?;
@@ -713,10 +752,14 @@ impl SwitchStore {
                         .map_err(DbError::from)?;
                 }
             }
-            Ok::<_, SwitchError>((out, (new != old).then_some(new)))
+            Ok::<_, SwitchError>((out, (new != old).then_some((new, epoch))))
         })?;
-        if let Some(s) = new {
-            self.cell(id).install(s.rules.compile(s.large_media_kib));
+        if let Some((s, epoch)) = new {
+            let cell = self.cell(id);
+            if let Some(e) = epoch {
+                cell.epoch.store(e, Ordering::Relaxed);
+            }
+            cell.install(s.rules.compile(s.large_media_kib));
         }
         Ok(out)
     }
@@ -760,7 +803,9 @@ impl SwitchStore {
         txn: &redb::WriteTransaction,
         id: u64,
     ) -> std::result::Result<(), DbError> {
-        txn.open_table(tables::SWITCHES)?.remove(id)?;
+        let mut t = txn.open_table(tables::SWITCHES)?;
+        t.remove(id)?;
+        t.remove(id ^ EPOCH_KEY)?;
         Ok(())
     }
 
@@ -786,6 +831,31 @@ mod tests {
         let db = Db::open(dir.path()).unwrap();
         let s = SwitchStore::open(&db);
         (dir, db, s)
+    }
+
+    /// The epoch moves when the last switch goes off (pages are then served as without the
+    /// feature), never while another switch keeps the table, and survives a restart.
+    #[test]
+    fn the_epoch_moves_when_the_last_switch_goes_off() {
+        let (_dir, db, s) = store();
+        let c = s.cell(0);
+        assert_eq!(c.epoch(), 0);
+        s.set_site(0, "a.test", Switch::Scripting, Some(true))
+            .unwrap();
+        s.set_site(0, "b.test", Switch::Popups, Some(true)).unwrap();
+        s.set_site(0, "a.test", Switch::Scripting, None).unwrap();
+        assert_eq!(c.epoch(), 0, "popups keep the table");
+        s.set_site(0, "b.test", Switch::Popups, None).unwrap();
+        assert_eq!(c.epoch(), 1);
+        s.set_site(0, "a.test", Switch::Scripting, Some(true))
+            .unwrap();
+        assert_eq!(c.epoch(), 1, "turning one on moves nothing");
+        s.set_site(0, "a.test", Switch::Scripting, Some(false))
+            .unwrap();
+        assert_eq!(c.epoch(), 2, "an explicit off is no switch on either");
+        drop(c);
+        let again = SwitchStore::open(&db);
+        assert_eq!(again.cell(0).epoch(), 2, "stored");
     }
 
     #[test]

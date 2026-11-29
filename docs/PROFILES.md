@@ -120,9 +120,16 @@ answers to what it can know:
   to everything recorded for its parent's origin: the document switches that were in force for any
   frame document of that origin on that device in the last 30 minutes. Switches only add up, so a
   frame, a navigation or a flood from another page cannot lift one. A frame the browser sent no
-  `Referer` for (its parent has `Referrer-Policy: no-referrer` or `same-origin`, by header,
-  `<meta name=referrer>` or `<iframe referrerpolicy>`) inherits what such pages on the device have
-  recorded. The record is origin-keyed and bounded in memory (32 MiB, all devices together); when
+  `Referer` for inherits what the device's register holds: pages served under `no-scripting`
+  that withhold it (`Referrer-Policy: no-referrer` or `same-origin`, all header lines joined and
+  the last token the browser knows counting, `<meta name=referrer>`, `<iframe referrerpolicy>`),
+  that have a `data:` frame (a frame nested in a `data:` document is requested with no `Referer`
+  and `Sec-Fetch-Site: cross-site`, measured in Chromium and Firefox; the children of a `srcdoc`
+  frame carry the page's origin as `Referer`, so `srcdoc` needs nothing), or whose body Argus did
+  not read (`no-transform` with that setting on, a coding it cannot decode, too large, not HTML),
+  because it cannot tell what they contain. That fails closed: while such a page was served in the
+  last 30 minutes, every other cross-site frame the device loads with no `Referer` is switched too
+  (an over-block of unrelated Referer-less frames, not of the pages themselves). The record is origin-keyed and bounded in memory (32 MiB, all devices together); when
   an entry is evicted only inheritance two or more levels up is lost, never a direct parent's own
   switch. The same origin framed in a switched tab and open in another tab is switched in both for
   its own frames, for up to 30 minutes.
@@ -135,22 +142,54 @@ A fully qualified name (`example.com.`) is the same site as `example.com`.
 
 On a profile with at least one switch on, no HTML document is ever fresh: Argus rewrites its
 `Cache-Control` to drop `max-age`, `s-maxage`, `immutable` and the stale directives and adds
-`no-cache` (an origin `no-store` stays), so every navigation reaches Argus and unswitched sites
-keep their `304`s. A document a switch shapes, and any HTML of a switched host whatever asked for
-it (a `fetch`, a prefetch, an `<object>`), is `no-store` with no validators, and is requested from
-the origin with no `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range` or
-`Range`: a copy made under a switch is never stored, so none can be revalidated, merged or
-prefetched into a page without the policy. A `304` on such a profile loses `Cache-Control`,
-`Expires`, `Pragma`, `Content-Type`, `Content-Disposition`, `X-Content-Type-Options`,
-`Content-Security-Policy`, its report-only form and `Permissions-Policy` (browsers merge a `304`'s
-headers into the stored entry), and a `304` to a request that carried no validator is a 502. When
-a switch turns on for an origin, the first document or frame response from it adds
-`Clear-Site-Data: "cache"` (never `storage` or `cookies`), once per change. A service worker
-script of a site a document switch applies to is replaced by a worker that unregisters itself,
-whatever the service-worker guard setting and its exempt list say, and every document a switch
-shapes unregisters the site's workers; CacheStorage and IndexedDB are never touched. A worker
-script on such a profile is never fresh. `no-scripting` also sets `object-src 'none'` (an
-`<object>` or `<embed>` document does not inherit the page's policy).
+`no-cache` (an origin `no-store` stays), validators stay, so every navigation reaches Argus and
+sites with no switch keep their `304`s. That is all `no-remote-fonts` and `no-cosmetic-filtering`
+get: the policy or the hiding they add reaches a page the browser already holds when it next
+receives a full copy of it (a hard reload does it; uBO needs a reload as well). A redirect with
+no usable `Location` (its body is shown) counts as a document.
+
+`no-scripting` is the security boundary and gets the rest. A document it shapes, and any HTML of a
+host it is on for, whatever asked for it (a `fetch`, a prefetch, an `<img>` SVG, an `<object>`), is
+`no-store` with no validators; a document it shapes is requested from the origin with no
+`If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range` or `Range`: a copy made
+under it is never stored, so none can be revalidated, merged or prefetched into a page without the
+policy. A `304` on a profile with switches loses `Cache-Control`, `Expires`, `Pragma`,
+`Content-Type`, `Content-Disposition`, `X-Content-Type-Options`, `Content-Security-Policy`, its
+report-only form and `Permissions-Policy` (browsers merge a `304`'s headers into the stored entry);
+a `304` to a request whose validators Argus removed is a 502, and every other `304` is the
+origin's. The first document or frame response of an origin served under `no-scripting` (the
+origin's own switch, or one a frame inherits) adds `Clear-Site-Data: "cache"` (never `storage` or
+`cookies`), once per origin and kind of document (top-level or frame, as a browser may keep
+separate caches). The record is a fixed-size bit set (512 KiB, `cleared.bits` in the data
+directory, salted), so it survives a restart, nothing is evicted and framing any number of other
+origins cannot make a victim's cache be cleared again; it starts afresh only when the profile has
+had no switch on at all (pages were then served as without the feature and may have been stored
+fresh). A collision costs one origin its one clear (rate: marked origins / 4M). A service worker
+script of a site `no-scripting` applies to (the script's own host, or the host of its `Referer`,
+which is the registering page; nothing recorded from other pages, so a top-level site's worker is
+never touched because another page framed it) is replaced by a worker that unregisters itself,
+whatever the service-worker guard setting and its exempt list say, and every document `no-scripting`
+shapes (including a frame that inherited it) unregisters the site's workers; CacheStorage and
+IndexedDB are never touched. A worker script is never fresh while `no-scripting` is on for some
+site. A document of a host `no-scripting` is on for that arrives as a fetch (Firefox forwards a
+worker's `fetch(event.request)` navigation as `Sec-Fetch-Dest: empty`) carries the host's own
+policy. `no-scripting` also sets `object-src 'none'` (an `<object>` or `<embed>` document does not
+inherit the page's policy).
+
+Limits. A worker that answers navigations from its own cache keeps doing so until the browser's
+own check of the worker script (a navigation does not trigger one; up to 24 hours) or the
+extension's reload: Argus sees none of those navigations. A page restored by Back/Forward or from
+the instant-back cache, and a speculatively prefetched or prerendered page activated after a flip
+(Chromium holds the response), show the old state until reloaded. With `no-scripting` for `*`
+every HTML-like response of every host is `no-store` and every origin is cleared once and loses its
+worker; that is what the switch means. A copy a browser stored before the profile had any switch,
+and that is still fresh, is served with no request until an Argus response for that origin
+arrives (and, in Firefox, only the partition that response belongs to is cleared). The same origin
+framed in a switched tab and open elsewhere is switched for its own frames for up to 30 minutes.
+Inheritance two or more levels up is lost when the 32 MiB frame record evicts it, after 30 idle
+minutes, or when a parent was answered by a service worker; a dynamically created `Referer`-less
+frame on a page whose switches exclude `no-scripting` is not tied to it. `<object>` and `<embed>`
+content does not load on a `no-scripting` page. The register's over-block is stated above.
 
 A site Argus is switched off for (the per-site "ad blocking off", or an `@@...$document`
 exception) is left alone by every switch. A flip is saved and live on the next request: the

@@ -514,6 +514,18 @@ impl Session {
             .expect("enable the HTTP cache");
     }
 
+    /// Let service workers start. The automation driver attaches to every new target and holds it
+    /// until it is resumed, which nobody does for a worker: its registration stays `Starting`
+    /// for ever (measured with no proxy at all, straight to the origin's TLS port: the same
+    /// stall). With the auto-attach off a registration through the proxy settles in ~100 ms.
+    pub async fn allow_service_workers(&self) {
+        use chromiumoxide::cdp::browser_protocol::target::SetAutoAttachParams;
+        self.page
+            .execute(SetAutoAttachParams::new(false, false))
+            .await
+            .expect("stop attaching to new targets");
+    }
+
     /// Evaluate a JS expression (promises are awaited) and return its JSON value.
     pub async fn eval(&self, js: &str) -> serde_json::Value {
         let params = EvaluateParams::builder()
@@ -821,6 +833,9 @@ impl FfSession {
             _profile: profile,
         })
     }
+
+    /// Firefox needs nothing for its workers (see `Session::allow_service_workers`).
+    pub async fn allow_service_workers(&self) {}
 
     pub fn port(&self) -> u16 {
         self.origin.https_port()

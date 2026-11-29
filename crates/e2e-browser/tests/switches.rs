@@ -473,62 +473,162 @@ const REGISTRATIONS: &str = "window.navigator.serviceWorker.getRegistrations().t
 // (g) an app-shell worker answers navigations from its own cache: Argus sees none of them. When
 // the browser next asks for the worker script (its update check; forced here), it gets the
 // neutral worker, which unregisters itself; from then on every load is shaped. Nothing stored
-// goes. Firefox only: Chromium never settles a registration through the harness proxy (the script
-// is fetched, the registration promise stays pending), and Firefox forwards a worker's
-// `fetch(event.request)` navigations as `Sec-Fetch-Dest: empty`, which Argus cannot shape, so only
-// the shell case is a scenario.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_app_shell_service_worker_is_replaced_at_its_next_update() {
-    let Some(s) = FfSession::start_full(&[], Resources::Minimal).await else {
-        return;
-    };
-    s.proxy.ctx.set_guard_service_workers(false);
-    beacon_route(&s.origin);
-    s.origin.route(
-        "/",
-        MockResponse::html(worker_page("app")).header("cache-control", "no-cache"),
-    );
-    s.origin.route(
-        "/sw.js",
-        MockResponse::ok(worker_script(false)).header("content-type", "application/javascript"),
-    );
-    let url = s.url("page.test", "/");
-    s.goto(&url).await;
-    until_n(&s.origin, "app", 1).await;
-    s.wait_for("the worker", "navigator.serviceWorker.ready.then(()=>true)")
+// goes. Both browsers (Chromium needs `allow_service_workers`: the driver's target auto-attach
+// otherwise holds the worker for ever, measured with no proxy at all).
+dual_test!(
+    an_app_shell_service_worker_is_replaced_at_its_next_update,
+    |s| {
+        s.allow_service_workers().await;
+        s.proxy.ctx.set_guard_service_workers(false);
+        beacon_route(&s.origin);
+        s.origin.route(
+            "/",
+            MockResponse::html(worker_page("app")).header("cache-control", "no-cache"),
+        );
+        s.origin.route(
+            "/sw.js",
+            MockResponse::ok(worker_script(false)).header("content-type", "application/javascript"),
+        );
+        let url = s.url("page.test", "/");
+        s.goto(&url).await;
+        until_n(&s.origin, "app", 1).await;
+        s.wait_for("the worker", "navigator.serviceWorker.ready.then(()=>true)")
+            .await;
+        s.goto(&url).await;
+        until_n(&s.origin, "app", 2).await;
+        assert_eq!(
+            s.eval_any(REGISTRATIONS).await,
+            1,
+            "control: a worker is registered"
+        );
+        flip(&s.proxy, "page.test", Switch::Scripting, Some(true));
+        // the browser's own update check
+        s.eval_any(
+            "navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>1,()=>1)",
+        )
         .await;
-    s.goto(&url).await;
-    until_n(&s.origin, "app", 2).await;
-    flip(&s.proxy, "page.test", Switch::Scripting, Some(true));
-    // the browser's own update check
-    s.eval("navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>1,()=>1)")
-        .await;
-    for _ in 0..100 {
-        if s.eval_any(REGISTRATIONS).await == 0 {
-            break;
+        for _ in 0..100 {
+            if s.eval_any(REGISTRATIONS).await == 0 {
+                break;
+            }
+            settle(100).await;
         }
-        settle(100).await;
+        assert_eq!(
+            s.eval_any(REGISTRATIONS).await,
+            0,
+            "the worker is still registered"
+        );
+        let before = count(&s.origin, "app");
+        s.goto(&url).await;
+        settle(1200).await;
+        assert_eq!(
+            count(&s.origin, "app"),
+            before,
+            "the page's script ran after the worker was replaced"
+        );
+        assert_eq!(
+            s.eval_any(STORED).await,
+            "kept+kept",
+            "CacheStorage and IndexedDB stay"
+        );
     }
-    assert_eq!(
-        s.eval_any(REGISTRATIONS).await,
-        0,
-        "the worker is still registered"
+);
+
+// (g2) a worker that passes navigations through to the network (`fetch(event.request)`): Chromium
+// sends them as document requests (shaped, and the shaped page unregisters the worker, A8);
+// Firefox sends them as `Sec-Fetch-Dest: empty`, which carries the host's own policy (item 7). In
+// both the page's script does not run after the flip.
+dual_test!(
+    a_pass_through_worker_cannot_carry_a_navigation_around_a_switch,
+    |s| {
+        s.allow_service_workers().await;
+        s.proxy.ctx.set_guard_service_workers(false);
+        beacon_route(&s.origin);
+        s.origin.route(
+            "/",
+            MockResponse::html(worker_page("pass")).header("cache-control", "no-cache"),
+        );
+        s.origin.route(
+            "/sw.js",
+            MockResponse::ok(worker_script(true)).header("content-type", "application/javascript"),
+        );
+        let url = s.url("page.test", "/");
+        s.goto(&url).await;
+        until_n(&s.origin, "pass", 1).await;
+        s.wait_for("the worker", "navigator.serviceWorker.ready.then(()=>true)")
+            .await;
+        // controlled now: this load goes through the worker
+        s.goto(&url).await;
+        until_n(&s.origin, "pass", 2).await;
+        flip(&s.proxy, "page.test", Switch::Scripting, Some(true));
+        let before = count(&s.origin, "pass");
+        s.goto(&url).await;
+        settle(1500).await;
+        assert_eq!(
+            count(&s.origin, "pass"),
+            before,
+            "the page's script ran through the worker"
+        );
+    }
+);
+
+// (m) what a cross-origin frame nested in a `data:` frame and in a `srcdoc` frame sends (measured
+// in both browsers; the rule for the device's no-referrer register rests on it), and that a page
+// with a `data:` frame cannot carry a grandchild around `no-scripting`.
+dual_test!(a_data_frame_hides_its_page_from_its_children, |s| {
+    beacon_route(&s.origin);
+    let w = |k: &str| s.url("frame.test", &format!("/{k}"));
+    for k in ["d", "sd"] {
+        s.origin
+            .route(&format!("/{k}"), MockResponse::html(reporting(k, "")));
+    }
+    let page = format!(
+        "<!doctype html><title>p</title>\
+<iframe src=\"data:text/html,<iframe src='{d}'></iframe>\"></iframe>\
+<iframe srcdoc=\"<iframe src='{sd}'></iframe>\"></iframe>",
+        d = w("d"),
+        sd = w("sd"),
     );
-    let before = count(&s.origin, "app");
-    s.goto(&url).await;
-    settle(1200).await;
-    assert_eq!(
-        count(&s.origin, "app"),
-        before,
-        "the page's script ran after the worker was replaced"
+    s.origin.route(
+        "/n",
+        MockResponse::html(page).header("cache-control", "no-cache"),
     );
+    // the measurement, with no switch on
+    s.goto(&s.url("top.test", "/n")).await;
+    until_n(&s.origin, "d", 1).await;
+    until_n(&s.origin, "sd", 1).await;
+    let sent = |path: &str, name: &str| -> Option<String> {
+        s.origin.requests_for(path).first().and_then(|r| {
+            r.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        })
+    };
     assert_eq!(
-        s.eval_any(STORED).await,
-        "kept+kept",
-        "CacheStorage and IndexedDB stay"
+        sent("/d", "referer"),
+        None,
+        "a data: frame sends no Referer"
     );
-    s.finish().await;
-}
+    assert_eq!(sent("/d", "sec-fetch-site").as_deref(), Some("cross-site"));
+    assert_eq!(
+        sent("/sd", "referer").as_deref(),
+        Some(format!("{}/", s.base("top.test")).as_str()),
+        "a srcdoc frame's children carry the page's origin"
+    );
+    assert_eq!(sent("/sd", "sec-fetch-site").as_deref(), Some("cross-site"));
+    // under `no-scripting` neither grandchild runs its script
+    s.origin.clear_requests();
+    flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+    s.goto(&s.url("top.test", "/n")).await;
+    settle(1800).await;
+    assert_eq!(count(&s.origin, "d"), 0, "the data: frame's child ran");
+    assert_eq!(count(&s.origin, "sd"), 0, "the srcdoc frame's child ran");
+    assert!(
+        !s.origin.requests_for("/d").is_empty() && !s.origin.requests_for("/sd").is_empty(),
+        "both grandchildren were requested"
+    );
+});
 
 // (h) Argus's own scripts keep running under `no-scripting`, across reloads (the earlier test in
 // this file), and the cosmetic runtime hides what it should while the page's script stays dead.
