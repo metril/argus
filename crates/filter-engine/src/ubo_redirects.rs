@@ -605,16 +605,15 @@ fn bundled_library() -> Vec<Resource> {
 pub(crate) fn inherit_flags(all: &mut [Resource]) {
     let bundled = bundled_library();
     for r in all.iter_mut() {
-        let Some(b) = bundled.iter().find(|b| b.name == r.name) else {
-            continue;
-        };
+        // Whichever bundled resource shares a name or alias with this one marks it.
+        let matches: Vec<&Resource> = bundled.iter().filter(|b| shares_id(b, r)).collect();
         for kind in [FLAG_SCRIPTLET, FLAG_TRUST] {
             if has_flag(r, kind) {
                 continue;
             }
-            let marks: Vec<String> = b
-                .aliases
+            let marks: Vec<String> = matches
                 .iter()
+                .flat_map(|b| b.aliases.iter())
                 .filter(|a| a.starts_with(kind))
                 .cloned()
                 .collect();
@@ -623,9 +622,22 @@ pub(crate) fn inherit_flags(all: &mut [Resource]) {
     }
 }
 
+/// Do `a` and `b` have a name or alias (not a mark) in common? A library can reach a resource under
+/// any of its ids, so the bundled map's marks follow all of them.
+fn shares_id(a: &Resource, b: &Resource) -> bool {
+    let ids = |r: &Resource| -> HashSet<String> {
+        std::iter::once(&r.name)
+            .chain(&r.aliases)
+            .filter(|i| !i.starts_with(FLAG_PREFIX))
+            .cloned()
+            .collect()
+    };
+    !ids(a).is_disjoint(&ids(b))
+}
+
 /// A library nobody converted from uBO's map (a ready `.json` the user points the resource source
 /// at) is not an authority on which resources run as scriptlets: the scriptlet mark is kept only
-/// where the bundled uBO map holds it for the same name, and is removed elsewhere (so it cannot
+/// where the bundled uBO map holds it for a resource sharing a name or alias, and is removed elsewhere (so it cannot
 /// turn a JavaScript resource into an injectable scriptlet). The trust mark is never removed.
 ///
 /// Authoritative sources: the bundled uBO snapshot (pinned, reviewed) and the library the
@@ -637,8 +649,7 @@ pub fn restrict_library_flags(json: &str) -> Result<String, serde_json::Error> {
     for r in all.iter_mut() {
         let granted = bundled
             .iter()
-            .find(|b| b.name == r.name)
-            .is_some_and(|b| has_flag(b, FLAG_SCRIPTLET));
+            .any(|b| has_flag(b, FLAG_SCRIPTLET) && shares_id(b, r));
         if !granted {
             r.aliases.retain(|a| !a.starts_with(FLAG_SCRIPTLET));
         }

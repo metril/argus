@@ -104,6 +104,8 @@ impl ListService {
         if let Some(e) = self.sets.live(&key) {
             return Ok(e);
         }
+        // Never build under a library that is still loading.
+        self.load_initial_resources().await;
         let lock = self.sets.lock_for(&key);
         let _held = lock.lock().await;
         if let Some(e) = self.sets.live(&key) {
@@ -185,9 +187,13 @@ impl ListService {
             .collect();
         // Set engines run under the service's library, like the global one.
         let resources = self.engine.resources();
-        target.adopt_library(&self.engine);
+        let report = self.engine.resource_report();
+        #[cfg(test)]
+        let fail = self.fail_compile.swap(false, Ordering::AcqRel);
+        #[cfg(not(test))]
+        let fail = false;
         let pool = self.build_pool();
-        let (built, engine, index) = tokio::task::spawn_blocking(move || {
+        let (built, engine, index, library) = tokio::task::spawn_blocking(move || {
             let list_inputs: Vec<ListInput> = inputs
                 .into_iter()
                 .map(|i| ListInput {
@@ -206,12 +212,17 @@ impl ListService {
                 pool.install(|| build_set_checked(&list_inputs, Some(&known), Some(&known_js)));
             drop(list_inputs);
             mark_trusted(&mut built.ext, &trusted);
+            if fail {
+                return Err(Error::Other("injected compile failure".into()));
+            }
             let engine = try_build_engine(&built.blob, &resources).map_err(Error::Other)?;
             let index = build_ext_index(&built.ext, &trusted);
-            Ok::<_, Error>((built, engine, index))
+            Ok::<_, Error>((built, engine, index, resources))
         })
         .await
         .map_err(|e| Error::Other(format!("compile task failed: {e}")))??;
+        // The library goes in with the rules compiled under it, never before.
+        target.adopt_library(library, report);
         target.install_set_with(
             Arc::new(built.blob),
             engine,
@@ -426,5 +437,47 @@ mod tests {
         drop((e, b));
         let fresh = s.engine_for(&ids(&["a"])).await.unwrap();
         assert!(injects(&fresh));
+    }
+
+    #[tokio::test]
+    async fn a_failed_set_build_leaves_the_old_rules_with_the_old_library() {
+        let (_d, s) = svc(&[("a", "site.test##+js(zz-extra)\n")]);
+        let e = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(e.resources().is_empty());
+        s.engine().set_resources_from_json(LIBRARY).unwrap();
+        s.fail_compile.store(true, Ordering::Release);
+        s.refresh_sets().await;
+        assert!(
+            e.resources().is_empty(),
+            "the new library must not reach rules compiled under the old policy"
+        );
+        s.refresh_sets().await;
+        assert!(injects(&e));
+    }
+
+    #[tokio::test]
+    async fn a_set_requested_at_startup_waits_for_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ListStore::open(dir.path()).unwrap();
+        let mut l = FilterList::new("a".into(), "a".into(), "https://127.0.0.1:1/a.txt".into());
+        l.enabled = true;
+        store.upsert(&l).unwrap();
+        store
+            .put_content("a", "site.test##+js(zz-extra)\n")
+            .unwrap();
+        std::fs::write(dir.path().join("resources.json"), LIBRARY).unwrap();
+        let cfg = ListServiceConfig {
+            data_dir: dir.path().to_path_buf(),
+            scriptlet_resources_url: "http://127.0.0.1:1/resources.json".into(),
+            ..Default::default()
+        };
+        let s = ListService::new(
+            cfg,
+            store,
+            Arc::new(SharedEngine::new()),
+            reqwest::Client::new(),
+        );
+        let e = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(injects(&e), "built under the cached library");
     }
 }

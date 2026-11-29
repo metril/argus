@@ -156,3 +156,48 @@ fn the_policy_digest_is_a_stable_value_and_follows_the_policy() {
 }
 
 const GOLDEN_DIGEST: u64 = 14_326_120_855_997_500_674;
+
+#[test]
+fn a_name_that_needs_trust_is_not_rescued_by_routing_to_another_name() {
+    // `adjust-setInterval` routes to `nano-setInterval-booster`; here the first needs trust and the
+    // routed one does not. An untrusted list gets neither.
+    let lib = r#"[
+      {"name":"adjust-setInterval.js","aliases":["argus-flag:trust:adjust-setInterval.js"],"kind":{"mime":"application/javascript"},"content":"ZnVuY3Rpb24gYWRqdXN0KCkge30="},
+      {"name":"nano-setInterval-booster.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"ZnVuY3Rpb24gbmFubygpIHt9"}]"#;
+    let e = SharedEngine::new();
+    e.set_resources_from_json(lib).unwrap();
+    assert_eq!(
+        e.scriptlet_script("adjust-setInterval", &[], false),
+        ExtScriptlet::NeedsTrust
+    );
+    assert!(matches!(
+        e.scriptlet_script("adjust-setInterval", &[], true),
+        ExtScriptlet::Script(_)
+    ));
+}
+
+#[test]
+fn marks_follow_every_name_a_resource_has() {
+    // A custom library hides `google-ima-dai` behind another name: it still needs trust.
+    let custom = r#"[{"name":"x.js","aliases":["google-ima-dai.js"],"kind":{"mime":"application/javascript"},"content":"d2luZG93LkE9MTs="}]"#;
+    let merged =
+        filter_engine::merge_with_bundled_extras(&restrict_library_flags(custom).unwrap()).unwrap();
+    let e = SharedEngine::new();
+    e.set_resources_from_json(&merged).unwrap();
+    assert_eq!(
+        e.scriptlet_script("google-ima-dai", &[], false),
+        ExtScriptlet::NeedsTrust
+    );
+    assert!(matches!(
+        e.scriptlet_script("google-ima-dai", &[], true),
+        ExtScriptlet::Script(_)
+    ));
+    // An alias the bundled map does not mark grants no scriptlet mark.
+    let custom = r#"[{"name":"y.js","aliases":["amazon_apstag.js","argus-flag:scriptlet:y.js"],"kind":{"mime":"application/javascript"},"content":"d2luZG93LkE9MTs="}]"#;
+    let kept: Vec<adblock::resources::Resource> =
+        serde_json::from_str(&restrict_library_flags(custom).unwrap()).unwrap();
+    assert!(kept[0]
+        .aliases
+        .iter()
+        .all(|a| !a.starts_with("argus-flag:scriptlet:")));
+}

@@ -461,7 +461,8 @@ impl SharedEngine {
     /// policy refuses is never returned, whatever the resource's own permission says.
     pub fn scriptlet_script(&self, name: &str, args: &[String], trusted: bool) -> ExtScriptlet {
         let first = self.scriptlet_call(name, args, trusted);
-        if let ExtScriptlet::Script(_) = first {
+        // A name that needs trust is refused for this list whatever it routes to.
+        if matches!(first, ExtScriptlet::Script(_) | ExtScriptlet::NeedsTrust) {
             return first;
         }
         // An AdGuard spelling the converter did not rewrite (the rule came in as written): the
@@ -471,13 +472,7 @@ impl SharedEngine {
             Some(target) if target != name.trim() => self.scriptlet_call(&target, args, trusted),
             _ => ExtScriptlet::Missing,
         };
-        match (first, second) {
-            (_, s @ ExtScriptlet::Script(_)) => s,
-            (ExtScriptlet::NeedsTrust, _) | (_, ExtScriptlet::NeedsTrust) => {
-                ExtScriptlet::NeedsTrust
-            }
-            _ => ExtScriptlet::Missing,
-        }
+        second
     }
 
     fn scriptlet_call(&self, name: &str, args: &[String], trusted: bool) -> ExtScriptlet {
@@ -536,17 +531,15 @@ impl SharedEngine {
         ExtScriptlet::of(&js)
     }
 
-    /// Serve `source`'s resource library (the list service's, for the engines of list sets): the
-    /// code `+js()` resolves from, and the policy that decides what runs. No rebuild: the caller
-    /// installs an engine built from [`source.resources()`](Self::resources).
-    pub fn adopt_library(&self, source: &SharedEngine) {
+    /// Serve `library` (the list service's, for the engines of list sets): the code `+js()`
+    /// resolves from, and the policy that decides what runs. No rebuild: call it together with
+    /// installing rules compiled under that same library, never before.
+    pub fn adopt_library(&self, library: Arc<Vec<Resource>>, report: Arc<ResourceReport>) {
         let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let library = source.resources.load_full();
         self.policy
             .store(Arc::new(ScriptletPolicy::from_resources(&library)));
         self.resources.store(library);
-        self.resource_report
-            .store(source.resource_report.load_full());
+        self.resource_report.store(report);
         self.scriptlet_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())

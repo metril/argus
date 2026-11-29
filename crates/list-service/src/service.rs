@@ -229,7 +229,7 @@ pub struct ListService {
     panic_next: AtomicBool,
     /// Test hook: make the next engine load fail (as an over-limit rule count does).
     #[cfg(test)]
-    fail_compile: AtomicBool,
+    pub(crate) fail_compile: AtomicBool,
 }
 
 /// Clears the single-flight state on drop, so a build that panics (or a cancelled build task)
