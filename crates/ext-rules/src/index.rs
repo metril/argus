@@ -366,6 +366,12 @@ impl<'a> Ctx<'a> {
         t
     }
 
+    /// A pop-up check is answered only by rules carrying `$popup` / `$popunder`; exceptions keep
+    /// their reach.
+    fn kind_ok(&self, r: &ParsedRule, n: &NetMatch) -> bool {
+        !self.popup_check || r.exception || n.popup || n.popunder
+    }
+
     fn matches(&self, n: &NetMatch) -> bool {
         #[cfg(test)]
         difftest::MATCH_CALLS.with(|c| c.set(c.get() + 1));
@@ -713,8 +719,7 @@ impl ExtIndex {
             }
             let r = &self.rules[i as usize];
             if let Some(n) = &r.net {
-                let kind_ok = !ctx.popup_check || r.exception || n.popup || n.popunder;
-                if kind_ok && ctx.matches(n) {
+                if ctx.kind_ok(r, n) && ctx.matches(n) {
                     if out.capacity() == 0 {
                         out.reserve_exact(16);
                     }
@@ -1328,7 +1333,10 @@ impl ExtIndex {
         (0..self.rules.len() as u32)
             .filter(|&i| {
                 let r = &self.rules[i as usize];
-                r.stage & bit != 0 && r.net.as_ref().is_some_and(|n| ctx.matches(n))
+                r.stage & bit != 0
+                    && r.net
+                        .as_ref()
+                        .is_some_and(|n| ctx.kind_ok(r, n) && ctx.matches(n))
             })
             .collect()
     }
