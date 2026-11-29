@@ -133,6 +133,8 @@ pub fn classify_rejected(raw: &str) -> Option<ExtRule> {
 }
 
 /// AdGuard scriptlet name -> uBO scriptlet name. Names equal in both are listed with themselves.
+/// Every target must exist in the bundled uBO library (a test checks it); AdGuard names whose uBO
+/// counterpart is gone (`log-eval`, `no-topics`, ...) run AdGuard's own code instead (`ag:`).
 const ALIASES: &[(&str, &str)] = &[
     ("abort-current-inline-script", "abort-current-script"),
     ("abort-on-property-read", "abort-on-property-read"),
@@ -140,6 +142,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("abort-on-stack-trace", "abort-on-stack-trace"),
     ("adjust-setInterval", "nano-setInterval-booster"),
     ("adjust-setTimeout", "nano-setTimeout-booster"),
+    ("call-nothrow", "call-nothrow"),
     ("close-window", "close-window"),
     ("disable-newtab-links", "disable-newtab-links"),
     ("evaldata-prune", "evaldata-prune"),
@@ -147,11 +150,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("json-prune", "json-prune"),
     ("json-prune-fetch-response", "json-prune-fetch-response"),
     ("json-prune-xhr-response", "json-prune-xhr-response"),
-    ("log-addEventListener", "addEventListener-logger"),
-    ("log-eval", "log-eval"),
-    ("log-on-stack-trace", "log-on-stack-trace"),
     ("m3u-prune", "m3u-prune"),
-    ("no-topics", "no-topics"),
     ("nowebrtc", "nowebrtc"),
     ("prevent-addEventListener", "addEventListener-defuser"),
     ("prevent-bab", "prevent-bab"),
@@ -233,16 +232,45 @@ pub fn scriptlet_alias_table() -> &'static [(&'static str, &'static str)] {
     ALIASES
 }
 
-/// uBO scriptlet name for an AdGuard one. `ubo-<name>[.js]` is AdGuard's compatibility prefix
-/// for uBO's own names and goes through unprefixed. `None` for AdGuard scriptlets uBO has no
-/// equivalent of: the page runtime (`assets/natives.js`) implements those.
-pub(crate) fn ubo_scriptlet_name(adguard: &str) -> Option<std::borrow::Cow<'static, str>> {
-    let n = adguard.trim().trim_end_matches(".js");
-    if let Some(u) = n.strip_prefix("ubo-").filter(|u| !u.is_empty()) {
-        return Some(std::borrow::Cow::Owned(u.to_string()));
+/// The `+js()` name an AdGuard scriptlet name (`#%#//scriptlet('name')`) is rewritten to, in this
+/// order:
+/// 1. the endorsed alias table (`ALIASES`: names AdGuard itself lists as equivalent to uBO's);
+/// 2. a uBO scriptlet by its own spelling (`ubo-<name>[.js]`, `aopr.js`, ...) when the bundled uBO
+///    library has it (never for AdGuard's canonical names: AdGuard's `noeval` is not uBO's);
+/// 3. AdGuard's own function, `ag:<canonical name>` (resources from `adguard-scriptlets.json`),
+///    for every other name AdGuard documents, including its `ubo-` / `abp-` / `.js` spellings of
+///    scriptlets whose code differs from uBO's (`ubo-googletagservices_gpt.js` is AdGuard's stub).
+///
+/// `None` for a name nothing knows: the rule is handed off as an unsupported scriptlet.
+pub(crate) fn scriptlet_target(adguard: &str) -> Option<String> {
+    use crate::adguard_scriptlets::{adguard_canonical, is_native_ubo_name, AG_PREFIX};
+    let n = adguard.trim();
+    let bare = n.trim_end_matches(".js");
+    let endorsed = |c: &str| {
+        ALIASES
+            .iter()
+            .find(|(a, _)| *a == c)
+            .map(|(_, u)| (*u).to_string())
+    };
+    if let Some(u) = endorsed(bare) {
+        return Some(u);
     }
-    ALIASES
-        .iter()
-        .find(|(a, _)| *a == n)
-        .map(|(_, u)| std::borrow::Cow::Borrowed(*u))
+    let canonical = adguard_canonical(n).or_else(|| adguard_canonical(bare));
+    if canonical.is_none_or(|c| c != bare) {
+        let own = bare
+            .strip_prefix("ubo-")
+            .filter(|u| !u.is_empty())
+            .unwrap_or(bare);
+        if is_native_ubo_name(own) {
+            return Some(own.to_string());
+        }
+    }
+    match canonical {
+        Some(c) => Some(endorsed(c).unwrap_or_else(|| format!("{AG_PREFIX}{c}"))),
+        // Not in AdGuard's list (or the snapshot is not bundled): `ubo-` passes through.
+        None => bare
+            .strip_prefix("ubo-")
+            .filter(|u| !u.is_empty())
+            .map(str::to_string),
+    }
 }

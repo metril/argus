@@ -19,6 +19,13 @@ pub const BUNDLED_REDIRECTS_JSON: &str = include_str!("../resources/ubo-redirect
 #[cfg(not(feature = "bundled-ubo-resources"))]
 pub const BUNDLED_REDIRECTS_JSON: &str = "";
 
+/// AdGuard Scriptlets snapshot (`resources/adguard-scriptlets.json`: every documented scriptlet
+/// name plus the `ag:<name>.js` function resources); empty unless the feature is on.
+#[cfg(feature = "bundled-ubo-resources")]
+pub const BUNDLED_ADGUARD_JSON: &str = include_str!("../resources/adguard-scriptlets.json");
+#[cfg(not(feature = "bundled-ubo-resources"))]
+pub const BUNDLED_ADGUARD_JSON: &str = "";
+
 /// Upstream commit of the bundled snapshot (empty when not bundled).
 #[cfg(feature = "bundled-ubo-resources")]
 pub const BUNDLED_RESOURCES_COMMIT: &str = "5934db2a0437a50182c4a8f3da2e0941cf806253";

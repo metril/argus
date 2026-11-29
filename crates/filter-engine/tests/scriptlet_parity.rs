@@ -46,8 +46,10 @@ fn adguard_names_ubo_knows_are_translated_not_handed_off() {
     assert_eq!(lines(&c), ["a.example##+js(set-constant, a, true)"]);
 }
 
+/// AdGuard scriptlets uBO has no equivalent of run AdGuard's own code (`ag:<name>`, bundled
+/// snapshot); without the snapshot they are handed off to the page runtime's own versions.
 #[test]
-fn adguard_only_scriptlets_stay_with_the_page_runtime() {
+fn adguard_only_scriptlets_use_adguards_own_code() {
     for name in [
         "prevent-element-src-loading",
         "google-ima3",
@@ -65,8 +67,17 @@ fn adguard_only_scriptlets_stay_with_the_page_runtime() {
         "dir-string",
     ] {
         let c = one(&format!("a.example#%#//scriptlet('{name}', 'x')"));
-        assert!(c.rules.is_empty(), "{name}");
-        assert_eq!(c.ext[0].kind, ExtKind::Scriptlet, "{name}");
+        if filter_engine::BUNDLED_AVAILABLE {
+            assert_eq!(
+                lines(&c),
+                [format!("a.example##+js(ag:{name}, x)")],
+                "{name}"
+            );
+            assert!(c.ext.is_empty(), "{name}");
+        } else {
+            assert!(c.rules.is_empty(), "{name}");
+            assert_eq!(c.ext[0].kind, ExtKind::Scriptlet, "{name}");
+        }
     }
 }
 
@@ -105,11 +116,20 @@ fn remove_declarations_become_the_remove_action() {
 fn generic_scriptlets_and_actions_are_handed_off_not_filed_as_css() {
     // adblock-rust refuses generic scriptlets and actions; they must come back as extended
     // rules carrying the uBO call or the action, never as a selector.
-    let c = one("#%#//scriptlet('no-topics')");
-    let out = compile_lists(&[&c.rules]);
-    let ext = &out.per_list[0].ext_rules;
-    assert_eq!(ext.len(), 1, "{ext:?}");
-    assert_eq!(ext[0].raw, "##+js(no-topics)");
+    for (rule, want) in [
+        (
+            "#%#//scriptlet('abort-on-property-read', 'x')",
+            "##+js(abort-on-property-read, x)",
+        ),
+        #[cfg(feature = "bundled-ubo-resources")]
+        ("#%#//scriptlet('no-topics')", "##+js(ag:no-topics)"),
+    ] {
+        let c = one(rule);
+        let out = compile_lists(&[&c.rules]);
+        let ext = &out.per_list[0].ext_rules;
+        assert_eq!(ext.len(), 1, "{ext:?}");
+        assert_eq!(ext[0].raw, want);
+    }
     let c = one("#$#.sel { remove: true }");
     let out = compile_lists(&[&c.rules]);
     assert_eq!(out.per_list[0].ext_rules[0].raw, "##.sel:remove()");

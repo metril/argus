@@ -25,13 +25,17 @@ pub use abp::{
     find_includes, preprocess_and_meta, preprocess_and_meta_for, split_cosmetic,
     split_option_tokens, split_options, split_pipe_tokens, Cosmetic,
 };
+pub(crate) use ext::scriptlet_target;
 pub use ext::{classify_rejected, scriptlet_alias_table, ExtKind, ExtRule};
 pub use iplist::{IpRange, IpSet};
 
 /// Bumped whenever conversion output could change for the same input, or what a build stores per
 /// list changes (row counts, extended-rule states): it is part of the persisted engine's cache
 /// key, so a bump makes the first start after an upgrade rebuild instead of loading stale figures.
-pub const CONVERTER_VERSION: u32 = 8;
+///
+/// 9: AdGuard `#%#//scriptlet()` names without an endorsed uBO equivalent are rewritten to
+/// `+js(ag:<name>)` (AdGuard's own code) instead of being handed off as unsupported.
+pub const CONVERTER_VERSION: u32 = 9;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

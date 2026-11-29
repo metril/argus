@@ -9,7 +9,42 @@
 //! With three more arguments it also converts the `$redirect` resources:
 //! `... <output.json> <redirect-resources.js> <web_accessible_resources dir> <redirects.json> [<AdGuard dist/redirects.json>]`
 
+//! `cargo run -p filter-engine --example gen_resources -- adguard <scriptlets.corelibs.json> <commit> <output.json>`
+//! regenerates `resources/adguard-scriptlets.json` from AdGuard Scriptlets' corelibs file.
+
+fn adguard(mut args: impl Iterator<Item = String>) {
+    let (src, commit, out) = (
+        args.next().expect("corelibs json"),
+        args.next().expect("commit"),
+        args.next().expect("output file"),
+    );
+    let json = std::fs::read_to_string(&src).expect("read corelibs");
+    let alias: std::collections::HashSet<&str> = filter_engine::formats::scriptlet_alias_table()
+        .iter()
+        .map(|(a, _)| *a)
+        .collect();
+    let c = filter_engine::convert_adguard_scriptlets(&json, &commit, |n| alias.contains(n))
+        .expect("convert");
+    let text = filter_engine::adguard_snapshot_to_json(&c.snapshot).expect("serialize");
+    std::fs::write(&out, &text).expect("write");
+    let names: usize = c.snapshot.names.iter().map(Vec::len).sum();
+    println!(
+        "adguard-scriptlets {}: {} scriptlets, {names} names, {} ag: resources, {} bytes, {} dropped",
+        c.snapshot.version,
+        c.snapshot.names.len(),
+        c.snapshot.resources.len(),
+        text.len(),
+        c.dropped.len()
+    );
+    for d in &c.dropped {
+        println!("  dropped {}: {}", d.name, d.reason);
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("adguard") {
+        return adguard(std::env::args().skip(2));
+    }
     let mut args = std::env::args().skip(1);
     let (dir, out) = (
         args.next().expect("input dir"),

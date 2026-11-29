@@ -194,17 +194,16 @@ impl ListService {
             if *fetched {
                 return Ok(None);
             }
-            let json = filter_engine::merge_resources_json(
-                filter_engine::BUNDLED_RESOURCES_JSON,
-                filter_engine::BUNDLED_REDIRECTS_JSON,
-            )?;
+            let json =
+                filter_engine::merge_with_bundled_extras(filter_engine::BUNDLED_RESOURCES_JSON)?;
             engine.set_resources_from_json(&json).map(Some)
         })
         .await;
         match res {
             Ok(Ok(Some(n))) => info!(
-                "Loaded {n} bundled scriptlet and redirect resources (uBlock Origin {})",
-                &filter_engine::BUNDLED_RESOURCES_COMMIT[..8]
+                "Loaded {n} bundled scriptlet and redirect resources (uBlock Origin {}, AdGuard Scriptlets {})",
+                &filter_engine::BUNDLED_RESOURCES_COMMIT[..8],
+                filter_engine::bundled_adguard_snapshot().version
             ),
             Ok(Ok(None)) => {}
             Ok(Err(e)) => warn!("Bundled scriptlet resources invalid: {e}"),
@@ -235,9 +234,7 @@ impl ListService {
             // A cache written before redirect resources were fetched has none: fill the gap
             // from the bundled snapshot now and refresh from the source below.
             let has_redirects = json.contains("googlesyndication_adsbygoogle.js");
-            let json =
-                filter_engine::merge_resources_json(&json, filter_engine::BUNDLED_REDIRECTS_JSON)
-                    .unwrap_or(json);
+            let json = filter_engine::merge_with_bundled_extras(&json).unwrap_or(json);
             match self.set_resources(json).await {
                 Ok(n) => {
                     info!("Loaded {n} scriptlet resources from cache");
@@ -264,9 +261,9 @@ impl ListService {
             Err(e) => return Err(e),
         };
         // Gaps (a redirect fetch that failed, a custom `.json`) come from the bundled snapshot.
-        let json =
-            filter_engine::merge_resources_json(&json, filter_engine::BUNDLED_REDIRECTS_JSON)
-                .unwrap_or(json);
+        // AdGuard's scriptlets (`ag:`) are pinned to the bundled version: always taken from it,
+        // never from a fetched or cached library, so a refresh cannot lose or shadow them.
+        let json = filter_engine::merge_with_bundled_extras(&json).unwrap_or(json);
         let n = self
             .set_resources(json.clone())
             .await

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use super::ext::{ubo_scriptlet_name, ExtKind, ExtRule};
+use super::ext::{scriptlet_target, ExtKind, ExtRule};
 use super::{ConvertOptions, Converted, ListMeta, Out};
 
 const MAX_INCLUDE_DEPTH: usize = 3;
@@ -1070,10 +1070,10 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
                 return ext(ExtKind::JsInject);
             };
             let args = split_args(inner);
-            let Some(ubo) = args.first().and_then(|n| ubo_scriptlet_name(n)) else {
+            let Some(target) = args.first().and_then(|n| scriptlet_target(n)) else {
                 return ext(ExtKind::Scriptlet);
             };
-            let mut call = ubo.to_string();
+            let mut call = target;
             for a in &args[1..] {
                 call.push_str(", ");
                 call.push_str(&a.replace(',', "\\,"));
