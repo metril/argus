@@ -1,6 +1,7 @@
 //! API tokens list: status filter, table, details drawer, revoke and regenerate. Creating and
 //! editing live in `token_edit`, the permission model and wording in `token_form`.
 
+use crate::components::select::{pair_options, Select};
 use api_types::{ApiTokenInfo, ProfileDto, Scope};
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
@@ -197,7 +198,7 @@ pub fn TokensPage() -> impl IntoView {
                             <span class="rv">
                                 {live.then(|| {
                                     let id = t.id.clone();
-                                    view! { <ConfirmButton no_icon=true label="Revoke" confirm_label="Revoke?" cancel=true
+                                    view! { <ConfirmButton no_icon=true label="Revoke" confirm_label="Revoke?"
                                         on_confirm=Callback::new(move |_| revoke.run(id.clone())) /> }
                                 })}
                             </span>
@@ -305,7 +306,7 @@ pub fn TokensPage() -> impl IntoView {
                     let (id1, id2, id3, id4) = (t.id.clone(), t.id.clone(), t.id.clone(), t.id.clone());
                     view! {
                         {live.then(|| view! {
-                            <span class="tk-fl"><ConfirmButton no_icon=true large=true label="Revoke" confirm_label="Revoke?" cancel=true
+                            <span class="tk-fl"><ConfirmButton no_icon=true large=true label="Revoke" confirm_label="Revoke?"
                                 on_confirm=Callback::new(move |_| { drawer_open.set(false); revoke.run(id1.clone()); }) /></span>
                         })}
                         <button type="button" class="btn" on:click=move |_| go_a.run(format!("/tokens/new?from={id2}"))>"Duplicate"</button>
@@ -427,19 +428,15 @@ fn RegenerateCard(
                 <Show when=move || !expired()>
                 <div class="field">
                     <label for="tk-grace">"Old secret keeps working for"</label>
-                    <select class="select" id="tk-grace" prop:value=move || grace.get()
-                        on:change=move |ev| grace.set(event_target_value(&ev))>
-                        {GRACE_OPTIONS.iter().map(|(v, l)| view! { <option value=*v selected=move || grace.get() == *v>{*l}</option> }).collect_view()}
-                    </select>
+                    <Select id="tk-grace" options=pair_options(&GRACE_OPTIONS) value=grace
+                        on_change=Callback::new(move |v: String| grace.set(v)) />
                 </div>
                 </Show>
                 <Show when=expired>
                     <div class="field">
                         <label for="tk-rexp">"New expiry"</label>
-                        <select class="select" id="tk-rexp" prop:value=move || choice.get()
-                            on:change=move |ev| choice.set(event_target_value(&ev))>
-                            {EXPIRY_OPTIONS.iter().map(|(v, l)| view! { <option value=*v selected=move || choice.get() == *v>{*l}</option> }).collect_view()}
-                        </select>
+                        <Select id="tk-rexp" options=pair_options(&EXPIRY_OPTIONS) value=choice
+                            on_change=Callback::new(move |v: String| choice.set(v)) />
                         <Show when=move || choice.get() == "custom">
                             <input class="input" type="date" aria-label="New expiry date"
                                 prop:value=move || custom.get()

@@ -316,7 +316,7 @@ pub fn HttpsCard() -> impl IntoView {
                     }>
                         <ConfirmButton
                             label="Apply and move this page"
-                            confirm_label="Confirm: move this page"
+                            confirm_label="Move this page?"
                             large=true
                             no_icon=true
                             disabled=Signal::derive(move || busy.get())

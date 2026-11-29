@@ -174,7 +174,7 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         id: "timeouts",
-        title: "Timeouts and limits",
+        title: "Connections and limits",
         sub: "Apply to new connections.",
         fields: &[
             Def {
@@ -200,10 +200,14 @@ const SECTIONS: &[Section] = &[
                 dep: None,
             },
             Def {
-                key: "block_response",
-                label: "Blocked requests",
-                desc: "Fail: a blocked script, fetch, stylesheet, ping, media, font or WebSocket fails like a network error, as with an extension blocker, so pages see the block. Documents still get the block page, frames a blank page and images a transparent pixel. Fake success answers every block with an empty success instead.",
-                kind: Kind::Seg(BLOCK_RESPONSES),
+                key: "max_conns",
+                label: "Max connections",
+                desc: "Across both listeners. 0 means automatic.",
+                kind: Kind::Num {
+                    unit: "connections",
+                    min: 0,
+                    max: 1_000_000,
+                },
                 dep: None,
             },
             Def {
@@ -221,6 +225,31 @@ const SECTIONS: &[Section] = &[
                 dep: None,
             },
             Def {
+                key: "log_cap",
+                label: "Request log size",
+                desc: "Requests kept in the Logs page, and again for blocked-only. Applies at once; shrinking keeps the newest.",
+                kind: Kind::Num {
+                    unit: "entries",
+                    min: 100,
+                    max: 500_000,
+                },
+                dep: None,
+            },
+        ],
+    },
+    Section {
+        id: "filtering",
+        title: "Filtering",
+        sub: "How blocked requests are answered and how pages are kept filtered.",
+        fields: &[
+            Def {
+                key: "block_response",
+                label: "Blocked requests",
+                desc: "Fail: a blocked script, fetch, stylesheet, ping, media, font or WebSocket fails like a network error, as with an extension blocker, so pages see the block. Documents still get the block page, frames a blank page and images a transparent pixel. Fake success answers every block with an empty success instead.",
+                kind: Kind::Seg(BLOCK_RESPONSES),
+                dep: None,
+            },
+            Def {
                 key: "guard_sw",
                 label: "Neutralise service workers",
                 desc: "Off by default. On filtered sites, replace service-worker scripts with a no-op that unregisters itself, so pages are always served through Argus and get filtered. Trade-off: offline apps and push notifications stop working on those sites. Bypassed, exempt and unblocked sites are never touched.",
@@ -234,33 +263,18 @@ const SECTIONS: &[Section] = &[
                 kind: Kind::Hosts,
                 dep: Some("guard_sw"),
             },
+        ],
+    },
+    Section {
+        id: "userscripts",
+        title: "Userscripts",
+        sub: "Whether installed userscripts run. Manage the scripts on the Userscripts page.",
+        fields: &[
             Def {
                 key: "us_on",
                 label: "Inject userscripts",
                 desc: "Installed userscripts run on the pages they match. Off: they stay installed but never run.",
                 kind: Kind::Switch,
-                dep: None,
-            },
-            Def {
-                key: "max_conns",
-                label: "Max connections",
-                desc: "Across both listeners. 0 means automatic.",
-                kind: Kind::Num {
-                    unit: "connections",
-                    min: 0,
-                    max: 1_000_000,
-                },
-                dep: None,
-            },
-            Def {
-                key: "log_cap",
-                label: "Request log size",
-                desc: "Requests kept in the Logs page, and again for blocked-only. Applies at once; shrinking keeps the newest.",
-                kind: Kind::Num {
-                    unit: "entries",
-                    min: 100,
-                    max: 500_000,
-                },
                 dep: None,
             },
         ],
@@ -1260,6 +1274,18 @@ fn SettingsInner() -> impl IntoView {
                 Ok(c) => {
                     apply_values(&c, false);
                     loaded.set(true);
+                    // A link such as /settings#set-timeouts lands on its card once it exists.
+                    gloo_timers::callback::Timeout::new(0, || {
+                        let hash = web_sys::window().and_then(|w| w.location().hash().ok());
+                        if let Some(el) = hash
+                            .and_then(|h| h.strip_prefix('#').map(str::to_string))
+                            .filter(|h| !h.is_empty())
+                            .and_then(|h| web_sys::window()?.document()?.get_element_by_id(&h))
+                        {
+                            el.scroll_into_view();
+                        }
+                    })
+                    .forget();
                 }
                 Err(e) => app.error(format!("Failed to load settings: {e}")),
             }
@@ -1779,6 +1805,27 @@ mod tests {
         assert!(log_cap_hint("abc").contains("per entry"));
     }
     use api_types::UpstreamProxyKind;
+
+    #[test]
+    fn userscripts_and_filtering_have_their_own_sections() {
+        let keys = |id: &str| -> Vec<&str> {
+            SECTIONS
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.fields.iter().map(|d| d.key).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(keys("userscripts"), ["us_on"]);
+        assert_eq!(
+            keys("filtering"),
+            ["block_response", "guard_sw", "guard_sw_exempt"]
+        );
+        assert!(keys("timeouts").iter().all(|k| *k != "us_on"));
+        let ids: Vec<_> = SECTIONS.iter().map(|s| s.id).collect();
+        let at = |id| ids.iter().position(|i| *i == id).unwrap();
+        assert!(at("timeouts") < at("filtering") && at("filtering") < at("userscripts"));
+        assert!(at("userscripts") < at("cname"));
+    }
 
     fn vals(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> String {
         move |k| {

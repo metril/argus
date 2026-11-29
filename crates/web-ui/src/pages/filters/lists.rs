@@ -1,6 +1,7 @@
 //! The Lists tab: catalogue strip, toolbar, one row per list (virtual list, A-Z rail) and the
 //! build state.
 
+use crate::components::select::{pair_options, plain_options, Select};
 use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
@@ -113,10 +114,10 @@ fn apply_update(feed: Feed<FilterList>, updated: FilterList) {
     let mode = query_get("fm").unwrap_or_default();
     let gone = (mode == "on" && !updated.enabled) || (mode == "off" && updated.enabled);
     if gone {
-        feed.items.update(|v| v.retain(|x| x.id != updated.id));
-        feed.total.update(|t| *t = t.saturating_sub(1));
+        feed.items.try_update(|v| v.retain(|x| x.id != updated.id));
+        feed.total.try_update(|t| *t = t.saturating_sub(1));
     } else {
-        feed.items.update(|v| {
+        feed.items.try_update(|v| {
             if let Some(x) = v.iter_mut().find(|x| x.id == updated.id) {
                 *x = updated;
             }
@@ -199,7 +200,7 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                 match ApiClient::new().delete_filter_list(&id).await {
                     Ok(_) => {
                         nudge_build_poll();
-                        ctx.counts.update(|c| {
+                        ctx.counts.try_update(|c| {
                             if let Some(c) = c {
                                 c.all = c.all.saturating_sub(1);
                                 if f.enabled {
@@ -209,8 +210,8 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                                 }
                             }
                         });
-                        feed.items.update(|v| v.retain(|x| x.id != f.id));
-                        feed.total.update(|t| *t = t.saturating_sub(1));
+                        feed.items.try_update(|v| v.retain(|x| x.id != f.id));
+                        feed.total.try_update(|t| *t = t.saturating_sub(1));
                         let msg = removed_toast(&f.name, ctx.store.has_entry(&f.id));
                         let (app2, f2) = (app.clone(), f.clone());
                         app.show_toast(Toast::success(msg).with_action(
@@ -219,7 +220,9 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                                 restore_list(
                                     app2.clone(),
                                     f2.clone(),
-                                    Callback::new(move |()| ctx.reload.update(|n| *n += 1)),
+                                    Callback::new(move |()| {
+                                        ctx.reload.try_update(|n| *n += 1);
+                                    }),
                                 )
                             }),
                         ));
@@ -234,9 +237,38 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
     let (href_id, name_id) = (id.clone(), id.clone());
     let menu_label = format!("More actions for {}", r.with_untracked(|f| f.name.clone()));
     let sw_label = format!("Enable {}", r.with_untracked(|f| f.name.clone()));
+    // Backing out of the inline confirm hides its button; keyboard focus goes back to the row menu
+    // unless it already moved on to another control.
+    let row: NodeRef<leptos::html::Li> = NodeRef::new();
+    Effect::new(move |was: Option<bool>| {
+        let now = arm.get();
+        if was == Some(true) && !now {
+            Timeout::new(0, move || {
+                use wasm_bindgen::JsCast;
+                // Focus on nothing, or on the confirm button that was just hidden.
+                let lost = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.active_element())
+                    .is_none_or(|a| {
+                        a.dyn_ref::<web_sys::HtmlElement>()
+                            .is_none_or(|e| e.offset_parent().is_none())
+                    });
+                let menu = row
+                    .try_get_untracked()
+                    .flatten()
+                    .and_then(|li| li.query_selector(".menu-wrap > button").ok().flatten())
+                    .and_then(|b| b.dyn_into::<web_sys::HtmlElement>().ok());
+                if let (true, Some(b)) = (lost, menu) {
+                    let _ = b.focus();
+                }
+            })
+            .forget();
+        }
+        now
+    });
 
     view! {
-        <li class="flr" class:fl-arm=move || arm.get() data-id=name_id>
+        <li class="flr" class:fl-arm=move || arm.get() data-id=name_id node_ref=row>
             <Switch checked=Signal::derive(move || r.with(|f| f.enabled)) label=sw_label on_change=on_flag />
             <div class="flr-n">
                 <a class="lnk flr-nm" href=format!("/filters/{href_id}") title=move || r.with(|f| f.name.clone())
@@ -264,7 +296,7 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
             <div class="flr-u dim num">{move || ago_rfc3339(r.with(|f| f.last_updated.clone()).as_deref())}</div>
             <div class="flr-a">
                 <span class="flr-rv">
-                    <ConfirmButton armed=arm cancel=true label="Remove list" confirm_label="Remove list?" on_confirm=remove />
+                    <ConfirmButton armed=arm label="Remove list" confirm_label="Remove list?" on_confirm=remove />
                 </span>
                 <Menu label=menu_label icon="dots" fixed=true>
                     <MenuItem on_select=update_now>"Update now"</MenuItem>
@@ -332,16 +364,18 @@ fn AddListModal(open: RwSignal<bool>, on_added: Callback<()>) -> impl IntoView {
                 Ok(_) => {
                     nudge_build_poll();
                     app.success(format!("Added {n}"));
-                    url.set(String::new());
-                    name.set(String::new());
-                    allow.set(false);
-                    trusted.set(false);
-                    open.set(false);
+                    url.try_set(String::new());
+                    name.try_set(String::new());
+                    allow.try_set(false);
+                    trusted.try_set(false);
+                    open.try_set(false);
                     on_added.run(());
                 }
-                Err(e) => error.set(Some(e.text())),
+                Err(e) => {
+                    error.try_set(Some(e.text()));
+                }
             }
-            busy.set(false);
+            busy.try_set(false);
         });
     };
     view! {
@@ -358,9 +392,8 @@ fn AddListModal(open: RwSignal<bool>, on_added: Callback<()>) -> impl IntoView {
             </div>
             <div class="field">
                 <label for="al-fmt">"Format"</label>
-                <select id="al-fmt" class="select" on:change=move |ev| format.set(event_target_value(&ev))>
-                    {FORMATS.iter().map(|f| view! { <option value=*f>{*f}</option> }).collect_view()}
-                </select>
+                <Select id="al-fmt" options=plain_options(FORMATS) value=format
+                    on_change=Callback::new(move |v: String| format.set(v)) />
                 <span class="hint">"auto detects the format from the content."</span>
             </div>
             <div class="srow">
@@ -418,7 +451,10 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
     let collapsed = app.collapsed;
     Effect::new(move |_| {
         collapsed.track();
-        Timeout::new(250, move || narrow.set(list_narrow())).forget();
+        Timeout::new(250, move || {
+            narrow.try_set(list_narrow());
+        })
+        .forget();
     });
 
     // Cursor-paged feed of lists.
@@ -576,7 +612,9 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
                     value=q.get_untracked()
                     on:input=move |ev| {
                         let v = event_target_value(&ev);
-                        debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                        debounce.set_value(Some(Timeout::new(150, move || {
+                            q.try_set(v);
+                        })));
                     }
                 />
             </div>
@@ -588,12 +626,7 @@ pub fn ListsTab(watch: BuildWatch) -> impl IntoView {
                 counts=status_counts
                 on_change=Callback::new(move |v: String| mode.set(v))
             />
-            <select class="select" aria-label="Sort" prop:value=move || sort.get()
-                on:change=move |ev| sort.set(event_target_value(&ev))>
-                <option value="name">"Sort: Name"</option>
-                <option value="rules">"Sort: Most rules"</option>
-                <option value="updated">"Sort: Last updated"</option>
-            </select>
+            <Select label="Sort" options=pair_options(&[("name", "Sort: Name"), ("rules", "Sort: Most rules"), ("updated", "Sort: Last updated")]) value=sort on_change=Callback::new(move |v: String| sort.set(v)) />
             <span class="tbr">
                 <button type="button" class="btn" on:click=update_all>"Update all"</button>
                 <button type="button" class="btn" on:click=move |_| show_add.set(true)>"Add by URL"</button>

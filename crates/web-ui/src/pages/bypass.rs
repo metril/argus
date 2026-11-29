@@ -1,5 +1,6 @@
 //! Bypass: Argus lists, fail-safe banner, your entries (vlist), subscriptions.
 
+use crate::components::select::{pair_options, Select};
 use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
@@ -441,7 +442,9 @@ pub fn BypassPage() -> impl IntoView {
                                 on:input=move |ev| {
                                     let v = event_target_value(&ev);
                                     q_in.set(v.clone());
-                                    debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                                    debounce.set_value(Some(Timeout::new(150, move || {
+                                        q.try_set(v);
+                                    })));
                                 } />
                         </div>
                         <div class="seg" role="radiogroup" aria-label="Filter by mode">
@@ -453,10 +456,7 @@ pub fn BypassPage() -> impl IntoView {
                                 </button>
                             }).collect_view()}
                         </div>
-                        <select class="select" aria-label="Sort" prop:value=move || sort.get() on:change=move |ev| sort.set(event_target_value(&ev))>
-                            <option value="az">"A to Z"</option>
-                            <option value="recent">"Recent"</option>
-                        </select>
+                        <Select label="Sort" options=pair_options(&[("az", "A to Z"), ("recent", "Recent")]) value=sort on_change=Callback::new(move |v: String| sort.set(v)) />
                     </div>
                 </div>
                 <Show
@@ -497,7 +497,7 @@ pub fn BypassPage() -> impl IntoView {
                                                 });
                                             })
                                         />
-                                        <ConfirmButton label="Delete" confirm_label="Delete?" on_confirm=Callback::new(move |()| {
+                                        <ConfirmButton label="Delete" confirm_label="Delete entry?" on_confirm=Callback::new(move |()| {
                                             let id = id2.clone();
                                             wasm_bindgen_futures::spawn_local(async move {
                                                 match ApiClient::new().delete_bypass_entry(&id).await {
@@ -610,7 +610,7 @@ pub fn BypassPage() -> impl IntoView {
                                             }
                                         });
                                     }>"Update"</button>
-                                    <ConfirmButton label="Delete" confirm_label="Delete?" on_confirm=Callback::new(move |()| {
+                                    <ConfirmButton label="Delete" confirm_label="Delete subscription?" on_confirm=Callback::new(move |()| {
                                         let id = id3.clone();
                                         wasm_bindgen_futures::spawn_local(async move {
                                             match ApiClient::new().delete_bypass_subscription(&id).await {
