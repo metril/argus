@@ -3013,16 +3013,17 @@ impl ProxyContext {
                     cos.injected_script = format!("{js}\n{}", cos.injected_script);
                 }
                 // Extended CSS the engine rejected goes to the in-page procedural evaluator.
-                for (selector, style) in &transforms.procedural {
+                for (selector, style, media) in &transforms.procedural {
                     let action = match style {
                         Some(s) if is_remove_style(s) => serde_json::json!({"type": "remove"}),
                         Some(s) => serde_json::json!({"type": "style", "arg": s}),
                         None => serde_json::json!({"type": "hide"}),
                     };
-                    cos.procedural_actions.push(
-                        serde_json::json!({"selector": [{"type": "css-selector", "arg": selector}], "action": action})
-                            .to_string(),
-                    );
+                    let mut item = serde_json::json!({"selector": [{"type": "css-selector", "arg": selector}], "action": action});
+                    if let Some(m) = media {
+                        item["media"] = serde_json::Value::String(m.clone());
+                    }
+                    cos.procedural_actions.push(item.to_string());
                 }
                 // Scriptlet calls from extended rules (generic `##+js()`, AdGuard-only ones): the
                 // resource library's code when it has the scriptlet, else the page runtime's own.

@@ -21,12 +21,18 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use abp::PreTokens;
-pub(crate) use abp::{convert_line, preprocess_trace, Pre, Rule};
+pub(crate) use abp::{convert_line_for, preprocess_trace, Pre, Rule};
 pub use abp::{
-    find_includes, preprocess_and_meta, preprocess_and_meta_for, split_cosmetic,
-    split_option_tokens, split_options, split_pipe_tokens, Cosmetic, Origin,
+    find_includes, mp4_conflict, preprocess_and_meta, preprocess_and_meta_for, split_cosmetic,
+    split_option_tokens, split_options, split_pipe_tokens, ubo_option_misuse, Cosmetic, Origin,
 };
-pub use ext::{classify_rejected, scriptlet_alias_table, ExtKind, ExtRule};
+pub(crate) use ext::scriptlet_target;
+pub use ext::{
+    classify_rejected, is_css_injection, is_mapped_abp_snippet, mapped_abp_snippet_names,
+    parse_abp_snippets, scriptlet_alias_table, scriptlet_arg_shape_names, scriptlet_arg_text,
+    scriptlet_call_text, scriptlet_needs_adguard_code, translate_snippet_args, ExtKind, ExtRule,
+    SnippetCall,
+};
 pub use iplist::{IpRange, IpSet};
 
 /// Bumped whenever conversion output could change for the same input, or what a build stores per
@@ -38,7 +44,18 @@ pub use iplist::{IpRange, IpSet};
 ///
 /// 10: `$popunder` rules are parsed and stored as enforced extended rules (judged through the
 /// extension bridge), so stored extended-rule states change.
-pub const CONVERTER_VERSION: u32 = 10;
+///
+/// 11: AdGuard `#%#//scriptlet()` names without an endorsed uBO equivalent are rewritten to
+/// `+js(ag:<name>)` (AdGuard's own code) instead of being handed off as unsupported; endorsed
+/// names switch to it when a rule's arguments use something uBO's scriptlet reads differently
+/// (`scriptlet_arg_shape_names`); empty scriptlet arguments keep their position.
+///
+/// 12: Adblock Plus snippets (`#$#name args; name2 args`) with an AdGuard `abp-` equivalent are
+/// rewritten to `+js(...)` scriptlet calls (one per snippet) instead of being handed off; network
+/// options `strict-first-party`, `strict-third-party`, `queryprune`, `beacon`, `rewrite=`,
+/// `responseheader` and `mp4` are read as their canonical forms; rules shorter than 4 characters
+/// are dropped from raw AdGuard lists.
+pub const CONVERTER_VERSION: u32 = 12;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

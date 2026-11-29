@@ -47,9 +47,49 @@ pub fn is_safe_style(css: &str) -> bool {
     true
 }
 
+/// Longest accepted media query.
+const MAX_MEDIA_LEN: usize = 256;
+
+/// Is `q` a media query (the text between `@media` and `{`) that is safe to put in an at-rule?
+/// Only the characters media queries are made of (no block delimiters, comments, escapes, nested
+/// at-rules, `<`, quotes or URLs) are accepted.
+pub fn is_safe_media_query(q: &str) -> bool {
+    let q = q.trim();
+    !q.is_empty()
+        && q.len() <= MAX_MEDIA_LEN
+        && q.chars()
+            .all(|c| c.is_ascii_alphanumeric() || " ()-:,.%/>=_".contains(c))
+        && !q.contains("/*")
+        && !q.to_ascii_lowercase().contains("url(")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_safe_style;
+    use super::{is_safe_media_query, is_safe_style};
+
+    #[test]
+    fn media_queries() {
+        for ok in [
+            "(min-width: 100px)",
+            "screen and (max-width: 48rem), print",
+            "(min-aspect-ratio: 16/9)",
+            "(width >= 600px)",
+        ] {
+            assert!(is_safe_media_query(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "(a){}",
+            "@import x",
+            "(a) /* c */",
+            "x\\y",
+            "(a)<b",
+            "url(x)",
+            "'a'",
+        ] {
+            assert!(!is_safe_media_query(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn accepts_plain_declarations() {

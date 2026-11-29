@@ -1989,6 +1989,7 @@ dependencies = [
  "oxc_ast",
  "oxc_parser",
  "oxc_span",
+ "proptest",
  "psl",
  "rayon",
  "regex",
@@ -2000,6 +2001,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

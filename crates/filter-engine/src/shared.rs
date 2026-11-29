@@ -410,11 +410,19 @@ impl SharedEngine {
     /// `##+js(...)`). Trust is the caller's business: the extended-rule index only hands over
     /// `trusted-*` scriptlets from trusted lists.
     pub fn scriptlet_script(&self, name: &str, args: &[String], trusted: bool) -> Option<String> {
-        let mut call = name.trim().trim_end_matches(".js").to_string();
-        for a in args {
-            call.push_str(", ");
-            call.push_str(&a.replace(',', "\\,"));
+        if let Some(js) = self.scriptlet_call(name, args, trusted) {
+            return Some(js);
         }
+        // An AdGuard spelling the converter did not rewrite (the rule came in as written): the
+        // same route as the converter takes (endorsed uBO alias, uBO's own name, else `ag:`).
+        let rest: Vec<&str> = args.iter().map(String::as_str).collect();
+        let target = crate::formats::scriptlet_target(name, &rest)?;
+        (target != name.trim()).then(|| self.scriptlet_call(&target, args, trusted))?
+    }
+
+    fn scriptlet_call(&self, name: &str, args: &[String], trusted: bool) -> Option<String> {
+        let call =
+            crate::formats::scriptlet_call_text(name.trim().trim_end_matches(".js"), args).ok()?;
         let key = format!("{}{call}", if trusted { "T" } else { "U" });
         {
             let c = self

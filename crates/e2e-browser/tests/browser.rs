@@ -943,6 +943,212 @@ async fn bundled_ubo_set_constant_runs() {
     .await;
 }
 
+// ---- AdGuard scriptlets (bundled `ag:` functions) -----------------------------------------------
+
+/// AdGuard's own scriptlet code runs in the page's main world, before the page's first script,
+/// through the same injection path as the uBO ones. The rules are in the form the converter writes
+/// for `#%#//scriptlet('<name>', ...)`: a mutator (`trusted-json-set`), a network stub
+/// (`trusted-prevent-xhr`), an ad-library stub (`googletagservices-gpt`), a constructor guard
+/// (`prevent-constructor`), a global setter (`set-popads-dummy`), `noeval`, a DOM remover
+/// (`remove-in-shadow-dom`), and a string rewrite whose effect doubles if it ever runs twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adguard_scriptlets_run_in_the_page() {
+    let rules = [
+        "csp.test##+js(ag:trusted-json-set, JSON.parse, a.b, 5)",
+        "csp.test##+js(ag:trusted-prevent-xhr, /stubbed.json, literal body)",
+        "csp.test##+js(ag:googletagservices-gpt)",
+        "csp.test##+js(ag:prevent-constructor, ResizeObserver)",
+        "csp.test##+js(ag:set-popads-dummy)",
+        "csp.test##+js(ag:trusted-json-set, JSON.parse, s, replace:/a/aa/)",
+        "csp.test##+js(ag:noeval)",
+        "csp.test##+js(ag:remove-in-shadow-dom, .ad, #host)",
+        // An endorsed name whose argument shape only AdGuard's code reads (`valueWrapper`, with an
+        // empty `stack` before it).
+        "csp.test##+js(ag:set-constant, __sc, true, , asFunction)",
+    ];
+    let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
+        return;
+    };
+    run_known("adguard_scriptlets_run_in_the_page", async move {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><div id=host></div><script>\
+                 var r = window.__r = {};\
+                 r.json = JSON.parse('{\"a\":{\"b\":1}}').a.b;\
+                 r.gpt = typeof (window.googletag && googletag.pubads);\
+                 r.popads = typeof window.PopAds;\
+                 r.s = JSON.parse('{\"s\":\"a\"}').s;\
+                 r.eval = String(eval('1+1'));\
+                 r.sc = typeof window.__sc + ':' + (typeof window.__sc === 'function' && window.__sc());\
+                 r.ro = 0;\
+                 new ResizeObserver(function(){ r.ro++ }).observe(document.body);\
+                 var sh = document.getElementById('host').attachShadow({mode:'open'});\
+                 sh.innerHTML = '<p class=ad>x</p><p class=keep>y</p>';\
+                 var x = new XMLHttpRequest(); x.open('GET', '/stubbed.json');\
+                 x.onloadend = function(){ r.xhr = x.responseText; };\
+                 x.send();\
+                 </script>",
+            ),
+        );
+        s.origin
+            .route("/stubbed.json", MockResponse::html("real body"));
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "xhr stub and shadow removal",
+            "window.__r && window.__r.xhr !== undefined && \
+             !document.getElementById('host').shadowRoot.querySelector('.ad')",
+        )
+        .await;
+        // A real ResizeObserver reports the body at once; give it two frames to be sure.
+        s.eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            .await;
+        let r = s.eval("JSON.stringify(window.__r)").await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert_eq!(r["json"], 5, "{r}");
+        assert_eq!(r["gpt"], "function", "{r}");
+        assert_eq!(r["ro"], 0, "the constructor's callback must never run: {r}");
+        assert_eq!(r["popads"], "object", "{r}");
+        assert_eq!(r["eval"], "undefined", "{r}");
+        assert_eq!(r["xhr"], "literal body", "{r}");
+        assert_eq!(r["s"], "aa", "{r}");
+        assert_eq!(r["sc"], "function:true", "{r}");
+        // Running the whole scriptlet bundle again must not wrap `JSON.parse` a second time: the
+        // functions guard themselves with `uniqueId + name + args` on `Window.prototype`.
+        let again = s
+            .eval(
+                "fetch(document.querySelector('script[src*=\"__adblock__/s/\"]').src)\
+                 .then(r => r.text()).then(t => { new Function(t)(); \
+                 return JSON.parse('{\"s\":\"a\"}').s })",
+            )
+            .await;
+        assert_eq!(again, "aa", "the once-per-document guard");
+        // The guard leaves its keys on `Window.prototype.toString`; none may name the product,
+        // here or anywhere on `window`. They carry a random per-process id.
+        let own = s
+            .eval(
+                "JSON.stringify([].concat(\
+                 Object.getOwnPropertyNames(Window.prototype.toString),\
+                 Object.getOwnPropertySymbols(Window.prototype.toString).map(String),\
+                 Object.getOwnPropertyNames(window),\
+                 Object.getOwnPropertyNames(Window.prototype)))",
+            )
+            .await;
+        let own: Vec<String> = serde_json::from_str(own.as_str().unwrap()).unwrap();
+        // `__argusRuntime` is the friendly-frame runtime hook of the boot script (proxy-core
+        // inject.rs `RT_JS`), older than and separate from the scriptlet guard.
+        let argus: Vec<&String> = own
+            .iter()
+            .filter(|n| n.to_lowercase().contains("argus") && *n != "__argusRuntime")
+            .collect();
+        assert!(argus.is_empty(), "page-visible Argus marker: {argus:?}");
+        let keys = s
+            .eval("Object.getOwnPropertyNames(Window.prototype.toString).filter(n => /^[0-9a-f]{32}/.test(n)).length")
+            .await;
+        assert!(keys.as_u64().unwrap() >= 8, "the guard ran: {keys}");
+        assert_eq!(
+            s.eval("document.getElementById('host').shadowRoot.querySelectorAll('.keep').length")
+                .await,
+            1
+        );
+        s.assert_clean().await;
+        s.finish().await;
+    })
+    .await;
+}
+
+// ---- Adblock Plus snippets ----------------------------------------------------------------------------
+
+/// One `#$#` rule with two snippets (`;` between them, one with a quoted argument): each becomes its
+/// own scriptlet call and runs in the page before the page's own scripts. A third snippet nothing
+/// implements is handed off and does nothing, without disturbing the other two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abp_snippets_run_in_the_page() {
+    let rules = [
+        "csp.test#$#abort-on-property-read abpA; json-prune 'pruned.k'; hide-if-contains x",
+        "csp.test#$#override-property-read abpB false",
+        "csp.test##+js(set-constant, abpC, true)",
+    ];
+    let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
+        return;
+    };
+    run_known("abp_snippets_run_in_the_page", async move {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><script>\
+                 var r = window.__r = {};\
+                 try { window.abpA; r.a = 'read'; } catch (e) { r.a = 'threw'; }\
+                 r.json = JSON.stringify(JSON.parse('{\"pruned\":{\"k\":1,\"j\":2}}'));\
+                 r.b = String(window.abpB); r.c = String(window.abpC);\
+                 </script>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "page script ran",
+            "window.__r && window.__r.b !== undefined",
+        )
+        .await;
+        let r = s.eval("JSON.stringify(window.__r)").await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert_eq!(r["a"], "threw", "abort-on-property-read: {r}");
+        assert_eq!(r["json"], "{\"pruned\":{\"j\":2}}", "json-prune: {r}");
+        assert_eq!(r["b"], "false", "override-property-read: {r}");
+        s.assert_clean().await;
+        s.finish().await;
+    })
+    .await;
+}
+
+// AdGuard's CSS injection under a media query (`#$#@media (q) { sel { style } }`): the style
+// applies only while the query matches. Two same-origin frames of different widths stand in for
+// two viewport sizes; each rule applies in one of them only.
+browser_test!(
+    css_injection_applies_only_when_the_media_query_matches,
+    [
+        "csp.test#$#@media (min-width: 700px) { #wide { display: none !important; } }",
+        "csp.test#$#@media (max-width: 500px) { #narrow { margin-top: 33px !important; } }",
+        "csp.test#$#@media (min-width: 700px) { #both { opacity: 0.5 !important; } }",
+    ],
+    |s| {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title>\
+                 <iframe id=n width=400 height=100 src='/f'></iframe>\
+                 <iframe id=w width=900 height=100 src='/f'></iframe>",
+            ),
+        );
+        s.origin.route(
+            "/f",
+            MockResponse::html(
+                "<!doctype html><title>f</title><div id=wide>a</div><div id=narrow>b</div>\
+                 <div id=both>c</div>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        let probe = "(() => { const r = {}; for (const id of ['n', 'w']) { \
+             const d = document.getElementById(id).contentDocument; \
+             if (!d || !d.getElementById('both')) return null; \
+             const c = x => getComputedStyle(d.getElementById(x)); \
+             r[id] = [c('wide').display, c('narrow').marginTop, c('both').opacity]; } \
+             return JSON.stringify(r); })()";
+        s.wait_for(
+            "the wide frame's style applied",
+            &format!("(() => {{ const p = {probe}; return p !== null && JSON.parse(p).w[0] === 'none'; }})()"),
+        )
+        .await;
+        let r = s.eval(probe).await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        // narrow frame: min-width rules do not apply, the max-width rule does.
+        assert_eq!(r["n"], serde_json::json!(["block", "33px", "1"]), "{r}");
+        // wide frame: the min-width rules apply, the max-width one does not.
+        assert_eq!(r["w"], serde_json::json!(["none", "0px", "0.5"]), "{r}");
+        s.assert_clean().await;
+    }
+);
+
 // ---- hostile lists ---------------------------------------------------------------------------------------
 
 // An untrusted list cannot loosen the site's own Permissions-Policy (`camera=*` after the site's
