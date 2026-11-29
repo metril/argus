@@ -26,6 +26,7 @@ struct Fake {
     stores: Mutex<Vec<String>>,
     fallback: Mutex<bool>,
     outs: Mutex<Vec<tokio::sync::mpsc::Sender<ExtOut>>>,
+    sessions: std::sync::atomic::AtomicUsize,
 }
 
 const SID: &str = "0123456789abcdef0123456789abcdef";
@@ -37,6 +38,9 @@ impl ExtBridge for Fake {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         self.outs.lock().push(tx);
         (7, SID.into(), rx)
+    }
+    fn session_count(&self) -> usize {
+        self.sessions.load(std::sync::atomic::Ordering::Relaxed)
     }
     async fn on_text(&self, _s: u64, t: &str) {
         self.texts.lock().push(t.into());
@@ -1189,4 +1193,75 @@ async fn provenance_pages_by_sequence_without_gaps_filters_by_site_and_limits() 
     assert_eq!(v["records"].as_array().unwrap().len(), 1);
     let v = get("?limit=999999".into()).await;
     assert_eq!(v["records"].as_array().unwrap().len(), 25);
+}
+
+/// The state of the `$popunder` and `$popup` rule of a one-list profile, as the lines API shows.
+async fn pop_states(ctx: &TestContext) -> (String, String) {
+    let mut l =
+        filter_engine::FilterList::new("p".into(), "p".into(), "https://127.0.0.1:1/p.txt".into());
+    l.enabled = true;
+    l.format = filter_engine::ListFormat::Abp;
+    ctx.state.filter_store.upsert(&l).unwrap();
+    ctx.state
+        .filter_store
+        .put_content(
+            "p",
+            "||u.test^$popunder\n||v.test^$popup\n||w.test^$replace=/a/b/\n",
+        )
+        .unwrap();
+    ctx.state.list_service.reload_now().await;
+    let admin = ctx.admin().await;
+    let v: Value = admin
+        .get("/api/v1/lists/p/lines?status=extended")
+        .await
+        .json();
+    let st = |kind: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["kind"] == kind)
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    (st("popunder"), st("popup"))
+}
+
+#[tokio::test]
+async fn popunder_state_needs_extension_without_session() {
+    let ctx = TestContext::new().await.unwrap();
+    let fake = Arc::new(Fake::default());
+    let _ = ctx.state.ext.set(fake);
+    assert_eq!(
+        pop_states(&ctx).await,
+        ("needs_extension".into(), "needs_extension".into())
+    );
+}
+
+#[tokio::test]
+async fn active_with_session() {
+    let ctx = TestContext::new().await.unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.sessions.store(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = ctx.state.ext.set(fake);
+    assert_eq!(
+        pop_states(&ctx).await,
+        ("enforced".into(), "enforced".into())
+    );
+}
+
+#[tokio::test]
+async fn turned_off_when_setting_off() {
+    let ctx = TestContext::new().await.unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.sessions.store(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = ctx.state.ext.set(fake);
+    ctx.state.proxy_state.config.write().proxy.close_popups = false;
+    // `$popup` still blocks the document itself, so only `$popunder` is off
+    assert_eq!(
+        pop_states(&ctx).await,
+        ("turned_off".into(), "enforced".into())
+    );
 }

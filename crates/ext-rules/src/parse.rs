@@ -453,6 +453,8 @@ pub(crate) struct NetMatch {
     pub methods_in: Vec<String>,
     pub methods_out: Vec<String>,
     pub popup: bool,
+    /// `$popunder`: matches only the pop-under check (the opener's new URL).
+    pub popunder: bool,
     /// `$ipaddress=`: matches only with a known upstream address.
     pub ip: Option<IpCond>,
     /// `$cname`: matches the CNAME-uncloaked hostname, never the request's own.
@@ -650,6 +652,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     let mut deny: Vec<String> = Vec::new();
     let (mut m_in, mut m_out) = (Vec::new(), Vec::new());
     let mut popup = false;
+    let mut popunder = false;
     let mut ip: Option<IpCond> = None;
     let mut cname = false;
     let mut scope_mask = 0u32;
@@ -721,10 +724,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             }
             // `reason=` is a free-text note for list maintainers.
             "reason" => {}
-            "popunder" => return Err(RuleError::NotApplicable(
-                "$popunder needs the browser's window and opener state, which a proxy cannot see"
-                    .into(),
-            )),
+            "popunder" => popunder = !neg,
             "ipaddress" => {
                 if neg {
                     return inv("$ipaddress cannot be negated");
@@ -926,10 +926,10 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             }
         }
     };
-    // `$popup` only fires for popup navigations; it implies the document type.
+    // `$popup` / `$popunder` only fire for their own checks; it implies the document type.
     let is_block = matches!(action, Action::Block | Action::Redirect { .. })
         || matches!(&action, Action::Disable { mask } if mask & BLOCK != 0);
-    let types = if popup {
+    let types = if popup || popunder {
         T_DOC
     } else {
         let base = if incl != 0 {
@@ -958,6 +958,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
         methods_in: m_in,
         methods_out: m_out,
         popup,
+        popunder,
         ip,
         cname,
     };

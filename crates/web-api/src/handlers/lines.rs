@@ -196,7 +196,37 @@ fn status_of(r: &Record) -> &'static str {
     }
 }
 
-fn line_of(c: &Classified, r: &Record) -> ListLine {
+/// What the live extension bridge and the `close_popups` setting change about the pop-up rules:
+/// they act only through the browser extension, so the index's `enforced` is not the whole story.
+#[derive(Clone, Copy)]
+struct PopState {
+    /// An extension session is connected.
+    extension: bool,
+    /// `proxy.close_popups`.
+    close: bool,
+}
+
+impl PopState {
+    fn of(state: &AppState) -> Self {
+        Self {
+            extension: state.ext.get().is_some_and(|e| e.session_count() > 0),
+            close: state.proxy_state.config.read().proxy.close_popups,
+        }
+    }
+
+    /// The state to report for an `enforced` rule of `kind`, when it is not simply active:
+    /// `$popunder` rules do nothing with the setting off, and neither kind does anything without
+    /// a connected extension (a `$popup` rule still blocks the document itself, not the tab).
+    fn state_for(self, kind: Option<&str>) -> Option<&'static str> {
+        match kind {
+            Some("popunder") if !self.close => Some("turned_off"),
+            Some("popup" | "popunder") if !self.extension => Some("needs_extension"),
+            _ => None,
+        }
+    }
+}
+
+fn line_of(c: &Classified, r: &Record, pop: PopState) -> ListLine {
     let other = matches!(r.kind, Kind::Duplicate | Kind::Covered)
         .then(|| c.list_name(r.other).map(|n| display_id(n).to_string()))
         .flatten();
@@ -205,7 +235,13 @@ fn line_of(c: &Classified, r: &Record) -> ListLine {
         status: status_of(r).into(),
         rule: c.rule(r).trim().to_string(),
         kind: r.ext_kind.map(|k| k.as_str().to_string()),
-        state: r.ext_state().map(|s: ExtState| s.as_str().to_string()),
+        state: r.ext_state().map(|s: ExtState| {
+            let kind = r.ext_kind.map(|k| k.as_str());
+            match pop.state_for(kind) {
+                Some(p) if s == ExtState::ENFORCED => p.to_string(),
+                _ => s.as_str().to_string(),
+            }
+        }),
         reason: match r.kind {
             Kind::Disabled => Some("disabled by a $badfilter rule".to_string()),
             _ => c.reason(r).map(str::to_string),
@@ -386,8 +422,12 @@ async fn lines_for(
         let at = picked.first().copied().unwrap_or(c.records.len());
         encode_cursor(generation, &c.digest, at, true)
     });
+    let pop = PopState::of(&state);
     Ok(Json(ListLinesPage {
-        items: picked.iter().map(|&i| line_of(&c, &c.records[i])).collect(),
+        items: picked
+            .iter()
+            .map(|&i| line_of(&c, &c.records[i], pop))
+            .collect(),
         total,
         limit: limit as u32,
         has_more: next_cursor.is_some(),

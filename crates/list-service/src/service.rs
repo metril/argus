@@ -14,7 +14,7 @@ use chrono::Utc;
 use common::net_policy::{control_plane_client, is_refusal, NetPolicy};
 use filter_engine::{
     build_set_checked, formats::find_includes, try_build_engine, FilterList, ListFormat, ListInput,
-    ListReport, SharedEngine,
+    ListReport, Origin, SharedEngine,
 };
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -122,6 +122,17 @@ pub(crate) struct BuildInput {
     pub(crate) content: String,
     pub(crate) includes: HashMap<String, String>,
     pub(crate) digest: String,
+    /// URL the list is fetched from (decides its preprocessor tokens); `None` for custom rules.
+    pub(crate) source_url: Option<String>,
+}
+
+impl BuildInput {
+    /// Preprocessor origin of the list (custom rules are uBO origin).
+    pub(crate) fn origin(&self) -> Origin {
+        self.source_url
+            .as_deref()
+            .map_or(Origin::Ubo, Origin::of_url)
+    }
 }
 
 /// Stamp [`ExtRule::trusted`] on every rule of a trusted list.
@@ -725,6 +736,7 @@ impl ListService {
                 format: i.format,
                 allowlist: i.allowlist,
                 trusted: i.trusted,
+                origin: i.origin(),
                 digest: &i.digest,
             })
             .collect();
@@ -750,6 +762,7 @@ impl ListService {
                 format: l.format,
                 allowlist: l.allowlist,
                 trusted: l.trusted,
+                origin: Origin::of_url(&l.url),
                 digest: d,
             })
             .collect();
@@ -782,6 +795,7 @@ impl ListService {
             digest: Self::custom_digest(Some(&c)),
             content: c,
             includes: HashMap::new(),
+            source_url: None,
         })
     }
 
@@ -807,6 +821,7 @@ impl ListService {
             content,
             includes,
             digest,
+            source_url: Some(list.url.clone()),
         }
     }
 
@@ -833,6 +848,7 @@ impl ListService {
                         format: i.format,
                         allowlist: i.allowlist,
                         trusted: i.trusted,
+                        origin: i.origin(),
                     },
                 )
             })
@@ -849,6 +865,7 @@ impl ListService {
                     allowlist: i.allowlist,
                     trusted: i.trusted,
                     includes: i.includes,
+                    source_url: i.source_url,
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);
@@ -1013,6 +1030,7 @@ impl ListService {
                                 format: l.format,
                                 allowlist: l.allowlist,
                                 trusted: l.trusted,
+                                origin: Origin::of_url(&l.url),
                             },
                         ))
                     })
@@ -1025,6 +1043,7 @@ impl ListService {
                             format: ListFormat::Abp,
                             allowlist: false,
                             trusted: true,
+                            origin: Origin::Ubo,
                         },
                     );
                 }
@@ -1516,6 +1535,27 @@ mod tests {
             count_rules("##.ad\n#?#div:has(a)\n#$#a{x:y}\n#%#//scriptlet('x')\n"),
             4
         );
+    }
+
+    #[test]
+    fn engine_key_follows_the_origin_class_of_the_url_not_the_url() {
+        let key = |url: &str| {
+            ListService::key_of(&[BuildInput {
+                id: "a".into(),
+                format: ListFormat::Auto,
+                allowlist: false,
+                trusted: false,
+                content: String::new(),
+                includes: HashMap::new(),
+                digest: "same".into(),
+                source_url: Some(url.into()),
+            }])
+        };
+        let ubo = key("https://example.org/a.txt");
+        assert_eq!(ubo, key("https://mirror.example/other.txt"));
+        let ag = key("https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/a.txt");
+        assert_ne!(ubo, ag);
+        assert_eq!(ag, key("https://filters.adguard.com/a.txt"));
     }
 
     #[tokio::test]

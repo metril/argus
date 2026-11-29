@@ -371,10 +371,11 @@ fn ip_ranges_collected_not_hostname_rules() {
 #[test]
 fn preprocessor_environment() {
     let (text, meta) = preprocess_and_meta(&fixture("ubo.txt"), &includes());
-    assert!(text.contains("||not-chromium.example^"));
+    // uBO's environment: env_chromium is true, so its `!#else` branch is not taken.
+    assert!(text.contains("||chromium-only.example^"));
     assert!(text.contains("||ublock.example^"));
     assert!(text.contains("||included.example^"));
-    assert!(!text.contains("chromium-only") && !text.contains("adguard-or-mobile"));
+    assert!(!text.contains("||not-chromium.example^") && !text.contains("adguard-or-mobile"));
     assert_eq!(meta.title.as_deref(), Some("uBO list"));
     // `!#include` loops are bounded.
     let looped = HashMap::from([(
@@ -464,7 +465,13 @@ fn scriptlet_translation() {
     // Every alias in the table is syntactically well-formed.
     for (ag, ubo) in scriptlet_alias_table() {
         let c = one(&format!("a.example#%#//scriptlet('{ag}', 'x')"));
-        assert_eq!(lines(&c), [format!("a.example##+js({ubo}, x)")], "{ag}");
+        // (a name whose one-argument form uBO reads differently runs AdGuard's own code)
+        let target = if filter_engine::formats::scriptlet_needs_adguard_code(ag, &["x"]) {
+            format!("ag:{ag}")
+        } else {
+            ubo.to_string()
+        };
+        assert_eq!(lines(&c), [format!("a.example##+js({target}, x)")], "{ag}");
     }
 }
 
@@ -515,6 +522,12 @@ fn ext_classification_per_kind() {
         ("||a.example^$method=post", ExtKind::Method),
         ("||a.example^$popup", ExtKind::Popup),
         ("||a.example^$popup,domain=x.example", ExtKind::Popup),
+        ("||a.example^$popunder", ExtKind::Popunder),
+        ("*$popunder,3p,domain=txxx.*", ExtKind::Popunder),
+        (
+            "@@||a.example^$popunder,domain=x.example",
+            ExtKind::Popunder,
+        ),
         ("example.com##^script:has-text(ad)", ExtKind::HtmlFilter),
         (
             "example.com$$script[tag-content=\"ad\"]",

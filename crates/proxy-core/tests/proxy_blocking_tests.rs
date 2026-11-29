@@ -61,6 +61,7 @@ fn test_config(proxy_port: u16) -> ProxyConfig {
             transparent_port: None,
             ext_port: None,
             block_response: Default::default(),
+            close_popups: true,
             tls_passthrough_hosts: Vec::new(),
             block_private_destinations: false,
             allowed_destinations: Vec::new(),

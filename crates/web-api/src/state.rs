@@ -156,6 +156,11 @@ pub trait ExtBridge: Send + Sync {
     fn detach(&self, session: u64) {
         self.close(session);
     }
+    /// How many extension sessions are live (the Filters page reports the pop-up rules as needing
+    /// the extension while there are none).
+    fn session_count(&self) -> usize {
+        0
+    }
     async fn on_text(&self, session: u64, text: &str);
     async fn on_binary(&self, session: u64, data: Vec<u8>);
     fn close(&self, session: u64);
@@ -163,6 +168,10 @@ pub trait ExtBridge: Send + Sync {
     fn close_token(&self, token_id: &str);
     /// `{"t":"proxy","host":..,"port":..}` telling the extension where its proxy listener is.
     fn proxy_msg(&self) -> String;
+    /// `proxy.close_popups`: the extension skips pop-up checks while it is off.
+    fn close_popups(&self) -> bool {
+        true
+    }
     /// The live session whose `sid` is `sid` and that belongs to token `token_id`.
     fn session_for(&self, sid: &str, token_id: &str) -> Option<u64>;
     fn menu(

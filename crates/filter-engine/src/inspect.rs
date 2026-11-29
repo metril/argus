@@ -31,7 +31,7 @@ use crate::compile::{route, Route};
 use crate::domainset::{exact_key, push_ancestors, suffix_key, DomainSet, Scheme};
 use crate::formats::{
     classify_rejected, convert, convert_line, detect, preprocess_trace, ConvertOptions, ExtKind,
-    ExtRule, ListFormat, Pre, Rule,
+    ExtRule, ListFormat, Pre, PreTokens, Rule,
 };
 use crate::origins::RuleOrigins;
 use crate::pipeline::{
@@ -540,7 +540,11 @@ fn items_of<'a>(
     };
     let adguard = is_adguard_origin(input);
     if format.is_abp_family() || format == ListFormat::Auto {
-        let pre = preprocess_trace(content, &input.includes, input.trusted);
+        let pre = preprocess_trace(
+            content,
+            &input.includes,
+            PreTokens::new(input.origin(), input.trusted),
+        );
         let items = pre
             .par_iter()
             .flat_map_iter(|&(line, raw, p)| {
@@ -590,6 +594,7 @@ fn items_of<'a>(
             allowlist: input.allowlist,
             includes: input.includes.clone(),
             trusted: input.trusted,
+            origin: input.origin(),
             trace: true,
         },
     );

@@ -351,7 +351,8 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
   within 5 seconds, is `{"t":"hello","token":"abk_...","v":1}`. Anything else closes the socket:
   `4408` no hello in time, `4400` malformed hello, `4401` unknown, revoked or expired token (or
   disabled owner), `4403` token without the scope `userscripts:bridge`.
-* The server answers `{"t":"welcome","sid":"<32 hex>","v":1}` and then
+* The server answers `{"t":"welcome","sid":"<32 hex>","v":1,"close_popups":<bool>}` (`close_popups`
+  is `proxy.close_popups`; absent from an older server, which means on) and then
   `{"t":"proxy","host":<string|null>,"port":<int|null>}`. `sid` is a random 128-bit secret generated
   for the session and shown to nobody but the extension. When the channel drops, the session
   stays valid for 120 seconds (the extension listener keeps accepting its `sid`); a hello with
@@ -360,10 +361,74 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
   sign-out and `{"t":"bye"}` end it at once.
   `proxy` says where the extension listener (8.2) is (`port` null: it is off; `host` null: the host
   of the Argus URL the extension was configured with). The same message is sent again when the
-  setting changes.
+  setting changes. `{"t":"popups","on":<bool>}` is pushed to every session when `proxy.close_popups`
+  changes; while it is off the extension sends no `popcheck` (the `popup` report below keeps working).
 * Text frames: ext to server `{"t":"ping"}` every 20 seconds (answered `{"t":"pong"}`; the channel is
   closed after 75 seconds of silence) and `{"t":"perms","origins":[...]}` (the extension's per-host
   permissions, sent after welcome and on every change).
+* Pop-up and pop-under checks (the extension asks, the proxy answers; the proxy never starts a
+  close). A tab the extension may close for a rule is judged with `$popup` (the new tab's URL
+  against the rule, `$domain` / party against the opener's) or `$popunder` (roles swapped: the
+  opener's new URL against the rule, `$domain` / party against the new tab's; type `document`).
+  A pop-up request matches only `$popup` rules and a pop-under request only `$popunder` rules.
+  * ext to server `{"t":"popcheck","id":<u32>,"kind":"popup"|"popunder","target":<url>,"opener":<url>,
+    "opener_was":<url>?,"clicked":<bool>?,"guarded":<bool>?,"nav":"link"|"typed"|"reload"|"history"|"other"?}`. `opener` is the opener tab's top-frame URL (pop-under:
+    its new URL), `opener_was` (pop-under) its URL when the new tab was created, `clicked` true
+    when the extension saw the navigation as one the user just clicked: a trusted click on an
+    `<a href>` or `<area href>`; a link inside a shadow root (the real `href` is read through
+    `element.openOrClosedShadowRoot` in Firefox and `chrome.dom.openOrClosedShadowRoot` in Chrome, both
+    verified for closed roots; where neither exists a trusted click on a custom element counts as an
+    unknown-link click; where the root is visible but the link cannot be located the click is also an
+    unknown-link click, which keeps any tab within the window and is only ever recorded from a
+    pointer event or, for a form whose action cannot be read, dated from the gesture that caused it);
+    or a form submit (action / submitter `formAction`; a GET form matches on host and path). A
+    submit counts only with a real gesture: `navigator.userActivation.isActive` where it exists, and
+    always a trusted pointer or key event seen by the same frame within 1 s (so `requestSubmit()` or
+    a scripted `click()` on a submit button is not evidence). A pop-up also counts a click
+    inside the new tab itself. For a pop-under the verdict is sticky: once clicked, the pair stays
+    clicked while the opener's URL (no fragment) is unchanged; a new opener URL needs its own click.
+    A bridge disconnect keeps recorded clicks, and a pop-under whose opener had the guard before it
+    counts as guarded afterwards only when the guard says hello again. `guarded` (pop-under): the
+    opener had the extension's click guard; `nav` (pop-under): how the opener's navigation
+    happened. Unknown values are ignored (as if absent). Pop-ups ignore both. URLs must be `http(s)` and at
+    most 8192 bytes; a `#fragment` is dropped on arrival (the extension strips it too, and the log never
+    has one); anything malformed (or an `id` beyond 32 bits) is dropped without an answer.
+  * server to ext `{"t":"popverdict","id":<u32>,"close":<bool>}`, always, for a well-formed check.
+    `close` is true only when all of these hold: `proxy.close_popups` is on; the session's
+    documents resolved to one profile (the proxy notes the profile of every document bound to the
+    session and answers `false` once two differed, or before any document); Argus is not off for
+    the new tab, the opener, or (pop-under) the opener's earlier page (per-site switch or
+    `@@...$document`); a `$popup` / `$popunder` rule blocks and no exception wins, with the
+    request path's precedence across the base lists and the profile's own rules (an exception of
+    either cancels a block unless the block is `$important` and the exception is not, and a
+    network-engine exception cancels a non-important block); `clicked` is not true; and for a
+    pop-under `opener_was` is present, `guarded` is true and `nav` is `link` or `other` (absent or
+    unknown, `typed`, `reload`, `history` all mean `false`); neither tab's URL (nor `opener_was`) is
+    an Argus host (web UI, panel host). A pop-up check is answered only by `$popup` rules (an
+    explicit `$document` block never answers it) and a pop-under check only by `$popunder` rules;
+    exceptions keep their usual reach. Whether a
+    pop-under is cross-site is the rule's business (`3p`, `domain=`), not the proxy's. Any doubt answers `false`.
+  * ext to server `{"t":"popclosed","id":<u32>,"outcome":"removed"|"blanked"|"kept","why":
+    "rate"|"moved"|"gone"|"focus"|"clicked"|"unguarded"|"user"?}`: what the extension did. The proxy keeps
+    an answer in which a rule matched (whatever `close` said, which it also remembers: a `removed`
+    / `blanked` after `close:false` is ignored, never logged as blocked) for 10 seconds (32 per
+    session, the oldest dropped). Only a `popclosed` for such an answer is used, once: it logs a
+    request-log event with method `TAB`, type `popup` / `popunder`, the closed tab's URL, the other
+    tab's host as source, the rule and its list, the session's device as client and the action
+    Blocked for `removed` / `blanked`, Allowed for `kept`; a close also counts in the blocked
+    statistics. Unknown ids and other values are ignored.
+  * The extension waits 1500 ms for a verdict and closes nothing without `close:true`. The older
+    `{"t":"popup","url":...,"opener":...,"clicked":<bool>?}` report is sent for every new tab (and for
+    each navigation of a pop-up tab) and names the opener of a pop-up request: the proxy then judges
+    that tab's document request by `$popup` rules, once (30 s, consumed by the request). `clicked: true`
+    is the extension's click evidence at that moment (a trusted click or form submit on a link, `<area>`
+    or form whose destination is the URL, an unknown-link click in a shadow host, or a click inside
+    the pop-up tab itself): the proxy then notes nothing, and drops an earlier report for the same URL,
+    so the user's own link is served like any ordinary document (a plain `||host^` block still
+    applies). There is no wait: a report that arrives after its document request fails open (the page
+    is not blocked as a pop-up; the later `popcheck` still judges and may close it). The click message
+    of the content script is sent on `mousedown` / `submit`, ahead of the new-tab event, so clicked
+    evidence normally precedes the report.
 * Firefox event pages are suspended: the extension reconnects from an `alarms` tick every 30 seconds.
 * A token may hold at most 8 concurrent sessions (the oldest is closed with `4409`). In Chrome the
   incognito instance (manifest `incognito: "split"`) is a second client with its own session.

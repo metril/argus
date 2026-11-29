@@ -7,6 +7,7 @@
 /// persisted-engine cache key; a test checks it against `Cargo.lock`).
 pub const ADBLOCK_CRATE_VERSION: &str = "0.12.5";
 
+pub mod adguard_scriptlets;
 pub mod bundled;
 pub mod compile;
 pub mod cookie_log;
@@ -28,9 +29,15 @@ pub mod shared;
 pub mod stats;
 pub mod ubo_redirects;
 
+pub use adguard_scriptlets::{
+    adguard_snapshot_to_json, bundled_adguard_snapshot, bundled_extras_json,
+    convert_adguard_scriptlets, merge_with_bundled_extras, AdguardConversion, AdguardSnapshot,
+    AG_PREFIX,
+};
 pub use arc_swap::{self, ArcSwap};
 pub use bundled::{
-    BUNDLED_AVAILABLE, BUNDLED_REDIRECTS_JSON, BUNDLED_RESOURCES_COMMIT, BUNDLED_RESOURCES_JSON,
+    BUNDLED_ADGUARD_JSON, BUNDLED_AVAILABLE, BUNDLED_REDIRECTS_JSON, BUNDLED_RESOURCES_COMMIT,
+    BUNDLED_RESOURCES_JSON,
 };
 pub use compile::{
     compile_lists, compile_lists_checked, compile_lists_with, route_domain_rules, Compiled,
@@ -45,7 +52,7 @@ pub use events::{
 };
 pub use formats::{
     convert, detect, ConvertOptions, ConvertStats, Converted, ExtKind, ExtRule, IpRange, IpSet,
-    ListFormat, ListMeta,
+    ListFormat, ListMeta, Origin,
 };
 pub use list::{is_known_trusted_source, FilterList};
 pub use matcher::{MatchResult, RedirectResource, RequestMatcher};

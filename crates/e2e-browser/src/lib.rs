@@ -259,9 +259,21 @@ fn resources_json(which: Resources) -> String {
             .to_string()
         }
         Resources::Bundled => {
-            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../filter-engine/resources/ubo-resources.json");
-            std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../filter-engine/resources");
+            let read = |n: &str| {
+                let p = dir.join(n);
+                std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+            };
+            // The uBO library plus AdGuard's `ag:` function resources, as the service loads them
+            // (with this process's random guard id in place of the snapshot's placeholder).
+            let ag: filter_engine::AdguardSnapshot =
+                serde_json::from_str(&read("adguard-scriptlets.json")).expect("adguard snapshot");
+            let ag = ag.with_process_guard_id();
+            filter_engine::merge_resources_json(
+                &read("ubo-resources.json"),
+                &serde_json::to_string(&ag.resources).unwrap(),
+            )
+            .expect("merge resources")
         }
     }
 }
