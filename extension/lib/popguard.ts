@@ -13,6 +13,8 @@ export const GUARD_MSG = 'argusGuard';
 export const CLICK_WINDOW_MS = 5000;
 const KEEP_MS = 15_000;
 const KEEP_N = 8;
+/** A submit counts only this soon after a trusted pointer or key event. */
+const GESTURE_MS = 1000;
 /** Key of a click whose link could not be seen: it matches every URL. */
 const ANY = '*';
 const pathKey = (u: string): string => { try { const x = new URL(u); return `${x.host.toLowerCase()}${x.pathname}`; } catch { return u; } };
@@ -35,35 +37,76 @@ export function runGuard(g: any = globalThis, send?: (m: object) => void): void 
   if (already) return;
   const emit = (m: object) => (g.__argusOut ?? out)(m);
   const isLink = (n: any) => n && (n.localName === 'a' || n.localName === 'area') && typeof n.href === 'string' && n.href !== '';
-  // A closed shadow root hides its nodes from the event path; the host is then the first node.
-  const isHost = (n: any) => { try { return !!(n && (n.shadowRoot || n.openOrClosedShadowRoot || api?.dom?.openOrClosedShadowRoot?.(n))); } catch { return false; } };
   const pathOf = (ev: any): any[] => (typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target]);
+  const nowMs = (): number => { try { return (win.performance ?? g.performance ?? performance).now(); } catch { return Date.now(); } };
+  // The shadow root of an element, closed or not, where the browser lets a content script see it:
+  // `element.openOrClosedShadowRoot` (Firefox) or `dom.openOrClosedShadowRoot(element)` (Chrome).
+  const domApi = api?.dom?.openOrClosedShadowRoot;
+  const rootOf = (n: any): any => { try { return n?.openOrClosedShadowRoot ?? (typeof domApi === 'function' ? domApi.call(api.dom, n) : undefined) ?? n?.shadowRoot ?? null; } catch { return null; } };
+  const canSeeClosed = (n: any): boolean => typeof domApi === 'function' || (n != null && 'openOrClosedShadowRoot' in n);
+  // Only a real gesture (a trusted pointer or key event, seen by this frame) vouches for a submit.
+  let gesture: { at: number; kind: 'pointer' | 'key' } | undefined;
+  const note = (kind: 'pointer' | 'key') => (ev: any) => { if (ev && ev.isTrusted === true) gesture = { at: nowMs(), kind }; };
+  /** The link the pointer is over inside the (possibly closed) shadow roots under `host`, if the browser lets us look. */
+  const linkInRoots = (host: any, ev: any): any => {
+    let el = host;
+    for (let i = 0; i < 8; i++) {
+      const root = rootOf(el);
+      if (!root || typeof root.elementFromPoint !== 'function' || typeof ev.clientX !== 'number') return undefined;
+      const inner = root.elementFromPoint(ev.clientX, ev.clientY);
+      if (!inner || inner === el) return undefined;
+      const l = typeof inner.closest === 'function' ? inner.closest('a[href],area[href]') : null;
+      if (isLink(l)) return l;
+      el = inner;
+    }
+    return undefined;
+  };
+  /** Whether the first node of the path may hide a link (a shadow host whose content the page keeps closed). */
+  const maybeHidden = (n: any): boolean => {
+    if (!n) return false;
+    if (rootOf(n)) return true;
+    // No way to look into roots at all: a custom element is the only shape that can hide one.
+    return !canSeeClosed(n) && typeof n.localName === 'string' && n.localName.includes('-');
+  };
   const on = (ev: any) => {
     if (!ev || ev.isTrusted !== true) return;
     try {
       const path = pathOf(ev);
       const a = path.find(isLink);
       if (a) emit({ [GUARD_MSG]: 'click', href: a.href });
-      // The link cannot be seen (closed shadow root): any link may have been pressed, so keep the opener.
-      else if (isHost(path[0])) emit({ [GUARD_MSG]: 'click', unknown: true });
+      else if (maybeHidden(path[0])) {
+        // The pointer is over a link inside a shadow root: its real href when the browser shows it,
+        // otherwise any link may have been pressed and the opener is kept (only from a pointer event).
+        const l = linkInRoots(path[0], ev);
+        emit(l ? { [GUARD_MSG]: 'click', href: l.href } : { [GUARD_MSG]: 'click', unknown: true });
+      }
     } catch { /* ignore */ }
   };
-  // A trusted form submit (button or Enter) is a navigation the user asked for; its destination
-  // ignores the query a GET form adds, hence `loose`.
+  // A form submit the user asked for (button or Enter) is a navigation to the form's action; its
+  // destination ignores the query a GET form adds, hence `loose`. `requestSubmit()` and a scripted
+  // `click()` on a submit button also fire a trusted `submit` event, so a gesture is required:
+  // `userActivation.isActive` where it exists, and always a trusted pointer or key event within 1 s.
   const onSubmit = (ev: any) => {
     if (!ev || ev.isTrusted !== true) return;
     try {
+      const ua = win.navigator?.userActivation;
+      if (ua && ua.isActive !== true) return;
+      const age = gesture ? nowMs() - gesture.at : Infinity;
+      if (!gesture || age > GESTURE_MS || age < 0) return;
       const path = pathOf(ev);
       const f = path.find((n) => n && n.localName === 'form');
-      if (!f) { if (isHost(path[0])) emit({ [GUARD_MSG]: 'click', unknown: true }); return; }
       const sub = ev.submitter;
-      const href = typeof sub?.formAction === 'string' && sub.formAction !== '' ? sub.formAction : f.action;
-      // `form.action` is the element when a field is named "action": then the destination is unknown.
+      const href = f ? (typeof sub?.formAction === 'string' && sub.formAction !== '' ? sub.formAction : f.action) : undefined;
+      // `form.action` is the element when a field is named "action": then the destination is unknown
+      // and the gesture itself is the evidence, dated from when it happened.
       if (typeof href === 'string' && href !== '') emit({ [GUARD_MSG]: 'click', href, loose: true });
-      else emit({ [GUARD_MSG]: 'click', unknown: true });
+      else emit({ [GUARD_MSG]: 'click', unknown: true, ago: Math.max(0, Math.round(age)) });
     } catch { /* ignore */ }
   };
-  for (const t of ['mousedown', 'auxclick', 'click']) win.addEventListener?.(t, on, { capture: true, passive: true });
+  const pointer = note('pointer');
+  for (const t of ['mousedown', 'auxclick', 'click']) win.addEventListener?.(t, (ev: any) => { pointer(ev); on(ev); }, { capture: true, passive: true });
+  win.addEventListener?.('pointerdown', pointer, { capture: true, passive: true });
+  win.addEventListener?.('keydown', note('key'), { capture: true, passive: true });
   win.addEventListener?.('submit', onSubmit, { capture: true, passive: true });
 }
 
@@ -101,7 +144,7 @@ export class ClickGuard {
     else if (m[GUARD_MSG] === 'click') {
       const at = this.now();
       let c: { key: string; at: number; loose?: boolean } | undefined;
-      if (m.unknown === true) c = { key: ANY, at };
+      if (m.unknown === true) c = { key: ANY, at: typeof m.ago === 'number' && m.ago >= 0 && m.ago <= GESTURE_MS ? at - m.ago : at };
       else if (typeof m.href === 'string' && m.href.length <= 8192) c = m.loose === true ? { key: pathKey(m.href), at, loose: true } : { key: urlKey(m.href), at };
       if (c) e.clicks = [...e.clicks.filter((x) => at - x.at <= KEEP_MS), c].slice(-KEEP_N);
     }

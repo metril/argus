@@ -381,7 +381,7 @@ describe('click guard', () => {
     runGuard(win, out); runGuard(win, out);
     expect(out).toHaveBeenCalledTimes(2);
     expect(out).toHaveBeenNthCalledWith(2, { [GUARD_MSG]: 'hello' });
-    expect(win.addEventListener).toHaveBeenCalledTimes(4);
+    expect(win.addEventListener).toHaveBeenCalledTimes(6);
   });
 
   it('reports only trusted clicks on links, passively', () => {
@@ -391,7 +391,7 @@ describe('click guard', () => {
     const out = vi.fn();
     runGuard(win, out);
     expect(out).toHaveBeenCalledWith({ [GUARD_MSG]: 'hello' });
-    expect(Object.keys(listeners).sort()).toEqual(['auxclick', 'click', 'mousedown', 'submit']);
+    expect(Object.keys(listeners).sort()).toEqual(['auxclick', 'click', 'keydown', 'mousedown', 'pointerdown', 'submit']);
     expect(listeners.click![1]).toEqual({ capture: true, passive: true });
     const a = { localName: 'a', href: 'https://x.test/l' };
     listeners.mousedown![0]({ isTrusted: false, composedPath: () => [a] });
@@ -640,14 +640,17 @@ describe('Bridge popcheck', () => {
 });
 
 const click = (href: string) => ({ [GUARD_MSG]: 'click', href });
-function guardWin() {
+function guardWin(extra: any = {}) {
   const ls: Record<string, Function> = {};
-  const win: any = { top: null, addEventListener: (t: string, f: Function) => { ls[t] = f; } };
+  let t = 5000;
+  const win: any = { top: null, addEventListener: (n: string, f: Function) => { const prev = ls[n]; ls[n] = prev ? (e: any) => { prev(e); f(e); } : f; }, performance: { now: () => t }, ...extra };
   win.top = win;
   const out = vi.fn();
   runGuard(win, out);
-  return { ls, out };
+  return { ls, out, win, adv: (ms: number) => { t += ms; } };
 }
+/** A real gesture: a trusted pointer or key event, as the browser delivers before a submit. */
+const gest = (g: ReturnType<typeof guardWin>, type = 'mousedown') => g.ls[type]!({ isTrusted: true, composedPath: () => [{ localName: 'button' }] });
 
 describe('clicked stays clicked, reconnects, clicks in the pop-up', () => {
   it('clicked_stays_clicked_while_pair_lives', async () => {
@@ -734,7 +737,7 @@ describe('what counts as a click', () => {
   });
   it('closed_shadow_click_keeps_opener', async () => {
     const g = guardWin();
-    listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'my-el', openOrClosedShadowRoot: {} }] });
+    listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'my-el', openOrClosedShadowRoot: {} }] }); // root visible, link position unknown
     expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', unknown: true });
     listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'div' }] }); // plain element: nothing
     expect(g.out).toHaveBeenCalledTimes(2);
@@ -743,6 +746,28 @@ describe('what counts as a click', () => {
     await popunder(w);
     expect(w.tabs.has(1)).toBe(true);
     expect(w.bridge.popclosed).toHaveBeenCalledWith(7, 'kept', 'clicked');
+  });
+  it('a closed root the browser exposes gives the exact href (Firefox property, Chrome dom API)', () => {
+    const inner = { localName: 'span', closest: () => ({ localName: 'a', href: 'https://ads.test/x' }) };
+    const root = { elementFromPoint: () => inner };
+    const g = guardWin();
+    listenerClick(g, { isTrusted: true, clientX: 3, clientY: 4, composedPath: () => [{ localName: 'x-ad', openOrClosedShadowRoot: root }] });
+    expect(g.out).toHaveBeenLastCalledWith(click('https://ads.test/x'));
+    const dom = { openOrClosedShadowRoot: vi.fn(() => root) };
+    const win2: any = { top: null, addEventListener: (n: string, f: Function) => { (win2.ls ??= {})[n] = f; }, chrome: undefined };
+    win2.top = win2;
+    const out2 = vi.fn();
+    runGuard({ window: win2, chrome: { dom }, addEventListener: win2.addEventListener, top: win2 } as any, out2);
+    win2.ls.click({ isTrusted: true, clientX: 3, clientY: 4, composedPath: () => [{ localName: 'x-ad' }] });
+    expect(dom.openOrClosedShadowRoot).toHaveBeenCalled();
+    expect(out2).toHaveBeenLastCalledWith(click('https://ads.test/x'));
+  });
+  it('without any API a custom element hiding its content counts as an unknown link, a plain element does not', () => {
+    const g = guardWin();
+    listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'x-ad' }] });
+    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', unknown: true });
+    listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'div' }] });
+    expect(g.out).toHaveBeenCalledTimes(2);
   });
   it('open shadow links are found through the composed path', () => {
     const g = guardWin();
@@ -754,17 +779,76 @@ describe('what counts as a click', () => {
     const form = { localName: 'form', action: 'https://shop.test/buy' };
     g.ls.submit!({ isTrusted: false, composedPath: () => [form] });
     expect(g.out).toHaveBeenCalledTimes(1);
-    g.ls.submit!({ isTrusted: true, composedPath: () => [form] }); // Enter
+    gest(g, 'mousedown');
+    g.ls.submit!({ isTrusted: true, composedPath: () => [form] });
     expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', href: 'https://shop.test/buy', loose: true });
     g.ls.submit!({ isTrusted: true, submitter: { formAction: 'https://shop.test/alt' }, composedPath: () => [form] });
     expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', href: 'https://shop.test/alt', loose: true });
     g.ls.submit!({ isTrusted: true, composedPath: () => [{ localName: 'form', action: {} }] });
-    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', unknown: true });
+    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', unknown: true, ago: 0 });
     // a GET form lands on action + query: still the clicked destination
     const w = world();
     w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', href: 'https://ads.test/x', loose: true });
     await popunder(w, 'https://ads.test/x?q=1');
     expect(w.tabs.has(1)).toBe(true);
+  });
+  it('enter_key_submit_counts', () => {
+    const g = guardWin({ navigator: { userActivation: { isActive: true } } });
+    gest(g, 'keydown');
+    g.adv(40);
+    g.ls.submit!({ isTrusted: true, composedPath: () => [{ localName: 'form', action: 'https://shop.test/buy' }] });
+    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', href: 'https://shop.test/buy', loose: true });
+  });
+  it('scripted_request_submit_is_not_a_click', () => {
+    const form = { localName: 'form', action: 'https://shop.test/buy' };
+    // no gesture at all (trusted submit from requestSubmit)
+    const g = guardWin();
+    g.ls.submit!({ isTrusted: true, composedPath: () => [form] });
+    expect(g.out).toHaveBeenCalledTimes(1);
+    // userActivation says no
+    const h = guardWin({ navigator: { userActivation: { isActive: false } } });
+    gest(h);
+    h.ls.submit!({ isTrusted: true, composedPath: () => [form] });
+    expect(h.out).toHaveBeenCalledTimes(1);
+    // a gesture older than 1 s
+    const k = guardWin();
+    gest(k); k.adv(1500);
+    k.ls.submit!({ isTrusted: true, composedPath: () => [form] });
+    expect(k.out).toHaveBeenCalledTimes(1);
+    // an untrusted gesture does not count
+    const u = guardWin();
+    u.ls.mousedown!({ isTrusted: false, composedPath: () => [] });
+    u.ls.submit!({ isTrusted: true, composedPath: () => [form] });
+    expect(u.out).toHaveBeenCalledTimes(1);
+  });
+  it('scripted_button_click_submit_is_not_a_click', () => {
+    // button.click() fires an untrusted click, then a trusted submit: no trusted gesture was seen
+    const g = guardWin({ navigator: { userActivation: { isActive: false } } });
+    g.ls.click!({ isTrusted: false, composedPath: () => [{ localName: 'button' }] });
+    g.ls.submit!({ isTrusted: true, submitter: { formAction: 'https://ads.test/x' }, composedPath: () => [{ localName: 'form', action: 'https://ads.test/x' }] });
+    expect(g.out).toHaveBeenCalledTimes(1);
+  });
+  it('a page looping requestSubmit cannot shield a script-opened pop-under', async () => {
+    const g = guardWin();
+    const w = world();
+    for (let i = 0; i < 5; i++) {
+      g.ls.submit!({ isTrusted: true, composedPath: () => [{ localName: 'form', action: {} }] });
+      g.adv(1000);
+    }
+    expect(g.out).toHaveBeenCalledTimes(1); // hello only: nothing reaches the background
+    await popunder(w);
+    expect(w.tabs.has(1)).toBe(false);
+  });
+  it('an unreadable action after a real gesture records the wildcard dated from the gesture', () => {
+    const g = guardWin();
+    gest(g, 'keydown'); g.adv(300);
+    g.ls.submit!({ isTrusted: true, composedPath: () => [{ localName: 'form', action: {} }] });
+    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', unknown: true, ago: 300 });
+    // the background dates the wildcard from the gesture
+    const guard = new ClickGuard(() => 10_000);
+    guard.onMessage(1, 0, { [GUARD_MSG]: 'click', unknown: true, ago: 300 });
+    expect(guard.clicked(1, 'https://any.test/', 9_900)).toBe(true);
+    expect(guard.clicked(1, 'https://any.test/', 20_000)).toBe(false);
   });
   it('a form submit to another path does not keep a pop-under', async () => {
     const w = world();

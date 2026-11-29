@@ -59,12 +59,32 @@ const fm = document.getElementById('fm');
 fm.action = 'https://ads.test:' + P + '/ad';
 fm.elements.c.value = c;
 fm.onsubmit = () => { window.open('https://site-a.test:' + P + '/content?c=' + c); };
+// a custom element whose CLOSED shadow root holds the ad link (pop-under shape: the link opens
+// the content in a new tab, and following it moves the opener to the ad)
+if (m && m.startsWith('shadow')) {
+  customElements.define('x-ad', class extends HTMLElement {
+    constructor() {
+      super();
+      const r = this.attachShadow({ mode: 'closed' });
+      const a = document.createElement('a');
+      a.href = 'https://' + q.get('ad') + ':' + P + '/ad?c=' + c;
+      a.textContent = 'ad';
+      a.style.cssText = 'display:block;width:160px;height:50px;background:#ccc';
+      a.onclick = () => { window.open('https://site-a.test:' + P + '/content?c=' + c); };
+      r.appendChild(a);
+    }
+  });
+  const h = document.createElement('x-ad');
+  h.id = 'sh';
+  h.style.cssText = 'display:block;width:160px;height:50px';
+  document.body.appendChild(h);
+}
 document.getElementById('go').onclick = () => {
   if (m === 'popup') window.open(pop);
   if (m === 'blank') { const w = window.open('about:blank'); setTimeout(() => { w.location = pop; }, 100); }
-  if (m === 'popunder' || m === 'popunder_idle') {
+  if (m === 'popunder' || m === 'popunder_idle' || m === 'shadow_under') {
     window.open('https://site-a.test:' + P + '/content?c=' + c);
-    if (m === 'popunder') location.href = 'https://' + q.get('ad') + ':' + P + '/ad?c=' + c;
+    if (m === 'popunder' || m === 'shadow_under') location.href = 'https://' + q.get('ad') + ':' + P + '/ad?c=' + c;
   }
 };
 </script>"#,
@@ -208,6 +228,8 @@ pub enum Special {
     RedirectClick,
     /// The user submits a form whose GET action is the ad.
     FormSubmit,
+    /// The user clicks a link inside a closed shadow root.
+    ShadowClick,
     /// The user clicks a link inside the pop-up tab itself.
     ClickInPopup,
 }
@@ -252,6 +274,7 @@ pub fn cases(group: Group) -> Vec<Case> {
                 Special::LinkClick
                 | Special::RedirectClick
                 | Special::FormSubmit
+                | Special::ShadowClick
                 | Special::ClickInPopup
                 | Special::Unguarded
                 | Special::Typed,
@@ -283,6 +306,14 @@ pub fn cases(group: Group) -> Vec<Case> {
             "popunder_closes_opener_keeps_content",
             UNDER3P,
             "popunder",
+            "ads.test",
+            OpenerClosed,
+            None,
+        ),
+        c(
+            "shadow_page_script_popunder_without_click_on_it_closes_opener",
+            UNDER3P,
+            "shadow_under",
             "ads.test",
             OpenerClosed,
             None,
@@ -376,6 +407,14 @@ pub fn cases(group: Group) -> Vec<Case> {
             FormSubmit,
         ),
         c(
+            "closed_shadow_click_keeps_opener",
+            UNDER3P,
+            "shadow",
+            "ads.test",
+            Kept,
+            ShadowClick,
+        ),
+        c(
             "click_inside_popup_keeps_it",
             "||other.test^$popup",
             "link",
@@ -437,6 +476,7 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
         Special::LinkClick | Special::ClickInPopup => "#lk",
         Special::RedirectClick => "#rl",
         Special::FormSubmit => "#fs",
+        Special::ShadowClick => "#sh",
         _ => "#go",
     };
     if k.special == Special::Typed {
@@ -518,7 +558,7 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
                 tokio::time::sleep(Duration::from_millis(1700)).await;
             }
             match k.mode {
-                "popunder" | "popunder_idle" | "redirect" | "form" => {
+                "popunder" | "popunder_idle" | "redirect" | "form" | "shadow" => {
                     assert!(has(d, &["/content", &content]).await, "{tag}: content tab");
                     assert!(
                         has(d, &["/ad?", &content]).await,
