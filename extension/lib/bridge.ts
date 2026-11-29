@@ -25,6 +25,24 @@ const MAX_RES_BODY = 256 * 1024 * 1024;
 const CHUNK = 64 * 1024;
 const FORBIDDEN = new Set(['cookie', 'origin', 'host', 'content-length']);
 const PING_MS = 20_000;
+/** How long a pop-up check waits for the proxy's verdict. */
+export const POPCHECK_TIMEOUT_MS = 1500;
+const MAX_POP_URL = 8192;
+
+export interface PopCheck {
+  kind: 'popup' | 'popunder';
+  target: string;
+  opener: string;
+  opener_was?: string;
+  clicked?: boolean;
+  /** The opener tab had the click guard. */
+  guarded: boolean;
+  /** Pop-under only: how the opener's navigation happened. */
+  nav?: PopNav;
+}
+export type PopNav = 'typed' | 'reload' | 'history' | 'link' | 'other';
+export type PopWhy = 'rate' | 'moved' | 'gone' | 'focus' | 'clicked' | 'unguarded' | 'user';
+export type PopOutcome = 'removed' | 'blanked' | 'kept';
 
 interface Job {
   abort: AbortController;
@@ -49,6 +67,8 @@ export class Bridge {
   private backoff = 1000;
   private stopped = false;
   private gen = 0;
+  private popSeq = 0;
+  private pops = new Map<number, { resolve: (v: { id: number; close: boolean } | null) => void; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(private d: BridgeDeps) {}
 
@@ -103,6 +123,9 @@ export class Bridge {
     this.retryTimer = null;
     for (const j of this.jobs.values()) { j.cancelled = true; j.abort.abort(); }
     this.jobs.clear();
+    // No verdict can arrive any more: nothing closes.
+    for (const p of this.pops.values()) { clearTimeout(p.timer); p.resolve(null); }
+    this.pops.clear();
     if (ws && closeSocket) { try { ws.close(); } catch { /* ignore */ } }
     // Disconnected: the proxy setting stays (fail closed) and the last sid is kept to resume.
     await this.d.proxy?.setSid(null);
@@ -144,6 +167,27 @@ export class Bridge {
     } catch { /* tab gone */ }
   }
 
+  /**
+   * Ask the proxy whether a new tab is a blocked pop-up / pop-under. Resolves `null` (do nothing)
+   * when not connected, on an oversize or non-http(s) URL, after 1.5 s, or when the socket drops.
+   */
+  popcheck(m: PopCheck): Promise<{ id: number; close: boolean } | null> {
+    const urls = [m.target, m.opener, ...(m.opener_was ? [m.opener_was] : [])];
+    if (!this.sid || !this.ws || urls.some((u) => !/^https?:/i.test(u) || u.length > MAX_POP_URL)) return Promise.resolve(null);
+    const id = ++this.popSeq >>> 0;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { this.pops.delete(id); resolve(null); }, POPCHECK_TIMEOUT_MS);
+      this.pops.set(id, { resolve, timer });
+      try { this.ws.send(JSON.stringify({ t: 'popcheck', id, ...m })); } catch { clearTimeout(timer); this.pops.delete(id); resolve(null); }
+    });
+  }
+
+  /** What became of a `close: true` verdict (the only message the proxy logs). */
+  popclosed(id: number, outcome: PopOutcome, why?: PopWhy): void {
+    if (!this.sid || !this.ws) return;
+    try { this.ws.send(JSON.stringify({ t: 'popclosed', id, outcome, ...(why ? { why } : {}) })); } catch { /* ignore */ }
+  }
+
   private async onMessage(data: unknown) {
     if (typeof data === 'string') {
       let m: any;
@@ -155,6 +199,9 @@ export class Bridge {
         void this.d.frames?.sync(true);
         this.pingTimer = setInterval(() => { try { this.ws?.send('{"t":"ping"}'); } catch { /* ignore */ } }, PING_MS);
         await this.sendPerms();
+      } else if (m?.t === 'popverdict' && this.sid) {
+        const p = typeof m.id === 'number' ? this.pops.get(m.id) : undefined;
+        if (p) { clearTimeout(p.timer); this.pops.delete(m.id); p.resolve({ id: m.id, close: m.close === true }); }
       } else if (m?.t === 'proxy' && this.sid) {
         const p = m as ProxyMsg;
         await this.d.proxy?.setServer(p.host, p.port);

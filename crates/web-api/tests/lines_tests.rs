@@ -86,8 +86,8 @@ async fn paging_to_the_end_returns_every_line_once_with_true_numbers() {
         .any(|l| l["kind"] == "replace" && l["line"] == 11));
     assert!(
         ext.iter()
-            .any(|l| l["line"] == 12 && l["state"] == "not_applicable"),
-        "$popunder is meaningless for a proxy: {ext:?}"
+            .any(|l| l["line"] == 12 && l["state"] == "needs_extension"),
+        "$popunder acts through the extension, and none is connected: {ext:?}"
     );
     let bad = find("invalid");
     assert_eq!(bad[0]["line"], 13);

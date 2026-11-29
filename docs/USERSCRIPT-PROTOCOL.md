@@ -364,6 +364,40 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
 * Text frames: ext to server `{"t":"ping"}` every 20 seconds (answered `{"t":"pong"}`; the channel is
   closed after 75 seconds of silence) and `{"t":"perms","origins":[...]}` (the extension's per-host
   permissions, sent after welcome and on every change).
+* Pop-up and pop-under checks (the extension asks, the proxy answers; the proxy never starts a
+  close). A tab the extension may close for a rule is judged with `$popup` (the new tab's URL
+  against the rule, `$domain` / party against the opener's) or `$popunder` (roles swapped: the
+  opener's new URL against the rule, `$domain` / party against the new tab's; type `document`).
+  A pop-up request matches only `$popup` rules and a pop-under request only `$popunder` rules.
+  * ext to server `{"t":"popcheck","id":<u32>,"kind":"popup"|"popunder","target":<url>,"opener":<url>,
+    "opener_was":<url>?,"clicked":<bool>?,"guarded":<bool>?,"nav":"link"|"typed"|"reload"|"history"|"other"?}`. `opener` is the opener tab's top-frame URL (pop-under:
+    its new URL), `opener_was` (pop-under) its URL when the new tab was created, `clicked` true
+    when the extension saw `target` as a link the user just clicked. `guarded` (pop-under): the
+    opener had the extension's click guard; `nav` (pop-under): how the opener's navigation
+    happened. Unknown values are ignored (as if absent). Pop-ups ignore both. URLs must be `http(s)` and at
+    most 8192 bytes; anything malformed (or an `id` beyond 32 bits) is dropped without an answer.
+  * server to ext `{"t":"popverdict","id":<u32>,"close":<bool>}`, always, for a well-formed check.
+    `close` is true only when all of these hold: `proxy.close_popups` is on; the session's
+    documents resolved to one profile (the proxy notes the profile of every document bound to the
+    session and answers `false` once two differed, or before any document); Argus is not off for
+    the new tab, the opener, or (pop-under) the opener's earlier page (per-site switch or
+    `@@...$document`); a `$popup` / `$popunder` rule blocks and no exception wins, with the
+    request path's precedence across the base lists and the profile's own rules (an exception of
+    either cancels a block unless the block is `$important` and the exception is not, and a
+    network-engine exception cancels a non-important block); `clicked` is not true; and for a
+    pop-under `opener_was` is present, `guarded` is true and `nav` is absent, `link` or `other`
+    (`typed`, `reload`, `history` mean the user navigated the opener: `false`). Whether a
+    pop-under is cross-site is the rule's business (`3p`, `domain=`), not the proxy's. Any doubt answers `false`.
+  * ext to server `{"t":"popclosed","id":<u32>,"outcome":"removed"|"blanked"|"kept","why":
+    "rate"|"moved"|"gone"|"focus"|"clicked"|"unguarded"|"user"?}`: what the extension did. The proxy keeps
+    an answer in which a rule matched (whatever `close` said) for 10 seconds (32 per
+    session, the oldest dropped). Only a `popclosed` for such an answer is used, once: it logs a
+    request-log event with method `TAB`, type `popup` / `popunder`, the closed tab's URL, the other
+    tab's host as source, the rule and its list, the session's device as client and the action
+    Blocked for `removed` / `blanked`, Allowed for `kept`; a close also counts in the blocked
+    statistics. Unknown ids and other values are ignored.
+  * The extension waits 1500 ms for a verdict and closes nothing without `close:true`. The older
+    `{"t":"popup","url":...,"opener":...}` report still works (the opener of a pop-up request).
 * Firefox event pages are suspended: the extension reconnects from an `alarms` tick every 30 seconds.
 * A token may hold at most 8 concurrent sessions (the oldest is closed with `4409`). In Chrome the
   incognito instance (manifest `incognito: "split"`) is a second client with its own session.

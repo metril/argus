@@ -161,6 +161,160 @@ fn popup_is_inert_without_signal() {
     assert!(i.request_decision(&r).block.is_none());
 }
 
+/// A pop-under check: `url` is the opener's new URL, `src` the new tab's.
+fn pu<'a>(url: &'a str, src: &'a str) -> RequestInfo<'a> {
+    RequestInfo {
+        source_url: Some(src),
+        popunder: true,
+        ..RequestInfo::new(url, "GET", ResourceType::Document)
+    }
+}
+
+/// A pop-up check: `url` is the new tab's URL, `src` the opener's.
+fn pp<'a>(url: &'a str, src: &'a str) -> RequestInfo<'a> {
+    RequestInfo {
+        source_url: Some(src),
+        opened_as_popup: true,
+        ..RequestInfo::new(url, "GET", ResourceType::Document)
+    }
+}
+
+fn blocks(i: &ExtIndex, r: &RequestInfo) -> bool {
+    i.request_decision(r).block.is_some()
+}
+
+#[test]
+fn popunder_matches_only_popunder_requests() {
+    let i = idx(&["*$popunder,domain=site.example"]);
+    assert!(blocks(
+        &i,
+        &pu("https://ads.test/x", "https://site.example/c")
+    ));
+    // never an ordinary document, subresource or pop-up request
+    let doc = req(
+        "https://ads.test/x",
+        "GET",
+        ResourceType::Document,
+        Some("https://site.example/"),
+    );
+    assert!(!blocks(&i, &doc));
+    assert!(!blocks(
+        &i,
+        &pp("https://ads.test/x", "https://site.example/")
+    ));
+    let sub = req(
+        "https://ads.test/x",
+        "GET",
+        ResourceType::Script,
+        Some("https://site.example/"),
+    );
+    assert!(!blocks(&i, &sub));
+}
+
+#[test]
+fn popup_rules_do_not_match_popunder() {
+    let i = idx(&["||ads.test^$popup"]);
+    assert!(blocks(
+        &i,
+        &pp("https://ads.test/x", "https://site.example/")
+    ));
+    assert!(!blocks(
+        &i,
+        &pu("https://ads.test/x", "https://site.example/")
+    ));
+    let mut both = pu("https://ads.test/x", "https://site.example/");
+    both.opened_as_popup = true;
+    assert!(!blocks(&i, &both));
+    // an ordinary block rule never fires for a pop-under either
+    let i = idx(&["||ads.test^$document"]);
+    assert!(!blocks(
+        &i,
+        &pu("https://ads.test/x", "https://site.example/")
+    ));
+}
+
+#[test]
+fn popunder_domain_judged_against_target() {
+    let i = idx(&["*$popunder,domain=site.example"]);
+    // `domain=` is the new tab, whatever the opener moved to
+    assert!(blocks(
+        &i,
+        &pu("https://ads.test/x", "https://site.example/c")
+    ));
+    assert!(!blocks(
+        &i,
+        &pu("https://ads.test/x", "https://other.example/c")
+    ));
+    assert!(!blocks(
+        &i,
+        &pu("https://site.example/x", "https://other.example/c")
+    ));
+}
+
+#[test]
+fn popunder_3p_opener_vs_target() {
+    let i = idx(&["*$popunder,3p,domain=site.example"]);
+    assert!(blocks(
+        &i,
+        &pu("https://ads.test/x", "https://site.example/c")
+    ));
+    // the opener stayed on the site: first party, no match
+    assert!(!blocks(
+        &i,
+        &pu("https://www.site.example/x", "https://site.example/c")
+    ));
+}
+
+#[test]
+fn popunder_exception_wins() {
+    let i = idx(&[
+        "*$popunder,domain=ouo.io",
+        "@@||eimusics.com^$popunder,domain=ouo.io",
+    ]);
+    assert!(blocks(&i, &pu("https://ads.test/x", "https://ouo.io/c")));
+    assert!(!blocks(
+        &i,
+        &pu("https://eimusics.com/x", "https://ouo.io/c")
+    ));
+}
+
+#[test]
+fn popunder_wildcard_tld_domain() {
+    let i = idx(&["*$popunder,3p,domain=txxx.*"]);
+    for t in [
+        "https://txxx.com/v",
+        "https://www.txxx.tube/v",
+        "https://txxx.co.uk/v",
+    ] {
+        assert!(blocks(&i, &pu("https://ads.example/x", t)), "{t}");
+    }
+    assert!(!blocks(
+        &i,
+        &pu("https://ads.example/x", "https://nottxxx.com/v")
+    ));
+}
+
+#[test]
+fn booking_pattern_matches_opener_only() {
+    let i = idx(&["||booking.com^$popunder,domain=viamichelin.*"]);
+    assert!(blocks(
+        &i,
+        &pu(
+            "https://www.booking.com/h?a=1",
+            "https://www.viamichelin.fr/route"
+        )
+    ));
+    // the pattern is the opener's new URL: the new tab being booking.com is no match
+    assert!(!blocks(
+        &i,
+        &pu("https://ads.test/x", "https://booking.com/h")
+    ));
+    assert!(!blocks(
+        &i,
+        &pu("https://www.booking.com/h", "https://other.example/route")
+    ));
+}
+
 #[test]
 fn urltransform() {
     let i = idx(&["||site.example/*$urltransform=/&utm_\\w+=[^&]*//"]);

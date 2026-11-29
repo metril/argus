@@ -311,6 +311,84 @@ impl Argus {
         serde_json::from_str(&text).unwrap_or(Value::Null)
     }
 
+    /// Replace the My rules text (live), using the ETag the API requires.
+    pub async fn set_custom_rules(&self, rules: &str) {
+        let url = format!("{}/api/v1/rules/custom", self.web_url());
+        let r = self
+            .http
+            .get(&url)
+            .header("cookie", format!("access_token={}", self.access))
+            .send()
+            .await
+            .unwrap();
+        let etag = r
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let r = self
+            .http
+            .put(&url)
+            .header("cookie", format!("access_token={}", self.access))
+            .header("x-csrf-token", &self.csrf)
+            .header("if-match", etag)
+            .json(&json!({"rules": rules}))
+            .send()
+            .await
+            .unwrap();
+        let st = r.status();
+        assert!(
+            st.is_success(),
+            "PUT rules/custom: {st} {:?}",
+            r.text().await
+        );
+    }
+
+    /// Turn "Close pop-ups and pop-unders" on or off (live).
+    pub async fn set_close_popups(&self, on: bool) {
+        let url = format!("{}/api/v1/config", self.web_url());
+        let r = self
+            .http
+            .get(&url)
+            .header("cookie", format!("access_token={}", self.access))
+            .send()
+            .await
+            .unwrap();
+        let etag = r
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let r = self
+            .http
+            .put(&url)
+            .header("cookie", format!("access_token={}", self.access))
+            .header("x-csrf-token", &self.csrf)
+            .header("if-match", etag)
+            .json(&json!({"close_popups": on}))
+            .send()
+            .await
+            .unwrap();
+        let st = r.status();
+        assert!(st.is_success(), "PUT config: {st} {:?}", r.text().await);
+    }
+
+    /// The request-log events of closed (or kept) pop-up / pop-under tabs, newest first.
+    pub async fn tab_events(&self) -> Vec<Value> {
+        let v = self
+            .admin("GET", "/api/v1/logs/requests?limit=500", None)
+            .await;
+        v["entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e["method"] == "TAB")
+            .collect()
+    }
+
     /// Install a userscript approved for browser logins (`browser_cookies`); returns its id.
     pub async fn install_script(&self, source: &str) -> String {
         let plan = self

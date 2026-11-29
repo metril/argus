@@ -227,6 +227,9 @@ pub struct ProxyConfigResponse {
     /// `synthetic` (every block gets a well-formed success response).
     #[serde(default = "default_block_response")]
     pub block_response: String,
+    /// Close the tab of a pop-up or pop-under that a rule blocks (needs the extension).
+    #[serde(default = "default_true")]
+    pub close_popups: bool,
     /// TLS hosts never intercepted (exact or `*.suffix`).
     #[serde(default)]
     pub tls_passthrough_hosts: Vec<String>,
@@ -720,6 +723,8 @@ pub struct UpdateProxyConfigRequest {
     pub ext_port: Option<u16>,
     /// `fail` or `synthetic`; applied live.
     pub block_response: Option<String>,
+    /// Close pop-up and pop-under tabs that a rule blocks; applied live.
+    pub close_popups: Option<bool>,
     /// Replaces the TLS passthrough host list. Applied live.
     pub tls_passthrough_hosts: Option<Vec<String>>,
     /// Applied live.

@@ -72,6 +72,10 @@ impl web_api::ExtBridge for crate::ext_bridge::ExtHub {
         crate::ext_bridge::ExtHub::open(self, ident)
     }
 
+    fn session_count(&self) -> usize {
+        crate::ext_bridge::ExtHub::session_count(self)
+    }
+
     fn resume(
         &self,
         ident: &api_types::ExtIdent,

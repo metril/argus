@@ -207,6 +207,13 @@ const SECTIONS: &[Section] = &[
                 dep: None,
             },
             Def {
+                key: "close_pop",
+                label: "Close pop-ups and pop-unders that a rule blocks",
+                desc: "Needs the Argus extension. Off: a blocked pop-up shows the block page and pop-unders stay open.",
+                kind: Kind::Switch,
+                dep: None,
+            },
+            Def {
                 key: "browser_like",
                 label: "Browser-like connections",
                 desc: "Connect to sites the way your browser does (same TLS and HTTP/2 fingerprint). Off uses the same client without the browser fingerprint.",
@@ -654,6 +661,7 @@ fn defaults(key: &str) -> Val {
         "block_private" => Val::B(false),
         "browser_like" => Val::B(true),
         "block_response" => Val::S("fail".into()),
+        "close_pop" => Val::B(true),
         "guard_sw" | "us_on" | "cookie_prov" => Val::B(false),
         "guard_sw_exempt" => Val::T(Vec::new()),
         "cname_on" | "cname_1p" | "cname_exc" | "cname_root" => Val::B(true),
@@ -702,6 +710,7 @@ fn from_config(c: &ProxyConfigResponse) -> Vec<(&'static str, Val)> {
         ("block_private", Val::B(c.block_private_destinations)),
         ("browser_like", Val::B(c.browser_like_upstream)),
         ("block_response", Val::S(c.block_response.clone())),
+        ("close_pop", Val::B(c.close_popups)),
         ("guard_sw", Val::B(c.guard_service_workers)),
         ("us_on", Val::B(c.userscripts_enabled)),
         ("cookie_prov", Val::B(c.cookie_provenance)),
@@ -788,6 +797,7 @@ fn backend_names(key: &str) -> &'static [&'static str] {
         "block_private" => &["block_private_destinations"],
         "browser_like" => &["browser_like_upstream"],
         "block_response" => &["block_response"],
+        "close_pop" => &["close_popups"],
         "guard_sw" => &["guard_service_workers"],
         "us_on" => &["userscripts_enabled"],
         "cookie_prov" => &["cookie_provenance"],
@@ -1069,6 +1079,9 @@ fn build_request(all: &[F]) -> UpdateProxyConfigRequest {
     }
     if dirty("block_response") {
         r.block_response = Some(val("block_response").s());
+    }
+    if dirty("close_pop") {
+        r.close_popups = Some(val("close_pop").b());
     }
     if dirty("guard_sw_exempt") {
         r.guard_service_workers_exempt = Some(val("guard_sw_exempt").t());

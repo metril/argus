@@ -42,7 +42,7 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST};
 use hyper::{Request, Response, StatusCode};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tracing::{debug, warn};
 
@@ -269,6 +269,43 @@ fn is_top_level_navigation(headers: &HeaderMap) -> bool {
         .is_some_and(|d| d.eq_ignore_ascii_case("document"))
 }
 
+/// The lowercase host of a URL (empty when it has none).
+fn url_host(u: &str) -> String {
+    url::Url::parse(u)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
+}
+
+/// The pop-up check as the extension hub sees the proxy (held weakly: the proxy owns the hub).
+struct ProxyPopJudge(Weak<ProxyContext>);
+
+impl crate::ext_bridge::PopJudge for ProxyPopJudge {
+    fn judge(
+        &self,
+        _session: u64,
+        slot: Option<&ProfileSlot>,
+        chk: &crate::ext_bridge::PopCheck,
+    ) -> crate::ext_bridge::PopJudged {
+        self.0
+            .upgrade()
+            .map(|c| c.judge_popup(slot, chk))
+            .unwrap_or_default()
+    }
+
+    fn closed(
+        &self,
+        session: u64,
+        p: &crate::ext_bridge::PendingClose,
+        outcome: crate::ext_bridge::PopOutcome,
+        _why: Option<&str>,
+    ) {
+        if let Some(c) = self.0.upgrade() {
+            c.log_popup_closed(session, p, outcome);
+        }
+    }
+}
+
 fn document_excepted(engine: &filter_engine::SharedEngine, url: &str) -> bool {
     engine.document_excepted(url).0
 }
@@ -382,6 +419,8 @@ pub struct ProxyContext {
     cookie_provenance: Arc<std::sync::atomic::AtomicBool>,
     /// `proxy.block_response` (0 = fail, 1 = synthetic), live.
     block_response: std::sync::atomic::AtomicU8,
+    /// `proxy.close_popups`, live: answer a pop-up check with `close:true` when a rule matches.
+    close_popups: std::sync::atomic::AtomicBool,
     /// CNAME uncloaking (`[adblock.cname]`), live.
     cname: crate::cname::Uncloak,
     /// Recent upstream failures of aborted requests, by `host:port`: a browser retries an
@@ -446,6 +485,7 @@ impl ProxyContext {
             guard_service_workers: std::sync::atomic::AtomicBool::new(true),
             cookie_provenance: Arc::default(),
             block_response: std::sync::atomic::AtomicU8::new(0),
+            close_popups: std::sync::atomic::AtomicBool::new(true),
             cname: Default::default(),
             recent_unreachable: Default::default(),
             guard_exempt: ArcSwap::from_pointee(Vec::new()),
@@ -559,6 +599,148 @@ impl ProxyContext {
             matches!(mode, common::config::BlockResponse::Synthetic) as u8,
             Ordering::Relaxed,
         );
+    }
+
+    /// Live switch for closing the tabs of pop-ups and pop-unders a rule blocks
+    /// (`proxy.close_popups`).
+    pub fn set_close_popups(&self, on: bool) {
+        self.close_popups.store(on, Ordering::Relaxed);
+    }
+
+    pub fn close_popups(&self) -> bool {
+        self.close_popups.load(Ordering::Relaxed)
+    }
+
+    /// Install the pop-up check on the extension hub (it holds the proxy weakly).
+    pub fn install_pop_judge(self: &Arc<Self>) {
+        self.internal
+            .gm
+            .ext()
+            .set_pop_judge(Arc::new(ProxyPopJudge(Arc::downgrade(self))));
+    }
+
+    /// Should the extension close the tab a `popcheck` is about? Every doubt answers no: the
+    /// setting is off, the session's profile is unknown or ambiguous (`slot` is `None`), Argus is
+    /// off for the page of either tab (or the opener's earlier page), an exception wins, or no
+    /// `$popup` / `$popunder` rule blocks it. A pop-under also needs the extension's click guard
+    /// and a navigation the user did not make (`guarded`, `nav`).
+    pub fn judge_popup(
+        &self,
+        slot: Option<&crate::request_ctx::ProfileSlot>,
+        chk: &crate::ext_bridge::PopCheck,
+    ) -> crate::ext_bridge::PopJudged {
+        let none = crate::ext_bridge::PopJudged::default();
+        if !self.close_popups() {
+            return none;
+        }
+        let Some(slot) = slot else {
+            return none;
+        };
+        let profile = slot.load();
+        if !profile.engine.is_enabled() {
+            return none;
+        }
+        let was = chk.opener_was.as_deref();
+        let off = |u: &str| urlskip_suppressed(&profile, u);
+        if off(&chk.target) || off(&chk.opener) || was.is_some_and(off) {
+            return none;
+        }
+        if chk.kind == ext::PopKind::Popunder && was.is_none() {
+            return none;
+        }
+        // Same precedence as the request path: the base index's rules (the overlay's too), an
+        // exception of either index or of the network engines cancels a block unless the block
+        // is `$important` and the exception is not.
+        let (url, source) = match chk.kind {
+            ext::PopKind::Popup => (chk.target.as_str(), chk.opener.as_str()),
+            ext::PopKind::Popunder => (chk.opener.as_str(), chk.target.as_str()),
+        };
+        let q = filter_engine::Query::new(url, source, RequestType::Document.as_str());
+        let engine_exception = apply_overlay(&profile, profile.engine.check_deferred_q(&q), &q)
+            .exception_rule
+            .is_some();
+        let base = profile.engine.generation();
+        let over = profile
+            .overlay
+            .as_ref()
+            .filter(|o| o.is_enabled())
+            .map(|o| o.generation());
+        let idxs: Vec<&ext_rules::ExtIndex> = std::iter::once(&base)
+            .chain(over.as_ref())
+            .filter_map(|g| g.aux::<ext_rules::ExtIndex>())
+            .collect();
+        let exception = idxs
+            .iter()
+            .filter_map(|i| ext::pop_exception(i, chk.kind, &chk.target, &chk.opener))
+            .fold(engine_exception.then_some(false), |a, e| {
+                Some(a.unwrap_or(false) || e)
+            });
+        for idx in &idxs {
+            let Some(r) = ext::pop_verdict(idx, chk.kind, &chk.target, &chk.opener)
+                .and_then(|id| idx.rule(id))
+            else {
+                continue;
+            };
+            if exception.is_some_and(|important| !r.important || important) {
+                continue;
+            }
+            // A pop-under closes only when the extension had its click guard on the opener and
+            // the opener did not navigate by the user's own hand.
+            let close = chk.kind == ext::PopKind::Popup
+                || (chk.guarded == Some(true)
+                    && matches!(
+                        chk.nav,
+                        None | Some(
+                            crate::ext_bridge::PopNav::Link | crate::ext_bridge::PopNav::Other
+                        )
+                    ));
+            return crate::ext_bridge::PopJudged {
+                close,
+                rule: Some((r.raw.clone(), (!r.list.is_empty()).then(|| r.list.clone()))),
+            };
+        }
+        none
+    }
+
+    /// Log a finished pop-up check: one `TAB` event for the closed tab (blocked when the extension
+    /// closed it, allowed when it kept it) and, for a close, the blocked statistics.
+    pub fn log_popup_closed(
+        &self,
+        session: u64,
+        p: &crate::ext_bridge::PendingClose,
+        outcome: crate::ext_bridge::PopOutcome,
+    ) {
+        let blocked = outcome != crate::ext_bridge::PopOutcome::Kept;
+        let profile = p.slot.load();
+        let kind = p.kind.as_str();
+        profile.engine.record_request(&filter_engine::EventRef {
+            action: if blocked {
+                filter_engine::EventAction::Blocked
+            } else {
+                filter_engine::EventAction::Allowed
+            },
+            method: "TAB",
+            url: &p.closed_url,
+            source_host: &url_host(&p.other_url),
+            request_type: kind,
+            rule: &p.rule,
+            list_id: p.list.as_deref(),
+            client: Some(profile.label.as_ref()),
+            status: None,
+            mode: filter_engine::EventMode::Explicit,
+            error_kind: None,
+            cert_fp: None,
+            outcome: None,
+            session: Some(session),
+        });
+        if blocked {
+            profile.engine.stats_handle().record_blocked_by(
+                kind,
+                &url_host(&p.closed_url),
+                p.list.as_deref(),
+                Some(&p.rule),
+            );
+        }
     }
 
     /// Live CNAME uncloaking settings (`[adblock.cname]`); also bounds how long the resolver
@@ -1547,7 +1729,12 @@ impl ProxyContext {
         let popup_opener: Option<String> = rctx
             .ext
             .filter(|_| rtype == RequestType::Document)
-            .and_then(|s| self.internal.gm.ext().take_popup(s, &url));
+            .and_then(|s| {
+                self.internal
+                    .gm
+                    .ext()
+                    .bound_document(s, &url, &rctx.profile)
+            });
         let mut csp: Option<String> = None;
         // A document the user switched ad blocking off for (see `SharedEngine::site_off`): no
         // cosmetics, scriptlets or extended rules for it.

@@ -156,6 +156,11 @@ pub trait ExtBridge: Send + Sync {
     fn detach(&self, session: u64) {
         self.close(session);
     }
+    /// How many extension sessions are live (the Filters page reports the pop-up rules as needing
+    /// the extension while there are none).
+    fn session_count(&self) -> usize {
+        0
+    }
     async fn on_text(&self, session: u64, text: &str);
     async fn on_binary(&self, session: u64, data: Vec<u8>);
     fn close(&self, session: u64);

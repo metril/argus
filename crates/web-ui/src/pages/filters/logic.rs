@@ -493,7 +493,8 @@ pub fn effect_text(s: Syntax, allowlist: bool, ip: bool) -> &'static str {
 /// What an applied extended rule does, from its kind.
 fn ext_effect(kind: &str) -> &'static str {
     match kind {
-        "popup" => "Blocks pop-ups opened by matching pages",
+        "popup" => "Blocks pop-ups opened by matching pages and closes their tab",
+        "popunder" => "Closes the ad tab a matching page swaps in behind new content",
         "replace" => "Rewrites the text of matching responses",
         "jsonprune" => "Removes fields from matching JSON responses",
         "xmlprune" => "Removes parts of matching XML responses",
@@ -654,6 +655,19 @@ pub fn verdict(l: &ListLine, allowlist: bool, own_list: &str) -> Verdict {
                 not_enforced_text(&l.rule, l.kind.as_deref(), &reason),
                 Tone::Warn,
                 &reason,
+            ),
+            "needs_extension" => mk(
+                "Needs extension",
+                "Acts only in browsers with the Argus extension connected; none is connected now."
+                    .into(),
+                Tone::None,
+                "",
+            ),
+            "turned_off" => mk(
+                "Off",
+                "Turned off in Settings: Close pop-ups and pop-unders.".into(),
+                Tone::None,
+                "",
             ),
             "not_applicable" => mk(
                 "Ignored",
@@ -1567,6 +1581,48 @@ mod tests {
     }
 
     #[test]
+    fn needs_extension_label() {
+        let v = verdict(
+            &ext(
+                "*$popunder,domain=a.test",
+                "popunder",
+                "needs_extension",
+                None,
+            ),
+            false,
+            "",
+        );
+        assert_eq!(
+            (v.pill, v.text.as_str()),
+            (
+                "Needs extension",
+                "Acts only in browsers with the Argus extension connected; none is connected now."
+            )
+        );
+        let v = verdict(
+            &ext("*$popunder,domain=a.test", "popunder", "turned_off", None),
+            false,
+            "",
+        );
+        assert_eq!(
+            (v.pill, v.text.as_str()),
+            (
+                "Off",
+                "Turned off in Settings: Close pop-ups and pop-unders."
+            )
+        );
+        let v = verdict(
+            &ext("*$popunder,domain=a.test", "popunder", "enforced", None),
+            false,
+            "",
+        );
+        assert_eq!(
+            v.text,
+            "Closes the ad tab a matching page swaps in behind new content"
+        );
+    }
+
+    #[test]
     fn extended_rules_are_applied_with_a_plain_reason_not_a_status() {
         let v = verdict(
             &ext("||a.test^$popup", "popup", "enforced", None),
@@ -1575,7 +1631,10 @@ mod tests {
         );
         assert_eq!(
             (v.pill, v.text.as_str()),
-            ("Applied", "Blocks pop-ups opened by matching pages")
+            (
+                "Applied",
+                "Blocks pop-ups opened by matching pages and closes their tab"
+            )
         );
         assert_ne!(
             v.pill, "Extended",

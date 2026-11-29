@@ -280,6 +280,167 @@ struct Session {
     /// Popups the extension reported (`webNavigation.onCreatedNavigationTarget`): target URL,
     /// opener tab URL and when. Bounded by [`MAX_POPUPS`], valid for [`POPUP_TTL`].
     popups: VecDeque<(String, String, Instant)>,
+    /// The profile the session's documents resolve to (see [`ProfileNote`]).
+    profile: ProfileNote,
+    /// Pop-up / pop-under checks answered with a rule that matched, waiting for the extension's
+    /// `popclosed`. Bounded by [`MAX_PENDING_CLOSES`], valid for [`PENDING_CLOSE_TTL`].
+    pending_closes: VecDeque<PendingClose>,
+}
+
+/// The profile a session's bound documents resolved to. A session is one browser install, but
+/// its connections are resolved by client address unless the token pins a profile, so nothing
+/// guarantees that one session maps to one profile: the pop-up check is only judged against a
+/// profile every document of the session agreed on, and fails open once two differed.
+#[derive(Clone, Default)]
+enum ProfileNote {
+    #[default]
+    None,
+    One(u64, crate::request_ctx::ProfileSlot),
+    Many,
+}
+
+/// A `popcheck` answered while a rule matched: what `popclosed` needs to log the outcome.
+#[derive(Clone)]
+pub struct PendingClose {
+    pub id: u32,
+    pub kind: crate::ext::PopKind,
+    /// The URL of the tab that was to be closed.
+    pub closed_url: String,
+    /// The other tab's URL (its host is the event's source).
+    pub other_url: String,
+    pub rule: String,
+    pub list: Option<String>,
+    pub slot: crate::request_ctx::ProfileSlot,
+    at: Instant,
+}
+
+/// A `popcheck` from the extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopCheck {
+    pub id: u32,
+    pub kind: crate::ext::PopKind,
+    pub target: String,
+    pub opener: String,
+    /// Pop-under: the opener's URL when the new tab was created.
+    pub opener_was: Option<String>,
+    /// The extension saw the target as a link the user just clicked.
+    pub clicked: bool,
+    /// The opener had the extension's click guard (`None`: not said).
+    pub guarded: Option<bool>,
+    /// How the opener's navigation happened (pop-under; `None`: not said or unknown).
+    pub nav: Option<PopNav>,
+}
+
+/// How the opener of a pop-under navigated (`popcheck.nav`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopNav {
+    Link,
+    Typed,
+    Reload,
+    History,
+    Other,
+}
+
+/// What the proxy decided about a [`PopCheck`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PopJudged {
+    pub close: bool,
+    /// The rule that matched (raw text, list id), also when `close` is false for a safety reason
+    /// the extension can still report on (`clicked`).
+    pub rule: Option<(String, Option<String>)>,
+}
+
+/// How the extension ended a `popcheck` (`popclosed.outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopOutcome {
+    Removed,
+    Blanked,
+    Kept,
+}
+
+/// The proxy side of the pop-up check, installed by the server (the hub does not hold the proxy).
+pub trait PopJudge: Send + Sync {
+    /// `slot`: the session's one profile (`None`: unknown or ambiguous, so fail open).
+    fn judge(
+        &self,
+        session: u64,
+        slot: Option<&crate::request_ctx::ProfileSlot>,
+        chk: &PopCheck,
+    ) -> PopJudged;
+    /// The extension reported what it did with a check this proxy answered with a rule.
+    fn closed(&self, session: u64, p: &PendingClose, outcome: PopOutcome, why: Option<&str>);
+}
+
+/// Longest URL accepted in a `popcheck`.
+const POP_URL_MAX: usize = 8192;
+/// Pending `popcheck` answers kept per session.
+pub const MAX_PENDING_CLOSES: usize = 32;
+/// How long a pending answer waits for its `popclosed`.
+pub const PENDING_CLOSE_TTL: Duration = Duration::from_secs(10);
+
+fn http_url(v: &serde_json::Value, k: &str) -> Option<String> {
+    let s = v.get(k)?.as_str()?;
+    let l = s.len();
+    let ok = l <= POP_URL_MAX
+        && (s
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || s.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://")));
+    ok.then(|| s.to_string())
+}
+
+fn parse_popcheck(v: &serde_json::Value) -> Option<PopCheck> {
+    let id = u32::try_from(v.get("id")?.as_u64()?).ok()?;
+    let kind = match v.get("kind")?.as_str()? {
+        "popup" => crate::ext::PopKind::Popup,
+        "popunder" => crate::ext::PopKind::Popunder,
+        _ => return None,
+    };
+    let opener_was = match v.get("opener_was") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => Some(http_url(v, "opener_was")?),
+    };
+    Some(PopCheck {
+        id,
+        kind,
+        target: http_url(v, "target")?,
+        opener: http_url(v, "opener")?,
+        opener_was,
+        clicked: v.get("clicked").and_then(|c| c.as_bool()).unwrap_or(false),
+        guarded: v.get("guarded").and_then(|c| c.as_bool()),
+        nav: match v.get("nav").and_then(|n| n.as_str()) {
+            Some("link") => Some(PopNav::Link),
+            Some("typed") => Some(PopNav::Typed),
+            Some("reload") => Some(PopNav::Reload),
+            Some("history") => Some(PopNav::History),
+            Some("other") => Some(PopNav::Other),
+            _ => None,
+        },
+    })
+}
+
+impl Session {
+    /// The opener of a reported popup of `url`, consumed (a popup is one navigation).
+    fn take_popup(&mut self, url: &str) -> Option<String> {
+        let url = url.split('#').next().unwrap_or(url);
+        let now = Instant::now();
+        self.popups.retain(|p| now.duration_since(p.2) < POPUP_TTL);
+        let i = self
+            .popups
+            .iter()
+            .position(|p| p.0.split('#').next().unwrap_or(&p.0) == url)?;
+        self.popups.remove(i).map(|p| p.1)
+    }
+
+    fn note_profile(&mut self, slot: &crate::request_ctx::ProfileSlot) {
+        let pid = slot.load().id;
+        self.profile = match std::mem::take(&mut self.profile) {
+            ProfileNote::None => ProfileNote::One(pid, slot.clone()),
+            ProfileNote::One(id, _) if id == pid => ProfileNote::One(pid, slot.clone()),
+            _ => ProfileNote::Many,
+        };
+    }
 }
 
 /// Reported popups kept per session.
@@ -412,6 +573,7 @@ pub struct ExtHub {
     /// Hosts that are Argus itself (the console, the panel): never relayed to.
     own_guard: OnceLock<OwnGuard>,
     own_resolve: OnceLock<Arc<dyn OwnResolve>>,
+    pop_judge: OnceLock<Arc<dyn PopJudge>>,
 }
 
 impl Default for ExtHub {
@@ -440,6 +602,7 @@ impl ExtHub {
             mitm_probe: OnceLock::new(),
             own_guard: OnceLock::new(),
             own_resolve: OnceLock::new(),
+            pop_judge: OnceLock::new(),
         }
     }
 
@@ -627,6 +790,8 @@ impl ExtHub {
                 pings: 0,
                 grace_until,
                 popups: VecDeque::new(),
+                profile: ProfileNote::None,
+                pending_closes: VecDeque::new(),
             },
         );
         id
@@ -1044,6 +1209,12 @@ impl ExtHub {
                     s.popups.push_back((url, opener, now));
                 }
             }
+            Some("popcheck") => {
+                if let Some(chk) = parse_popcheck(&v) {
+                    self.on_popcheck(id, chk);
+                }
+            }
+            Some("popclosed") => self.on_popclosed(id, &v),
             _ => {}
         }
     }
@@ -1051,16 +1222,136 @@ impl ExtHub {
     /// The opener the extension reported for a document navigation to `url` in this session,
     /// consumed by the lookup (a popup is one navigation).
     pub fn take_popup(&self, id: u64, url: &str) -> Option<String> {
-        let url = url.split('#').next().unwrap_or(url);
+        self.inner.lock().sessions.get_mut(&id)?.take_popup(url)
+    }
+
+    /// [`Self::take_popup`] for a document bound to the session, which also notes the profile the
+    /// document resolved to (one lock for both; see [`ProfileNote`]).
+    pub fn bound_document(
+        &self,
+        id: u64,
+        url: &str,
+        slot: &crate::request_ctx::ProfileSlot,
+    ) -> Option<String> {
         let mut g = self.inner.lock();
         let s = g.sessions.get_mut(&id)?;
-        let now = Instant::now();
-        s.popups.retain(|p| now.duration_since(p.2) < POPUP_TTL);
-        let i = s
-            .popups
-            .iter()
-            .position(|p| p.0.split('#').next().unwrap_or(&p.0) == url)?;
-        s.popups.remove(i).map(|p| p.1)
+        s.note_profile(slot);
+        s.take_popup(url)
+    }
+
+    /// Install the proxy side of the pop-up check.
+    pub fn set_pop_judge(&self, j: Arc<dyn PopJudge>) {
+        let _ = self.pop_judge.set(j);
+    }
+
+    /// Answer a `popcheck`: always replies (`close:false` unless the proxy said so and the
+    /// extension did not flag the target as a clicked link) and remembers a matched rule for the
+    /// `popclosed` that follows.
+    fn on_popcheck(&self, id: u64, chk: PopCheck) {
+        let slot = {
+            let g = self.inner.lock();
+            let Some(s) = g.sessions.get(&id) else {
+                return;
+            };
+            match &s.profile {
+                ProfileNote::One(_, slot) => Some(slot.clone()),
+                _ => None,
+            }
+        };
+        let judged = match self.pop_judge.get() {
+            Some(j) => j.judge(id, slot.as_ref(), &chk),
+            None => PopJudged::default(),
+        };
+        let close = judged.close && !chk.clicked && slot.is_some();
+        let mut g = self.inner.lock();
+        let Some(s) = g.sessions.get_mut(&id) else {
+            return;
+        };
+        if let (Some((rule, list)), Some(slot)) = (judged.rule, slot) {
+            {
+                let now = Instant::now();
+                s.pending_closes
+                    .retain(|p| p.id != chk.id && now.duration_since(p.at) < PENDING_CLOSE_TTL);
+                if s.pending_closes.len() >= MAX_PENDING_CLOSES {
+                    s.pending_closes.pop_front();
+                }
+                let (closed_url, other_url) = match chk.kind {
+                    crate::ext::PopKind::Popup => (chk.target, chk.opener),
+                    crate::ext::PopKind::Popunder => (chk.opener, chk.target),
+                };
+                s.pending_closes.push_back(PendingClose {
+                    id: chk.id,
+                    kind: chk.kind,
+                    closed_url,
+                    other_url,
+                    rule,
+                    list,
+                    slot,
+                    at: now,
+                });
+            }
+        }
+        let msg = serde_json::json!({"t": "popverdict", "id": chk.id, "close": close});
+        let _ = s.tx.try_send(ExtOut::Text(msg.to_string()));
+    }
+
+    /// The extension reports how a `popcheck` ended; only a check this session was answered with
+    /// a rule for (and not older than [`PENDING_CLOSE_TTL`]) is logged, once.
+    fn on_popclosed(&self, id: u64, v: &serde_json::Value) {
+        let Some(pid) = v
+            .get("id")
+            .and_then(|i| i.as_u64())
+            .and_then(|i| u32::try_from(i).ok())
+        else {
+            return;
+        };
+        let outcome = match v.get("outcome").and_then(|o| o.as_str()) {
+            Some("removed") => PopOutcome::Removed,
+            Some("blanked") => PopOutcome::Blanked,
+            Some("kept") => PopOutcome::Kept,
+            _ => return,
+        };
+        let why = v.get("why").and_then(|w| w.as_str()).filter(|w| {
+            matches!(
+                *w,
+                "rate" | "moved" | "gone" | "focus" | "clicked" | "unguarded" | "user"
+            )
+        });
+        let pending = {
+            let mut g = self.inner.lock();
+            let Some(s) = g.sessions.get_mut(&id) else {
+                return;
+            };
+            let now = Instant::now();
+            s.pending_closes
+                .retain(|p| now.duration_since(p.at) < PENDING_CLOSE_TTL);
+            let Some(i) = s.pending_closes.iter().position(|p| p.id == pid) else {
+                return;
+            };
+            s.pending_closes.remove(i)
+        };
+        if let (Some(p), Some(j)) = (pending, self.pop_judge.get()) {
+            j.closed(id, &p, outcome, why);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pending_closes_len(&self, id: u64) -> usize {
+        self.inner
+            .lock()
+            .sessions
+            .get(&id)
+            .map_or(0, |s| s.pending_closes.len())
+    }
+
+    /// Make every pending `popcheck` answer of the session `by` old.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn age_pending_closes_for_test(&self, id: u64, by: Duration) {
+        if let Some(s) = self.inner.lock().sessions.get_mut(&id) {
+            for p in &mut s.pending_closes {
+                p.at = p.at.checked_sub(by).unwrap_or(p.at);
+            }
+        }
     }
 
     /// Binary frame from the extension: an answer to one of this session's jobs.

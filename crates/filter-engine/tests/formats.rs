@@ -515,6 +515,12 @@ fn ext_classification_per_kind() {
         ("||a.example^$method=post", ExtKind::Method),
         ("||a.example^$popup", ExtKind::Popup),
         ("||a.example^$popup,domain=x.example", ExtKind::Popup),
+        ("||a.example^$popunder", ExtKind::Popunder),
+        ("*$popunder,3p,domain=txxx.*", ExtKind::Popunder),
+        (
+            "@@||a.example^$popunder,domain=x.example",
+            ExtKind::Popunder,
+        ),
         ("example.com##^script:has-text(ad)", ExtKind::HtmlFilter),
         (
             "example.com$$script[tag-content=\"ad\"]",

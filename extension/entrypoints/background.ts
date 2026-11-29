@@ -5,6 +5,8 @@ import { LogFeed } from '../lib/logfeed';
 import { signOutInBackground } from '../lib/auth';
 import { Bridge } from '../lib/bridge';
 import { FriendlyFrames } from '../lib/friendly-frames';
+import { ClickGuard, GUARD_MSG, GuardScript } from '../lib/popguard';
+import { PopupWatch } from '../lib/popups';
 import { onStorageChanged } from '../lib/changes';
 import { fromExtensionPage, respondAsync } from '../lib/messages';
 import { ProxyController, type ProxyState } from '../lib/proxy';
@@ -98,7 +100,12 @@ export default defineBackground(() => {
   const firefox = typeof (browser as any).contextualIdentities !== 'undefined' || /Firefox\//.test(navigator.userAgent);
   const argusHost = async () => { try { return new URL((await getSettings()).argusUrl).hostname; } catch { return ''; } };
   const proxy: ProxyController = new ProxyController({ browser, firefox, argusHost, onStatus: () => void refreshBadges() });
-  const bridge = new Bridge({ WebSocketCtor: WebSocket, browser, getSettings, proxy, storeRelay: new StoreRelay(browser), frames: new FriendlyFrames(browser) });
+  const friendly = new FriendlyFrames(browser);
+  const guardScript = new GuardScript(browser);
+  const frameScripts = { sync: async (c: boolean) => { await Promise.all([friendly.sync(c), guardScript.sync(c)]); } };
+  const bridge = new Bridge({ WebSocketCtor: WebSocket, browser, getSettings, proxy, storeRelay: new StoreRelay(browser), frames: frameScripts });
+  const guard = new ClickGuard();
+  const watch = new PopupWatch({ browser, bridge, guard, onClosed: (tabId) => void stats.dispatch({ t: 'popclose', tabId }) });
   void proxy.init().then(() => bridge.connect());
   const b: any = browser;
   if (firefox && b.proxy?.onRequest) {
@@ -129,12 +136,29 @@ export default defineBackground(() => {
 
   browser.tabs.onUpdated.addListener((tabId, info, tab) => {
     if (info.status === 'complete' || info.url) void update(tabId, tab.url);
+    watch.onUpdated(tabId, info.url);
   });
   browser.storage.onChanged.addListener((changes: Record<string, unknown>) => onStorageChanged(changes, { clearCache, bridge, proxy }));
-  browser.tabs.onRemoved.addListener((id) => { routes.forget(id); void stats.dispatch({ t: 'close', tabId: id }); });
-  // New tabs / windows opened by a page: the proxy learns the opener (for `$popup`).
-  b.webNavigation?.onCreatedNavigationTarget?.addListener((d: { url?: string; sourceTabId?: number }) => {
-    if (d.url && d.sourceTabId !== undefined && d.sourceTabId >= 0) void bridge.reportPopup(d.url, d.sourceTabId);
+  browser.tabs.onRemoved.addListener((id) => { routes.forget(id); watch.forget(id); guard.forget(id); void stats.dispatch({ t: 'close', tabId: id }); });
+  // New tabs / windows opened by a page: the proxy learns the opener (for `$popup`), and a tab
+  // that a rule blocks as a pop-up / pop-under is closed on the proxy's verdict.
+  b.webNavigation?.onCreatedNavigationTarget?.addListener((d: { tabId: number; url?: string; sourceTabId?: number }) => {
+    if (d.sourceTabId !== undefined && d.sourceTabId >= 0) void watch.onCreated({ tabId: d.tabId, sourceTabId: d.sourceTabId, url: d.url });
+  });
+  b.webNavigation?.onBeforeNavigate?.addListener((d: { tabId: number; frameId: number; url: string }) => watch.onBeforeNavigate(d));
+  for (const ev of [b.webNavigation?.onHistoryStateUpdated, b.webNavigation?.onReferenceFragmentUpdated]) {
+    ev?.addListener((d: { tabId: number; frameId: number; url: string }) => { if (d.frameId === 0) watch.onUpdated(d.tabId, d.url); });
+  }
+  b.webNavigation?.onCommitted?.addListener((d: { tabId: number; frameId: number; url: string; transitionType?: string; transitionQualifiers?: string[] }) => {
+    if (d.frameId === 0) guard.onNavigated(d.tabId);
+    void watch.onCommitted(d);
+  });
+  // The click guard's reports (content script of this extension, registered while connected).
+  browser.runtime.onMessage.addListener((msg: any, sender: any) => {
+    if (msg && typeof msg === 'object' && GUARD_MSG in msg && sender?.id === browser.runtime.id && typeof sender.tab?.id === 'number') {
+      guard.onMessage(sender.tab.id, sender.frameId ?? 0, msg);
+    }
+    return undefined;
   });
 
   // Whether a tab's document came through Argus: the proxy marks document responses it relays.
