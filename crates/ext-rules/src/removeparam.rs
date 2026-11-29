@@ -73,9 +73,11 @@ impl RemoveParam {
             Matcher::All => true,
             Matcher::Name(n) => {
                 let raw = seg.split_once('=').map_or(seg, |(k, _)| k);
-                raw == n || decode(raw) == *n
+                raw == n || (needs_decode(raw) && decode(raw) == *n)
             }
-            Matcher::Regex(re) => re.is_match(seg) || re.is_match(&decode(seg)),
+            Matcher::Regex(re) => {
+                re.is_match(seg) || (needs_decode(seg) && re.is_match(&decode(seg)))
+            }
         }
     }
 
@@ -86,6 +88,11 @@ impl RemoveParam {
             _ => self.hits(seg) != self.negate,
         }
     }
+}
+
+/// Does [`decode`] change `s`? (Without `%` and `+` it returns `s` itself, so callers skip it.)
+fn needs_decode(s: &str) -> bool {
+    s.bytes().any(|c| c == b'%' || c == b'+')
 }
 
 fn decode(s: &str) -> String {
