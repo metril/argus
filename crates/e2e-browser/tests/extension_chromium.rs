@@ -708,3 +708,211 @@ async fn the_cookie_manager_lists_edits_and_exports_a_pages_cookies() {
     h.abort();
     drop(browser);
 }
+
+mod popfix;
+
+struct ChromiumDrv {
+    browser: Browser,
+    ext_page: Page,
+}
+
+impl popfix::Drv for ChromiumDrv {
+    async fn open(&mut self, url: &str) {
+        let p = self.browser.new_page(url).await.expect("new tab");
+        let _ = p;
+    }
+    async fn page_has(&mut self, needle: &str, text: &str) -> bool {
+        for p in self.browser.pages().await.unwrap_or_default() {
+            if p.url()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|u| u.contains(needle))
+            {
+                return p.content().await.is_ok_and(|c| c.contains(text));
+            }
+        }
+        false
+    }
+    async fn click(&mut self, needle: &str, sel: &str) {
+        for _ in 0..50 {
+            for p in self.browser.pages().await.unwrap_or_default() {
+                if p.url()
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.contains(needle))
+                {
+                    if let Ok(el) = p.find_element(sel).await {
+                        el.click().await.expect("trusted click");
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no tab with `{needle}` and `{sel}`");
+    }
+    async fn goto(&mut self, needle: &str, url: &str) {
+        for p in self.browser.pages().await.unwrap_or_default() {
+            if p.url()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|u| u.contains(needle))
+            {
+                p.goto(url).await.expect("goto");
+                return;
+            }
+        }
+        panic!("no tab with `{needle}`");
+    }
+    async fn restart_extension(&mut self) -> bool {
+        // Stop the service worker: whatever it kept in memory is gone, the next event starts it afresh.
+        use chromiumoxide::cdp::browser_protocol::service_worker::{
+            EnableParams, StopAllWorkersParams,
+        };
+        self.ext_page
+            .execute(EnableParams::default())
+            .await
+            .expect("ServiceWorker.enable");
+        self.ext_page
+            .execute(StopAllWorkersParams::default())
+            .await
+            .expect("ServiceWorker.stopAllWorkers");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        true
+    }
+    async fn ext_eval(&mut self, body: &str) -> Value {
+        eval(
+            &self.ext_page,
+            &format!("(async () => {{ const api = chrome; const J = (o) => o; {body} }})()"),
+        )
+        .await
+    }
+}
+
+/// One browser, one Argus, one group of the pop-up scenarios, in real Chromium with the real extension.
+async fn popfix_chromium(group: popfix::Group) {
+    if !std::env::var("ARGUS_EXT_E2E").is_ok_and(|v| v == "1") {
+        skip("not asked");
+        return;
+    }
+    let ext_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension/.output/chrome-mv3");
+    let Some(bin) = chromium_with_extensions() else {
+        if skip("no Chromium that honours --load-extension (set ARGUS_EXT_BROWSER)") {
+            return;
+        }
+        unreachable!()
+    };
+    let origin = TestOrigin::start().await;
+    popfix::routes(&origin);
+    let argus = Argus::start(origin.ca_pem()).await;
+    let port = origin.https_port();
+    let profile = tempfile::tempdir().unwrap();
+    let ext = ext_dir.canonicalize().unwrap();
+    let args = [
+        "no-first-run",
+        "no-default-browser-check",
+        "disable-background-networking",
+        "disable-sync",
+        "disable-dev-shm-usage",
+        "disable-component-update",
+        "password-store=basic",
+        "mute-audio",
+        "ignore-certificate-errors",
+        // before the extension connects, pages load straight from the origin
+        "host-resolver-rules=MAP *.test 127.0.0.1",
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain([
+        format!("load-extension={}", ext.display()),
+        format!("disable-extensions-except={}", ext.display()),
+    ]);
+    let cfg = BrowserConfig::builder()
+        .chrome_executable(&bin)
+        .user_data_dir(profile.path())
+        .new_headless_mode()
+        .no_sandbox()
+        .disable_default_args()
+        .launch_timeout(Duration::from_secs(60))
+        .args(args)
+        .build()
+        .unwrap();
+    let (mut browser, mut handler) = Browser::launch(cfg).await.expect("launch chromium");
+    let h = tokio::spawn(async move { while handler.next().await.is_some() {} });
+    use sha2::{Digest, Sha256};
+    let id: String = Sha256::digest(ext.to_string_lossy().as_bytes())[..16]
+        .iter()
+        .flat_map(|b| [b >> 4, b & 15])
+        .map(|n| (b'a' + n) as char)
+        .collect();
+    until("the extension's service worker", async || {
+        browser
+            .fetch_targets()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|t| t.url.starts_with(&format!("chrome-extension://{id}/")))
+    })
+    .await;
+    let ext_page = browser.new_page("about:blank").await.unwrap();
+    ext_page
+        .goto(format!("chrome-extension://{id}/options.html"))
+        .await
+        .unwrap();
+    until("the extension APIs on its page", async || {
+        eval(
+            &ext_page,
+            "typeof chrome !== 'undefined' && !!chrome.storage && !!chrome.scripting",
+        )
+        .await
+            == true
+    })
+    .await;
+    let mut d = ChromiumDrv { browser, ext_page };
+    use popfix::Drv;
+
+    // a tab opened before the extension connects
+    let early = "already_open_tab_is_guarded_after_connect";
+    if group == popfix::Group::Closes {
+        d.open(&origin.https_url("site-a.test", &format!("/pu?m=popup&c={early}&ad=")))
+            .await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+    popfix::connect(&mut d, &argus).await;
+    if group == popfix::Group::Closes {
+        popfix::already_open_tab_is_guarded(&mut d, &argus, &origin, early).await;
+    }
+
+    for k in popfix::cases(group) {
+        popfix::run_case(&mut d, &argus, &origin, port, &k).await;
+    }
+    match group {
+        popfix::Group::Closes => {
+            popfix::popup_closed_after_background_restart(&mut d, &argus, &origin).await
+        }
+        popfix::Group::Rules => popfix::bridge_down_not_closed(&mut d, &argus, &origin).await,
+        popfix::Group::User => {}
+    }
+
+    let _ = d.browser.close().await;
+    h.abort();
+    argus.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_closed_on_the_proxys_verdict() {
+    popfix_chromium(popfix::Group::Closes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_kept_when_the_user_acts() {
+    popfix_chromium(popfix::Group::User).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_kept_by_rules_and_settings() {
+    popfix_chromium(popfix::Group::Rules).await;
+}

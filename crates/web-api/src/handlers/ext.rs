@@ -254,7 +254,8 @@ async fn run_channel(state: Arc<AppState>, b: Arc<dyn ExtBridge>, mut sock: WebS
     let was_resumed = resumed.is_some();
     let (id, sid, mut out) = resumed.unwrap_or_else(|| b.open(ident));
     let welcome =
-        serde_json::json!({"t": "welcome", "sid": sid, "v": 1, "resumed": was_resumed}).to_string();
+        serde_json::json!({"t": "welcome", "sid": sid, "v": 1, "resumed": was_resumed, "close_popups": b.close_popups()})
+            .to_string();
     if sock.send(Message::Text(welcome.into())).await.is_err() {
         b.close(id);
         return;

@@ -481,6 +481,7 @@ const KNOWN_OPTS: &[&str] = &[
     "domain",
     "important",
     "popup",
+    "popunder",
     "media",
     "font",
     "object",
@@ -1111,6 +1112,9 @@ fn network_rule(t: &str) -> Rule {
             _ => continue,
         };
         return ext(kind);
+    }
+    if has(&toks, "popunder") {
+        return ext(ExtKind::Popunder);
     }
     if has(&toks, "popup") {
         if has(&toks, "document") || has(&toks, "doc") || has(&toks, "all") {

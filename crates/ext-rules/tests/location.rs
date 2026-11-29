@@ -382,12 +382,10 @@ fn generichide_exception_disables_generic_ext_cosmetics_only() {
 }
 
 #[test]
-fn popunder_is_not_applicable_and_reason_is_ignored() {
-    assert!(
-        matches!(state("||a.example^$popunder"), RuleState::NotApplicable(r) if r.contains("proxy"))
-    );
+fn popunder_parses_active_and_reason_is_ignored() {
+    assert!(matches!(state("||a.example^$popunder"), RuleState::Active));
     let i = build(&["||a.example^$popunder"]);
-    assert_eq!(i.stats().per_kind["unsupported-option"].not_applicable, 1);
+    assert!(i.stats().per_kind.values().all(|k| k.not_applicable == 0));
     assert_eq!(i.stats().issues.len(), 0, "not an issue");
     let i = build(&["||a.example/x.js$script,reason=ad network"]);
     assert_eq!(i.state_of(0), Some(&RuleState::Active));

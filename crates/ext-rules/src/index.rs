@@ -52,7 +52,7 @@ pub struct KindStats {
     /// Parsed and matchable, but nothing in the proxy applies the verdict yet (not in `active`).
     #[serde(default)]
     pub not_enforced: usize,
-    /// Meaningless for a proxy (`$popunder`).
+    /// Meaningless for a proxy (none today; `$popunder` is judged by the extension bridge).
     #[serde(default)]
     pub not_applicable: usize,
 }
@@ -310,6 +310,8 @@ struct Ctx<'a> {
     rt: u16,
     method: &'a str,
     popup: bool,
+    popunder: bool,
+    popup_check: bool,
     third: Cell<Option<bool>>,
     /// Resolved upstream address, when the caller knows it (`$ipaddress`).
     ip: Option<IpAddr>,
@@ -337,6 +339,8 @@ impl<'a> Ctx<'a> {
             rt: r.resource_type.bit(),
             method: r.method,
             popup: r.opened_as_popup,
+            popunder: r.popunder,
+            popup_check: r.popup_check,
             third: Cell::new(r.third_party),
             ip: None,
             cname: false,
@@ -362,6 +366,12 @@ impl<'a> Ctx<'a> {
         t
     }
 
+    /// A pop-up check is answered only by rules carrying `$popup` / `$popunder`; exceptions keep
+    /// their reach.
+    fn kind_ok(&self, r: &ParsedRule, n: &NetMatch) -> bool {
+        !self.popup_check || r.exception || n.popup || n.popunder
+    }
+
     fn matches(&self, n: &NetMatch) -> bool {
         #[cfg(test)]
         difftest::MATCH_CALLS.with(|c| c.set(c.get() + 1));
@@ -371,6 +381,7 @@ impl<'a> Ctx<'a> {
                 .as_ref()
                 .is_none_or(|c| self.ip_any || self.ip.is_some_and(|ip| c.matches(ip)))
             && (!n.popup || self.popup)
+            && n.popunder == self.popunder
             && n.method_ok(self.method)
             && n.pat.matches(self.url, self.hr)
             && (n.src.is_unrestricted() || n.src.matches(&self.src_host))
@@ -706,8 +717,9 @@ impl ExtIndex {
             if self.net_types[i as usize] & ctx.rt == 0 {
                 return;
             }
-            if let Some(n) = &self.rules[i as usize].net {
-                if ctx.matches(n) {
+            let r = &self.rules[i as usize];
+            if let Some(n) = &r.net {
+                if ctx.kind_ok(r, n) && ctx.matches(n) {
                     if out.capacity() == 0 {
                         out.reserve_exact(16);
                     }
@@ -791,6 +803,24 @@ impl ExtIndex {
                     out.reserve_exact(ids.len() - n_exc);
                 }
                 out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Does an exception that could cancel a block match the request? `Some(important)`: one
+    /// does, `important` when any matching exception is `$important` (only those beat an
+    /// `$important` block). For judging a block held by another index.
+    pub fn block_exception(&self, req: &RequestInfo<'_>) -> Option<bool> {
+        if self.req.len == 0 {
+            return None;
+        }
+        let ctx = Ctx::new(req)?;
+        let mut out: Option<bool> = None;
+        for i in self.net_ids(&self.req, &ctx) {
+            let r = &self.rules[i as usize];
+            if r.exception && r.target_mask() & target::BLOCK != 0 {
+                out = Some(out.unwrap_or(false) || r.important);
             }
         }
         out
@@ -1303,7 +1333,10 @@ impl ExtIndex {
         (0..self.rules.len() as u32)
             .filter(|&i| {
                 let r = &self.rules[i as usize];
-                r.stage & bit != 0 && r.net.as_ref().is_some_and(|n| ctx.matches(n))
+                r.stage & bit != 0
+                    && r.net
+                        .as_ref()
+                        .is_some_and(|n| ctx.kind_ok(r, n) && ctx.matches(n))
             })
             .collect()
     }

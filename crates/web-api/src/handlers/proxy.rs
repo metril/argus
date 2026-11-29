@@ -42,6 +42,7 @@ pub fn proxy_config_response(config: &ProxyConfig) -> ProxyConfigResponse {
         transparent_port: config.proxy.transparent_port,
         ext_port: config.proxy.ext_port,
         block_response: config.proxy.block_response.as_str().to_string(),
+        close_popups: config.proxy.close_popups,
         tls_passthrough_hosts: config.proxy.tls_passthrough_hosts.clone(),
         block_private_destinations: config.proxy.block_private_destinations,
         browser_like_upstream: config.proxy.upstream.browser_like,
@@ -627,6 +628,11 @@ async fn apply_update_locked(
         let changed = next != config.proxy.block_response;
         config.proxy.block_response = next;
         live("block_response", changed, can_proxy, &mut applied);
+    }
+    if let Some(v) = req.close_popups {
+        let changed = v != config.proxy.close_popups;
+        config.proxy.close_popups = v;
+        live("close_popups", changed, can_proxy, &mut applied);
     }
     field!(
         "tls_passthrough_hosts",

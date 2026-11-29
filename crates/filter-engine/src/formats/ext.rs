@@ -31,6 +31,8 @@ pub enum ExtKind {
     Method,
     /// `$popup` (needs window-opener context).
     Popup,
+    /// `$popunder` (needs window-opener context).
+    Popunder,
     /// `$header=` response-header match.
     Header,
     /// `$to=` with a non-trivial pattern.
@@ -69,6 +71,7 @@ impl ExtKind {
             Self::UrlTransform => "urltransform",
             Self::Method => "method",
             Self::Popup => "popup",
+            Self::Popunder => "popunder",
             Self::Header => "header",
             Self::To => "to",
             Self::DenyAllow => "denyallow",

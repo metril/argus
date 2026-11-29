@@ -18,10 +18,23 @@ fn free_port() -> u16 {
         .expect("free port")
 }
 
-/// Path of the `argus` binary: `ARGUS_BIN`, else built (and located) through cargo.
+/// Path of the `argus` binary: `ARGUS_BIN`, else the one already built next to the test binary
+/// (`cargo build -p proxy-core --bin argus --features full`, as CI does before the tests: building
+/// it again from inside a test flips the shared crates' feature set and recompiles them, over a
+/// minute), else built (and located) through cargo.
 pub fn argus_binary() -> PathBuf {
     if let Some(p) = std::env::var_os("ARGUS_BIN") {
         return p.into();
+    }
+    let built = std::env::current_exe().ok().and_then(|e| {
+        let p = e
+            .parent()?
+            .parent()?
+            .join(format!("argus{}", std::env::consts::EXE_SUFFIX));
+        p.is_file().then_some(p)
+    });
+    if let Some(p) = built {
+        return p;
     }
     let out = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args([
@@ -309,6 +322,84 @@ impl Argus {
         let text = r.text().await.unwrap_or_default();
         assert!(st.is_success(), "{method} {path}: {st} {text}");
         serde_json::from_str(&text).unwrap_or(Value::Null)
+    }
+
+    /// Replace the My rules text (live), using the ETag the API requires.
+    pub async fn set_custom_rules(&self, rules: &str) {
+        let url = format!("{}/api/v1/rules/custom", self.web_url());
+        let r = self
+            .http
+            .get(&url)
+            .header("cookie", format!("access_token={}", self.access))
+            .send()
+            .await
+            .unwrap();
+        let etag = r
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let r = self
+            .http
+            .put(&url)
+            .header("cookie", format!("access_token={}", self.access))
+            .header("x-csrf-token", &self.csrf)
+            .header("if-match", etag)
+            .json(&json!({"rules": rules}))
+            .send()
+            .await
+            .unwrap();
+        let st = r.status();
+        assert!(
+            st.is_success(),
+            "PUT rules/custom: {st} {:?}",
+            r.text().await
+        );
+    }
+
+    /// Turn "Close pop-ups and pop-unders" on or off (live).
+    pub async fn set_close_popups(&self, on: bool) {
+        let url = format!("{}/api/v1/config", self.web_url());
+        let r = self
+            .http
+            .get(&url)
+            .header("cookie", format!("access_token={}", self.access))
+            .send()
+            .await
+            .unwrap();
+        let etag = r
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let r = self
+            .http
+            .put(&url)
+            .header("cookie", format!("access_token={}", self.access))
+            .header("x-csrf-token", &self.csrf)
+            .header("if-match", etag)
+            .json(&json!({"close_popups": on}))
+            .send()
+            .await
+            .unwrap();
+        let st = r.status();
+        assert!(st.is_success(), "PUT config: {st} {:?}", r.text().await);
+    }
+
+    /// The request-log events of closed (or kept) pop-up / pop-under tabs, newest first.
+    pub async fn tab_events(&self) -> Vec<Value> {
+        let v = self
+            .admin("GET", "/api/v1/logs/requests?limit=500", None)
+            .await;
+        v["entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e["method"] == "TAB")
+            .collect()
     }
 
     /// Install a userscript approved for browser logins (`browser_cookies`); returns its id.

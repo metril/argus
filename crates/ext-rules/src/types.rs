@@ -68,6 +68,13 @@ pub struct RequestInfo<'a> {
     /// signal in request headers (`Sec-Fetch-*` does not mention openers), so this is `false`
     /// unless the caller has out-of-band knowledge; `$popup` rules are then simply inert.
     pub opened_as_popup: bool,
+    /// The caller is judging a pop-under: `url` is the opener's new URL and `source_url` the new
+    /// tab's. Only `$popunder` rules match such a request, and `$popunder` rules match nothing else.
+    pub popunder: bool,
+    /// The caller is judging a pop-up check (not a request): blocking rules must carry `$popup`
+    /// (with `popunder`: `$popunder`), so a `$document` block never answers it. Exceptions keep
+    /// their usual reach.
+    pub popup_check: bool,
     /// Request headers (any case); only read when a cookie / header rule matched. Check
     /// [`crate::ExtIndex::needs_request_headers`] to skip building it.
     pub headers: &'a [(&'a str, &'a str)],
@@ -85,6 +92,8 @@ impl<'a> RequestInfo<'a> {
             resource_type,
             third_party: None,
             opened_as_popup: false,
+            popunder: false,
+            popup_check: false,
             headers: &[],
             want_cookie_drops: false,
         }

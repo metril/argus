@@ -769,8 +769,10 @@ mod tests {
         };
         let h = build_head(&spec(&cos, &i)).html;
         assert!(h.contains(".ok{") && h.contains(".d{"), "{h}");
+        // only the stylesheet: the rest of the head carries a random token that may contain ".c"
+        let css = h.split("</style>").next().unwrap_or_default();
         assert!(
-            !h.contains("/*") && !h.contains("*/") && !h.contains(".c"),
+            !css.contains("/*") && !css.contains("*/") && !css.contains(".c"),
             "{h}"
         );
     }
