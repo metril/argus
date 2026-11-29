@@ -13,6 +13,9 @@ export const GUARD_MSG = 'argusGuard';
 export const CLICK_WINDOW_MS = 5000;
 const KEEP_MS = 15_000;
 const KEEP_N = 8;
+/** Key of a click whose link could not be seen: it matches every URL. */
+const ANY = '*';
+const pathKey = (u: string): string => { try { const x = new URL(u); return `${x.host.toLowerCase()}${x.pathname}`; } catch { return u; } };
 
 /** Runs inside every http(s) frame: passive, capture-phase, no DOM writes. */
 export function runGuard(g: any = globalThis, send?: (m: object) => void): void {
@@ -31,15 +34,37 @@ export function runGuard(g: any = globalThis, send?: (m: object) => void): void 
   g.__argusOut = out;
   if (already) return;
   const emit = (m: object) => (g.__argusOut ?? out)(m);
+  const isLink = (n: any) => n && (n.localName === 'a' || n.localName === 'area') && typeof n.href === 'string' && n.href !== '';
+  // A closed shadow root hides its nodes from the event path; the host is then the first node.
+  const isHost = (n: any) => { try { return !!(n && (n.shadowRoot || n.openOrClosedShadowRoot || api?.dom?.openOrClosedShadowRoot?.(n))); } catch { return false; } };
+  const pathOf = (ev: any): any[] => (typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target]);
   const on = (ev: any) => {
     if (!ev || ev.isTrusted !== true) return;
     try {
-      const path: any[] = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
-      const a = path.find((n) => n && n.localName === 'a' && typeof n.href === 'string' && n.href !== '');
+      const path = pathOf(ev);
+      const a = path.find(isLink);
       if (a) emit({ [GUARD_MSG]: 'click', href: a.href });
+      // The link cannot be seen (closed shadow root): any link may have been pressed, so keep the opener.
+      else if (isHost(path[0])) emit({ [GUARD_MSG]: 'click', unknown: true });
+    } catch { /* ignore */ }
+  };
+  // A trusted form submit (button or Enter) is a navigation the user asked for; its destination
+  // ignores the query a GET form adds, hence `loose`.
+  const onSubmit = (ev: any) => {
+    if (!ev || ev.isTrusted !== true) return;
+    try {
+      const path = pathOf(ev);
+      const f = path.find((n) => n && n.localName === 'form');
+      if (!f) { if (isHost(path[0])) emit({ [GUARD_MSG]: 'click', unknown: true }); return; }
+      const sub = ev.submitter;
+      const href = typeof sub?.formAction === 'string' && sub.formAction !== '' ? sub.formAction : f.action;
+      // `form.action` is the element when a field is named "action": then the destination is unknown.
+      if (typeof href === 'string' && href !== '') emit({ [GUARD_MSG]: 'click', href, loose: true });
+      else emit({ [GUARD_MSG]: 'click', unknown: true });
     } catch { /* ignore */ }
   };
   for (const t of ['mousedown', 'auxclick', 'click']) win.addEventListener?.(t, on, { capture: true, passive: true });
+  win.addEventListener?.('submit', onSubmit, { capture: true, passive: true });
 }
 
 /** Ignores the scheme and the fragment, like uBO's `areDifferentURLs`. */
@@ -51,11 +76,13 @@ export function urlKey(u: string): string {
 export interface DocRef { id?: string; url?: string }
 const docKey = (d?: DocRef): string | undefined => d?.id ?? (d?.url ? `u:${d.url.replace(/#.*$/, '')}` : undefined);
 
-interface GuardTab { present: boolean; helloKey?: string; clicks: { key: string; at: number }[] }
+interface GuardTab { present: boolean; helloKey?: string; clicks: { key: string; at: number; loose?: boolean }[] }
 
 /** The background's memory of what the guard script reported, per tab. Monotonic time. */
 export class ClickGuard {
   private tabs = new Map<number, GuardTab>();
+  /** Bumped by every `reset`: a candidate that saw the guard in an earlier epoch needs a fresh hello. */
+  epoch = 0;
   constructor(private now: () => number = () => performance.now()) {}
 
   private tab(tabId: number): GuardTab {
@@ -71,9 +98,12 @@ export class ClickGuard {
     // Present whether the hello comes before or after the commit of its own page (the commit
     // of another document then switches it off again); a re-sent hello after a restart needs no commit.
     if (m[GUARD_MSG] === 'hello' && frameId === 0) { e.present = true; e.helloKey = docKey(doc); }
-    else if (m[GUARD_MSG] === 'click' && typeof m.href === 'string' && m.href.length <= 8192) {
+    else if (m[GUARD_MSG] === 'click') {
       const at = this.now();
-      e.clicks = [...e.clicks.filter((c) => at - c.at <= KEEP_MS), { key: urlKey(m.href), at }].slice(-KEEP_N);
+      let c: { key: string; at: number; loose?: boolean } | undefined;
+      if (m.unknown === true) c = { key: ANY, at };
+      else if (typeof m.href === 'string' && m.href.length <= 8192) c = m.loose === true ? { key: pathKey(m.href), at, loose: true } : { key: urlKey(m.href), at };
+      if (c) e.clicks = [...e.clicks.filter((x) => at - x.at <= KEEP_MS), c].slice(-KEEP_N);
     }
   }
   /**
@@ -86,14 +116,22 @@ export class ClickGuard {
     e.present = k !== undefined && e.helloKey === k;
   }
   forget(tabId: number): void { this.tabs.delete(tabId); }
-  /** Forget everything (the guard script is not running any more). */
-  reset(): void { this.tabs.clear(); }
+  /**
+   * The bridge disconnected: the guard script is not running any more, so no tab is known to have it
+   * until it says hello again. Recorded clicks stay (a click is still a click), so a reconnect can
+   * never turn a clicked navigation into a close.
+   */
+  reset(): void {
+    this.epoch++;
+    for (const e of this.tabs.values()) { e.present = false; e.helloKey = undefined; }
+  }
   /** Whether the guard script is known to run in this tab's current page. */
   has(tabId: number): boolean { return this.tabs.get(tabId)?.present === true; }
   /** A link to `url` was pressed in the tab no earlier than `CLICK_WINDOW_MS` before `since`. */
   clicked(tabId: number, url: string, since: number): boolean {
     const k = urlKey(url);
-    return !!this.tabs.get(tabId)?.clicks.some((c) => c.key === k && c.at >= since - CLICK_WINDOW_MS && this.now() - c.at <= KEEP_MS);
+    const pk = pathKey(url);
+    return !!this.tabs.get(tabId)?.clicks.some((c) => (c.key === ANY || c.key === (c.loose ? pk : k)) && c.at >= since - CLICK_WINDOW_MS && this.now() - c.at <= KEEP_MS);
   }
 }
 

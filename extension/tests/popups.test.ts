@@ -381,7 +381,7 @@ describe('click guard', () => {
     runGuard(win, out); runGuard(win, out);
     expect(out).toHaveBeenCalledTimes(2);
     expect(out).toHaveBeenNthCalledWith(2, { [GUARD_MSG]: 'hello' });
-    expect(win.addEventListener).toHaveBeenCalledTimes(3);
+    expect(win.addEventListener).toHaveBeenCalledTimes(4);
   });
 
   it('reports only trusted clicks on links, passively', () => {
@@ -391,7 +391,7 @@ describe('click guard', () => {
     const out = vi.fn();
     runGuard(win, out);
     expect(out).toHaveBeenCalledWith({ [GUARD_MSG]: 'hello' });
-    expect(Object.keys(listeners).sort()).toEqual(['auxclick', 'click', 'mousedown']);
+    expect(Object.keys(listeners).sort()).toEqual(['auxclick', 'click', 'mousedown', 'submit']);
     expect(listeners.click![1]).toEqual({ capture: true, passive: true });
     const a = { localName: 'a', href: 'https://x.test/l' };
     listeners.mousedown![0]({ isTrusted: false, composedPath: () => [a] });
@@ -636,5 +636,140 @@ describe('Bridge popcheck', () => {
     expect(await c.popcheck({ ...m, opener: 'about:blank' })).toBeNull();
     expect(sent().length).toBe(n);
     await c.stop();
+  });
+});
+
+const click = (href: string) => ({ [GUARD_MSG]: 'click', href });
+function guardWin() {
+  const ls: Record<string, Function> = {};
+  const win: any = { top: null, addEventListener: (t: string, f: Function) => { ls[t] = f; } };
+  win.top = win;
+  const out = vi.fn();
+  runGuard(win, out);
+  return { ls, out };
+}
+
+describe('clicked stays clicked, reconnects, clicks in the pop-up', () => {
+  it('clicked_stays_clicked_while_pair_lives', async () => {
+    const w = world();
+    w.guard.onMessage(1, 0, click('https://ads.test/x'));
+    w.tabs.set(2, { id: 2, url: 'https://site-a.test/content', active: true, windowId: 1 });
+    await create(w, 'https://site-a.test/content');
+    w.tabs.get(1)!.url = 'https://ads.test/x';
+    await commit(w, 1);
+    expect(w.tabs.has(1)).toBe(true);
+    // the user browses in the new tab; the click is now older than every window
+    w.adv(9000); w.tabs.get(2)!.url = 'https://site-a.test/content2'; await commit(w, 2);
+    w.adv(9000); w.tabs.get(2)!.url = 'https://site-a.test/content3'; await commit(w, 2);
+    expect(w.bridge.popcheck).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'popunder', clicked: true }));
+    expect(w.tabs.has(1)).toBe(true);
+    // a new opener URL needs its own click
+    w.tabs.get(1)!.url = 'https://ads.test/y';
+    await commit(w, 1);
+    expect(w.tabs.has(1)).toBe(false);
+  });
+  it('a click older than the window with a different opener URL does not keep a pop-under', async () => {
+    const w = world();
+    w.guard.onMessage(1, 0, click('https://ads.test/x'));
+    w.adv(20000);
+    await popunder(w, 'https://ads.test/x');
+    expect(w.tabs.has(1)).toBe(false);
+  });
+  it('a click elsewhere and an untrusted click do not keep a pop-under', async () => {
+    const g = guardWin();
+    listenerClick(g, { isTrusted: false, composedPath: () => [{ localName: 'a', href: 'https://ads.test/x' }] });
+    expect(g.out).toHaveBeenCalledTimes(1); // hello only
+    const w = world();
+    w.guard.onMessage(1, 0, click('https://elsewhere.test/'));
+    await popunder(w);
+    expect(w.tabs.has(1)).toBe(false);
+  });
+  it('reconnect_never_closes_a_clicked_opener', async () => {
+    const w = world();
+    w.guard.onMessage(1, 0, click('https://ads.test/x'));
+    w.tabs.set(2, { id: 2, url: 'https://site-a.test/content', active: true, windowId: 1 });
+    await create(w, 'https://site-a.test/content');
+    w.guard.reset(); // bridge dropped and came back
+    w.tabs.get(1)!.url = 'https://ads.test/x';
+    await commit(w, 1);
+    expect(w.bridge.popcheck).toHaveBeenLastCalledWith(expect.objectContaining({ clicked: true }));
+    expect(w.tabs.has(1)).toBe(true);
+  });
+  it('after a reconnect a candidate is guarded only once the guard says hello again', async () => {
+    const w = world();
+    w.tabs.set(2, { id: 2, url: 'https://site-a.test/content', active: true, windowId: 1 });
+    await create(w, 'https://site-a.test/content');
+    w.guard.reset();
+    w.tabs.get(1)!.url = 'https://ads.test/x';
+    await commit(w, 1);
+    expect(w.bridge.popcheck).toHaveBeenLastCalledWith(expect.objectContaining({ guarded: false }));
+    expect(w.tabs.has(1)).toBe(true);
+  });
+  it('click_inside_popup_keeps_it', async () => {
+    const w = world();
+    await create(w);
+    w.guard.onMessage(2, 0, click('https://next.test/page'));
+    w.tabs.get(2)!.url = 'https://next.test/page';
+    await commit(w, 2);
+    expect(w.bridge.popcheck).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'popup', clicked: true }));
+    expect(w.tabs.has(2)).toBe(true);
+  });
+  it('a pop-up navigating without a click in it is still closed', async () => {
+    const w = world();
+    await create(w);
+    w.guard.onMessage(2, 0, click('https://other.test/'));
+    w.tabs.get(2)!.url = 'https://next.test/page';
+    await commit(w, 2);
+    expect(w.tabs.has(2)).toBe(false);
+  });
+});
+
+function listenerClick(g: ReturnType<typeof guardWin>, ev: any) { g.ls.click!(ev); }
+
+describe('what counts as a click', () => {
+  it('area_link_counts', () => {
+    const g = guardWin();
+    listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'area', href: 'https://map.test/z' }] });
+    expect(g.out).toHaveBeenLastCalledWith(click('https://map.test/z'));
+  });
+  it('closed_shadow_click_keeps_opener', async () => {
+    const g = guardWin();
+    listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'my-el', openOrClosedShadowRoot: {} }] });
+    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', unknown: true });
+    listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'div' }] }); // plain element: nothing
+    expect(g.out).toHaveBeenCalledTimes(2);
+    const w = world();
+    w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', unknown: true });
+    await popunder(w);
+    expect(w.tabs.has(1)).toBe(true);
+    expect(w.bridge.popclosed).toHaveBeenCalledWith(7, 'kept', 'clicked');
+  });
+  it('open shadow links are found through the composed path', () => {
+    const g = guardWin();
+    listenerClick(g, { isTrusted: true, composedPath: () => [{ localName: 'span' }, { localName: 'a', href: 'https://s.test/l' }, { localName: 'x-host' }] });
+    expect(g.out).toHaveBeenLastCalledWith(click('https://s.test/l'));
+  });
+  it('form_submit_counts', async () => {
+    const g = guardWin();
+    const form = { localName: 'form', action: 'https://shop.test/buy' };
+    g.ls.submit!({ isTrusted: false, composedPath: () => [form] });
+    expect(g.out).toHaveBeenCalledTimes(1);
+    g.ls.submit!({ isTrusted: true, composedPath: () => [form] }); // Enter
+    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', href: 'https://shop.test/buy', loose: true });
+    g.ls.submit!({ isTrusted: true, submitter: { formAction: 'https://shop.test/alt' }, composedPath: () => [form] });
+    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', href: 'https://shop.test/alt', loose: true });
+    g.ls.submit!({ isTrusted: true, composedPath: () => [{ localName: 'form', action: {} }] });
+    expect(g.out).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', unknown: true });
+    // a GET form lands on action + query: still the clicked destination
+    const w = world();
+    w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', href: 'https://ads.test/x', loose: true });
+    await popunder(w, 'https://ads.test/x?q=1');
+    expect(w.tabs.has(1)).toBe(true);
+  });
+  it('a form submit to another path does not keep a pop-under', async () => {
+    const w = world();
+    w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', href: 'https://ads.test/other', loose: true });
+    await popunder(w, 'https://ads.test/x?q=1');
+    expect(w.tabs.has(1)).toBe(false);
   });
 });

@@ -374,7 +374,14 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
   * ext to server `{"t":"popcheck","id":<u32>,"kind":"popup"|"popunder","target":<url>,"opener":<url>,
     "opener_was":<url>?,"clicked":<bool>?,"guarded":<bool>?,"nav":"link"|"typed"|"reload"|"history"|"other"?}`. `opener` is the opener tab's top-frame URL (pop-under:
     its new URL), `opener_was` (pop-under) its URL when the new tab was created, `clicked` true
-    when the extension saw `target` as a link the user just clicked. `guarded` (pop-under): the
+    when the extension saw the navigation as one the user just clicked: a trusted click or
+    form submit (also Enter) on an `<a href>`, `<area href>` or form (action / submitter
+    `formAction`; a GET form matches on host and path), or on a link the page hides in a closed
+    shadow root (an "unknown link" click, which keeps any tab within the window). A pop-up also counts a click
+    inside the new tab itself. For a pop-under the verdict is sticky: once clicked, the pair stays
+    clicked while the opener's URL (no fragment) is unchanged; a new opener URL needs its own click.
+    A bridge disconnect keeps recorded clicks, and a pop-under whose opener had the guard before it
+    counts as guarded afterwards only when the guard says hello again. `guarded` (pop-under): the
     opener had the extension's click guard; `nav` (pop-under): how the opener's navigation
     happened. Unknown values are ignored (as if absent). Pop-ups ignore both. URLs must be `http(s)` and at
     most 8192 bytes; a `#fragment` is dropped on arrival (the extension strips it too, and the log never

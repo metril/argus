@@ -42,6 +42,10 @@ interface Candidate {
   oUrl: string;
   /** The opener had the guard when the tab was created. */
   guardedAtCreate: boolean;
+  /** The guard's epoch when the tab was created. */
+  guardEpoch: number;
+  /** The opener URL (no fragment) for which a click was seen: stays clicked while it is unchanged. */
+  clickedOpener?: string;
   /** How the opener's navigation happened (pop-under). */
   nav: PopNav;
   cookieStoreId?: string;
@@ -85,7 +89,7 @@ export class PopupWatch {
       if (!http(openerUrl)) return;
       if ((o?.cookieStoreId ?? '') !== (t?.cookieStoreId ?? '') || !!o?.incognito !== !!t?.incognito) return;
       this.cands.set(d.tabId, {
-        id: d.tabId, openerId: d.sourceTabId, openerWas: openerUrl, openedUrl: d.url ?? '', created: this.now(), touched: this.now(), tUrl: '', oUrl: openerUrl, guardedAtCreate: this.d.guard.has(d.sourceTabId), nav: 'other',
+        id: d.tabId, openerId: d.sourceTabId, openerWas: openerUrl, openedUrl: d.url ?? '', created: this.now(), touched: this.now(), tUrl: '', oUrl: openerUrl, guardedAtCreate: this.d.guard.has(d.sourceTabId), guardEpoch: this.d.guard.epoch, nav: 'other',
         cookieStoreId: t?.cookieStoreId, incognito: !!t?.incognito, popunder: false, closed: false, asked: new Set(),
       });
     } catch { /* tab gone */ }
@@ -163,11 +167,18 @@ export class PopupWatch {
     if (c.asked.has(key)) return;
     c.asked.add(key);
     const g = this.d.guard;
-    // A popup is judged against the link the user pressed; a pop-under against where the opener went.
-    const clicked = kind === 'popup'
-      ? g.clicked(c.openerId, target, c.created) || (c.openedUrl !== '' && g.clicked(c.openerId, c.openedUrl, c.created))
-      : this.popunderClicked(c, opener);
-    const guarded = kind === 'popup' ? g.has(c.openerId) : c.guardedAtCreate;
+    // A popup is judged against the link the user pressed (in the opener, or inside the new tab itself); a pop-under against where the opener went.
+    // Once clicked, the pair stays clicked while the opener's URL is unchanged; a new opener URL needs its own click.
+    let clicked = c.clickedOpener === noFrag(opener);
+    if (!clicked) {
+      const viaOpener = kind === 'popup'
+        ? g.clicked(c.openerId, target, c.created) || (c.openedUrl !== '' && g.clicked(c.openerId, c.openedUrl, c.created))
+        : this.clickedIn(c, c.openerId, opener);
+      if (viaOpener) c.clickedOpener = noFrag(opener);
+      clicked = viaOpener || (kind === 'popup' && this.clickedIn(c, c.id, target));
+    }
+    // After a disconnect only a re-established guard counts (a fresh hello for the document); otherwise keep the tab.
+    const guarded = kind === 'popup' ? g.has(c.openerId) : c.guardedAtCreate && (c.guardEpoch === g.epoch || g.has(c.openerId));
     const nav = c.nav;
     const msg: PopCheck = { kind, target: noFrag(target), opener: noFrag(opener), ...(kind === 'popunder' ? { opener_was: noFrag(c.openerWas), nav } : {}), ...(clicked ? { clicked: true } : {}), guarded };
     const v = await this.d.bridge.popcheck(msg);
@@ -180,18 +191,17 @@ export class PopupWatch {
   }
 
   /**
-   * A pop-under counts as clicked when the opener's final URL, or the first URL of any of its
+   * A navigation of `tabId` counts as clicked when the opener's final URL, or the first URL of any of its
    * navigations since just before the tab opened (a redirector link: the first URL is the href the
    * user pressed), equals a link pressed in the opener. A click anywhere else, or on a link whose
    * handler sends the tab to a different address, does not count: a pop-under script navigates the
    * opener to its own URL, never to the href of the link that carried the click.
    */
-  private popunderClicked(c: Candidate, finalUrl: string): boolean {
+  private clickedIn(c: Candidate, tabId: number, finalUrl: string): boolean {
     const g = this.d.guard;
-    if (g.clicked(c.openerId, finalUrl, c.created)) return true;
-    return (this.starts.get(c.openerId) ?? []).some((s) => s.at >= c.created - CLICK_WINDOW_MS && g.clicked(c.openerId, s.url, c.created));
+    if (g.clicked(tabId, finalUrl, c.created)) return true;
+    return (this.starts.get(tabId) ?? []).some((s) => s.at >= c.created - CLICK_WINDOW_MS && g.clicked(tabId, s.url, c.created));
   }
-
   private refusal(kind: 'popup' | 'popunder', f: { clicked: boolean; guarded: boolean; nav: PopNav }): PopWhy | undefined {
     if (f.clicked) return 'clicked';
     if (!f.guarded) return 'unguarded';

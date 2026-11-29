@@ -45,12 +45,18 @@ pub fn routes(origin: &TestOrigin) {
         MockResponse::html(
             r#"<!doctype html><title>opener</title><button id=go>go</button>
 <a id=lk target=_blank href="" >link</a> <a id=rl href="/redir">redirector</a>
+<form id=fm method=get><input type=hidden name=c><button id=fs>submit</button></form>
 <script>
 const q = new URLSearchParams(location.search), m = q.get('m'), c = q.get('c'), P = location.port;
 const pop = 'https://pop.test:' + P + '/pop?c=' + c + '#frag';
 document.getElementById('lk').href = pop;
 // a link through a redirector (302 to the ad): its handler opens the content in a new tab
 document.getElementById('rl').onclick = () => { window.open('https://site-a.test:' + P + '/content?c=' + c); };
+// a form whose GET submit goes to the ad while its handler opens the content in a new tab
+const fm = document.getElementById('fm');
+fm.action = 'https://ads.test:' + P + '/ad';
+fm.elements.c.value = c;
+fm.onsubmit = () => { window.open('https://site-a.test:' + P + '/content?c=' + c); };
 document.getElementById('go').onclick = () => {
   if (m === 'popup') window.open(pop);
   if (m === 'blank') { const w = window.open('about:blank'); setTimeout(() => { w.location = pop; }, 100); }
@@ -67,7 +73,15 @@ document.getElementById('go').onclick = () => {
         MockResponse::new(302, "")
             .header("location", "/ad?c=popunder_clicked_redirector_link_kept"),
     );
-    for p in ["/content", "/ad", "/pop"] {
+    // the pop-up carries a link the user can click inside it
+    origin.route(
+        "/pop",
+        MockResponse::html(
+            r#"<!doctype html><title>pop</title><a id=nx href="">next</a>
+<script>document.getElementById('nx').href = 'https://other.test:' + location.port + '/next' + location.search;</script>"#,
+        ),
+    );
+    for p in ["/content", "/ad", "/next"] {
         origin.route(
             p,
             MockResponse::html(format!("<!doctype html><title>{p}</title><body>{p}</body>")),
@@ -190,6 +204,10 @@ pub enum Special {
     LinkClick,
     /// The user clicks a link whose navigation goes through a 302 to the ad.
     RedirectClick,
+    /// The user submits a form whose GET action is the ad.
+    FormSubmit,
+    /// The user clicks a link inside the pop-up tab itself.
+    ClickInPopup,
 }
 
 /// Which test of a browser runs a case (each test starts one browser and one Argus).
@@ -229,7 +247,12 @@ pub fn cases(group: Group) -> Vec<Case> {
         group: match (expect, special) {
             (
                 Expect::Kept,
-                Special::LinkClick | Special::RedirectClick | Special::Unguarded | Special::Typed,
+                Special::LinkClick
+                | Special::RedirectClick
+                | Special::FormSubmit
+                | Special::ClickInPopup
+                | Special::Unguarded
+                | Special::Typed,
             ) => Group::User,
             (Expect::Kept, _) => Group::Rules,
             _ => Group::Closes,
@@ -343,6 +366,22 @@ pub fn cases(group: Group) -> Vec<Case> {
             RedirectClick,
         ),
         c(
+            "form_submit_counts",
+            "*$popunder,domain=site-a.test",
+            "form",
+            "",
+            Kept,
+            FormSubmit,
+        ),
+        c(
+            "click_inside_popup_keeps_it",
+            "||other.test^$popup",
+            "link",
+            "",
+            Kept,
+            ClickInPopup,
+        ),
+        c(
             "setting_off_not_closed",
             POPUP,
             "popup",
@@ -393,8 +432,9 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
     .await;
     tokio::time::sleep(Duration::from_millis(800)).await; // the guard says hello
     let sel = match k.special {
-        Special::LinkClick => "#lk",
+        Special::LinkClick | Special::ClickInPopup => "#lk",
         Special::RedirectClick => "#rl",
+        Special::FormSubmit => "#fs",
         _ => "#go",
     };
     if k.special == Special::Typed {
@@ -417,6 +457,19 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
             .ext_eval("return globalThis.__nav.filter(n => n[0].includes('/ad?')) ;")
             .await;
         eprintln!("TRANSITION of the address-bar style load ({tag}): {nav}");
+    }
+    if k.special == Special::ClickInPopup {
+        until("the pop-up tab", async || {
+            has(d, &["pop.test", &format!("c={tag}")]).await
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(800)).await; // its guard script is running
+        d.click(&format!("/pop?c={tag}"), "#nx").await;
+        until("the click inside the pop-up to navigate it", async || {
+            has(d, &["/next?c=", tag]).await
+        })
+        .await;
+        settle().await; // longer than the verdict timeout: a wrong close would have happened
     }
     let content = format!("c={tag}");
     match k.expect {
@@ -455,7 +508,7 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
                 tokio::time::sleep(Duration::from_millis(1700)).await;
             }
             match k.mode {
-                "popunder" | "popunder_idle" | "redirect" => {
+                "popunder" | "popunder_idle" | "redirect" | "form" => {
                     assert!(has(d, &["/content", &content]).await, "{tag}: content tab");
                     assert!(
                         has(d, &["/ad?", &content]).await,
@@ -463,7 +516,18 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
                     );
                 }
                 _ => assert!(
-                    has(d, &["pop.test", &content]).await,
+                    has(
+                        d,
+                        &[
+                            if k.special == Special::ClickInPopup {
+                                "other.test"
+                            } else {
+                                "pop.test"
+                            },
+                            &content
+                        ]
+                    )
+                    .await,
                     "{tag}: the pop-up tab must stay"
                 ),
             }
