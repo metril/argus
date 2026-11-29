@@ -267,11 +267,15 @@ fn resources_json(which: Resources) -> String {
             // The uBO library plus AdGuard's `ag:` function resources, as the service loads them.
             let ag: filter_engine::AdguardSnapshot =
                 serde_json::from_str(&read("adguard-scriptlets.json")).expect("adguard snapshot");
-            filter_engine::merge_resources_json(
+            let lib = filter_engine::merge_resources_json(
                 &read("ubo-resources.json"),
                 &serde_json::to_string(&ag.resources).unwrap(),
             )
-            .expect("merge resources")
+            .expect("merge resources");
+            // Plus uBO's `$redirect` resources: the text ones (`nofab`, `noeval`, ...) are
+            // scriptlets as well.
+            filter_engine::merge_resources_json(&lib, &read("ubo-redirects.json"))
+                .expect("merge redirect resources")
         }
     }
 }

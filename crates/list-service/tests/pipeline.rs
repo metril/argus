@@ -460,7 +460,7 @@ async fn cached_resources_work_offline_without_bundled_snapshot() {
         c.scriptlet_resources_url = "http://127.0.0.1:1/resources.json".into();
     });
     // The on-disk cache of a previous successful fetch.
-    let json = r#"[{"name":"noopjs.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"KGZ1bmN0aW9uKCl7fSkoKTs="}]"#;
+    let json = r#"[{"name":"noopjs.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"ZnVuY3Rpb24gbm9vcGpzKCkge30="}]"#;
     std::fs::write(e.dir.path().join("resources.json"), json).unwrap();
     e.svc.ensure_scriptlet_resources().await; // cache hit, no network
     e.svc.reload_now().await;
@@ -658,7 +658,7 @@ async fn an_old_cache_without_redirects_is_filled_from_the_bundle_and_refreshed(
     );
     let addr = serve(f.clone()).await;
     // Cache written before redirects were fetched; the source is unreachable at first.
-    let json = r#"[{"name":"noopjs.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"KGZ1bmN0aW9uKCl7fSkoKTs="}]"#;
+    let json = r#"[{"name":"noopjs.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"ZnVuY3Rpb24gbm9vcGpzKCkge30="}]"#;
     let e = env(one(addr, "/l"), |c| {
         c.scriptlet_resources_url = "http://127.0.0.1:1/src/js/resources".into();
     });

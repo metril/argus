@@ -161,6 +161,12 @@ impl ListService {
         loop {
             match self.load_scriptlets_once().await {
                 Ok(()) => {
+                    // The compiler drops `+js()` rules the library's policy refuses, so lists
+                    // built under the bundled library are rebuilt when the loaded one differs.
+                    self.wait_idle().await;
+                    if self.policy_is_stale() {
+                        self.reload_now().await;
+                    }
                     self.scriptlets_tx.send_replace(true);
                     return;
                 }

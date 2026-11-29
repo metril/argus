@@ -188,6 +188,8 @@ pub struct ListService {
     meta_cache: crate::argus::MetaCache,
     /// Cache key of the installed engine, to skip recompiling identical inputs.
     installed_key: Mutex<Option<persist::Key>>,
+    /// Digest of the scriptlet policy the installed engine was compiled under (0: none yet).
+    installed_policy: AtomicU64,
     summary: Mutex<BuildSummary>,
     /// Live build state, progress and last cycle (see [`ListService::summary`]).
     state: Mutex<BuildState>,
@@ -458,6 +460,7 @@ impl ListService {
             installed_once: AtomicBool::new(false),
             meta_cache: Default::default(),
             installed_key: Mutex::new(None),
+            installed_policy: AtomicU64::new(0),
             summary: Mutex::new(summary),
             state: Mutex::new(BuildState::Idle),
             fetch_done: AtomicUsize::new(0),
@@ -712,6 +715,13 @@ impl ListService {
 
     // ---- build -----------------------------------------------------------------------------
 
+    /// Whether the installed engine was compiled under another scriptlet policy than the loaded
+    /// library has now (a rule the old policy refused would stay out of it).
+    pub(crate) fn policy_is_stale(&self) -> bool {
+        let installed = self.installed_policy.load(Ordering::Acquire);
+        installed != 0 && installed != self.policy_digest()
+    }
+
     pub(crate) fn custom_rules_text(&self) -> Option<String> {
         self.custom_rules()
     }
@@ -727,7 +737,14 @@ impl ListService {
         persist::content_digest(custom.unwrap_or(""), std::iter::empty())
     }
 
-    fn key_of(inputs: &[BuildInput]) -> persist::Key {
+    /// Digest of the scriptlet policy of the loaded resource library (see
+    /// [`filter_engine::ScriptletPolicy::digest`]).
+    pub(crate) fn policy_digest(&self) -> u64 {
+        filter_engine::ScriptletPolicy::from_resources(&self.engine.resources()).digest()
+    }
+
+    /// The cache key of `inputs` compiled under the scriptlet policy `policy`.
+    fn key_of(inputs: &[BuildInput], policy: u64) -> persist::Key {
         let mut entries: Vec<KeyEntry<'_>> = inputs
             .iter()
             .filter(|i| i.id != CUSTOM_REPORT_ID)
@@ -744,7 +761,10 @@ impl ListService {
             .iter()
             .find(|i| i.id == CUSTOM_REPORT_ID)
             .map(|i| i.content.as_str());
-        persist::engine_key(&mut entries, &Self::custom_digest(custom))
+        persist::engine_key(
+            &mut entries,
+            &format!("{}|policy:{policy:016x}", Self::custom_digest(custom)),
+        )
     }
 
     /// The cache key of the current store state, from stored content digests (no list text is
@@ -769,7 +789,11 @@ impl ListService {
         let custom = self.custom_rules();
         Some(persist::engine_key(
             &mut entries,
-            &Self::custom_digest(custom.as_deref()),
+            &format!(
+                "{}|policy:{:016x}",
+                Self::custom_digest(custom.as_deref()),
+                self.policy_digest()
+            ),
         ))
     }
 
@@ -828,14 +852,16 @@ impl ListService {
     /// Convert and compile `inputs` off the async threads, install the result and persist it.
     async fn compile_install(&self, inputs: Vec<BuildInput>) -> Result<()> {
         self.set_state(BuildState::Compiling);
-        let key = Self::key_of(&inputs);
+        let resources = self.engine.resources();
+        let policy = filter_engine::ScriptletPolicy::from_resources(&resources);
+        let policy_digest = policy.digest();
+        let key = Self::key_of(&inputs, policy_digest);
         let ids: Vec<String> = inputs.iter().map(|i| i.id.clone()).collect();
         let trusted_lists: std::collections::HashSet<String> = inputs
             .iter()
             .filter(|i| i.trusted)
             .map(|i| i.id.clone())
             .collect();
-        let resources = self.engine.resources();
         let pool = self.build_pool();
         let started = Instant::now();
         let installed_now: HashMap<String, crate::inspect::Installed> = inputs
@@ -869,7 +895,7 @@ impl ListService {
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);
-            let known_js = filter_engine::known_scriptlet_names(&resources);
+            let known_js = policy;
             let mut built =
                 pool.install(|| build_set_checked(&list_inputs, Some(&known), Some(&known_js)));
             drop(list_inputs);
@@ -965,6 +991,8 @@ impl ListService {
         );
         self.installed_once.store(true, Ordering::Release);
         *self.installed_key.lock() = Some(key);
+        self.installed_policy
+            .store(policy_digest, Ordering::Release);
         *self.installed.lock() = installed_now;
         if let Err(e) = self.store.set_summary(&summary) {
             warn!("Failed to persist build summary: {e}");
@@ -1021,6 +1049,8 @@ impl ListService {
                 );
                 self.installed_once.store(true, Ordering::Release);
                 *self.installed_key.lock() = Some(key);
+                self.installed_policy
+                    .store(self.policy_digest(), Ordering::Release);
                 // The key matched, so the stored digests are what the engine was built from.
                 let mut installed: HashMap<String, crate::inspect::Installed> = enabled
                     .iter()
@@ -1134,7 +1164,7 @@ impl ListService {
             .await;
         // Custom rules compile last so their `@@` exceptions apply to every list.
         inputs.extend(self.custom_input());
-        if *self.installed_key.lock() == Some(Self::key_of(&inputs)) {
+        if *self.installed_key.lock() == Some(Self::key_of(&inputs, self.policy_digest())) {
             info!("Filter lists unchanged; keeping the installed engine");
             return Ok(());
         }
@@ -1542,16 +1572,19 @@ mod tests {
     #[test]
     fn engine_key_follows_the_origin_class_of_the_url_not_the_url() {
         let key = |url: &str| {
-            ListService::key_of(&[BuildInput {
-                id: "a".into(),
-                format: ListFormat::Auto,
-                allowlist: false,
-                trusted: false,
-                content: String::new(),
-                includes: HashMap::new(),
-                digest: "same".into(),
-                source_url: Some(url.into()),
-            }])
+            ListService::key_of(
+                &[BuildInput {
+                    id: "a".into(),
+                    format: ListFormat::Auto,
+                    allowlist: false,
+                    trusted: false,
+                    content: String::new(),
+                    includes: HashMap::new(),
+                    digest: "same".into(),
+                    source_url: Some(url.into()),
+                }],
+                0,
+            )
         };
         let ubo = key("https://example.org/a.txt");
         assert_eq!(ubo, key("https://mirror.example/other.txt"));

@@ -198,7 +198,7 @@ impl ListService {
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);
-            let known_js = filter_engine::known_scriptlet_names(&resources);
+            let known_js = filter_engine::ScriptletPolicy::from_resources(&resources);
             let mut built =
                 pool.install(|| build_set_checked(&list_inputs, Some(&known), Some(&known_js)));
             drop(list_inputs);

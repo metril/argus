@@ -1760,6 +1760,34 @@ async fn adguard_scriptlets_run_in_the_page() {
     .await;
 }
 
+// uBO runs its text `$redirect` resources as scriptlets too: `+js(nofab)` defines the FuckAdBlock
+// stubs before the page's own scripts look for them (the same script `$redirect=nofab.js` serves).
+dual_test!(
+    a_text_redirect_resource_runs_as_a_scriptlet,
+    Resources::Bundled,
+    ["csp.test##+js(nofab)"],
+    |s, br| {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><script>\
+                 window.__r = [typeof window.FuckAdBlock, typeof window.fuckAdBlock,\
+                   typeof window.BlockAdBlock,\
+                   window.fuckAdBlock && typeof window.fuckAdBlock.onNotDetected].join();\
+                 </script>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for("the page's probe", "window.__r !== undefined")
+            .await;
+        assert_eq!(
+            s.eval("window.__r").await,
+            "function,object,function,function",
+            "{br}"
+        );
+    }
+);
+
 // A friendly frame whose markup is already there when the boot reaches it can hold a named element
 // that shadows `document.currentScript`; none of the injected code may read the property that way.
 const CLOBBER_FRAME: &str = "<!doctype html><title>t</title><iframe id=f srcdoc=\"<img name=currentScript data-r=evil>\"></iframe>";

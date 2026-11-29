@@ -676,7 +676,7 @@ fn every_converted_name_injects_and_resolves() {
     let e = engine_with(&rules, true);
     let json = merge_with_bundled_extras(BUNDLED_RESOURCES_JSON).unwrap();
     let res: Vec<adblock::resources::Resource> = serde_json::from_str(&json).unwrap();
-    let known = filter_engine::known_scriptlet_names(&res);
+    let known = filter_engine::ScriptletPolicy::from_resources(&res);
     let built = filter_engine::build_set_checked(
         &[ListInput {
             id: "l".into(),

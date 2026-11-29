@@ -349,6 +349,7 @@ pub fn merge_with_bundled_extras(base: &str) -> Result<String, serde_json::Error
     for r in &mut all {
         r.aliases.retain(|a| !is_adguard_id(a));
     }
+    crate::ubo_redirects::inherit_flags(&mut all);
     for t in fill_missing_targets(&mut all) {
         tracing::warn!(
             "scriptlet library lacks `{t}`: filled from the bundled uBlock Origin snapshot so converted rules still run"

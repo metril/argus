@@ -139,6 +139,13 @@ pub struct ListReport {
     /// First few distinct missing scriptlet names.
     #[serde(default)]
     pub scriptlet_missing_names: Vec<String>,
+    /// `##+js()` rules of an untrusted list naming a scriptlet uBO runs for trusted lists only;
+    /// nothing is injected until the list is trusted. Only counted by [`build_set_checked`].
+    #[serde(default)]
+    pub scriptlet_needs_trust: usize,
+    /// First few distinct such names.
+    #[serde(default)]
+    pub scriptlet_needs_trust_names: Vec<String>,
     /// Rules the engine's compiler rejected.
     pub rejected: usize,
     /// Pure domain rules disabled by a `$badfilter` rule (not counted in `network`).
@@ -351,7 +358,7 @@ pub fn build_set(inputs: &[ListInput]) -> BuiltSet {
 pub fn build_set_checked(
     inputs: &[ListInput],
     known_redirects: Option<&HashSet<String>>,
-    known_scriptlets: Option<&HashSet<String>>,
+    scriptlet_policy: Option<&crate::ScriptletPolicy>,
 ) -> BuiltSet {
     let mut converted: Vec<Converted> = inputs
         .par_iter()
@@ -423,7 +430,7 @@ pub fn build_set_checked(
 
     let texts: Vec<&str> = deduped.iter().map(|(t, _)| t.as_str()).collect();
     let trusted: Vec<bool> = inputs.iter().map(|i| i.trusted).collect();
-    let compiled = compile_lists_checked(&texts, &trusted, known_redirects, known_scriptlets);
+    let compiled = compile_lists_checked(&texts, &trusted, known_redirects, scriptlet_policy);
     drop(texts);
     let engine_network = compiled.per_list.iter().any(|c| c.network > 0);
     let domain_build = routed
@@ -452,10 +459,18 @@ pub fn build_set_checked(
         }
         if cs.scriptlet_missing > 0 {
             tracing::warn!(
-                "List {}: {} scriptlet rule(s) name a scriptlet the loaded library lacks (unsupported, nothing injected), e.g. {}",
+                "List {}: {} scriptlet rule(s) name a scriptlet the loaded library lacks, or one uBO does not run as a scriptlet (unsupported, nothing injected), e.g. {}",
                 input.id,
                 cs.scriptlet_missing,
                 cs.scriptlet_missing_names.join(", ")
+            );
+        }
+        if cs.scriptlet_needs_trust > 0 {
+            tracing::warn!(
+                "List {}: {} scriptlet rule(s) name a scriptlet that needs a trusted list (nothing injected until the list is trusted), e.g. {}",
+                input.id,
+                cs.scriptlet_needs_trust,
+                cs.scriptlet_needs_trust_names.join(", ")
             );
         }
         let domain_dup = domain_dups.get(li).copied().unwrap_or(0);
@@ -521,6 +536,8 @@ pub fn build_set_checked(
             redirect_missing_names: cs.redirect_missing_names.clone(),
             scriptlet_missing: cs.scriptlet_missing,
             scriptlet_missing_names: cs.scriptlet_missing_names.clone(),
+            scriptlet_needs_trust: cs.scriptlet_needs_trust,
+            scriptlet_needs_trust_names: cs.scriptlet_needs_trust_names.clone(),
             rejected: cs.rejected,
             ip_ranges: c.ip_block.len() + c.ip_allow.len(),
             error_count: c.stats.error_count,
