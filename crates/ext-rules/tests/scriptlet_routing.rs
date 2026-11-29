@@ -108,7 +108,9 @@ fn only_trusted_scriptlets_need_a_trusted_list() {
 fn procedural(inj: &[Injection]) -> Vec<(String, Option<String>)> {
     inj.iter()
         .filter_map(|i| match i {
-            Injection::ProceduralCss { selector, style } => Some((selector.clone(), style.clone())),
+            Injection::ProceduralCss {
+                selector, style, ..
+            } => Some((selector.clone(), style.clone())),
             _ => None,
         })
         .collect()

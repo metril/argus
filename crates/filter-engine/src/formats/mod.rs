@@ -23,14 +23,15 @@ use serde::{Deserialize, Serialize};
 pub(crate) use abp::PreTokens;
 pub(crate) use abp::{convert_line_for, preprocess_trace, Pre, Rule};
 pub use abp::{
-    find_includes, preprocess_and_meta, preprocess_and_meta_for, split_cosmetic,
-    split_option_tokens, split_options, split_pipe_tokens, Cosmetic, Origin,
+    find_includes, mp4_conflict, preprocess_and_meta, preprocess_and_meta_for, split_cosmetic,
+    split_option_tokens, split_options, split_pipe_tokens, ubo_option_misuse, Cosmetic, Origin,
 };
 pub(crate) use ext::scriptlet_target;
 pub use ext::{
     classify_rejected, is_css_injection, is_mapped_abp_snippet, mapped_abp_snippet_names,
-    parse_abp_snippets, scriptlet_alias_table, scriptlet_arg_shape_names,
-    scriptlet_needs_adguard_code, ExtKind, ExtRule, SnippetCall,
+    parse_abp_snippets, scriptlet_alias_table, scriptlet_arg_shape_names, scriptlet_arg_text,
+    scriptlet_call_text, scriptlet_needs_adguard_code, translate_snippet_args, ExtKind, ExtRule,
+    SnippetCall,
 };
 pub use iplist::{IpRange, IpSet};
 

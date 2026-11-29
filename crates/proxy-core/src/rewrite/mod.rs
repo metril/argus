@@ -123,8 +123,9 @@ pub struct ResponseTransforms {
     /// Scriptlet calls (name, arguments) to resolve against the resource library: uBO code when
     /// it has the scriptlet, else the page runtime's own implementation.
     pub scriptlets: Vec<(String, Vec<String>, bool)>,
-    /// Procedural CSS for the in-page evaluator: selector and optional style declarations.
-    pub procedural: Vec<(String, Option<String>)>,
+    /// Procedural CSS for the in-page evaluator: selector, optional style declarations and the
+    /// optional media query the style is limited to.
+    pub procedural: Vec<(String, Option<String>, Option<String>)>,
     /// Content-dependent element removals.
     pub element_filters: Vec<ElementFilter>,
     /// Elements to delete from HTML documents (HTML filters, `##^`).

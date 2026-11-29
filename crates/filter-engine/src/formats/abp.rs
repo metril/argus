@@ -478,6 +478,90 @@ fn canonical_option(tok: &str) -> Option<String> {
     })
 }
 
+/// uBO's per-option checks (`validateNet` in `static-filtering-parser.js`) for the options this
+/// converter accepts under several names: `strict1p`/`strict3p` (`realBad = isNegated ||
+/// hasValue`), `responseheader`/`header` (`isNegated || hasValue === false`), `removeparam`/
+/// `queryprune` (`isNegated ||` another modifier) and `ping`/`beacon` (`hasValue`). `name` is
+/// lower case; `None` when the option is fine.
+pub fn ubo_option_misuse(name: &str, negated: bool, has_value: bool) -> Option<&'static str> {
+    match name {
+        "strict1p" | "strict3p" | "strict-first-party" | "strict-third-party"
+            if negated || has_value =>
+        {
+            Some("`$strict-*` takes no `~` and no value")
+        }
+        "responseheader" | "header" if negated => Some("`$responseheader` cannot be negated"),
+        "responseheader" if !has_value => Some("`$responseheader` needs a value"),
+        "removeparam" | "queryprune" if negated => Some("`$removeparam` cannot be negated"),
+        "ping" | "beacon" if has_value => Some("`$beacon` takes no value"),
+        _ => None,
+    }
+}
+
+/// uBO's check for `$mp4` (`validateNet`): it takes no `~` or value (not tested here) and no other
+/// modifier (`modifierType !== 0`: redirect, redirect-rule, empty, removeparam, csp, permissions,
+/// replace, urlskip, urltransform, cname, inline-*) in either order, no request type, document type,
+/// pop-up or element-hiding option (`requestTypeCount`, `docTypeCount`, `abstractTypeCount`,
+/// `behaviorTypeCount`, negated or not, `media` included), and `all` only before it.
+pub fn mp4_conflict(tokens: &[&str]) -> Option<&'static str> {
+    const OTHER: &[&str] = &[
+        "redirect",
+        "redirect-rule",
+        "rewrite",
+        "empty",
+        "removeparam",
+        "queryprune",
+        "csp",
+        "permissions",
+        "replace",
+        "urlskip",
+        "urltransform",
+        "uritransform",
+        "cname",
+        "inline-font",
+        "inline-script",
+        "css",
+        "stylesheet",
+        "font",
+        "image",
+        "media",
+        "other",
+        "script",
+        "xhr",
+        "xmlhttprequest",
+        "ping",
+        "beacon",
+        "websocket",
+        "doc",
+        "document",
+        "frame",
+        "subdocument",
+        "object",
+        "object-subrequest",
+        "popup",
+        "popunder",
+        "ehide",
+        "elemhide",
+        "ghide",
+        "generichide",
+        "shide",
+        "specifichide",
+    ];
+    let mut seen = false;
+    let mut has_other = false;
+    for t in tokens {
+        let n = opt_name(t);
+        match n.as_str() {
+            "mp4" if seen => return Some("`$mp4` twice"),
+            "mp4" => seen = true,
+            "all" if seen => return Some("`$mp4` before `$all`"),
+            n if OTHER.contains(&n) => has_other = true,
+            _ => {}
+        }
+    }
+    (seen && has_other).then_some("`$mp4` with another modifier or request type")
+}
+
 fn opt_name(tok: &str) -> String {
     tok.trim_start_matches('~')
         .split('=')
@@ -1124,40 +1208,26 @@ fn network_rule(t: &str) -> Rule {
         if exception || toks[i].starts_with('~') || toks[i].contains('=') {
             return Rule::Error("`$mp4` only works on a blocking rule, without `~` or a value");
         }
-        if toks.iter().any(|t| opt_is(t, "redirect")) {
-            return Rule::Error("`$mp4` with `$redirect`");
-        }
-        // uBO: "mp4" only goes with `media`, not with another request type or a pop-up.
-        const TYPES: &[&str] = &[
-            "script",
-            "image",
-            "font",
-            "css",
-            "stylesheet",
-            "xhr",
-            "xmlhttprequest",
-            "websocket",
-            "ping",
-            "beacon",
-            "other",
-            "object",
-            "object-subrequest",
-            "frame",
-            "subdocument",
-            "doc",
-            "document",
-            "popup",
-            "popunder",
-            "all",
-        ];
-        if toks.iter().any(|t| TYPES.iter().any(|n| opt_is(t, n))) {
-            return Rule::Error("`$mp4` with another request type");
+        let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+        if let Some(why) = mp4_conflict(&refs) {
+            return Rule::Error(why);
         }
         toks.splice(
             i..=i,
             ["media".to_string(), "redirect=noopmp4-1s".to_string()],
         );
         changed = true;
+    }
+    for t in &toks {
+        let (neg, body) = t
+            .strip_prefix('~')
+            .map_or((false, t.as_str()), |b| (true, b));
+        let (name, val) = body
+            .split_once('=')
+            .map_or((body, false), |(n, _)| (n, true));
+        if let Some(why) = ubo_option_misuse(&name.to_ascii_lowercase(), neg, val) {
+            return Rule::Error(why);
+        }
     }
     for t in toks.iter_mut() {
         if let Some(c) = canonical_option(t) {
@@ -1352,6 +1422,16 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
             // `#$#` is AdGuard's CSS injection (`sel { style }`) or an ABP snippet (`name args`).
             let css = c.sep.contains('?') || is_css_injection(body);
             match (body.find('{'), body.ends_with('}')) {
+                // The engine's `:style()` cannot carry an at-rule: a media-query block goes to
+                // the extended rules, which apply the style under the query in the page.
+                (Some(_), true)
+                    if css
+                        && body
+                            .get(..6)
+                            .is_some_and(|h| h.eq_ignore_ascii_case("@media")) =>
+                {
+                    ext(ExtKind::ExtendedCss)
+                }
                 (Some(open), true) if css => {
                     let sel = body[..open].trim();
                     let style = body[open + 1..body.len() - 1].trim().trim_end_matches(';');
@@ -1381,11 +1461,10 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
             let Some(target) = args.first().and_then(|n| scriptlet_target(n, &rest)) else {
                 return ext(ExtKind::Scriptlet);
             };
-            let mut call = target;
-            for a in &args[1..] {
-                call.push_str(", ");
-                call.push_str(&a.replace(',', "\\,"));
-            }
+            let call = match crate::formats::scriptlet_call_text(&target, &args[1..]) {
+                Ok(c) => c,
+                Err(e) => return Rule::Error(e),
+            };
             let sep = if exception { "#@#" } else { "##" };
             Rule::Emit(vec![format!("{}{sep}+js({call})", c.domains)], true)
         }
@@ -1405,14 +1484,14 @@ fn snippet_rule(t: &str, c: &Cosmetic<'_>, exception: bool) -> Rule {
     let sep = if exception { "#@#" } else { "##" };
     let (mut emit, mut left) = (Vec::new(), Vec::new());
     for call in &calls {
-        match snippet_target(&call.name, &call.args) {
-            Some(mut target) => {
-                for a in &call.args {
-                    target.push_str(", ");
-                    target.push_str(&a.replace(',', "\\,"));
-                }
-                emit.push(format!("{}{sep}+js({target})", c.domains));
-            }
+        let translated = crate::formats::translate_snippet_args(&call.name, &call.args)
+            .ok()
+            .and_then(|args| snippet_target(&call.name, &args).map(|t| (t, args)));
+        match translated {
+            Some((target, args)) => match crate::formats::scriptlet_call_text(&target, &args) {
+                Ok(text) => emit.push(format!("{}{sep}+js({text})", c.domains)),
+                Err(e) => return Rule::Error(e),
+            },
             None => left.push(call.raw.as_str()),
         }
     }
@@ -1484,15 +1563,23 @@ pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
 pub(crate) const MIN_ADGUARD_RULE_LEN: usize = 4;
 
 /// [`convert_line`] under the rules of the list's origin.
+/// tsurlfilter's `NetworkRule.isTooGeneral`: no modifiers and a pattern (the rule without `@@` and
+/// `$options`) shorter than 4 JavaScript characters, that is UTF-16 code units.
+fn is_too_general(rule: &str) -> bool {
+    let (pattern, modifiers) = split_options(rule);
+    let pattern = pattern.strip_prefix("@@").unwrap_or(pattern);
+    modifiers.is_none() && pattern.encode_utf16().count() < MIN_ADGUARD_RULE_LEN
+}
+
 pub(crate) fn convert_line_for(raw: &str, allowlist: bool, origin: Origin) -> Option<Rule> {
     let t = raw.trim();
     if origin == Origin::AdguardRaw
-        && t.chars().count() < MIN_ADGUARD_RULE_LEN
         && !t.is_empty()
         && !t.starts_with('!')
         && !t.starts_with('#')
         && !t.starts_with('[')
         && split_cosmetic(t).is_none()
+        && is_too_general(t)
     {
         return Some(Rule::Error("rule shorter than 4 characters"));
     }
@@ -2483,35 +2570,288 @@ mod tests {
     #[test]
     fn abp_quoted_args() {
         use crate::formats::parse_abp_snippets as parse;
+        // Only `'` quotes: a `"` is an ordinary character.
         let c = parse(r#"log 'a b' "c;d" e\;f g\ h A; log x"#).unwrap();
-        assert_eq!(c.len(), 2);
-        assert_eq!(c[0].name, "log");
-        assert_eq!(c[0].args, ["a b", "c;d", "e;f", "g h", "A"]);
-        assert_eq!(c[1].args, ["x"]);
-        assert_eq!(c[0].raw, r#"log 'a b' "c;d" e\;f g\ h A"#);
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].args, ["a b", "\"c"]);
+        assert_eq!(c[1].name, "d\"");
+        assert_eq!(c[1].args, ["e;f", "g h", "A"]);
+        assert_eq!(c[2].args, ["x"]);
+        assert_eq!(c[0].raw, r#"log 'a b' "c"#);
         // An empty quoted argument is an argument; `;;` and a trailing `;` are empty calls.
         let c = parse("x ''; ;; y").unwrap();
-        assert_eq!(
-            (c[0].args.as_slice(), c[1].name.as_str()),
-            (&["".to_string()][..], "y")
-        );
+        assert_eq!(c[0].args, [""]);
+        assert_eq!(c[1].name, "y");
         assert_eq!(c.len(), 2);
-        assert!(parse("log 'open").is_err());
-        assert!(parse("log \\").is_err());
-        assert!(parse("log \\u00g1").is_err());
         assert_eq!(
-            emitted(r#"a.com#$#abort-current-inline-script 'a b' "c;d""#),
+            emitted("a.com#$#abort-current-inline-script 'a b' 'c;d'"),
             ["a.com##+js(abort-current-script, a b, c;d)"]
         );
         // A comma in an argument is escaped for the engine.
         assert_eq!(
             emitted("a.com#$#abort-on-property-read 'a,b'"),
-            ["a.com##+js(abort-on-property-read, a\\,b)"]
+            [r"a.com##+js(abort-on-property-read, a\,b)"]
+        );
+    }
+
+    #[test]
+    fn abp_snippet_parse_follows_eyeo_parse_script() {
+        use crate::formats::parse_abp_snippets as parse;
+        let args = |s: &str| parse(s).unwrap().remove(0).args;
+        // `"` is literal, so these are valid rules.
+        assert_eq!(
+            args(r#"abort-current-inline-script document.write /src="http/"#),
+            ["document.write", "/src=\"http/"]
+        );
+        assert_eq!(args(r#"abort-on-property-read "x""#), ["\"x\""]);
+        // `\n \r \t` are control characters; any other escaped character is itself.
+        assert_eq!(args(r"log 'a\nb\rc\td\qe'"), ["a\nb\rc\tdqe"]);
+        // `\u` takes exactly four characters, with `parseInt(.., 16)` semantics.
+        assert_eq!(args(r"log \u0041\u00e9"), ["A\u{e9}"]);
+        assert_eq!(args(r"log \u00g1"), ["\u{0}"]);
+        assert_eq!(args(r"log \u0x41"), ["A"]);
+        assert_eq!(args(r"log \u+041"), ["A"]);
+        assert_eq!(args(r"log x\uzzzzy"), ["xy"]);
+        // Surrogate pairs join.
+        assert_eq!(args(r"log \ud83d\ude00"), ["\u{1F600}"]);
+        // An escaped quote and an escaped backslash.
+        assert_eq!(args(r"log \' \\"), ["'", "\\"]);
+        // Quote runs may hold `;` and white space; a closed quote makes an empty argument count.
+        assert_eq!(args("log '' 'a;b'"), ["", "a;b"]);
+        assert_eq!(args("log a'b c'd"), ["ab cd"]);
+        // The appended `;` is swallowed by an open quote, escape or `\u`: only the last call goes.
+        let c = parse("log x; abort-on-property-read 'foo").unwrap();
+        assert_eq!((c.len(), c[0].name.as_str()), (1, "log"));
+        let c = parse("log x; log y\\").unwrap();
+        assert_eq!((c.len(), c[0].args.clone()), (1, vec!["x".to_string()]));
+        assert_eq!(parse("log x; log y\\u12").unwrap().len(), 1);
+        assert!(parse("log 'open").unwrap().is_empty());
+        assert_eq!(
+            emitted("a.com#$#log x; abort-on-property-read 'foo"),
+            ["a.com##+js(ag:log, x)"]
+        );
+        // A negative `\u` value is a RangeError in `String.fromCodePoint`.
+        assert!(parse(r"log \u-001").is_err());
+        // JavaScript white space separates and trims.
+        assert_eq!(args("log\u{a0}a\u{3000}b"), ["a", "b"]);
+    }
+
+    #[test]
+    fn snippet_arguments_never_break_the_converter_output() {
+        // A newline in an argument would start another rule line.
+        for body in [
+            r"log 'x\u000a##+js(set, a, b)'",
+            r"log 'x\ny'",
+            r"log 'x\u000d'",
+            "log 'x\u{2028}y'",
+            r"log \u0009",
+        ] {
+            let line = format!("a.com#$#{body}");
+            assert!(
+                routed(&line).starts_with("err:"),
+                "{body}: {}",
+                routed(&line)
+            );
+        }
+        // Arguments the engine's reader would misread are written so it reads them back.
+        assert_eq!(
+            emitted(r"a.com#$#abort-current-inline-script document.write \'ad"),
+            [r#"a.com##+js(abort-current-script, document.write, "'ad")"#]
+        );
+        // A single backslash at the end can only be written in the last argument.
+        assert_eq!(
+            emitted(r"a.com#$#abort-current-inline-script 'foo\\'"),
+            [r"a.com##+js(abort-current-script, foo\)"]
         );
         assert_eq!(
-            routed("a.com#$#log 'open"),
-            "err:unterminated quote in snippet"
+            emitted(r"a.com#$#abort-current-inline-script 'foo\\\\' bar"),
+            [r"a.com##+js(abort-current-script, 'foo\\', bar)"]
         );
+        assert!(routed(r"a.com#$#abort-current-inline-script 'foo\\' bar").starts_with("err:"));
+        assert_eq!(
+            emitted("a.com#$#abort-current-inline-script ' x '"),
+            ["a.com##+js(abort-current-script, ' x ')"]
+        );
+        // Not representable: an argument holding every quote character.
+        assert!(routed(r#"a.com#$#abort-on-property-read '\'"`'"#).starts_with("err:"));
+    }
+
+    #[test]
+    fn abp_snippet_arguments_follow_the_scriptlets_parameters() {
+        // prevent-listener: ABP's third argument is a selector, AdGuard's is `elements, <sel>`.
+        let r = emitted("a.com#$#prevent-listener click foo .ad");
+        assert_eq!(r.len(), 1);
+        assert!(r[0].ends_with("click, foo, elements, .ad)"), "{}", r[0]);
+        assert!(emitted("a.com#$#prevent-listener click")[0].ends_with("click)"));
+        assert!(emitted("a.com#$#prevent-listener click foo")[0].ends_with("click, foo)"));
+        assert_eq!(routed("a.com#$#prevent-listener"), "ext:snippet");
+        assert_eq!(
+            routed("a.com#$#prevent-listener click '' window"),
+            "ext:snippet"
+        );
+        // cookie-remover: the second argument repeats the removal every second.
+        assert!(emitted("a.com#$#cookie-remover utm")[0].ends_with("utm)"));
+        assert_eq!(routed("a.com#$#cookie-remover utm true"), "ext:snippet");
+        assert_eq!(routed("a.com#$#cookie-remover utm false"), "ext:snippet");
+        assert!(emitted("a.com#$#cookie-remover utm ''")[0].ends_with("utm)"));
+        assert_eq!(routed("a.com#$#cookie-remover"), "ext:snippet");
+        // abort-on-property-*: `setConfigurable` is not a parameter of the AdGuard scriptlet.
+        assert_eq!(
+            emitted("a.com#$#abort-on-property-read foo true"),
+            ["a.com##+js(abort-on-property-read, foo)"]
+        );
+        assert_eq!(
+            routed("a.com#$#abort-on-property-write foo false"),
+            "ext:snippet"
+        );
+        // abort-on-stack-trace: ABP has no such snippet; AdGuard's own (property, stack).
+        assert_eq!(routed("a.com#$#abort-on-stack-trace foo"), "ext:snippet");
+        assert_eq!(
+            routed("a.com#$#abort-on-stack-trace foo a b"),
+            "ext:snippet"
+        );
+        assert!(matches!(
+            convert_line("a.com#$#abort-on-stack-trace foo bar", false),
+            Some(Rule::Emit(..))
+        ));
+        // override-property-read: value keywords, and `setConfigurable` (3rd) is not `stack`.
+        for (v, set) in [
+            ("false", "false"),
+            ("true", "true"),
+            ("null", "null"),
+            ("undefined", "undefined"),
+            ("noopFunc", "noopFunc"),
+            ("emptyArray", "emptyArr"),
+            ("emptyObj", "emptyObj"),
+            ("42", "42"),
+            ("007", "7"),
+            ("''", "\"''\""),
+        ] {
+            let r = emitted(&format!("a.com#$#override-property-read x {v}"));
+            assert!(r[0].contains("set-constant"), "{v}: {r:?}");
+            assert!(r[0].ends_with(&format!("x, {set})")), "{v}: {r:?}");
+        }
+        for bad in [
+            "a.com#$#override-property-read x",
+            "a.com#$#override-property-read x falseStr",
+            "a.com#$#override-property-read x trueStr",
+            "a.com#$#override-property-read x 40000",
+            "a.com#$#override-property-read x -1",
+            "a.com#$#override-property-read x hello",
+            "a.com#$#override-property-read x true false",
+        ] {
+            assert_eq!(routed(bad), "ext:snippet", "{bad}");
+        }
+        assert!(emitted("a.com#$#override-property-read x true true")[0].ends_with("x, true)"));
+        // json-prune: paths and needles are space lists in both; the stack is a needle list in ABP.
+        assert!(emitted("a.com#$#json-prune 'a.b c.d' 'a'")[0].ends_with("a.b c.d, a)"));
+        let r = emitted("a.com#$#json-prune a.b '' 'x.js y.js'");
+        assert!(r[0].ends_with(r"a.b, '', /x\.js|y\.js/)"), "{r:?}");
+        assert!(emitted("a.com#$#json-prune a.b '' /x/")[0].ends_with("a.b, '', /x/)"));
+        for bad in [
+            "a.com#$#json-prune 'a.[].b'",
+            "a.com#$#json-prune 'a.{-}.b'",
+            "a.com#$#json-prune 'jsonpath($.a)'",
+            "a.com#$#json-prune a '' '/x/i y'",
+            "a.com#$#json-prune",
+        ] {
+            assert_eq!(routed(bad), "ext:snippet", "{bad}");
+        }
+        // A path AdGuard would read as JSONPath is forced to its legacy reading.
+        assert!(emitted("a.com#$#json-prune '.a.b'")[0].ends_with(".a.b, '', '', legacy)"));
+        // strip-fetch-query-parameter: the name is one literal; the pattern is a URL pattern.
+        assert!(
+            emitted("a.com#$#strip-fetch-query-parameter utm /api/")[0].ends_with("utm, /api/)")
+        );
+        assert_eq!(
+            routed("a.com#$#strip-fetch-query-parameter 'a,b'"),
+            "ext:snippet"
+        );
+        assert_eq!(
+            routed("a.com#$#strip-fetch-query-parameter /^utm/"),
+            "ext:snippet"
+        );
+        // abort-current-inline-script: (api, search) in both; extras are ignored by ABP.
+        assert!(
+            emitted("a.com#$#abort-current-inline-script a.b /x/ extra")[0].ends_with("a.b, /x/)")
+        );
+        // log passes everything on.
+        assert!(emitted("a.com#$#log a b c")[0].ends_with("a, b, c)"));
+    }
+
+    #[test]
+    fn media_query_css_injection_goes_to_the_extended_rules() {
+        for line in [
+            "example.org#$#@media (min-width: 100px) { .sel { display: none !important; } }",
+            "example.org#@$#@media (min-width: 100px) { .sel { display: none !important; } }",
+            "example.org#$?#@media (min-width: 100px) { .sel:has(a) { display: none !important; } }",
+            "example.org#$#@MEDIA screen { .sel { top: 0 } }",
+        ] {
+            assert_eq!(routed(line), "ext:extended-css", "{line}");
+        }
+        // Plain CSS injection is unchanged.
+        assert_eq!(
+            emitted("example.org#$#.sel { display: none !important; }"),
+            ["example.org##.sel:style(display: none !important)"]
+        );
+    }
+
+    #[test]
+    fn mp4_follows_ubos_validation() {
+        for ok in [
+            "||a.com/v/^$mp4",
+            "||a.com/v/^$third-party,mp4",
+            "||a.com/v/^$all,mp4",
+        ] {
+            assert!(routed(ok).starts_with("emit:"), "{ok}: {}", routed(ok));
+        }
+        for bad in [
+            "||a.com/v/^$media,mp4",
+            "||a.com/v/^$mp4,media",
+            "||a.com/v/^$mp4,csp=script-src 'none'",
+            "||a.com/v/^$mp4,removeparam=x",
+            "||a.com/v/^$redirect=noopjs,mp4",
+            "||a.com/v/^$mp4,popup",
+            "||a.com/v/^$~script,mp4",
+            "||a.com/v/^$mp4,all",
+            "||a.com/v/^$mp4,mp4",
+            "||a.com/v/^$mp4,empty",
+        ] {
+            assert!(routed(bad).starts_with("err:"), "{bad}: {}", routed(bad));
+        }
+    }
+
+    #[test]
+    fn aliases_reject_negation_and_values_as_ubo_does() {
+        for bad in [
+            "||a.com^$~strict-first-party",
+            "||a.com^$strict-third-party=x",
+            "||a.com^$~strict1p",
+            "||a.com^$~responseheader=via",
+            "||a.com^$responseheader",
+            "||a.com^$~queryprune=utm",
+            "||a.com^$beacon=x",
+        ] {
+            assert!(routed(bad).starts_with("err:"), "{bad}: {}", routed(bad));
+        }
+        assert_eq!(emitted("||a.com^$~beacon"), ["||a.com^$~beacon"]);
+    }
+
+    #[test]
+    fn ag_too_general_is_tsurlfilters_pattern_length_without_modifiers() {
+        let ag = |l: &str| convert_line_for(l, false, Origin::AdguardRaw);
+        // The pattern excludes `@@`: `@@ads` has 3 characters.
+        for l in ["@@ads", "@@a", "||a", "ab"] {
+            assert!(matches!(ag(l), Some(Rule::Error(_))), "{l}");
+        }
+        // Any modifier lifts the limit; the pattern is what is left of `$`.
+        for l in ["||a$third-party", "@@a$script", "ad$important"] {
+            assert!(!matches!(ag(l), Some(Rule::Error(_))), "{l}");
+        }
+        assert!(matches!(ag("@@ads^"), Some(Rule::Emit(..))));
+        // JavaScript length: an astral character is two units.
+        assert!(matches!(ag("a😀"), Some(Rule::Error(_))));
+        assert!(matches!(ag("😀😀"), Some(Rule::Emit(..))));
     }
 
     #[test]
@@ -2540,7 +2880,12 @@ mod tests {
         ];
         assert_eq!(crate::formats::mapped_abp_snippet_names(), want);
         for n in want {
-            let line = format!("a.com#$#{n} x");
+            let more = match n {
+                "abort-on-stack-trace" => " y",
+                "override-property-read" => " true",
+                _ => "",
+            };
+            let line = format!("a.com#$#{n} x{more}");
             assert!(
                 matches!(convert_line(&line, false), Some(Rule::Emit(..))),
                 "{n}: {}",
@@ -2575,8 +2920,8 @@ mod tests {
         // A snippet whose arguments end in a brace is still the snippet when it starts with a
         // snippet name...
         assert_eq!(
-            emitted("a.com#$#override-property-read x {}"),
-            ["a.com##+js(set-constant, x, {})"]
+            emitted("a.com#$#abort-on-property-read x {}"),
+            ["a.com##+js(abort-on-property-read, x)"]
         );
         // ...while a first token that merely contains `{` is no snippet name.
         assert!(emitted("a.com#$#foo{color:red}")[0].starts_with("a.com##foo:style("));
@@ -2602,8 +2947,8 @@ mod tests {
             ["||a.com^$script,strict3p"]
         );
         assert_eq!(
-            emitted("@@||a.com^$~strict-third-party"),
-            ["@@||a.com^$~strict3p"]
+            emitted("@@||a.com^$strict-third-party"),
+            ["@@||a.com^$strict3p"]
         );
     }
 
@@ -2661,6 +3006,7 @@ mod tests {
             "||a.com/v/^$mp4=1",
             "||a.com/v/^$mp4,redirect=noopjs",
             "||a.com/v/^$mp4,image",
+            "||a.com/v/^$mp4,media",
         ] {
             assert!(routed(bad).starts_with("err:"), "{bad}: {}", routed(bad));
         }
