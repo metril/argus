@@ -14,7 +14,8 @@ use filter_engine::formats::ExtRule;
 use serde::{Deserialize, Serialize};
 
 use crate::cookie::{
-    apply_set_cookie_traced, filter_request_cookie, removed_request_cookies, CookieSpec, SetCookie,
+    apply_set_cookie_traced, filter_request_cookie, removed_request_cookies, CookieName,
+    CookieSpec, SetCookie,
 };
 use crate::headers::HeaderEdit;
 use crate::parse::{parse_rule, target, Action, Injection, NetMatch, ParsedRule, Party, RuleError};
@@ -24,6 +25,11 @@ use crate::types::{
     BodyTransform, RequestDecision, RequestInfo, ResourceType, ResponseInfo, ResponsePlan, RuleId,
 };
 use crate::util::{host_range, lower, suffixes, FxMap};
+
+#[cfg(test)]
+mod difftest;
+#[cfg(test)]
+mod reference;
 
 /// Per-kind build statistics (kinds are [`filter_engine::formats::ExtKind::as_str`] names).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,11 +213,26 @@ struct NetIdx {
     by_src: FxMap<Box<str>, Vec<u32>>,
     by_tok: FxMap<u64, Vec<u32>>,
     generic: Vec<u32>,
+    /// Exact-name `$cookie` rules that would otherwise sit in `generic` (no host, source or token
+    /// key), by cookie name. They can only act on a cookie of that name, so they are looked up
+    /// only for the names a request's `Cookie` (or a response's `Set-Cookie`) header carries.
+    cookie: FxMap<Box<str>, Vec<u32>>,
     len: usize,
 }
 
+/// The cookie name of a positive `$cookie=name` rule that names one cookie exactly.
+fn exact_cookie_name(r: &ParsedRule) -> Option<&str> {
+    match &r.action {
+        Action::Cookie(c) if !r.exception => match &c.name {
+            CookieName::Exact(n) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl NetIdx {
-    fn add(&mut self, id: u32, n: &NetMatch) {
+    fn add(&mut self, id: u32, r: &ParsedRule, n: &NetMatch) {
         self.len += 1;
         if let Some(h) = n.pat.host_key() {
             self.by_host
@@ -228,8 +249,17 @@ impl NetIdx {
             }
         } else if let Some(t) = n.pat.token() {
             self.by_tok.entry(token_hash(&t)).or_default().push(id);
+        } else if let Some(name) = exact_cookie_name(r) {
+            self.cookie.entry(name.into()).or_default().push(id);
         } else {
             self.generic.push(id);
+        }
+    }
+
+    /// Visit the ids of exact-name cookie rules for `name` (possibly repeated across calls).
+    fn cookie_candidates(&self, name: &str, mut f: impl FnMut(u32)) {
+        if let Some(v) = self.cookie.get(name) {
+            v.iter().for_each(|&i| f(i));
         }
     }
 
@@ -264,6 +294,8 @@ impl NetIdx {
 #[derive(Default)]
 struct DomIdx {
     by_dom: FxMap<Box<str>, Vec<u32>>,
+    /// Rules with an `example.*` entry, by `example` (any label sequence).
+    by_entity: FxMap<Box<str>, Vec<u32>>,
     generic: Vec<u32>,
     len: usize,
 }
@@ -335,6 +367,8 @@ impl<'a> Ctx<'a> {
     }
 
     fn matches(&self, n: &NetMatch) -> bool {
+        #[cfg(test)]
+        difftest::MATCH_CALLS.with(|c| c.set(c.get() + 1));
         n.types & self.rt != 0
             && n.cname == self.cname
             && n.ip
@@ -368,6 +402,9 @@ pub struct CnameDecision {
 /// Immutable, shareable index of extended rules.
 pub struct ExtIndex {
     rules: Vec<ParsedRule>,
+    /// Per rule id, the request types its network part accepts (0 for page-scoped rules): a
+    /// compact array that lets candidate scans skip most rules without loading them.
+    net_types: Vec<u16>,
     req: NetIdx,
     resp: NetIdx,
     dom: DomIdx,
@@ -459,6 +496,7 @@ impl ExtIndex {
             .collect();
         let mut idx = ExtIndex {
             rules: Vec::new(),
+            net_types: Vec::new(),
             req: NetIdx::default(),
             resp: NetIdx::default(),
             dom: DomIdx::default(),
@@ -523,7 +561,7 @@ impl ExtIndex {
             self.ip_rules += n.ip.is_some() as usize;
             self.cname_rules += n.cname as usize;
             if p.stage & crate::parse::STAGE_REQ != 0 {
-                self.req.add(id, n);
+                self.req.add(id, &p, n);
                 if matches!(p.action, Action::Cookie(_))
                     || matches!(p.action, Action::RemoveHeader { request: true, .. })
                 {
@@ -531,17 +569,21 @@ impl ExtIndex {
                 }
             }
             if p.stage & crate::parse::STAGE_RESP != 0 {
-                self.resp.add(id, n);
+                self.resp.add(id, &p, n);
             }
         } else if let Some(d) = &p.dom {
             self.dom.len += 1;
-            let (keys, generic) = d.bucket_plan();
+            let (keys, entities, generic) = d.bucket_plan();
             keys.into_iter()
                 .for_each(|k| self.dom.by_dom.entry(k.into()).or_default().push(id));
+            entities
+                .into_iter()
+                .for_each(|k| self.dom.by_entity.entry(k.into()).or_default().push(id));
             if generic {
                 self.dom.generic.push(id);
             }
         }
+        self.net_types.push(p.net.as_ref().map_or(0, |n| n.types));
         self.rules.push(p);
     }
 
@@ -647,21 +689,45 @@ impl ExtIndex {
         self.rules.get(id as usize)
     }
 
+    /// Ids of the network rules of `idx` matching `ctx`, ascending and unique. Exact-name cookie
+    /// rules are not included (see [`Self::net_ids_named`]); nothing but `$cookie` acts on them.
     fn net_ids(&self, idx: &NetIdx, ctx: &Ctx<'_>) -> Vec<u32> {
+        self.net_ids_named(idx, ctx, |_| {})
+    }
+
+    /// [`Self::net_ids`] plus the exact-name cookie rules for the cookie names `names` reports
+    /// (called once, only when the index has such rules).
+    fn net_ids_named(
+        &self,
+        idx: &NetIdx,
+        ctx: &Ctx<'_>,
+        names: impl FnOnce(&mut dyn FnMut(&str)),
+    ) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if idx.len == 0 {
             return out;
         }
-        idx.candidates(ctx, |i| {
+        let mut test = |i: u32| {
+            if self.net_types[i as usize] & ctx.rt == 0 {
+                return;
+            }
             let r = &self.rules[i as usize];
             if let Some(n) = &r.net {
                 let kind_ok = !ctx.popup_check || r.exception || n.popup || n.popunder;
-                if kind_ok && ctx.matches(n) && !out.contains(&i) {
+                if kind_ok && ctx.matches(n) {
+                    if out.capacity() == 0 {
+                        out.reserve_exact(16);
+                    }
                     out.push(i);
                 }
             }
-        });
+        };
+        idx.candidates(ctx, &mut test);
+        if !idx.cookie.is_empty() {
+            names(&mut |name| idx.cookie_candidates(name, &mut test));
+        }
         out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -673,7 +739,7 @@ impl ExtIndex {
             return out;
         }
         let mut check = |i: u32| {
-            if self.rules[i as usize].applies_to_page(host, pq) && !out.contains(&i) {
+            if self.rules[i as usize].applies_to_page(host, pq) {
                 out.push(i)
             }
         };
@@ -682,29 +748,59 @@ impl ExtIndex {
                 v.iter().for_each(|&i| check(i));
             }
         }
+        if !self.dom.by_entity.is_empty() {
+            // `base.*` matches a suffix `base.<1-3 labels>`: `base` is the part of some suffix
+            // before one of its dots.
+            for s in suffixes(host) {
+                for (p, _) in s.match_indices('.') {
+                    if let Some(v) = p
+                        .checked_sub(1)
+                        .and_then(|_| self.dom.by_entity.get(&s[..p]))
+                    {
+                        v.iter().for_each(|&i| check(i));
+                    }
+                }
+            }
+        }
         self.dom.generic.iter().for_each(|&i| check(i));
         out.sort_unstable();
+        out.dedup();
         out
     }
 
     /// Positive rules in `ids` covered by `mask` and not disabled by an exception in `ids`.
     fn survivors(&self, ids: &[u32], mask: u32) -> Vec<u32> {
-        ids.iter()
-            .copied()
-            .filter(|&i| {
-                let r = &self.rules[i as usize];
-                if r.exception || r.target_mask() & mask == 0 {
-                    return false;
+        // Exceptions are few: collect them once and test each positive only against those.
+        let n_exc = ids
+            .iter()
+            .filter(|&&j| self.rules[j as usize].exception)
+            .count();
+        let mut excs: Vec<&ParsedRule> = Vec::with_capacity(n_exc);
+        excs.extend(
+            ids.iter()
+                .map(|&j| &self.rules[j as usize])
+                .filter(|e| e.exception),
+        );
+        let mut out: Vec<u32> = Vec::new();
+        for &i in ids {
+            let r = &self.rules[i as usize];
+            if r.exception || r.target_mask() & mask == 0 {
+                continue;
+            }
+            let t = r.target_mask();
+            let off = excs.iter().any(|e| {
+                e.target_mask() & t != 0
+                    && (e.value.is_empty() || same_value(e, r))
+                    && (!r.important || e.important)
+            });
+            if !off {
+                if out.capacity() == 0 {
+                    out.reserve_exact(ids.len() - n_exc);
                 }
-                !ids.iter().any(|&j| {
-                    let e = &self.rules[j as usize];
-                    e.exception
-                        && e.target_mask() & r.target_mask() != 0
-                        && (e.value.is_empty() || same_value(e, r))
-                        && (!r.important || e.important)
-                })
-            })
-            .collect()
+                out.push(i);
+            }
+        }
+        out
     }
 
     /// Does an exception that could cancel a block match the request? `Some(important)`: one
@@ -749,7 +845,7 @@ impl ExtIndex {
             return d;
         }
         let Some(ctx) = Ctx::new(req) else { return d };
-        let ids = self.net_ids(&self.req, &ctx);
+        let ids = self.net_ids_named(&self.req, &ctx, |f| request_cookie_names(req.headers, f));
         if ids.is_empty() {
             return d;
         }
@@ -782,6 +878,7 @@ impl ExtIndex {
         }
         let mut cookies: Vec<&CookieSpec> = Vec::new();
         let mut cookie_ids: Vec<u32> = Vec::new();
+        let n_live = live.len();
         for id in live {
             match &self.rules[id as usize].action {
                 Action::Block => {
@@ -825,6 +922,9 @@ impl ExtIndex {
                     d.header_edits.push(HeaderEdit::Remove(name.clone()));
                 }
                 _ => continue,
+            }
+            if d.matched.capacity() == 0 {
+                d.matched.reserve_exact(n_live);
             }
             d.matched.push(id);
         }
@@ -1029,7 +1129,8 @@ impl ExtIndex {
         let is_html = is_doc
             && (mime_raw.eq_ignore_ascii_case("text/html")
                 || mime_raw.eq_ignore_ascii_case("application/xhtml+xml"));
-        let mut ids = self.net_ids(&self.resp, &ctx);
+        let mut ids =
+            self.net_ids_named(&self.resp, &ctx, |f| response_cookie_names(resp.headers, f));
         plan.disabled = ids
             .iter()
             .map(|&i| &self.rules[i as usize])
@@ -1222,7 +1323,7 @@ impl ExtIndex {
             (&self.req, crate::parse::STAGE_REQ)
         };
         if indexed {
-            return self.net_ids(idx, &ctx);
+            return self.net_ids_named(idx, &ctx, |f| idx.cookie.keys().for_each(|k| f(k)));
         }
         (0..self.rules.len() as u32)
             .filter(|&i| {
@@ -1247,6 +1348,27 @@ impl ExtIndex {
         (0..self.rules.len() as u32)
             .filter(|&i| self.rules[i as usize].applies_to_page(host, pq))
             .collect()
+    }
+}
+
+/// The names in the `Cookie` request headers of `headers`, as the cookie filters read them.
+fn request_cookie_names(headers: &[(&str, &str)], f: &mut dyn FnMut(&str)) {
+    for (n, v) in headers {
+        if n.eq_ignore_ascii_case("cookie") {
+            for pair in v.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+                f(pair.split_once('=').map_or(pair, |x| x.0).trim());
+            }
+        }
+    }
+}
+
+/// The names in the `Set-Cookie` response headers of `headers`, as the cookie rules read them.
+fn response_cookie_names(headers: &[(&str, &str)], f: &mut dyn FnMut(&str)) {
+    for (n, v) in headers {
+        if n.eq_ignore_ascii_case("set-cookie") {
+            let first = v.split(';').next().unwrap_or("");
+            f(first.split_once('=').map_or(first, |x| x.0).trim());
+        }
     }
 }
 

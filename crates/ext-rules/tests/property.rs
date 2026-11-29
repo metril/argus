@@ -477,3 +477,90 @@ fn arbitrary_bodies_never_panic() {
         );
     }
 }
+
+/// Exact-name `$cookie` rules (indexed by name) decide exactly like the same rules written as
+/// anchored regexes (scanned for every request): same pairing with exceptions, same edits.
+#[test]
+fn exact_cookie_rules_equal_regex_cookie_rules() {
+    const NAMES: &[&str] = &["_ga", "sid", "uid", "consent", "theme", "fr", "x"];
+    let mut r = StdRng::seed_from_u64(0xC00C1E);
+    let (mut exact, mut regex) = (Vec::new(), Vec::new());
+    for _ in 0..400 {
+        let name = pick(&mut r, NAMES);
+        let max_age = name.len() % 4 == 0;
+        let host = pick(&mut r, HOSTS);
+        let pat = match r.gen_range(0..5) {
+            3 => format!("||{host}^"),
+            4 => "/ads/".to_string(),
+            _ => String::new(),
+        };
+        let ex = if r.gen_bool(0.2) { "@@" } else { "" };
+        let mut tail = String::new();
+        if r.gen_bool(0.2) {
+            tail.push_str(",important");
+        }
+        if r.gen_bool(0.2) {
+            tail.push_str(",third-party");
+        }
+        if r.gen_bool(0.2) {
+            tail.push_str(&format!(",domain={}", pick(&mut r, HOSTS)));
+        }
+        if r.gen_bool(0.15) {
+            tail.push_str(",xhr");
+        }
+        for (v, re) in [(&mut exact, false), (&mut regex, true)] {
+            let n = if re {
+                format!("/^{name}$/")
+            } else {
+                name.to_string()
+            };
+            let n = if max_age { format!("{n};maxAge=60") } else { n };
+            let mut e = ExtRule::new(ExtKind::Other, &format!("{ex}{pat}$cookie={n}{tail}"));
+            e.trusted = true;
+            v.push(e);
+        }
+    }
+    let (ia, ib) = (ExtIndex::build(&exact), ExtIndex::build(&regex));
+    assert_eq!(ia.len(), ib.len());
+    let mut acted = 0;
+    for _ in 0..1500 {
+        let url = format!("https://{}{}", pick(&mut r, HOSTS), pick(&mut r, PATHS));
+        let src = format!("https://{}/", pick(&mut r, HOSTS));
+        let cookie: String = (0..r.gen_range(0..6))
+            .map(|i| format!("{}=v{i}", pick(&mut r, NAMES)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let hdr = [("cookie", cookie.as_str())];
+        let req = RequestInfo {
+            source_url: Some(&src),
+            headers: &hdr,
+            want_cookie_drops: true,
+            ..RequestInfo::new(&url, "GET", types()[r.gen_range(0..5)])
+        };
+        let (da, db) = (ia.request_decision(&req), ib.request_decision(&req));
+        assert_eq!(da.header_edits, db.header_edits, "{url} {cookie}");
+        assert_eq!(da.cookie_drops, db.cookie_drops, "{url} {cookie}");
+        acted += !da.header_edits.is_empty() as usize;
+        let set: Vec<(String, String)> = (0..r.gen_range(0..4))
+            .map(|_| {
+                (
+                    "set-cookie".to_string(),
+                    format!("{}=1; Max-Age=100; SameSite=None", pick(&mut r, NAMES)),
+                )
+            })
+            .collect();
+        let hs: Vec<(&str, &str)> = set.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let resp = ResponseInfo {
+            status: 200,
+            headers: &hs,
+        };
+        let (pa, pb) = (ia.response_plan(&req, &resp), ib.response_plan(&req, &resp));
+        assert_eq!(pa.header_edits, pb.header_edits, "{url} {set:?}");
+        assert_eq!(pa.cookie_touches, pb.cookie_touches, "{url} {set:?}");
+        acted += !pa.header_edits.is_empty() as usize;
+    }
+    assert!(
+        acted > 300,
+        "the comparison must exercise cookie edits ({acted})"
+    );
+}
