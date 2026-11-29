@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use filter_engine::inspect::{classify_list, Classified, ExtState, ExtVerdict, Live};
-use filter_engine::{ExtRule, ListFormat, ListInput};
+use filter_engine::{ExtRule, ListFormat, ListInput, Origin};
 use parking_lot::Mutex;
 
 use crate::persist;
@@ -74,6 +74,7 @@ pub fn classify_text(text: &str, format: ListFormat, allowlist: bool, trusted: b
             allowlist,
             trusted,
             includes: HashMap::new(),
+            source_url: None,
         },
         None,
         &judge_ext,
@@ -92,6 +93,8 @@ pub struct CacheKey {
     pub format: ListFormat,
     pub allowlist: bool,
     pub trusted: bool,
+    /// Preprocessor origin of the list's URL.
+    pub origin: Origin,
 }
 
 struct Slot {
@@ -208,6 +211,9 @@ impl CacheInner {
     }
 }
 
+/// Format, allowlist, trusted, origin and content digest of a list.
+type InspectMeta = (ListFormat, bool, bool, Origin, String);
+
 /// A list as the last successful build used it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Installed {
@@ -215,6 +221,7 @@ pub(crate) struct Installed {
     pub format: ListFormat,
     pub allowlist: bool,
     pub trusted: bool,
+    pub origin: Origin,
 }
 
 /// Where a list is judged: the global engine, or the engine of a profile's list set.
@@ -246,7 +253,7 @@ impl ListService {
                 (engine, scope_hash(&key), Some(key))
             }
         };
-        let Some((format, allowlist, trusted, digest)) = self.inspect_meta(id)? else {
+        let Some((format, allowlist, trusted, origin, digest)) = self.inspect_meta(id)? else {
             return Ok(None);
         };
         for _ in 0..3 {
@@ -257,6 +264,7 @@ impl ListService {
                         && i.format == format
                         && i.allowlist == allowlist
                         && i.trusted == trusted
+                        && i.origin == origin
                 }),
                 Some(k) => k.ids().iter().any(|l| l == id) && self.set_is_current(k),
             };
@@ -269,6 +277,7 @@ impl ListService {
                 format,
                 allowlist,
                 trusted,
+                origin,
             };
             if let Some(hit) = self.class_cache.get(&key) {
                 return Ok(Some((hit, key.generation)));
@@ -328,6 +337,7 @@ impl ListService {
             format: ListFormat::Abp,
             allowlist: false,
             trusted: true,
+            origin: Origin::Ubo,
         };
         if let Some(hit) = self.class_cache.get(&key) {
             return Ok((hit, 0));
@@ -341,6 +351,7 @@ impl ListService {
             allowlist: false,
             trusted: true,
             includes: HashMap::new(),
+            source_url: None,
         };
         let pool = self.build_pool();
         let mut done = tokio::task::spawn_blocking(move || {
@@ -356,13 +367,13 @@ impl ListService {
 
     /// Settings and content digest of list `id` without reading its text: the digest the build
     /// recorded (list text and includes), hashed here only when none is stored.
-    fn inspect_meta(&self, id: &str) -> Result<Option<(ListFormat, bool, bool, String)>> {
+    fn inspect_meta(&self, id: &str) -> Result<Option<InspectMeta>> {
         if id == CUSTOM_REPORT_ID {
             let Some(rules) = self.custom_rules_text() else {
                 return Ok(None);
             };
             let digest = persist::content_digest(&rules, std::iter::empty());
-            return Ok(Some((ListFormat::Abp, false, true, digest)));
+            return Ok(Some((ListFormat::Abp, false, true, Origin::Ubo, digest)));
         }
         let Some(list) = self.store().get(id)? else {
             return Ok(None);
@@ -377,7 +388,13 @@ impl ListService {
                 persist::content_digest(&content, std::iter::empty())
             }
         };
-        Ok(Some((list.format, list.allowlist, list.trusted, digest)))
+        Ok(Some((
+            list.format,
+            list.allowlist,
+            list.trusted,
+            Origin::of_url(&list.url),
+            digest,
+        )))
     }
 
     /// The text and settings of list `id` as a build would take them.
@@ -390,6 +407,7 @@ impl ListService {
                 allowlist: false,
                 trusted: true,
                 includes: HashMap::new(),
+                source_url: None,
             }));
         }
         let Some(list) = self.store().get(id)? else {
@@ -406,6 +424,7 @@ impl ListService {
             allowlist: list.allowlist,
             trusted: list.trusted,
             includes,
+            source_url: Some(list.url),
         }))
     }
 }
@@ -760,6 +779,7 @@ mod tests {
             format: ListFormat::Auto,
             allowlist: false,
             trusted: false,
+            origin: Origin::Ubo,
         }
     }
 

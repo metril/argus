@@ -45,7 +45,7 @@ pub use events::{
 };
 pub use formats::{
     convert, detect, ConvertOptions, ConvertStats, Converted, ExtKind, ExtRule, IpRange, IpSet,
-    ListFormat, ListMeta,
+    ListFormat, ListMeta, Origin,
 };
 pub use list::{is_known_trusted_source, FilterList};
 pub use matcher::{MatchResult, RedirectResource, RequestMatcher};

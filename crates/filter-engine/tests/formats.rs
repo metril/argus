@@ -371,10 +371,11 @@ fn ip_ranges_collected_not_hostname_rules() {
 #[test]
 fn preprocessor_environment() {
     let (text, meta) = preprocess_and_meta(&fixture("ubo.txt"), &includes());
-    assert!(text.contains("||not-chromium.example^"));
+    // uBO's environment: env_chromium is true, so its `!#else` branch is not taken.
+    assert!(text.contains("||chromium-only.example^"));
     assert!(text.contains("||ublock.example^"));
     assert!(text.contains("||included.example^"));
-    assert!(!text.contains("chromium-only") && !text.contains("adguard-or-mobile"));
+    assert!(!text.contains("||not-chromium.example^") && !text.contains("adguard-or-mobile"));
     assert_eq!(meta.title.as_deref(), Some("uBO list"));
     // `!#include` loops are bounded.
     let looped = HashMap::from([(

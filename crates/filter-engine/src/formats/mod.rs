@@ -20,10 +20,11 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use abp::PreTokens;
 pub(crate) use abp::{convert_line, preprocess_trace, Pre, Rule};
 pub use abp::{
     find_includes, preprocess_and_meta, preprocess_and_meta_for, split_cosmetic,
-    split_option_tokens, split_options, split_pipe_tokens, Cosmetic,
+    split_option_tokens, split_options, split_pipe_tokens, Cosmetic, Origin,
 };
 pub use ext::{classify_rejected, scriptlet_alias_table, ExtKind, ExtRule};
 pub use iplist::{IpRange, IpSet};
@@ -31,7 +32,13 @@ pub use iplist::{IpRange, IpSet};
 /// Bumped whenever conversion output could change for the same input, or what a build stores per
 /// list changes (row counts, extended-rule states): it is part of the persisted engine's cache
 /// key, so a bump makes the first start after an upgrade rebuild instead of loading stale figures.
-pub const CONVERTER_VERSION: u32 = 9;
+///
+/// 9: `!#if` tokens follow the list's origin (uBO: `cap_ipaddress` and `env_chromium` now true;
+/// raw AdGuard lists: `adguard`, `adguard_app_cli`, `!+ PLATFORM` hints), so stored output changes.
+///
+/// 10: `$popunder` rules are parsed and stored as enforced extended rules (judged through the
+/// extension bridge), so stored extended-rule states change.
+pub const CONVERTER_VERSION: u32 = 10;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;
@@ -226,6 +233,8 @@ pub struct ConvertOptions {
     /// The list is trusted. Trusted lists run HTML filtering and `$replace`, so their
     /// `!#if cap_html_filtering` branches are taken; untrusted lists keep the `!#else` ones.
     pub trusted: bool,
+    /// Where the list comes from; decides the `!#if` tokens and whether `!+` hints apply.
+    pub origin: Origin,
     /// Record which source line produced each rule, skip and error (non-ABP formats; see
     /// [`crate::inspect`]).
     pub trace: bool,

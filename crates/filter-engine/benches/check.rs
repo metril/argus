@@ -73,6 +73,7 @@ fn bench_real(c: &mut Criterion) {
             allowlist: false,
             trusted: false,
             includes: Default::default(),
+            source_url: None,
         })
         .collect();
     let rss0 = rss_kib();

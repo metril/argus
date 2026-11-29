@@ -66,6 +66,7 @@ pub fn install_rules_text(engine: &SharedEngine, text: String, trusted: bool) {
         allowlist: false,
         trusted,
         includes: Default::default(),
+        source_url: None,
     }]);
     let mut ext = built.ext;
     for e in &mut ext {
