@@ -605,6 +605,8 @@ impl ProxyContext {
     /// (`proxy.close_popups`).
     pub fn set_close_popups(&self, on: bool) {
         self.close_popups.store(on, Ordering::Relaxed);
+        // Extensions stop asking while it is off.
+        self.internal.gm.ext().set_close_popups(on);
     }
 
     pub fn close_popups(&self) -> bool {
@@ -643,6 +645,14 @@ impl ProxyContext {
         let was = chk.opener_was.as_deref();
         let off = |u: &str| urlskip_suppressed(&profile, u);
         if off(&chk.target) || off(&chk.opener) || was.is_some_and(off) {
+            return none;
+        }
+        // Argus's own pages (web UI, panel host) are never a pop-up or a pop-under.
+        let hub = self.internal.gm.ext();
+        if hub.own_url(&chk.target)
+            || hub.own_url(&chk.opener)
+            || was.is_some_and(|u| hub.own_url(u))
+        {
             return none;
         }
         if chk.kind == ext::PopKind::Popunder && was.is_none() {
@@ -690,9 +700,7 @@ impl ProxyContext {
                 || (chk.guarded == Some(true)
                     && matches!(
                         chk.nav,
-                        None | Some(
-                            crate::ext_bridge::PopNav::Link | crate::ext_bridge::PopNav::Other
-                        )
+                        Some(crate::ext_bridge::PopNav::Link | crate::ext_bridge::PopNav::Other)
                     ));
             return crate::ext_bridge::PopJudged {
                 close,

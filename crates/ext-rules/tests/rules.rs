@@ -1256,3 +1256,34 @@ fn each_changed_attribute_is_attributed_to_the_rule_whose_value_won() {
     assert_eq!(s.0, SameSite::Strict);
     assert_eq!(raw(s.1), "||site.example^$cookie=c;sameSite=strict");
 }
+
+#[test]
+fn popup_check_ignores_document_blocks_but_requests_keep_them() {
+    let i = idx(&[
+        "||doc.test^$document",
+        "||pop.test^$popup",
+        "@@||ok.test^$document",
+    ]);
+    fn check(u: &str) -> RequestInfo<'_> {
+        RequestInfo {
+            popup_check: true,
+            ..pp(u, "https://page.test/")
+        }
+    }
+    // the check: only `$popup` rules block
+    assert!(!blocks(&i, &check("https://doc.test/")));
+    assert!(blocks(&i, &check("https://pop.test/")));
+    // the document request of a pop-up navigation: as before
+    assert!(blocks(&i, &pp("https://doc.test/", "https://page.test/")));
+    assert!(blocks(&i, &pp("https://pop.test/", "https://page.test/")));
+    // a `$popunder` check never matches a `$document` rule either
+    let j = idx(&["||doc.test^$document", "||ad.test^$popunder"]);
+    fn under(u: &str) -> RequestInfo<'_> {
+        RequestInfo {
+            popup_check: true,
+            ..pu(u, "https://t.test/c")
+        }
+    }
+    assert!(!blocks(&j, &under("https://doc.test/")));
+    assert!(blocks(&j, &under("https://ad.test/")));
+}

@@ -168,6 +168,10 @@ pub trait ExtBridge: Send + Sync {
     fn close_token(&self, token_id: &str);
     /// `{"t":"proxy","host":..,"port":..}` telling the extension where its proxy listener is.
     fn proxy_msg(&self) -> String;
+    /// `proxy.close_popups`: the extension skips pop-up checks while it is off.
+    fn close_popups(&self) -> bool {
+        true
+    }
     /// The live session whose `sid` is `sid` and that belongs to token `token_id`.
     fn session_for(&self, sid: &str, token_id: &str) -> Option<u64>;
     fn menu(

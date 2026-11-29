@@ -311,6 +311,8 @@ pub struct PendingClose {
     pub rule: String,
     pub list: Option<String>,
     pub slot: crate::request_ctx::ProfileSlot,
+    /// What the verdict said: a `removed` / `blanked` after `close:false` is never logged as blocked.
+    pub close: bool,
     at: Instant,
 }
 
@@ -387,7 +389,8 @@ fn http_url(v: &serde_json::Value, k: &str) -> Option<String> {
             .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
             || s.get(..8)
                 .is_some_and(|p| p.eq_ignore_ascii_case("https://")));
-    ok.then(|| s.to_string())
+    // The fragment is never kept (it can carry what the user typed or was given).
+    ok.then(|| s.split('#').next().unwrap_or(s).to_string())
 }
 
 fn parse_popcheck(v: &serde_json::Value) -> Option<PopCheck> {
@@ -574,6 +577,8 @@ pub struct ExtHub {
     own_guard: OnceLock<OwnGuard>,
     own_resolve: OnceLock<Arc<dyn OwnResolve>>,
     pop_judge: OnceLock<Arc<dyn PopJudge>>,
+    /// `proxy.close_popups`, told to every session (`welcome.close_popups`, `{"t":"popups"}`).
+    close_popups: AtomicBool,
 }
 
 impl Default for ExtHub {
@@ -603,6 +608,7 @@ impl ExtHub {
             own_guard: OnceLock::new(),
             own_resolve: OnceLock::new(),
             pop_judge: OnceLock::new(),
+            close_popups: AtomicBool::new(true),
         }
     }
 
@@ -647,6 +653,31 @@ impl ExtHub {
 
     fn is_own(&self, host: &str, port: u16) -> bool {
         self.own_guard.get().is_some_and(|f| f(host, port))
+    }
+
+    /// Is the `http(s)` URL one of Argus's own pages (by the sync name guard)?
+    pub fn own_url(&self, url: &str) -> bool {
+        let Ok(u) = url::Url::parse(url) else {
+            return false;
+        };
+        u.host_str()
+            .is_some_and(|h| self.is_own(h, u.port_or_known_default().unwrap_or(443)))
+    }
+
+    /// The live `proxy.close_popups` value; the extension stops asking while it is off.
+    pub fn close_popups(&self) -> bool {
+        self.close_popups.load(Ordering::Relaxed)
+    }
+
+    pub fn set_close_popups(&self, on: bool) {
+        if self.close_popups.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        let msg = serde_json::json!({"t": "popups", "on": on}).to_string();
+        let g = self.inner.lock();
+        for s in g.sessions.values() {
+            let _ = s.tx.try_send(ExtOut::Text(msg.clone()));
+        }
     }
 
     /// The session and store token a document was served to.
@@ -1287,6 +1318,7 @@ impl ExtHub {
                     rule,
                     list,
                     slot,
+                    close,
                     at: now,
                 });
             }
@@ -1330,6 +1362,10 @@ impl ExtHub {
             };
             s.pending_closes.remove(i)
         };
+        // A close the proxy did not ask for is not logged (the extension never does that on its own).
+        if !pending.as_ref().is_some_and(|p| p.close) && outcome != PopOutcome::Kept {
+            return;
+        }
         if let (Some(p), Some(j)) = (pending, self.pop_judge.get()) {
             j.closed(id, &p, outcome, why);
         }

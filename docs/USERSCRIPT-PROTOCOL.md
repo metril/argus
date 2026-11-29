@@ -351,7 +351,8 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
   within 5 seconds, is `{"t":"hello","token":"abk_...","v":1}`. Anything else closes the socket:
   `4408` no hello in time, `4400` malformed hello, `4401` unknown, revoked or expired token (or
   disabled owner), `4403` token without the scope `userscripts:bridge`.
-* The server answers `{"t":"welcome","sid":"<32 hex>","v":1}` and then
+* The server answers `{"t":"welcome","sid":"<32 hex>","v":1,"close_popups":<bool>}` (`close_popups`
+  is `proxy.close_popups`; absent from an older server, which means on) and then
   `{"t":"proxy","host":<string|null>,"port":<int|null>}`. `sid` is a random 128-bit secret generated
   for the session and shown to nobody but the extension. When the channel drops, the session
   stays valid for 120 seconds (the extension listener keeps accepting its `sid`); a hello with
@@ -360,7 +361,8 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
   sign-out and `{"t":"bye"}` end it at once.
   `proxy` says where the extension listener (8.2) is (`port` null: it is off; `host` null: the host
   of the Argus URL the extension was configured with). The same message is sent again when the
-  setting changes.
+  setting changes. `{"t":"popups","on":<bool>}` is pushed to every session when `proxy.close_popups`
+  changes; while it is off the extension sends no `popcheck` (the `popup` report below keeps working).
 * Text frames: ext to server `{"t":"ping"}` every 20 seconds (answered `{"t":"pong"}`; the channel is
   closed after 75 seconds of silence) and `{"t":"perms","origins":[...]}` (the extension's per-host
   permissions, sent after welcome and on every change).
@@ -375,7 +377,8 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
     when the extension saw `target` as a link the user just clicked. `guarded` (pop-under): the
     opener had the extension's click guard; `nav` (pop-under): how the opener's navigation
     happened. Unknown values are ignored (as if absent). Pop-ups ignore both. URLs must be `http(s)` and at
-    most 8192 bytes; anything malformed (or an `id` beyond 32 bits) is dropped without an answer.
+    most 8192 bytes; a `#fragment` is dropped on arrival (the extension strips it too, and the log never
+    has one); anything malformed (or an `id` beyond 32 bits) is dropped without an answer.
   * server to ext `{"t":"popverdict","id":<u32>,"close":<bool>}`, always, for a well-formed check.
     `close` is true only when all of these hold: `proxy.close_popups` is on; the session's
     documents resolved to one profile (the proxy notes the profile of every document bound to the
@@ -385,12 +388,16 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
     request path's precedence across the base lists and the profile's own rules (an exception of
     either cancels a block unless the block is `$important` and the exception is not, and a
     network-engine exception cancels a non-important block); `clicked` is not true; and for a
-    pop-under `opener_was` is present, `guarded` is true and `nav` is absent, `link` or `other`
-    (`typed`, `reload`, `history` mean the user navigated the opener: `false`). Whether a
+    pop-under `opener_was` is present, `guarded` is true and `nav` is `link` or `other` (absent or
+    unknown, `typed`, `reload`, `history` all mean `false`); neither tab's URL (nor `opener_was`) is
+    an Argus host (web UI, panel host). A pop-up check is answered only by `$popup` rules (an
+    explicit `$document` block never answers it) and a pop-under check only by `$popunder` rules;
+    exceptions keep their usual reach. Whether a
     pop-under is cross-site is the rule's business (`3p`, `domain=`), not the proxy's. Any doubt answers `false`.
   * ext to server `{"t":"popclosed","id":<u32>,"outcome":"removed"|"blanked"|"kept","why":
     "rate"|"moved"|"gone"|"focus"|"clicked"|"unguarded"|"user"?}`: what the extension did. The proxy keeps
-    an answer in which a rule matched (whatever `close` said) for 10 seconds (32 per
+    an answer in which a rule matched (whatever `close` said, which it also remembers: a `removed`
+    / `blanked` after `close:false` is ignored, never logged as blocked) for 10 seconds (32 per
     session, the oldest dropped). Only a `popclosed` for such an answer is used, once: it logs a
     request-log event with method `TAB`, type `popup` / `popunder`, the closed tab's URL, the other
     tab's host as source, the rule and its list, the session's device as client and the action

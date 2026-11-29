@@ -104,6 +104,10 @@ impl web_api::ExtBridge for crate::ext_bridge::ExtHub {
         crate::ext_bridge::ExtHub::proxy_msg(self)
     }
 
+    fn close_popups(&self) -> bool {
+        crate::ext_bridge::ExtHub::close_popups(self)
+    }
+
     fn close_token(&self, token_id: &str) {
         crate::ext_bridge::ExtHub::close_token(self, token_id)
     }

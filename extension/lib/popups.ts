@@ -1,5 +1,5 @@
 import type { PopCheck, PopNav, PopOutcome, PopWhy } from './bridge';
-import type { ClickGuard } from './popguard';
+import { CLICK_WINDOW_MS, type ClickGuard } from './popguard';
 
 /**
  * Closes the tabs of pop-ups and pop-unders that a proxy rule blocks (`$popup`, `$popunder`).
@@ -58,6 +58,8 @@ const noFrag = (u: string) => u.replace(/#.*$/, '');
 
 export class PopupWatch {
   private cands = new Map<number, Candidate>();
+  /** First URL of each recent top-frame navigation per tab (before any redirect), for the click test. */
+  private starts = new Map<number, { url: string; at: number }[]>();
 
   constructor(private d: {
     browser: any;
@@ -68,7 +70,7 @@ export class PopupWatch {
     onClosed?: (survivor: number) => void;
   }) {}
 
-  private now() { return (this.d.now ?? Date.now)(); }
+  private now() { return (this.d.now ?? (() => performance.now()))(); }
 
   /** `webNavigation.onCreatedNavigationTarget`. */
   async onCreated(d: { tabId: number; sourceTabId: number; url?: string }): Promise<void> {
@@ -91,6 +93,10 @@ export class PopupWatch {
 
   /** `webNavigation.onBeforeNavigate`: a pop-up that began as about:blank reports its real URL. */
   onBeforeNavigate(d: { tabId: number; frameId: number; url: string }): void {
+    if (d.frameId === 0 && http(d.url)) {
+      const at = this.now();
+      this.starts.set(d.tabId, [...(this.starts.get(d.tabId) ?? []).filter((s) => at - s.at <= HARD_CAP_MS), { url: d.url, at }].slice(-8));
+    }
     const c = this.cands.get(d.tabId);
     if (!c || d.frameId !== 0 || !http(d.url)) return;
     void this.d.bridge.reportPopup(d.url, c.openerId);
@@ -102,8 +108,10 @@ export class PopupWatch {
     this.expire();
     this.urlChanged(d.tabId, d.url);
     const own = this.cands.get(d.tabId);
+    const kind = navKind(d.transitionType, d.transitionQualifiers);
     if (own && http(d.url)) {
-      await this.check(own, 'popup');
+      // The user's own address-bar entry, reload or back/forward in the new tab is not a pop-up.
+      if (kind !== 'typed' && kind !== 'reload' && kind !== 'history') await this.check(own, 'popup');
       // The opener already moved on: this content tab is what the pop-under test was waiting for.
       if (own.popunder) await this.check(own, 'popunder');
     }
@@ -111,7 +119,7 @@ export class PopupWatch {
     for (const c of [...this.cands.values()]) {
       if (c.openerId !== d.tabId || c.closed) continue;
       c.popunder = true;
-      c.nav = navKind(d.transitionType, d.transitionQualifiers);
+      c.nav = kind;
       await this.check(c, 'popunder');
     }
   }
@@ -134,6 +142,7 @@ export class PopupWatch {
 
   forget(tabId: number): void {
     this.cands.delete(tabId);
+    this.starts.delete(tabId);
     for (const [id, c] of this.cands) if (c.openerId === tabId) this.cands.delete(id);
   }
 
@@ -157,17 +166,30 @@ export class PopupWatch {
     // A popup is judged against the link the user pressed; a pop-under against where the opener went.
     const clicked = kind === 'popup'
       ? g.clicked(c.openerId, target, c.created) || (c.openedUrl !== '' && g.clicked(c.openerId, c.openedUrl, c.created))
-      : g.clicked(c.openerId, opener, c.created);
+      : this.popunderClicked(c, opener);
     const guarded = kind === 'popup' ? g.has(c.openerId) : c.guardedAtCreate;
     const nav = c.nav;
-    const msg: PopCheck = { kind, target, opener, ...(kind === 'popunder' ? { opener_was: c.openerWas, nav } : {}), ...(clicked ? { clicked: true } : {}), guarded };
+    const msg: PopCheck = { kind, target: noFrag(target), opener: noFrag(opener), ...(kind === 'popunder' ? { opener_was: noFrag(c.openerWas), nav } : {}), ...(clicked ? { clicked: true } : {}), guarded };
     const v = await this.d.bridge.popcheck(msg);
     if (!v) return;
     // A local refusal is reported whatever the verdict was; the proxy logs it only for a rule it matched.
     const why = this.refusal(kind, { clicked, guarded, nav });
-        if (why) { this.d.bridge.popclosed(v.id, 'kept', why); return; }
+    if (why) { this.d.bridge.popclosed(v.id, 'kept', why); return; }
     if (!v.close) return;
     await this.apply(c, kind, v.id, noFrag(target), noFrag(opener), { clicked, guarded, nav });
+  }
+
+  /**
+   * A pop-under counts as clicked when the opener's final URL, or the first URL of any of its
+   * navigations since just before the tab opened (a redirector link: the first URL is the href the
+   * user pressed), equals a link pressed in the opener. A click anywhere else, or on a link whose
+   * handler sends the tab to a different address, does not count: a pop-under script navigates the
+   * opener to its own URL, never to the href of the link that carried the click.
+   */
+  private popunderClicked(c: Candidate, finalUrl: string): boolean {
+    const g = this.d.guard;
+    if (g.clicked(c.openerId, finalUrl, c.created)) return true;
+    return (this.starts.get(c.openerId) ?? []).some((s) => s.at >= c.created - CLICK_WINDOW_MS && g.clicked(c.openerId, s.url, c.created));
   }
 
   private refusal(kind: 'popup' | 'popunder', f: { clicked: boolean; guarded: boolean; nav: PopNav }): PopWhy | undefined {

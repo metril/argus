@@ -193,6 +193,7 @@ fn pop_info<'a>(kind: PopKind, target: &'a str, opener: &'a str) -> RequestInfo<
         PopKind::Popup => RequestInfo::new(target, "GET", ResourceType::Document),
         PopKind::Popunder => RequestInfo::new(opener, "GET", ResourceType::Document),
     };
+    info.popup_check = true;
     match kind {
         PopKind::Popup => {
             info.source_url = Some(opener);

@@ -374,12 +374,13 @@ describe('click guard', () => {
     expect(exec).toHaveBeenCalledTimes(2);
   });
 
-  it('a second injection into the same page does not double-report', () => {
+  it('a second injection re-sends hello but adds no listeners', () => {
     const win: any = { top: null, addEventListener: vi.fn() };
     win.top = win;
     const out = vi.fn();
     runGuard(win, out); runGuard(win, out);
-    expect(out).toHaveBeenCalledTimes(1);
+    expect(out).toHaveBeenCalledTimes(2);
+    expect(out).toHaveBeenNthCalledWith(2, { [GUARD_MSG]: 'hello' });
     expect(win.addEventListener).toHaveBeenCalledTimes(3);
   });
 
@@ -417,6 +418,143 @@ describe('click guard', () => {
     expect(scripting.registerContentScripts).toHaveBeenCalledWith([expect.objectContaining({ id: GUARD_SCRIPT_ID, allFrames: true, runAt: 'document_start', matches: ['http://*/*', 'https://*/*'] })]);
     await g.sync(false);
     expect(reg).toHaveLength(0);
+  });
+});
+
+const hello = { [GUARD_MSG]: 'hello' };
+describe('guard presence across restarts and orderings', () => {
+  it('restart: a re-sent hello from an already-injected page guards the tab without a commit', () => {
+    const g = new ClickGuard(); // a fresh background forgot every tab
+    expect(g.has(5)).toBe(false);
+    g.onMessage(5, 0, hello, { id: 'D1', url: 'https://a.test/p' });
+    expect(g.has(5)).toBe(true);
+  });
+  it('hello_before_commit (documentId): the commit of the same document keeps the guard', () => {
+    const g = new ClickGuard();
+    g.onMessage(5, 0, hello, { id: 'D2', url: 'https://a.test/p' });
+    g.onNavigated(5, { id: 'D2', url: 'https://a.test/p' });
+    expect(g.has(5)).toBe(true);
+  });
+  it('commit_before_hello: the commit clears, the hello restores', () => {
+    const g = new ClickGuard();
+    g.onMessage(5, 0, hello, { id: 'D1', url: 'https://a.test/p' });
+    g.onNavigated(5, { id: 'D2', url: 'https://a.test/q' });
+    expect(g.has(5)).toBe(false);
+    g.onMessage(5, 0, hello, { id: 'D2', url: 'https://a.test/q' });
+    expect(g.has(5)).toBe(true);
+  });
+  it('a commit of another document than the one that said hello clears the guard', () => {
+    const g = new ClickGuard();
+    g.onMessage(5, 0, hello, { id: 'D3', url: 'https://a.test/p' });
+    g.onNavigated(5, { id: 'D4', url: 'https://a.test/p' });
+    expect(g.has(5)).toBe(false);
+  });
+  it('firefox fallback (no documentId): keyed by the URL without its fragment', () => {
+    const g = new ClickGuard();
+    g.onMessage(5, 0, hello, { url: 'https://a.test/p#x' });
+    g.onNavigated(5, { url: 'https://a.test/p' });
+    expect(g.has(5)).toBe(true);
+    g.onNavigated(5, { url: 'https://a.test/other' });
+    expect(g.has(5)).toBe(false);
+    g.onMessage(5, 0, hello, { url: 'https://a.test/other' });
+    expect(g.has(5)).toBe(true);
+  });
+  it('disconnect resets what the guard knew; a re-greeting restores it', () => {
+    const g = new ClickGuard();
+    g.onMessage(5, 0, hello, { id: 'D1' });
+    g.reset();
+    expect(g.has(5)).toBe(false);
+    g.onMessage(5, 0, hello, { id: 'D1' });
+    expect(g.has(5)).toBe(true);
+  });
+  it('a re-injected script says hello through its own channel and the first listeners follow it', () => {
+    const ls: Record<string, Function> = {};
+    const win: any = { top: null, addEventListener: (t: string, f: Function) => { ls[t] = f; } };
+    win.top = win;
+    const first = vi.fn(), second = vi.fn();
+    runGuard(win, first);
+    runGuard(win, second);
+    expect(second).toHaveBeenCalledWith(hello);
+    ls.click!({ isTrusted: true, composedPath: () => [{ localName: 'a', href: 'https://x.test/l' }] });
+    expect(second).toHaveBeenLastCalledWith({ [GUARD_MSG]: 'click', href: 'https://x.test/l' });
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+  it('uses monotonic time (performance.now) by default', () => {
+    const spy = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const g = new ClickGuard();
+    g.onMessage(5, 0, { [GUARD_MSG]: 'click', href: 'https://x.test/l' });
+    spy.mockReturnValue(200);
+    expect(g.clicked(5, 'https://x.test/l', 150)).toBe(true);
+    spy.mockRestore();
+  });
+});
+
+describe('pop-under clicked rule, nav kinds, fragments', () => {
+  it('popunder_clicked_redirector_link_kept: the first URL of the opener navigation is the clicked href', async () => {
+    const w = world();
+    w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', href: 'https://redir.test/go?u=1' });
+    w.tabs.set(2, { id: 2, url: 'https://site-a.test/content', active: true, windowId: 1 });
+    await create(w, 'https://site-a.test/content');
+    w.watch.onBeforeNavigate({ tabId: 1, frameId: 0, url: 'http://redir.test/go?u=1#f' });
+    w.tabs.get(1)!.url = 'https://final.test/landing';
+    await commit(w, 1);
+    expect(w.bridge.popcheck).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'popunder', clicked: true }));
+    expect(w.tabs.has(1)).toBe(true);
+    expect(w.bridge.popclosed).toHaveBeenCalledWith(7, 'kept', 'clicked');
+  });
+  it('a first URL that is not a clicked link does not stop a real pop-under', async () => {
+    const w = world();
+    w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', href: 'https://elsewhere.test/other' });
+    w.tabs.set(2, { id: 2, url: 'https://site-a.test/content', active: true, windowId: 1 });
+    await create(w, 'https://site-a.test/content');
+    w.watch.onBeforeNavigate({ tabId: 1, frameId: 0, url: 'https://ads.test/x' });
+    w.tabs.get(1)!.url = 'https://ads.test/x';
+    await commit(w, 1);
+    expect(w.tabs.has(1)).toBe(false);
+  });
+  it('a navigation that started before the tab opened (long ago) does not count', async () => {
+    const w = world();
+    w.watch.onBeforeNavigate({ tabId: 1, frameId: 0, url: 'https://redir.test/go' });
+    w.guard.onMessage(1, 0, { [GUARD_MSG]: 'click', href: 'https://redir.test/go' });
+    w.adv(8000);
+    w.tabs.set(2, { id: 2, url: 'https://site-a.test/content', active: true, windowId: 1 });
+    await create(w, 'https://site-a.test/content');
+    w.tabs.get(1)!.url = 'https://ads.test/x';
+    await commit(w, 1);
+    expect(w.tabs.has(1)).toBe(false);
+  });
+  it('the new tab own typed, reload and history commits are not judged as pop-ups', async () => {
+    for (const [tt, q] of [['typed', []], ['reload', []], ['link', ['forward_back']]] as const) {
+      const w = world();
+      await create(w);
+      await w.watch.onCommitted({ tabId: 2, frameId: 0, url: 'https://pop.test/ad', transitionType: tt, transitionQualifiers: [...q] });
+      expect(w.bridge.popcheck).not.toHaveBeenCalled();
+      expect(w.tabs.has(2)).toBe(true);
+    }
+    const w = world();
+    await create(w);
+    await w.watch.onCommitted({ tabId: 2, frameId: 0, url: 'https://pop.test/ad', transitionType: 'link' });
+    expect(w.bridge.popcheck).toHaveBeenCalledTimes(1);
+  });
+  it('no fragment leaves the extension in a check', async () => {
+    const w = world({ tabs: [{ id: 1, url: 'https://site-a.test/pu#secret', windowId: 1 }, { id: 2, url: 'https://pop.test/ad#t', active: true, windowId: 1 }] });
+    await create(w, 'https://pop.test/ad#t');
+    await commit(w, 2);
+    expect(w.bridge.popcheck).toHaveBeenCalledWith({ kind: 'popup', target: 'https://pop.test/ad', opener: 'https://site-a.test/pu', guarded: true });
+    const x = world();
+    x.tabs.get(1)!.url = 'https://site-a.test/pu#h';
+    await popunder(x, 'https://ads.test/x#y');
+    expect(x.bridge.popcheck).toHaveBeenLastCalledWith(expect.objectContaining({ opener: 'https://ads.test/x', opener_was: 'https://site-a.test/pu' }));
+  });
+  it('windows run on the monotonic clock', async () => {
+    const spy = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const w = world();
+    const watch = new PopupWatch({ browser: w.browser, bridge: w.bridge, guard: w.guard });
+    await watch.onCreated({ tabId: 2, sourceTabId: 1, url: 'https://pop.test/ad' });
+    spy.mockReturnValue(11_000); // past the 10 s window
+    await watch.onCommitted({ tabId: 2, frameId: 0, url: 'https://pop.test/ad' });
+    expect(w.bridge.popcheck).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 });
 
@@ -458,6 +596,32 @@ describe('Bridge popcheck', () => {
     vi.advanceTimersByTime(POPCHECK_TIMEOUT_MS);
     expect(await p).toBeNull();
     vi.useRealTimers();
+    await b.stop();
+  });
+
+  it('close_popups off (welcome or push): no popcheck is sent; the popup report still is', async () => {
+    const b = await up();
+    WS.last.onmessage({ data: JSON.stringify({ t: 'popups', on: false }) });
+    const n = sent().length;
+    expect(await b.popcheck(m)).toBeNull();
+    expect(sent().length).toBe(n);
+    WS.last.onmessage({ data: JSON.stringify({ t: 'popups', on: true }) });
+    void b.popcheck(m);
+    expect(sent().length).toBe(n + 1);
+    await b.stop();
+    const c = new Bridge({ WebSocketCtor: WS as any, browser: { permissions: { getAll: async () => ({ origins: [] }), contains: async () => true }, storage: { local: { get: async () => ({}) } } }, getSettings: async () => ({ argusUrl: 'https://a.local', token: 't' }) });
+    await c.connect();
+    WS.last.onopen();
+    WS.last.onmessage({ data: JSON.stringify({ t: 'welcome', sid: SID, v: 1, close_popups: false }) });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(await c.popcheck(m)).toBeNull();
+    await c.stop();
+  });
+
+  it('fragments are stripped from every popcheck URL on the wire', async () => {
+    const b = await up();
+    void b.popcheck({ ...m, target: 'https://p.test/x#a', opener: 'https://o.test/y#b', opener_was: 'https://o.test/z#c' });
+    expect(sent().at(-1)).toMatchObject({ target: 'https://p.test/x', opener: 'https://o.test/y', opener_was: 'https://o.test/z' });
     await b.stop();
   });
 

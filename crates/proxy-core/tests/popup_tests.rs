@@ -57,7 +57,7 @@ fn under(target: &str, opener: &str, was: &str) -> PopCheck {
         opener_was: Some(was.into()),
         clicked: false,
         guarded: Some(true),
-        nav: None,
+        nav: Some(PopNav::Link),
     }
 }
 
@@ -239,7 +239,7 @@ fn popunder_close_needs_guard_and_a_non_user_navigation() {
         c.nav = nav;
         ctx.judge_popup(Some(&slot), &c)
     };
-    assert!(j(Some(true), None).close);
+    assert!(!j(Some(true), None).close, "a missing nav fails closed");
     assert!(j(Some(true), Some(PopNav::Link)).close);
     assert!(j(Some(true), Some(PopNav::Other)).close);
     for nav in [PopNav::Typed, PopNav::Reload, PopNav::History] {
@@ -250,7 +250,7 @@ fn popunder_close_needs_guard_and_a_non_user_navigation() {
         );
     }
     for g in [Some(false), None] {
-        let r = j(g, None);
+        let r = j(g, Some(PopNav::Link));
         assert!(!r.close && r.rule.is_some());
     }
     // pop-ups are unchanged: the extension enforces guard and click for them
@@ -275,21 +275,24 @@ async fn guarded_and_nav_fields_on_the_wire() {
     };
     // (guarded, nav, expected close)
     let cases: [(Option<Value>, Option<&str>, bool); 9] = [
-        (Some(json!(true)), None, true),
+        (Some(json!(true)), None, false),
         (Some(json!(true)), Some("link"), true),
         (Some(json!(true)), Some("other"), true),
-        (Some(json!(true)), Some("bogus"), true),
+        (Some(json!(true)), Some("bogus"), false),
         (Some(json!(true)), Some("typed"), false),
         (Some(json!(true)), Some("reload"), false),
         (Some(json!(true)), Some("history"), false),
-        (Some(json!(false)), None, false),
-        (Some(json!("yes")), None, false),
+        (Some(json!(false)), Some("link"), false),
+        (Some(json!("yes")), Some("link"), false),
     ];
     for (n, (g, nav, want)) in cases.into_iter().enumerate() {
         let mut v = base(n as u64 + 1);
         v["guarded"] = g.unwrap();
-        if let Some(nav) = nav {
-            v["nav"] = json!(nav);
+        match nav {
+            Some(nav) => v["nav"] = json!(nav),
+            None => {
+                v.as_object_mut().unwrap().remove("nav");
+            }
         }
         hub.on_text(s, &v.to_string()).await;
         assert_eq!(verdict(&mut rx).await["close"], want, "case {n}");
@@ -347,6 +350,7 @@ fn check(id: u64, kind: &str, target: &str, opener: &str, was: Option<&str>) -> 
     if let Some(w) = was {
         v["opener_was"] = json!(w);
         v["guarded"] = json!(true);
+        v["nav"] = json!("link");
     }
     v.to_string()
 }
@@ -609,4 +613,123 @@ async fn popclosed_unknown_id_ignored() {
         hub.on_text(s, m).await;
     }
     assert!(slot.load().engine.recent_requests(5).is_empty());
+}
+
+#[test]
+fn document_block_never_answers_a_popup_check() {
+    // `$document` blocks the request, but only `$popup` rules answer a pop-up check.
+    let (ctx, slot) = setup("||doc.test^$document\n||pop.test^$popup\n");
+    let p = |t: &str| ctx.judge_popup(Some(&slot), &popup(t, "https://page.test/"));
+    assert!(!p("https://doc.test/").close && p("https://doc.test/").rule.is_none());
+    assert!(p("https://pop.test/").close);
+    // a `$popunder` rule does not answer a pop-up check either
+    let (ctx, slot) = setup("||ad.test^$popunder\n");
+    assert!(ctx
+        .judge_popup(
+            Some(&slot),
+            &popup("https://ad.test/", "https://page.test/")
+        )
+        .rule
+        .is_none());
+    // and a `$document` rule never answers a pop-under check
+    let (ctx, slot) = setup("||ad.test^$document\n");
+    assert!(ctx
+        .judge_popup(
+            Some(&slot),
+            &under("https://t.test/c", "https://ad.test/x", "https://t.test/p")
+        )
+        .rule
+        .is_none());
+}
+
+#[tokio::test]
+async fn popclosed_removed_after_a_keep_verdict_is_not_logged_as_blocked() {
+    let (_ctx, slot, hub, s, mut rx) = wired(RULE).await;
+    let mut v: Value = serde_json::from_str(&check(
+        5,
+        "popup",
+        "https://pop.test/x",
+        "https://page.test/",
+        None,
+    ))
+    .unwrap();
+    v["clicked"] = json!(true);
+    hub.on_text(s, &v.to_string()).await;
+    assert_eq!(verdict(&mut rx).await["close"], false);
+    hub.on_text(s, r#"{"t":"popclosed","id":5,"outcome":"removed"}"#)
+        .await;
+    assert!(slot.load().engine.recent_requests(5).is_empty());
+    assert_eq!(
+        slot.load()
+            .engine
+            .stats_handle()
+            .snapshot()
+            .blocked_requests,
+        0
+    );
+}
+
+#[tokio::test]
+async fn fragments_never_reach_the_log() {
+    let (_ctx, slot, hub, s, mut rx) = wired(RULE).await;
+    hub.on_text(
+        s,
+        &check(
+            6,
+            "popup",
+            "https://pop.test/x#secret",
+            "https://page.test/p#also",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(verdict(&mut rx).await["close"], true);
+    hub.on_text(s, r#"{"t":"popclosed","id":6,"outcome":"removed"}"#)
+        .await;
+    let ev = slot.load().engine.recent_requests(1);
+    assert_eq!(ev[0].url, "https://pop.test/x");
+    assert!(!format!("{ev:?}").contains('#'));
+}
+
+#[tokio::test]
+async fn argus_own_hosts_are_never_closed() {
+    let (ctx, slot, hub, s, mut rx) = wired("||own.test^$popup\n*$popunder\n").await;
+    hub.set_own_guard(Arc::new(|h: &str, _| h == "own.test"));
+    let _ = (&ctx, &slot);
+    hub.on_text(
+        s,
+        &check(1, "popup", "https://own.test/x", "https://page.test/", None),
+    )
+    .await;
+    let r = verdict(&mut rx).await;
+    assert_eq!(r["close"], false);
+    hub.on_text(
+        s,
+        &check(2, "popup", "https://x.test/", "https://own.test/", None),
+    )
+    .await;
+    assert_eq!(verdict(&mut rx).await["close"], false);
+    hub.on_text(
+        s,
+        &check(
+            3,
+            "popunder",
+            "https://t.test/c",
+            "https://ad.test/x",
+            Some("https://own.test/p"),
+        ),
+    )
+    .await;
+    assert_eq!(verdict(&mut rx).await["close"], false);
+}
+
+#[tokio::test]
+async fn close_popups_flag_is_pushed_to_sessions() {
+    let (_ctx, _slot, hub, _s, mut rx) = wired(RULE).await;
+    assert!(hub.close_popups());
+    hub.set_close_popups(false);
+    assert_eq!(verdict(&mut rx).await, json!({"t":"popups","on":false}));
+    hub.set_close_popups(false);
+    hub.set_close_popups(true);
+    assert_eq!(verdict(&mut rx).await, json!({"t":"popups","on":true}));
 }

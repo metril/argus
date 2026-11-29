@@ -18,10 +18,23 @@ fn free_port() -> u16 {
         .expect("free port")
 }
 
-/// Path of the `argus` binary: `ARGUS_BIN`, else built (and located) through cargo.
+/// Path of the `argus` binary: `ARGUS_BIN`, else the one already built next to the test binary
+/// (`cargo build -p proxy-core --bin argus --features full`, as CI does before the tests: building
+/// it again from inside a test flips the shared crates' feature set and recompiles them, over a
+/// minute), else built (and located) through cargo.
 pub fn argus_binary() -> PathBuf {
     if let Some(p) = std::env::var_os("ARGUS_BIN") {
         return p.into();
+    }
+    let built = std::env::current_exe().ok().and_then(|e| {
+        let p = e
+            .parent()?
+            .parent()?
+            .join(format!("argus{}", std::env::consts::EXE_SUFFIX));
+        p.is_file().then_some(p)
+    });
+    if let Some(p) = built {
+        return p;
     }
     let out = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args([

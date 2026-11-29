@@ -279,6 +279,7 @@ struct Ctx<'a> {
     method: &'a str,
     popup: bool,
     popunder: bool,
+    popup_check: bool,
     third: Cell<Option<bool>>,
     /// Resolved upstream address, when the caller knows it (`$ipaddress`).
     ip: Option<IpAddr>,
@@ -307,6 +308,7 @@ impl<'a> Ctx<'a> {
             method: r.method,
             popup: r.opened_as_popup,
             popunder: r.popunder,
+            popup_check: r.popup_check,
             third: Cell::new(r.third_party),
             ip: None,
             cname: false,
@@ -651,8 +653,10 @@ impl ExtIndex {
             return out;
         }
         idx.candidates(ctx, |i| {
-            if let Some(n) = &self.rules[i as usize].net {
-                if ctx.matches(n) && !out.contains(&i) {
+            let r = &self.rules[i as usize];
+            if let Some(n) = &r.net {
+                let kind_ok = !ctx.popup_check || r.exception || n.popup || n.popunder;
+                if kind_ok && ctx.matches(n) && !out.contains(&i) {
                     out.push(i);
                 }
             }

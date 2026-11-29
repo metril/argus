@@ -102,9 +102,10 @@ export default defineBackground(() => {
   const proxy: ProxyController = new ProxyController({ browser, firefox, argusHost, onStatus: () => void refreshBadges() });
   const friendly = new FriendlyFrames(browser);
   const guardScript = new GuardScript(browser);
-  const frameScripts = { sync: async (c: boolean) => { await Promise.all([friendly.sync(c), guardScript.sync(c)]); } };
-  const bridge = new Bridge({ WebSocketCtor: WebSocket, browser, getSettings, proxy, storeRelay: new StoreRelay(browser), frames: frameScripts });
   const guard = new ClickGuard();
+  // Disconnected: the guard script is gone, so what the guard knew is stale; connecting injects (and re-greets) again.
+  const frameScripts = { sync: async (c: boolean) => { if (!c) guard.reset(); await Promise.all([friendly.sync(c), guardScript.sync(c)]); } };
+  const bridge = new Bridge({ WebSocketCtor: WebSocket, browser, getSettings, proxy, storeRelay: new StoreRelay(browser), frames: frameScripts });
   const watch = new PopupWatch({ browser, bridge, guard, onClosed: (tabId) => void stats.dispatch({ t: 'popclose', tabId }) });
   void proxy.init().then(() => bridge.connect());
   const b: any = browser;
@@ -149,14 +150,14 @@ export default defineBackground(() => {
   for (const ev of [b.webNavigation?.onHistoryStateUpdated, b.webNavigation?.onReferenceFragmentUpdated]) {
     ev?.addListener((d: { tabId: number; frameId: number; url: string }) => { if (d.frameId === 0) watch.onUpdated(d.tabId, d.url); });
   }
-  b.webNavigation?.onCommitted?.addListener((d: { tabId: number; frameId: number; url: string; transitionType?: string; transitionQualifiers?: string[] }) => {
-    if (d.frameId === 0) guard.onNavigated(d.tabId);
+  b.webNavigation?.onCommitted?.addListener((d: { tabId: number; frameId: number; url: string; documentId?: string; transitionType?: string; transitionQualifiers?: string[] }) => {
+    if (d.frameId === 0) guard.onNavigated(d.tabId, { id: d.documentId, url: d.url });
     void watch.onCommitted(d);
   });
   // The click guard's reports (content script of this extension, registered while connected).
   browser.runtime.onMessage.addListener((msg: any, sender: any) => {
     if (msg && typeof msg === 'object' && GUARD_MSG in msg && sender?.id === browser.runtime.id && typeof sender.tab?.id === 'number') {
-      guard.onMessage(sender.tab.id, sender.frameId ?? 0, msg);
+      guard.onMessage(sender.tab.id, sender.frameId ?? 0, msg, { id: sender.documentId, url: sender.url });
     }
     return undefined;
   });

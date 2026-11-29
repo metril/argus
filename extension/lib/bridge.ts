@@ -28,6 +28,7 @@ const PING_MS = 20_000;
 /** How long a pop-up check waits for the proxy's verdict. */
 export const POPCHECK_TIMEOUT_MS = 1500;
 const MAX_POP_URL = 8192;
+const noFrag = (u: string) => u.replace(/#.*$/, '');
 
 export interface PopCheck {
   kind: 'popup' | 'popunder';
@@ -68,6 +69,8 @@ export class Bridge {
   private stopped = false;
   private gen = 0;
   private popSeq = 0;
+  /** The proxy's `close_popups` setting (welcome / `popups` push); an older proxy says nothing, which means on. */
+  private popsOn = true;
   private pops = new Map<number, { resolve: (v: { id: number; close: boolean } | null) => void; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(private d: BridgeDeps) {}
@@ -163,7 +166,7 @@ export class Bridge {
       const tab = await this.d.browser.tabs.get(sourceTabId);
       const opener: string | undefined = tab?.url;
       if (!opener || !/^https?:/i.test(opener) || !this.ws) return;
-      this.ws.send(JSON.stringify({ t: 'popup', url: target, opener }));
+      this.ws.send(JSON.stringify({ t: 'popup', url: noFrag(target), opener: noFrag(opener) }));
     } catch { /* tab gone */ }
   }
 
@@ -172,6 +175,9 @@ export class Bridge {
    * when not connected, on an oversize or non-http(s) URL, after 1.5 s, or when the socket drops.
    */
   popcheck(m: PopCheck): Promise<{ id: number; close: boolean } | null> {
+    if (!this.popsOn) return Promise.resolve(null);
+    // No fragment ever leaves the browser.
+    m = { ...m, target: noFrag(m.target), opener: noFrag(m.opener), ...(m.opener_was ? { opener_was: noFrag(m.opener_was) } : {}) };
     const urls = [m.target, m.opener, ...(m.opener_was ? [m.opener_was] : [])];
     if (!this.sid || !this.ws || urls.some((u) => !/^https?:/i.test(u) || u.length > MAX_POP_URL)) return Promise.resolve(null);
     const id = ++this.popSeq >>> 0;
@@ -194,11 +200,14 @@ export class Bridge {
       try { m = JSON.parse(data); } catch { return; }
       if (m?.t === 'welcome' && typeof m.sid === 'string') {
         this.sid = m.sid;
+        this.popsOn = m.close_popups !== false;
         this.backoff = 1000;
         await this.d.proxy?.setSid(m.sid);
         void this.d.frames?.sync(true);
         this.pingTimer = setInterval(() => { try { this.ws?.send('{"t":"ping"}'); } catch { /* ignore */ } }, PING_MS);
         await this.sendPerms();
+      } else if (m?.t === 'popups' && this.sid) {
+        this.popsOn = m.on !== false;
       } else if (m?.t === 'popverdict' && this.sid) {
         const p = typeof m.id === 'number' ? this.pops.get(m.id) : undefined;
         if (p) { clearTimeout(p.timer); this.pops.delete(m.id); p.resolve({ id: m.id, close: m.close === true }); }

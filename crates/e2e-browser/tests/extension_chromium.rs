@@ -754,6 +754,22 @@ impl popfix::Drv for ChromiumDrv {
         }
         panic!("no tab with `{needle}`");
     }
+    async fn restart_extension(&mut self) -> bool {
+        // Stop the service worker: whatever it kept in memory is gone, the next event starts it afresh.
+        use chromiumoxide::cdp::browser_protocol::service_worker::{
+            EnableParams, StopAllWorkersParams,
+        };
+        self.ext_page
+            .execute(EnableParams::default())
+            .await
+            .expect("ServiceWorker.enable");
+        self.ext_page
+            .execute(StopAllWorkersParams::default())
+            .await
+            .expect("ServiceWorker.stopAllWorkers");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        true
+    }
     async fn ext_eval(&mut self, body: &str) -> Value {
         eval(
             &self.ext_page,
@@ -763,9 +779,8 @@ impl popfix::Drv for ChromiumDrv {
     }
 }
 
-/// Pop-ups and pop-unders closed on the proxy's verdict, in real Chromium with the real extension.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn popups_and_popunders_close_on_the_proxys_verdict() {
+/// One browser, one Argus, one group of the pop-up scenarios, in real Chromium with the real extension.
+async fn popfix_chromium(group: popfix::Group) {
     if !std::env::var("ARGUS_EXT_E2E").is_ok_and(|v| v == "1") {
         skip("not asked");
         return;
@@ -848,18 +863,43 @@ async fn popups_and_popunders_close_on_the_proxys_verdict() {
 
     // a tab opened before the extension connects
     let early = "already_open_tab_is_guarded_after_connect";
-    d.open(&origin.https_url("site-a.test", &format!("/pu?m=popup&c={early}&ad=")))
-        .await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    if group == popfix::Group::Closes {
+        d.open(&origin.https_url("site-a.test", &format!("/pu?m=popup&c={early}&ad=")))
+            .await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
     popfix::connect(&mut d, &argus).await;
-    popfix::already_open_tab_is_guarded(&mut d, &argus, &origin, early).await;
+    if group == popfix::Group::Closes {
+        popfix::already_open_tab_is_guarded(&mut d, &argus, &origin, early).await;
+    }
 
-    for k in popfix::cases() {
+    for k in popfix::cases(group) {
         popfix::run_case(&mut d, &argus, &origin, port, &k).await;
     }
-    popfix::bridge_down_not_closed(&mut d, &argus, &origin).await;
+    match group {
+        popfix::Group::Closes => {
+            popfix::popup_closed_after_background_restart(&mut d, &argus, &origin).await
+        }
+        popfix::Group::Rules => popfix::bridge_down_not_closed(&mut d, &argus, &origin).await,
+        popfix::Group::User => {}
+    }
 
     let _ = d.browser.close().await;
     h.abort();
     argus.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_closed_on_the_proxys_verdict() {
+    popfix_chromium(popfix::Group::Closes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_kept_when_the_user_acts() {
+    popfix_chromium(popfix::Group::User).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_kept_by_rules_and_settings() {
+    popfix_chromium(popfix::Group::Rules).await;
 }
