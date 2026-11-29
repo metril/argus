@@ -14,6 +14,7 @@ fn engine(lists: &[&str]) -> SharedEngine {
             allowlist: false,
             trusted: false,
             includes: Default::default(),
+            source_url: None,
         })
         .collect();
     let e = SharedEngine::new();

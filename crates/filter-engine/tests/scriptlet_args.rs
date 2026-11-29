@@ -24,6 +24,7 @@ fn injected(rule: &str) -> String {
         allowlist: false,
         trusted: false,
         includes: Default::default(),
+        source_url: None,
     }])
     .install_into(&e);
     e.cosmetic_for("https://site.test/").injected_script
@@ -111,6 +112,7 @@ fn template_style_resources_are_not_served() {
         allowlist: false,
         trusted: false,
         includes: Default::default(),
+        source_url: None,
     }])
     .install_into(&e);
     let js = e.cosmetic_for("https://site.test/").injected_script;

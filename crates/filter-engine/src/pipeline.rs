@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::compile::{compile_lists_checked, route_domain_rules};
 use crate::domainset::DomainSet;
 use crate::formats::{
-    convert, dedupe, ConvertOptions, Converted, ExtRule, IpRange, ListFormat, ListMeta, MAX_ERRORS,
+    convert, dedupe, ConvertOptions, Converted, ExtRule, IpRange, ListFormat, ListMeta, Origin,
+    MAX_ERRORS,
 };
 use crate::shared::IpFilter;
 
@@ -25,6 +26,17 @@ pub struct ListInput {
     pub trusted: bool,
     /// Resolved `!#include` targets (see [`crate::formats::find_includes`]).
     pub includes: HashMap<String, String>,
+    /// URL the list was fetched from; decides its preprocessor [`Origin`]. `None` is uBO origin.
+    pub source_url: Option<String>,
+}
+
+impl ListInput {
+    /// Preprocessor origin of this list.
+    pub fn origin(&self) -> Origin {
+        self.source_url
+            .as_deref()
+            .map_or(Origin::Ubo, Origin::of_url)
+    }
 }
 
 /// Where a problem arose.
@@ -331,6 +343,7 @@ pub fn build_set_checked(
                     allowlist: i.allowlist,
                     includes: i.includes.clone(),
                     trusted: i.trusted,
+                    origin: i.origin(),
                     ..Default::default()
                 },
             )
@@ -518,6 +531,7 @@ mod tests {
             allowlist,
             trusted: false,
             includes: HashMap::new(),
+            source_url: None,
         }
     }
 
