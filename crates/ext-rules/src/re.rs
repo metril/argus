@@ -63,13 +63,20 @@ const TIER2_DFA: usize = 256 << 10;
 /// Size of the window a backtracking `$replace` searches at a time on a big body.
 const WINDOW: usize = 256 << 10;
 
-/// Executions of a gated regex since the last reset: `[prefilter, plain engine, backtracking]`.
+/// Executions of a gated regex since the last reset: `[regex-crate prefilter, plain engine,
+/// backtracking, start gate]`. The start gate is a table-driven automaton that rejects a URL
+/// within its first few bytes, without any regex machinery.
 #[cfg(feature = "regex-stats")]
-static STATS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static STATS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 #[cfg(feature = "regex-stats")]
-pub fn regex_stats() -> [u64; 3] {
-    [0, 1, 2].map(|i| STATS[i].load(Ordering::Relaxed))
+pub fn regex_stats() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| STATS[i].load(Ordering::Relaxed))
 }
 
 #[cfg(feature = "regex-stats")]
@@ -281,6 +288,13 @@ struct Fallback {
     re: fancy_regex::Regex,
     /// Accepts everything `re` accepts (and more); `None` when no safe widening exists.
     prefilter: Option<regex::Regex>,
+    /// The same language as `prefilter` for a pattern anchored at the start, as a dense DFA run
+    /// from offset 0: a URL that cannot match dies within its first bytes. When present it
+    /// replaces `prefilter`.
+    gate: Option<Box<Gate>>,
+    /// The widened pattern both are built from (tests compare them).
+    #[cfg(test)]
+    pre_src: Option<String>,
     trips: Arc<AtomicU32>,
     /// How far past the end of a match a look-ahead or `$` may read (window margin).
     look: usize,
@@ -288,8 +302,94 @@ struct Fallback {
     runs: AtomicU32,
 }
 
+/// Largest table (bytes) a start gate may take.
+const GATE_BYTES: usize = 48 << 10;
+
+/// A dense DFA of a start-anchored pattern, walked from offset 0 byte by byte: a URL that cannot
+/// match reaches the dead state within its first few bytes.
+struct Gate {
+    dfa: regex_automata::dfa::dense::DFA<Vec<u32>>,
+    start: regex_automata::util::primitives::StateID,
+}
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Gate({} B)", self.dfa.memory_usage())
+    }
+}
+
+impl Gate {
+    /// `None` when the pattern is not anchored at the start, or its table is over
+    /// [`GATE_BYTES`], or the automaton cannot be built.
+    fn build(src: &str) -> Option<Self> {
+        use regex_automata::dfa::{dense, Automaton, StartKind};
+        use regex_automata::{util::start, Anchored};
+        let hir = regex_syntax::Parser::new().parse(src).ok()?;
+        if !hir
+            .properties()
+            .look_set_prefix()
+            .contains(regex_syntax::hir::Look::Start)
+        {
+            return None;
+        }
+        let dfa = dense::Builder::new()
+            .configure(
+                dense::Config::new()
+                    .start_kind(StartKind::Anchored)
+                    .dfa_size_limit(Some(GATE_BYTES))
+                    .determinize_size_limit(Some(4 * GATE_BYTES)),
+            )
+            .build(src)
+            .ok()
+            .filter(|d| d.memory_usage() <= GATE_BYTES)?;
+        // The haystack's start has no byte before it, whatever the haystack is.
+        let start = dfa
+            .start_state(&start::Config::new().anchored(Anchored::Yes))
+            .ok()?;
+        Some(Self { dfa, start })
+    }
+
+    /// Could `s` match? (Exactly the pattern it was built from, which widens the real one.)
+    #[inline]
+    fn accepts(&self, s: &str) -> bool {
+        use regex_automata::dfa::Automaton;
+        let d = &self.dfa;
+        let mut sid = self.start;
+        for &b in s.as_bytes() {
+            sid = d.next_state(sid, b);
+            if d.is_special_state(sid) {
+                if d.is_dead_state(sid) {
+                    return false;
+                }
+                if d.is_match_state(sid) {
+                    return true;
+                }
+            }
+        }
+        d.is_match_state(d.next_eoi_state(sid))
+    }
+}
+
+impl Fallback {
+    /// False proves the pattern cannot match `s`: the start gate if there is one, else the
+    /// linear prefilter, else no opinion.
+    #[inline]
+    fn may_match(&self, s: &str) -> bool {
+        if let Some(g) = &self.gate {
+            stat!(3);
+            return g.accepts(s);
+        }
+        self.prefilter.as_ref().is_none_or(|p| {
+            stat!(0);
+            p.is_match(s)
+        })
+    }
+}
+
 /// The compiled forms. `Count(n)`: the pattern is exactly "any `n` or more characters".
+// Tests keep one more field in a backtracking engine (`Fallback::pre_src`).
 #[derive(Debug)]
+#[cfg_attr(test, allow(clippy::large_enum_variant))]
 enum Engine<R> {
     Fast(R),
     Fancy(Fallback),
@@ -446,6 +546,13 @@ fn build_fancy<R: Fast>(
         w.to_str(&mut s, 0);
         s
     });
+    // A URL-site pattern anchored at the start gets the table-driven gate, which then stands in
+    // for the linear prefilter (same language, a fraction of the memory and time).
+    let mut gate = if f.body {
+        None
+    } else {
+        pre_src.as_deref().and_then(Gate::build).map(Box::new)
+    };
     let mut last_err = None;
     for (n, &rung) in RUNGS.iter().enumerate().skip(first_rung.saturating_sub(1)) {
         let re = fancy_regex::RegexBuilder::new(&full)
@@ -465,6 +572,7 @@ fn build_fancy<R: Fast>(
             }
         };
         let prefilter = match &pre_src {
+            Some(_) if gate.is_some() => None,
             Some(s) => {
                 match regex::RegexBuilder::new(s)
                     .size_limit(rung)
@@ -481,8 +589,8 @@ fn build_fancy<R: Fast>(
             }
             None => None,
         };
-        let facts = match (&prefilter, &pre_src) {
-            (Some(_), Some(s)) => facts_of(s, &JsFlags::new(0)).0,
+        let facts = match &pre_src {
+            Some(s) if prefilter.is_some() || gate.is_some() => facts_of(s, &JsFlags::new(0)).0,
             _ => Facts::default(),
         };
         let caps = re.captures_len();
@@ -497,6 +605,9 @@ fn build_fancy<R: Fast>(
             engine: Engine::Fancy(Fallback {
                 re,
                 prefilter,
+                gate: gate.take(),
+                #[cfg(test)]
+                pre_src: pre_src.clone(),
                 trips: trips.clone(),
                 look: bounds.ahead.saturating_add(1),
                 runs: AtomicU32::new(0),
@@ -1056,6 +1167,8 @@ impl<R: Fast> LazyRe<R> {
     }
 }
 
+// Tests keep one more field in a resident engine (`Fallback::pre_src`).
+#[cfg_attr(test, allow(clippy::large_enum_variant))]
 enum Slot<R> {
     Ready(Engine<R>),
     Lazy(Arc<LazyRe<R>>),
@@ -1228,6 +1341,18 @@ impl JsRegex {
             .map_or(0, |g| g.trips.load(Ordering::Relaxed))
     }
 
+    /// Bytes of the start gate's table (0: none).
+    #[cfg(test)]
+    pub fn gate_bytes(&self) -> usize {
+        let Some(e) = self.0.gated().and_then(|g| g.engine()) else {
+            return 0;
+        };
+        match &*e {
+            Engine::Fancy(fb) => fb.gate.as_ref().map_or(0, |g| g.dfa.memory_usage()),
+            _ => 0,
+        }
+    }
+
     /// Times the backtracking engine ran (not the prefilter, not a refusal).
     #[cfg(test)]
     pub fn engine_runs(&self) -> u32 {
@@ -1255,11 +1380,12 @@ impl JsRegex {
     pub fn may_match(&self, s: &str) -> bool {
         match self.0.gated() {
             Some(g) => match &g.slot {
-                Slot::Ready(Engine::Fancy(fb)) => fb.prefilter.as_ref().is_none_or(|p| {
-                    stat!(0);
-                    stat_rule!(g);
-                    p.is_match(s)
-                }),
+                Slot::Ready(Engine::Fancy(fb)) => {
+                    if fb.gate.is_some() || fb.prefilter.is_some() {
+                        stat_rule!(g);
+                    }
+                    fb.may_match(s)
+                }
                 _ => true,
             },
             None => true,
@@ -1268,20 +1394,25 @@ impl JsRegex {
 
     /// Does the pattern match `s`? `None`: given up (step limit or `budget`); the caller treats
     /// the rule as absent, whether or not its condition is negated.
+    #[inline]
     pub fn try_match(&self, s: &str, budget: &mut Budget) -> Option<bool> {
-        self.run(s, budget, true)
+        match &self.0 {
+            Inner::Plain(r) => Some(r.is_match(s)),
+            Inner::Gated(g) => Self::run(g, s, budget, true),
+        }
     }
 
     /// [`Self::try_match`] when the caller already ran [`Self::may_match`] on `s`.
+    #[inline]
     pub fn try_match_prefiltered(&self, s: &str, budget: &mut Budget) -> Option<bool> {
-        self.run(s, budget, false)
+        match &self.0 {
+            Inner::Plain(r) => Some(r.is_match(s)),
+            Inner::Gated(g) => Self::run(g, s, budget, false),
+        }
     }
 
-    fn run(&self, s: &str, budget: &mut Budget, prefilter: bool) -> Option<bool> {
-        let g = match &self.0 {
-            Inner::Plain(r) => return Some(r.is_match(s)),
-            Inner::Gated(g) => g,
-        };
+    #[inline(never)]
+    fn run(g: &Re<regex::Regex>, s: &str, budget: &mut Budget, prefilter: bool) -> Option<bool> {
         if s.len() < g.min_len {
             return Some(false);
         }
@@ -1297,12 +1428,7 @@ impl JsRegex {
             }
             Engine::Count(n) => Some(utf16_at_least(s, *n)),
             Engine::Fancy(fb) => {
-                if prefilter
-                    && fb.prefilter.as_ref().is_some_and(|p| {
-                        stat!(0);
-                        !p.is_match(s)
-                    })
-                {
+                if prefilter && !fb.may_match(s) {
                     return Some(false);
                 }
                 stat!(2);
@@ -1323,10 +1449,11 @@ impl JsRegex {
     }
 
     /// [`Self::try_match`] with a fresh [`Budget`], a give-up read as "no match".
+    #[inline]
     pub fn is_match(&self, s: &str) -> bool {
         match &self.0 {
             Inner::Plain(r) => r.is_match(s),
-            Inner::Gated(_) => self.try_match(s, &mut Budget::new()).unwrap_or(false),
+            Inner::Gated(g) => Self::run(g, s, &mut Budget::new(), true).unwrap_or(false),
         }
     }
 
@@ -1344,7 +1471,7 @@ impl JsRegex {
             Engine::Fast(r) => Some(r.captures(s)?.get(n)?.as_str().to_string()),
             Engine::Count(_) => None,
             Engine::Fancy(fb) => {
-                if fb.prefilter.as_ref().is_some_and(|p| !p.is_match(s)) {
+                if !fb.may_match(s) {
                     return None;
                 }
                 match fb.re.captures(s) {

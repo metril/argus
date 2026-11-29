@@ -677,6 +677,42 @@ async fn block_response_applies_live_persists_and_rejects_unknown_values() {
     );
 }
 
+#[tokio::test]
+async fn close_popups_live_toggle() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    let fake = Arc::new(Fake::default());
+    assert!(ctx.state.runtime.set(fake.clone()).is_ok());
+
+    // On by default.
+    let got = admin.get("/api/v1/config").await.json::<Value>();
+    assert_eq!(got["close_popups"], true);
+
+    let r = put(&admin, json!({"close_popups": false})).await;
+    r.assert_status_ok();
+    let body: Value = r.json();
+    assert_eq!(body["close_popups"], false, "{body}");
+    assert_eq!(body["restart_required"], json!([]), "{body}");
+    assert!(
+        body["applied"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("close_popups")),
+        "{body}"
+    );
+    assert!(!ctx.state.proxy_state.config.read().proxy.close_popups);
+    let overlay = std::fs::read_to_string(ctx.state.overlay_path.read().clone()).unwrap();
+    assert!(overlay.contains("close_popups = false"), "{overlay}");
+
+    put(&admin, json!({"close_popups": true}))
+        .await
+        .assert_status_ok();
+    assert_eq!(
+        admin.get("/api/v1/config").await.json::<Value>()["close_popups"],
+        true
+    );
+}
+
 /// A config without optional ports (no `transparent_port`) must not rebind anything when an
 /// unrelated setting changes. Only a listener that is down (it never bound, e.g. its port was
 /// taken at startup) is retried by a save, on purpose, so the save reports the real bind error.

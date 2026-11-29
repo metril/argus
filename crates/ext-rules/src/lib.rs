@@ -16,6 +16,8 @@
 //! # Not detectable here
 //! `$popup`: request headers carry no opener information, so [`RequestInfo::opened_as_popup`] must
 //! be supplied by the caller; it is `false` by default and `$popup` rules are then inert.
+//! `$popunder` works the same way through [`RequestInfo::popunder`] (the opener's new URL is the
+//! request, the new tab's URL its source); only such a request matches `$popunder` rules.
 
 mod cookie;
 mod headers;
@@ -64,7 +66,7 @@ pub use removeparam::{apply as apply_removeparam, restore_exempt, RemoveParam};
 pub use replace::{
     apply_replace, apply_replace_with, is_textual_content_type, ReplaceSpec, MAX_REPLACE_BYTES,
 };
-pub use style::is_safe_style;
+pub use style::{is_safe_media_query, is_safe_style};
 pub use types::{
     BodyTransform, CookieTouch, RequestDecision, RequestInfo, ResourceType, ResponseInfo,
     ResponsePlan, RuleId,

@@ -66,6 +66,7 @@ pub fn install_rules_text(engine: &SharedEngine, text: String, trusted: bool) {
         allowlist: false,
         trusted,
         includes: Default::default(),
+        source_url: None,
     }]);
     let mut ext = built.ext;
     for e in &mut ext {
@@ -276,6 +277,7 @@ impl TestProxy {
                 transparent_port: (mode == EntryMode::Transparent).then_some(0),
                 ext_port: None,
                 block_response: Default::default(),
+                close_popups: true,
                 tls_passthrough_hosts: passthrough.iter().map(|s| s.to_string()).collect(),
                 block_private_destinations: false,
                 allowed_destinations: Vec::new(),

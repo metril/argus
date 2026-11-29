@@ -750,7 +750,7 @@ fn ListPage(id: String) -> impl IntoView {
                 </div>
             </div>
             <div class="acts">
-                <ConfirmButton large=true cancel=true label="Remove list" confirm_label="Remove list?" on_confirm=remove />
+                <ConfirmButton large=true label="Remove list" confirm_label="Remove list?" on_confirm=remove />
                 <button type="button" class="btn" on:click=update>"Update"</button>
             </div>
         </div>

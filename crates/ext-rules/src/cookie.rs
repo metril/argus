@@ -131,21 +131,19 @@ pub fn filter_request_cookie_with(
     budget: &mut Budget,
 ) -> Option<String> {
     let mut changed = false;
-    let mut kept: Vec<&str> = Vec::new();
-    for c in header.split(';').map(str::trim).filter(|c| !c.is_empty()) {
-        let name = c.split_once('=').map_or(c, |x| x.0).trim();
-        let mut drop = false;
-        for s in specs {
-            if !s.modifies() && s.matches_name_with(name, budget) {
-                drop = true;
-                break;
-            }
-        }
-        changed |= drop;
-        if !drop {
-            kept.push(c);
-        }
-    }
+    let kept: Vec<&str> = header
+        .split(';')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .filter(|c| {
+            let name = c.split_once('=').map_or(*c, |x| x.0).trim();
+            let drop = specs
+                .iter()
+                .any(|s| !s.modifies() && s.matches_name_with(name, budget));
+            changed |= drop;
+            !drop
+        })
+        .collect();
     changed.then(|| kept.join("; "))
 }
 
@@ -163,7 +161,6 @@ pub fn removed_request_cookies_with(
     specs: &[&CookieSpec],
     budget: &mut Budget,
 ) -> Vec<(String, usize)> {
-    let budget = std::cell::RefCell::new(budget);
     header
         .split(';')
         .map(str::trim)
@@ -173,9 +170,9 @@ pub fn removed_request_cookies_with(
                 Some((n, _)) => (n.trim(), n.trim()),
                 None => (c, ""),
             };
-            let i = specs.iter().position(|s| {
-                !s.modifies() && s.matches_name_with(name, &mut budget.borrow_mut())
-            })?;
+            let i = specs
+                .iter()
+                .position(|s| !s.modifies() && s.matches_name_with(name, budget))?;
             Some((reported.to_string(), i))
         })
         .collect()

@@ -1,7 +1,7 @@
 //! Real-browser scenarios. Each test owns its own origin, proxy and Chromium; see the crate docs.
 
 use e2e::{encode, Coding};
-use e2e_browser::{run_known, EntryMode, MockResponse, Resources, Session, TEST_GIF};
+use e2e_browser::{run_known, EntryMode, FfSession, MockResponse, Resources, Session, TEST_GIF};
 
 const SCRIPTLET: &str = "csp.test##+js(set-constant, foo, 42)";
 const COSMETIC: &str = "csp.test##.ad";
@@ -20,6 +20,47 @@ macro_rules! browser_test {
                 $s.finish().await;
             })
             .await;
+        }
+    };
+}
+
+/// Declare a test that runs the same body in Chromium and in Firefox (`$s` is a `Session` or an
+/// `FfSession`, `$br` is `"chromium"` / `"firefox"`); each is skipped without its browser.
+macro_rules! dual_test {
+    ($name:ident, $rules:expr, |$s:ident, $br:ident| $body:block) => {
+        dual_test!($name, Resources::Minimal, $rules, |$s, $br| $body);
+    };
+    ($name:ident, $res:expr, $rules:expr, |$s:ident, $br:ident| $body:block) => {
+        mod $name {
+            use super::*;
+            #[allow(unused_variables)]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn chromium() {
+                let rules: &[&str] = &$rules;
+                let Some($s) = Session::start_full(EntryMode::Explicit, rules, $res).await else {
+                    return;
+                };
+                let $br = "chromium";
+                run_known(stringify!($name), async move {
+                    $body
+                    $s.finish().await;
+                })
+                .await;
+            }
+            #[allow(unused_variables)]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn firefox() {
+                let rules: &[&str] = &$rules;
+                let Some($s) = FfSession::start_full(rules, $res).await else {
+                    return;
+                };
+                let $br = "firefox";
+                run_known(stringify!($name), async move {
+                    $body
+                    $s.finish().await;
+                })
+                .await;
+            }
         }
     };
 }
@@ -211,6 +252,665 @@ browser_test!(
         )
         .await;
         assert_eq!(s.display("#other").await, "block");
+        s.assert_clean().await;
+    }
+);
+
+// ---- shadow roots and extended operators (Chromium and Firefox) ---------------------------------
+
+/// Display of `id` inside the root held in `window.<root>`.
+fn shown(root: &str, id: &str) -> String {
+    format!(
+        "(e => e ? getComputedStyle(e).display : 'missing')(window.{root}.getElementById('{id}'))"
+    )
+}
+
+dual_test!(
+    closed_shadow_hidden,
+    [
+        "shadow.test##.ad",
+        "shadow.test##.box:has-text(Sponsored)",
+        "##.gadget",
+        "##[data-gmisc]"
+    ],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(
+        "<!doctype html><title>t</title><div id=h1></div><div id=h2></div><div id=h4></div><div id=h5></div>\
+         <p class=gadget id=g1>generic</p><p data-gmisc id=g2>generic</p>\
+         <script>\
+         const r1 = document.getElementById('h1').attachShadow({mode:'closed'});\
+         r1.innerHTML = '<p class=ad id=in1>ad</p><p class=keep id=in2>keep</p><div class=box id=in3>Sponsored</div><div class=box id=in4>Plain</div>\
+           <p class=gadget id=in10>g</p><p data-gmisc id=in11>g</p>';\
+         window.__r1 = r1;\
+         /* a framework replaces adoptedStyleSheets right after attaching */\
+         const r2 = document.getElementById('h2').attachShadow({mode:'open'});\
+         r2.adoptedStyleSheets = [new CSSStyleSheet()];\
+         r2.innerHTML = '<p class=ad id=in5>ad</p>';\
+         window.__r2 = r2;\
+         const el3 = document.createElement('div'); document.body.appendChild(el3);\
+         const r3 = Reflect.apply(Element.prototype.attachShadow, el3, [{mode:'closed'}]);\
+         r3.innerHTML = '<p class=ad id=in6>ad</p>'; window.__r3 = r3;\
+         const r4 = Element.prototype.attachShadow.call(document.getElementById('h4'), {mode:'closed'});\
+         r4.innerHTML = '<p class=ad id=in8>ad</p>'; window.__r4 = r4;\
+         /* nested: a closed root inside a closed root */\
+         const inner = document.createElement('div'); r1.appendChild(inner);\
+         const r5 = inner.attachShadow({mode:'closed'}); r5.innerHTML = '<p class=ad id=in9>ad</p>'; window.__r5 = r5;\
+         setTimeout(() => { const p = document.createElement('p'); p.className = 'ad'; p.id = 'in7'; p.textContent = 'late'; r1.appendChild(p); }, 300);\
+         </script>"));
+        s.goto(&s.url("shadow.test", "/")).await;
+        for (root, id) in [
+            ("__r1", "in1"),
+            ("__r1", "in3"),
+            ("__r2", "in5"),
+            ("__r3", "in6"),
+            ("__r4", "in8"),
+            ("__r5", "in9"),
+            ("__r1", "in7"),
+        ] {
+            s.wait_for(
+                &format!("{id} hidden"),
+                &format!("{} === 'none'", shown(root, id)),
+            )
+            .await;
+        }
+        assert_eq!(s.eval(&shown("__r1", "in2")).await, "block");
+        assert_eq!(s.eval(&shown("__r1", "in4")).await, "block");
+        // Generic rules hide the document, never the inside of a root.
+        for id in ["g1", "g2"] {
+            s.wait_for(
+                &format!("{id} hidden"),
+                &format!("getComputedStyle(document.getElementById('{id}')).display === 'none'"),
+            )
+            .await;
+        }
+        assert_eq!(s.eval(&shown("__r1", "in10")).await, "block", "{br}");
+        assert_eq!(s.eval(&shown("__r1", "in11")).await, "block", "{br}");
+        // The page still gets nothing new: a closed host has no shadowRoot, open ones return theirs.
+        assert_eq!(
+            s.eval(
+                "[document.getElementById('h1').shadowRoot, document.getElementById('h4').shadowRoot,\
+                 document.getElementById('h2').shadowRoot === window.__r2]"
+            )
+            .await,
+            serde_json::json!([null, null, true])
+        );
+        s.assert_clean().await;
+    }
+);
+
+dual_test!(
+    open_roots_found_without_the_hook,
+    ["shadow.test##.ad"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(
+        "<!doctype html><title>t</title>\
+         <div id=d1><template shadowrootmode=open><p class=ad id=o1>ad</p><p class=keep id=o2>k</p></template></div>\
+         <div id=d2><template shadowrootmode=closed><p class=ad id=c1>ad</p></template></div>\
+         <div id=d3></div><div id=d4></div><div id=d5></div>\
+         <script>\
+         window.__r1 = document.getElementById('d1').shadowRoot;\
+         /* declarative roots made by script never go through attachShadow */\
+         document.getElementById('d3').setHTMLUnsafe('<div id=d3x><template shadowrootmode=open><p class=ad id=o3>ad</p></template></div>');\
+         window.__r3 = document.getElementById('d3x').shadowRoot;\
+         /* a clonable root, cloned */\
+         const h = document.createElement('div'); const rr = h.attachShadow({mode:'open', clonable:true});\
+         rr.innerHTML = '<p class=ad id=o4>ad</p>';\
+         const clone = h.cloneNode(true); document.getElementById('d4').appendChild(clone); window.__r4 = clone.shadowRoot;\
+         /* an open root attached later to a host that is already in the page */\
+         setTimeout(() => { const r = document.getElementById('d5').attachShadow({mode:'open'}); r.innerHTML = '<p class=ad id=o5>ad</p>'; window.__r5 = r; }, 200);\
+         window.__closedDecl = document.getElementById('d2').shadowRoot;\
+         </script>"));
+        s.goto(&s.url("shadow.test", "/")).await;
+        assert_eq!(
+            s.eval("window.__r1 !== null && window.__r3 !== null && window.__r4 !== null")
+                .await,
+            true,
+            "{br}"
+        );
+        for (root, id) in [
+            ("__r1", "o1"),
+            ("__r3", "o3"),
+            ("__r4", "o4"),
+            ("__r5", "o5"),
+        ] {
+            s.wait_for(
+                &format!("{id} hidden"),
+                &format!("window.{root} && {} === 'none'", shown(root, id)),
+            )
+            .await;
+        }
+        assert_eq!(s.eval(&shown("__r1", "o2")).await, "block");
+        // A declarative closed root is created by the parser, not by script: out of reach here.
+        assert_eq!(s.eval("window.__closedDecl").await, serde_json::Value::Null);
+        s.assert_clean().await;
+    }
+);
+
+dual_test!(
+    adopted_sheets_come_back_and_cannot_make_us_spin,
+    ["shadow.test##.ad"],
+    |s, br| {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><div id=h1></div><div id=h2></div>\
+         <script>\
+         const r = document.getElementById('h1').attachShadow({mode:'open'});\
+         r.innerHTML = '<p class=ad id=in1>ad</p>'; window.__r = r;\
+         const q = document.getElementById('h2').attachShadow({mode:'open'});\
+         q.innerHTML = '<p class=ad id=in2>ad</p>'; window.__q = q;\
+         </script>",
+            ),
+        );
+        s.goto(&s.url("shadow.test", "/")).await;
+        s.wait_for("hidden", &format!("{} === 'none'", shown("__r", "in1")))
+            .await;
+        // A component drops every sheet later and something changes in the page: ours returns.
+        s.eval("window.__r.adoptedStyleSheets = []; getComputedStyle(window.__r.getElementById('in1')).display").await;
+        s.eval("document.body.appendChild(document.createElement('i')); 1")
+            .await;
+        s.wait_for(
+            "hidden again",
+            &format!("{} === 'none'", shown("__r", "in1")),
+        )
+        .await;
+        // A page that strips the sheets again and again (with a change each time) sees them come
+        // back only a handful of times.
+        s.eval(
+            "window.__back = 0; window.__t0 = performance.now();\
+             window.__spin = setInterval(() => {\
+               const had = window.__q.adoptedStyleSheets.length > 0;\
+               if (had) window.__back++;\
+               window.__q.adoptedStyleSheets = [];\
+               document.body.appendChild(document.createElement('b')).remove();\
+             }, 5); 1",
+        )
+        .await;
+        s.wait_for(
+            "2.5 s of spinning",
+            "performance.now() - window.__t0 > 2500",
+        )
+        .await;
+        let back = s
+            .eval("clearInterval(window.__spin), window.__back")
+            .await
+            .as_i64()
+            .unwrap();
+        assert!(
+            (1..=9).contains(&back),
+            "{br}: our sheets came back {back} times"
+        );
+        s.assert_clean().await;
+    }
+);
+
+dual_test!(
+    late_page_patches_are_never_handed_a_root,
+    ["pin.test##.ad", "pin.test##.box:has-text(Sponsored)"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(
+        "<!doctype html><title>t</title><div id=h1></div><div id=h2></div>\
+         <script>\
+         const r1 = document.getElementById('h1').attachShadow({mode:'closed'});\
+         r1.innerHTML = '<p class=ad id=in1>ad</p><div class=box>Sponsored</div>'; window.__r1 = r1;\
+         const inner = document.createElement('div'); r1.appendChild(inner);\
+         const r2 = inner.attachShadow({mode:'closed'}); r2.innerHTML = '<p class=ad id=in2>ad</p>'; window.__r2 = r2;\
+         window.__leaks = []; window.__calls = 0;\
+         /* the test's own way in, captured before anything is patched */\
+         { const RAp = Reflect.apply, gid = DocumentFragment.prototype.getElementById, app = Node.prototype.appendChild,\
+             ihs = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'innerHTML').set, gcs = window.getComputedStyle;\
+           window.__show = (n, id) => { const e = RAp(gid, window[n], [id]); return e ? gcs(e).display : 'missing'; };\
+           window.__append = (n, cls, id) => { const p = document.createElement('p'); p.className = cls; p.id = id; RAp(app, window[n], [p]); };\
+           window.__html = (n, h) => { RAp(ihs, window[n], [h]); }; }\
+         </script>"));
+        s.goto(&s.url("pin.test", "/")).await;
+        s.wait_for("first pass", "window.__show('__r1', 'in1') === 'none'")
+            .await;
+        // After load, the page patches every built-in the shadow code uses, to catch a root.
+        s.eval(
+            r#"(() => {
+  const RAp = Reflect.apply, push = Array.prototype.push, isArr = Array.isArray, deref = WeakRef.prototype.deref;
+  const SR = ShadowRoot, WRc = WeakRef, gopd = Object.getOwnPropertyDescriptor, dp = Object.defineProperty, leaks = window.__leaks;
+  let busy = false;
+  const isRoot = x => { try { return (x instanceof SR) || (x instanceof WRc && RAp(deref, x, []) instanceof SR); } catch (e) { return false; } };
+  const look = (name, self, args) => {
+    if (busy) return; busy = true;
+    try {
+      window.__calls++;
+      const all = [self]; for (let i = 0; i < args.length; i++) all[all.length] = args[i];
+      for (let j = 0; j < all.length; j++) {
+        const x = all[j];
+        if (isRoot(x)) RAp(push, leaks, [name]);
+        else if (isArr(x)) { for (let i = 0; i < x.length; i++) if (isRoot(x[i])) RAp(push, leaks, [name + '[]']); }
+      }
+    } finally { busy = false; }
+  };
+  const wrapFn = (obj, key, name) => { const d = gopd(obj, key); if (!d) return; const f = d.value;
+    if (typeof f !== 'function') return;
+    dp(obj, key, { ...d, value: function (...a) { look(name, this, a); return RAp(f, this, a); } }); };
+  const wrapAcc = (obj, key, name) => { const d = gopd(obj, key); if (!d) return; const n = { ...d };
+    if (d.get) n.get = function () { look(name + ' get', this, []); return RAp(d.get, this, []); };
+    if (d.set) n.set = function (v) { look(name + ' set', this, [v]); return RAp(d.set, this, [v]); };
+    dp(obj, key, n); };
+  for (const k of ['has', 'add']) wrapFn(WeakSet.prototype, k, 'WeakSet.' + k);
+  for (const k of ['get', 'set']) wrapFn(WeakMap.prototype, k, 'WeakMap.' + k);
+  for (const k of ['push', 'concat', 'indexOf', 'slice', 'filter', 'map', 'forEach', 'includes']) wrapFn(Array.prototype, k, 'Array.' + k);
+  wrapFn(Reflect, 'apply', 'Reflect.apply'); wrapFn(Reflect, 'get', 'Reflect.get'); wrapFn(Function.prototype, 'call', 'call'); wrapFn(Function.prototype, 'apply', 'apply');
+  wrapFn(WeakRef.prototype, 'deref', 'WeakRef.deref');
+  wrapAcc(ShadowRoot.prototype, 'host', 'host'); wrapAcc(ShadowRoot.prototype, 'adoptedStyleSheets', 'adoptedStyleSheets');
+  wrapAcc(ShadowRoot.prototype, 'innerHTML', 'innerHTML'); wrapAcc(ShadowRoot.prototype, 'mode', 'mode');
+  wrapFn(DocumentFragment.prototype, 'querySelectorAll', 'frag.qsa'); wrapFn(DocumentFragment.prototype, 'querySelector', 'frag.qs');
+  wrapFn(DocumentFragment.prototype, 'getElementById', 'frag.getElementById');
+  wrapFn(ShadowRoot.prototype, 'getSelection', 'getSelection');
+  wrapFn(MutationObserver.prototype, 'observe', 'MO.observe'); wrapFn(MutationObserver.prototype, 'disconnect', 'MO.disconnect');
+  wrapFn(Node.prototype, 'appendChild', 'appendChild'); wrapFn(Node.prototype, 'contains', 'contains'); wrapFn(Node.prototype, 'getRootNode', 'getRootNode');
+  for (const k of ['isConnected', 'nodeType', 'parentNode', 'childNodes', 'ownerDocument']) wrapAcc(Node.prototype, k, k);
+  wrapAcc(Element.prototype, 'shadowRoot', 'shadowRoot');
+  wrapFn(Element.prototype, 'getElementsByTagName', 'getElementsByTagName'); wrapFn(Document.prototype, 'getElementsByTagName', 'doc.getElementsByTagName');
+  wrapAcc(MutationRecord.prototype, 'addedNodes', 'addedNodes'); wrapAcc(MutationRecord.prototype, 'target', 'target');
+  wrapAcc(NodeList.prototype, 'length', 'NodeList.length'); wrapAcc(HTMLCollection.prototype, 'length', 'HTMLCollection.length');
+  wrapFn(window, 'queueMicrotask', 'queueMicrotask'); wrapFn(window, 'setTimeout', 'setTimeout'); wrapFn(window, 'requestAnimationFrame', 'raf');
+  wrapFn(CSSStyleSheet.prototype, 'replaceSync', 'replaceSync');
+  wrapFn(Object, 'getOwnPropertyDescriptor', 'gopd'); wrapFn(Object, 'defineProperty', 'defineProperty');
+  wrapFn(Element.prototype, 'attachShadow', 'attachShadow');
+  return 1; })()"#,
+        )
+        .await;
+        // Work that makes the code run again: new content in both roots, a new closed root made
+        // after the patches, a change elsewhere in the page.
+        s.eval(
+            "window.__append('__r1', 'ad', 'in3');\
+             const h = document.createElement('div'); document.body.appendChild(h);\
+             window.__r3 = h.attachShadow({mode:'closed'}); window.__html('__r3', '<p class=ad id=in4>ad</p>');\
+             document.body.appendChild(document.createElement('i')); 1",
+        )
+        .await;
+        for (root, id) in [("__r1", "in3"), ("__r3", "in4")] {
+            s.wait_for(
+                &format!("{id} hidden"),
+                &format!("window.__show('{root}', '{id}') === 'none'"),
+            )
+            .await;
+        }
+        s.eval("window.__html('__r2', '<p class=ad id=in5>ad</p>'); 1")
+            .await;
+        s.wait_for("in5 hidden", "window.__show('__r2', 'in5') === 'none'")
+            .await;
+        assert!(
+            s.eval("window.__calls").await.as_i64().unwrap() > 0,
+            "{br}: the patches ran"
+        );
+        assert_eq!(
+            s.eval("window.__leaks").await,
+            serde_json::json!([]),
+            "{br}"
+        );
+        s.assert_clean().await;
+    }
+);
+
+dual_test!(
+    matches_property_is_bounded,
+    [
+        "hostile.test##div.h:matches-property(/./././././.=nomatch)",
+        "hostile.test##div.ok:has-text(ok)",
+        "hostile.test##div.bud:matches-css(width: /^NEVER$/)"
+    ],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(
+        "<!doctype html><title>t</title><div class=h id=a></div><div class=h id=b></div><div class=h id=c></div>\
+         <script>\
+         window.__reads = 0;\
+         const shared = {};\
+         for (let i = 0; i < 100; i++) Object.defineProperty(shared, 'g' + i, { enumerable: true, get() { window.__reads++; return shared; } });\
+         for (const id of ['a', 'b', 'c']) { const e = document.getElementById(id); for (let i = 0; i < 100; i++) e['p' + i] = shared; }\
+         /* many nodes, each style read slow: only the pass's own time limit stops the operator */\
+         window.__calls = []; const orig = window.getComputedStyle;\
+         window.getComputedStyle = function (...a) { const t = performance.now(); while (performance.now() - t < 0.1); window.__calls.push(performance.now()); return orig.apply(this, a); };\
+         const frag = document.createDocumentFragment();\
+         for (let i = 0; i < 20000; i++) { const d = document.createElement('div'); d.className = 'bud'; frag.appendChild(d); }\
+         document.addEventListener('DOMContentLoaded', () => { document.body.appendChild(frag); const o = document.createElement('div'); o.className = 'ok'; o.id = 'ok'; o.textContent = 'ok'; document.body.appendChild(o); });\
+         </script>"));
+        s.goto(&s.url("hostile.test", "/")).await;
+        s.wait_for(
+            "the pass ran",
+            "(() => { const e = document.getElementById('ok'); return !!e && getComputedStyle(e).display === 'none'; })()",
+        )
+        .await;
+        // Bounded: 3 nodes, 512 reads each, a few passes; unbounded it is 100^6.
+        let reads = s.eval("window.__reads").await.as_i64().unwrap();
+        assert!(reads <= 6 * 3 * 512, "{br}: {reads} property reads");
+        // The pass over the slow operator stops at its time limit: no burst of style reads
+        // runs for much more than the 200 ms a selector may use (it would take 2 s unbounded).
+        let longest = s
+            .eval(
+                "(() => { const c = window.__calls; let best = 0, start = 0;\
+                 for (let i = 1; i < c.length; i++) { if (c[i] - c[i-1] > 60) start = i; best = Math.max(best, c[i] - c[start]); }\
+                 return best; })()",
+            )
+            .await
+            .as_f64()
+            .unwrap();
+        assert!(longest < 700.0, "{br}: one pass took {longest} ms");
+        s.assert_clean().await;
+    }
+);
+
+dual_test!(
+    procedural_new_operators,
+    [
+        "ops.test##div:is(.a:has-text(Sponsored), .b)",
+        "ops.test##p.e:empty-trimmed",
+        "ops.test#?#section[-ext-has=\".flag\"]",
+        "ops.test#?#div.mc:matches-css(before, content: *AD*)",
+        "ops.test#?#div.at:matches-attr(\"data-*\"=\"adBanner\")",
+        "ops.test#?#div.mp:matches-property(\"memo._owner.src\"=/ad/)",
+        "ops.test#?#a.ra:remove-attr(\"data-track\")",
+        "ops.test#?#:xpath(//div[@class=\"xp\"])"
+    ],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(
+        "<!doctype html><title>t</title><style>.mc::before{content:\"AD\"}</style>\
+         <div class=a id=i1>Sponsored</div><div class=a id=i2>Plain</div><div class=b id=i3>x</div>\
+         <p class=e id=e1>&nbsp; &nbsp;</p><p class=e id=e2><span></span></p><p class=e id=e3>&#8203;</p>\
+         <p class=e id=e4>t</p><p class=e id=e5><!-- c --></p>\
+         <section id=s1><i class=flag></i></section><section id=s2><i></i></section>\
+         <div class=mc id=m1>m</div><div class=mc2 id=m2>m</div>\
+         <div class=at id=a1 data-kind=adBanner>a</div><div class=at id=a2 data-kind=other>a</div>\
+         <div class=mp id=p1>p</div><div class=mp id=p2>p</div>\
+         <a class=ra id=ra1 data-track=1 href=#>l</a>\
+         <div class=xp id=x1>x</div><div class=xq id=x2>x</div>\
+         <script>document.getElementById('p1').memo={_owner:{src:'http://ad.example/x'}};\
+         document.getElementById('p2').memo={_owner:{src:'http://ok.example/x'}};</script>"));
+        s.goto(&s.url("ops.test", "/")).await;
+        let hidden = |id: &str| {
+            format!("getComputedStyle(document.getElementById('{id}')).display === 'none'")
+        };
+        for id in ["i1", "i3", "e1", "e2", "e5", "s1", "m1", "a1", "p1", "x1"] {
+            s.wait_for(&format!("{id} hidden"), &hidden(id)).await;
+        }
+        s.wait_for(
+            "remove-attr applied",
+            "document.getElementById('ra1').getAttribute('data-track') === null",
+        )
+        .await;
+        for id in ["i2", "e3", "e4", "s2", "m2", "a2", "p2", "x2"] {
+            assert_eq!(
+                s.eval(&hidden(id)).await,
+                false,
+                "{br}: {id} must stay visible"
+            );
+        }
+        s.assert_clean().await;
+    }
+);
+
+dual_test!(
+    each_syntax_keeps_its_products_semantics,
+    [
+        // uBO: wildcard values and relative :xpath as uBO reads them.
+        "fam.test##div.cu:matches-css-before(content: *ad*)",
+        "fam.test##div.cu2:matches-css-before(content: *AD*)",
+        "fam.test##:xpath(html/body/div[@class=\"xu\"])",
+        "fam.test##:xpath(div[@class=\"xu2\"])",
+        // AdGuard: case-insensitive wildcards, `:xpath` from the body.
+        "fam.test#?#div.ca:matches-css(before, content: *ad*)",
+        "fam.test#?#:xpath(div[@class=\"xa\"])",
+        "fam.test#?#:xpath(html/body/div[@class=\"xa2\"])",
+        "fam.test##div.done"
+    ],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(
+        "<!doctype html><title>t</title><style>.cu::before,.cu2::before,.ca::before{content:\"AD\"}</style>\
+         <div class=cu id=cu>m</div><div class=cu2 id=cu2>m</div><div class=ca id=ca>m</div>\
+         <div class=xu id=xu>x</div><div class=xu2 id=xu2>x</div><div class=xa id=xa>x</div><div class=xa2 id=xa2>x</div>\
+         <div class=done id=done>d</div>"));
+        s.goto(&s.url("fam.test", "/")).await;
+        let hidden = |id: &str| {
+            format!("getComputedStyle(document.getElementById('{id}')).display === 'none'")
+        };
+        for id in ["done", "cu2", "ca", "xu", "xa"] {
+            s.wait_for(&format!("{id} hidden"), &hidden(id)).await;
+        }
+        // uBO's `*ad*` does not match "AD"; AdGuard's `*ad*` does. uBO's relative path starts at the
+        // document (`div[...]` finds nothing there), AdGuard's at the body (`html/...` finds nothing).
+        for id in ["cu", "xu2", "xa2"] {
+            assert_eq!(
+                s.eval(&hidden(id)).await,
+                false,
+                "{br}: {id} must stay visible"
+            );
+        }
+        s.assert_clean().await;
+    }
+);
+
+/// The name of the runtime's window property, found by its shape (a non-enumerable own object with
+/// `run` and `frame` functions: the extension finds it the same way), or null before the boot
+/// script has run. The name is random per document.
+const RT_NAME: &str = r#"(() => { for (const n of Object.getOwnPropertyNames(window)) {
+  const d = Object.getOwnPropertyDescriptor(window, n);
+  if (d && !d.enumerable && 'value' in d && d.value && typeof d.value === 'object'
+      && typeof d.value.run === 'function' && typeof d.value.frame === 'function') return n; }
+  return null; })()"#;
+
+/// Whether `attachShadow` is the hook's Proxy (its text has no name) rather than the native.
+const HOOKED: &str =
+    "/^function \\(/.test(Function.prototype.toString.call(Element.prototype.attachShadow))";
+
+/// Everything the page can look at about the two functions a hook could touch, as JSON.
+const PROBE: &str = r#"(() => {
+  const out = {};
+  const A = Element.prototype.attachShadow, T = Function.prototype.toString;
+  const safe = f => { try { return f(); } catch (e) { return 'threw ' + e.constructor.name + ': ' + e.message; } };
+  const frames = f => { try { f(); } catch (e) { return String(e.stack).split('\n').filter(l => /^\s*at\s|@/.test(l)).length; } return -1; };
+  const strip = d => d ? JSON.stringify(Object.keys(d).sort().map(k => k === 'value' ? [k, typeof d[k]] : [k, d[k]])) : 'none';
+  out.toString_text = T.toString();
+  out.toString_text_via_call = T.call(T);
+  out.attachShadow_is_native = /\[native code\]/.test(T.call(A));
+  out.attachShadow_text = T.call(A);
+  out.attachShadow_name = A.name; out.attachShadow_length = A.length;
+  out.attachShadow_desc = strip(Object.getOwnPropertyDescriptor(Element.prototype, 'attachShadow'));
+  out.toString_desc = strip(Object.getOwnPropertyDescriptor(Function.prototype, 'toString'));
+  out.attachShadow_own = Object.getOwnPropertyNames(A).sort().join(',');
+  out.attachShadow_tag = Object.prototype.toString.call(A);
+  out.attachShadow_proto = Object.getPrototypeOf(A) === Function.prototype;
+  out.attachShadow_err = safe(() => A.call(1));
+  out.toString_err = safe(() => T.call(1));
+  out.attachShadow_err_frames = frames(() => A.call(1));
+  out.toString_err_frames = frames(() => T.call(1));
+  out.attachShadow_new = safe(() => new A());
+  out.cyclic_attachShadow = safe(() => { const o = Object.create(A); try { Object.setPrototypeOf(A, o); return 'no throw'; } finally { try { Object.setPrototypeOf(A, Function.prototype); } catch (e) {} } });
+  out.cyclic_toString = safe(() => { const o = Object.create(T); try { Object.setPrototypeOf(T, o); return 'no throw'; } finally { try { Object.setPrototypeOf(T, Function.prototype); } catch (e) {} } });
+  out.cross_realm_attachShadow = safe(() => { const f = document.createElement('iframe'); document.body.appendChild(f);
+    try { return f.contentWindow.Function.prototype.toString.call(A); } finally { f.remove(); } });
+  return JSON.stringify(out); })()"#;
+
+/// The keys whose value differs between two probes.
+fn probe_diff(pristine: &serde_json::Value, page: &serde_json::Value) -> Vec<String> {
+    let a: serde_json::Value =
+        serde_json::from_str(pristine.as_str().expect("probe")).expect("json");
+    let b: serde_json::Value = serde_json::from_str(page.as_str().expect("probe")).expect("json");
+    a.as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, v)| b[k.as_str()] != **v)
+        .map(|(k, v)| format!("{k}: pristine {v} | page {}", b[k.as_str()]))
+        .collect()
+}
+
+dual_test!(
+    detection_page_without_site_rules_is_unchanged,
+    ["##.gadget", "hook.test##.ad"],
+    |s, br| {
+        s.origin.route(
+            "/probe",
+            MockResponse::html("<!doctype html><title>t</title><body><p class=gadget>x</p></body>"),
+        );
+        // The same origin served directly: Argus never touches it.
+        s.goto(&s.direct_url("/probe")).await;
+        let pristine = s.eval(PROBE).await;
+        s.goto(&s.url("nohook.test", "/probe")).await;
+        // Argus did run here (its config is in the page), and with no site rules it has no hook.
+        s.wait_for("boot ran", &format!("!!{RT_NAME}")).await;
+        // The config element is gone once boot has read it.
+        assert_eq!(
+            s.eval("!document.getElementById('__ab_cfg')").await,
+            true,
+            "{br}"
+        );
+        assert_eq!(s.eval(HOOKED).await, false, "{br}: no site rules, no hook");
+        let diff = probe_diff(&pristine, &s.eval(PROBE).await);
+        assert!(
+            diff.is_empty(),
+            "{br}: a page without site rules differs from a pristine one:\n{}",
+            diff.join("\n")
+        );
+        s.assert_clean().await;
+    }
+);
+
+dual_test!(
+    detection_page_with_the_hook_differs_only_in_attach_shadow,
+    ["##.gadget", "hook.test##.ad"],
+    |s, br| {
+        s.origin.route(
+            "/probe",
+            MockResponse::html("<!doctype html><title>t</title><body><p class=ad>x</p></body>"),
+        );
+        s.goto(&s.direct_url("/probe")).await;
+        let pristine = s.eval(PROBE).await;
+        s.goto(&s.url("hook.test", "/probe")).await;
+        s.wait_for("boot ran", &format!("!!{RT_NAME}")).await;
+        assert_eq!(
+            s.eval(HOOKED).await,
+            true,
+            "{br}: a site rule installs the hook"
+        );
+        let diff = probe_diff(&pristine, &s.eval(PROBE).await);
+        eprintln!(
+            "{br} differences on a page with the hook:\n{}",
+            diff.join("\n")
+        );
+        let keys: Vec<&str> = diff.iter().map(|d| d.split(':').next().unwrap()).collect();
+        // Nothing but attachShadow itself: toString is not touched anywhere, so every probe of
+        // Function.prototype.toString (its text, its errors, its prototype chain) is as pristine.
+        let allowed = [
+            "attachShadow_text",
+            "attachShadow_err_frames",
+            "cyclic_attachShadow",
+            "cross_realm_attachShadow",
+        ];
+        for k in &keys {
+            assert!(
+                allowed.contains(k),
+                "{br}: unexpected difference {k}:\n{}",
+                diff.join("\n")
+            );
+        }
+        s.assert_clean().await;
+    }
+);
+
+dual_test!(
+    no_argus_named_property_on_any_page,
+    [SCRIPTLET, "##.gadget", "hook.test##.ad"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html("<!doctype html><title>t</title><body><p class=gadget>x</p><p class=ad>y</p><iframe></iframe></body>"));
+        const NAMES: &str = r#"(() => { const bad = [];
+          const chk = (o, label) => { let names = []; try { names = Object.getOwnPropertyNames(o).concat(Object.getOwnPropertySymbols(o).map(s => String(s.description))); } catch (e) {}
+            for (const n of names) if (/argus/i.test(n)) bad.push(label + ':' + n); };
+          chk(window, 'window'); chk(Window.prototype, 'Window.prototype'); chk(document, 'document'); chk(Function.prototype.toString, 'toString');
+          chk(Element.prototype.attachShadow, 'attachShadow'); chk(document.documentElement, 'html');
+          return bad; })()"#;
+        // a page with a scriptlet (the runtime global exists), a generic-only page, a page with the hook
+        for host in ["csp.test", "nohook.test", "hook.test"] {
+            s.goto(&s.url(host, "/")).await;
+            s.wait_for(
+                "boot ran",
+                &format!("!!{RT_NAME} || document.readyState === 'complete'"),
+            )
+            .await;
+            assert_eq!(s.eval(NAMES).await, serde_json::json!([]), "{br} {host}");
+        }
+        s.assert_clean().await;
+    }
+);
+
+// Nothing a page can read that Argus added may be the same in two documents or on two sites: the
+// own property names and symbol descriptions of `window`, `Window.prototype`, `document` and
+// `Function.prototype.toString` (also of a friendly frame's window), and every attribute value
+// Argus put into the DOM that survives boot. Loaded: a scriptlet site, a hook site, the first
+// again. Anything a direct (unproxied) load of the same page has is no addition; the style tags'
+// fixed ids are names, not random tokens.
+
+dual_test!(
+    nothing_a_page_can_read_repeats_across_loads,
+    [SCRIPTLET, "##.gadget", "hook.test##.ad"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html("<!doctype html><title>t</title><body><p class=gadget>x</p><p class=ad>y</p><iframe></iframe></body>"));
+        const COLLECT: &str = r#"(() => {
+          const tok = new Set();
+          const names = (o, lab) => { try {
+            for (const n of Object.getOwnPropertyNames(o)) tok.add(lab + ':' + n);
+            for (const y of Object.getOwnPropertySymbols(o)) tok.add(lab + ':sym:' + String(y.description)); } catch (e) {} };
+          const one = w => { names(w, 'window'); names(w.Window.prototype, 'Window.prototype');
+            names(w.document, 'document'); names(w.Function.prototype.toString, 'toString'); };
+          one(window);
+          for (const f of document.querySelectorAll('iframe')) { try { one(f.contentWindow); } catch (e) {} }
+          for (const e of document.querySelectorAll('*')) for (const a of e.attributes)
+            if (a.value !== '') tok.add('attr:' + e.localName + ':' + a.name + '=' + a.value);
+          return JSON.stringify([...tok]); })()"#;
+        let collect = |v: serde_json::Value| -> std::collections::HashSet<String> {
+            serde_json::from_str::<Vec<String>>(v.as_str().unwrap())
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        s.goto(&s.direct_url("/")).await;
+        let base = collect(s.eval(COLLECT).await);
+        // Fixed names, and the effect of the scriptlet rule itself (`window.foo`, which it asks for).
+        let fixed = [
+            "attr:style:id=__adblock_cosmetic",
+            "attr:style:id=__adblock_generic",
+            "window:foo",
+        ];
+        let mut loads: Vec<(String, std::collections::HashSet<String>)> = Vec::new();
+        for host in ["csp.test", "hook.test", "csp.test"] {
+            s.goto(&s.url(host, "/")).await;
+            s.wait_for("boot ran", &format!("!!{RT_NAME}")).await;
+            let added: std::collections::HashSet<String> = collect(s.eval(COLLECT).await)
+                .difference(&base)
+                .filter(|t| !fixed.contains(&t.as_str()))
+                .cloned()
+                .collect();
+            assert!(
+                added.iter().any(|t| t.starts_with("window:")),
+                "{br} {host}: the runtime is there: {added:?}"
+            );
+            let mut shown: Vec<&String> = added.iter().collect();
+            shown.sort();
+            eprintln!("{br} {host} adds {shown:?}");
+            loads.push((host.to_string(), added));
+        }
+        for i in 0..loads.len() {
+            for j in i + 1..loads.len() {
+                let shared: Vec<&String> = loads[i].1.intersection(&loads[j].1).collect();
+                assert!(
+                    shared.is_empty(),
+                    "{br}: {} and {} (loads {i}, {j}) share {shared:?}",
+                    loads[i].0,
+                    loads[j].0
+                );
+            }
+        }
+        // The static bundles leave nothing of their own in the DOM either.
+        assert_eq!(
+            s.eval("document.querySelectorAll('script[src*=\"__adblock__\"], script[data-r], #__ab_cfg').length")
+                .await,
+            0,
+            "{br}"
+        );
         s.assert_clean().await;
     }
 );
@@ -943,6 +1643,310 @@ async fn bundled_ubo_set_constant_runs() {
     .await;
 }
 
+// ---- AdGuard scriptlets (bundled `ag:` functions) -----------------------------------------------
+
+/// AdGuard's own scriptlet code runs in the page's main world, before the page's first script,
+/// through the same injection path as the uBO ones. The rules are in the form the converter writes
+/// for `#%#//scriptlet('<name>', ...)`: a mutator (`trusted-json-set`), a network stub
+/// (`trusted-prevent-xhr`), an ad-library stub (`googletagservices-gpt`), a constructor guard
+/// (`prevent-constructor`), a global setter (`set-popads-dummy`), `noeval`, a DOM remover
+/// (`remove-in-shadow-dom`), and a string rewrite whose effect doubles if it ever runs twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adguard_scriptlets_run_in_the_page() {
+    let rules = [
+        "csp.test##+js(ag:trusted-json-set, JSON.parse, a.b, 5)",
+        "csp.test##+js(ag:trusted-prevent-xhr, /stubbed.json, literal body)",
+        "csp.test##+js(ag:googletagservices-gpt)",
+        "csp.test##+js(ag:prevent-constructor, ResizeObserver)",
+        "csp.test##+js(ag:set-popads-dummy)",
+        "csp.test##+js(ag:trusted-json-set, JSON.parse, s, replace:/a/aa/)",
+        "csp.test##+js(ag:noeval)",
+        "csp.test##+js(ag:remove-in-shadow-dom, .ad, #host)",
+        // An endorsed name whose argument shape only AdGuard's code reads (`valueWrapper`, with an
+        // empty `stack` before it).
+        "csp.test##+js(ag:set-constant, __sc, true, , asFunction)",
+    ];
+    let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
+        return;
+    };
+    run_known("adguard_scriptlets_run_in_the_page", async move {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><div id=host></div><script>\
+                 var r = window.__r = {};\
+                 r.json = JSON.parse('{\"a\":{\"b\":1}}').a.b;\
+                 r.gpt = typeof (window.googletag && googletag.pubads);\
+                 r.popads = typeof window.PopAds;\
+                 r.s = JSON.parse('{\"s\":\"a\"}').s;\
+                 r.eval = String(eval('1+1'));\
+                 r.sc = typeof window.__sc + ':' + (typeof window.__sc === 'function' && window.__sc());\
+                 r.ro = 0;\
+                 new ResizeObserver(function(){ r.ro++ }).observe(document.body);\
+                 var sh = document.getElementById('host').attachShadow({mode:'open'});\
+                 sh.innerHTML = '<p class=ad>x</p><p class=keep>y</p>';\
+                 var x = new XMLHttpRequest(); x.open('GET', '/stubbed.json');\
+                 x.onloadend = function(){ r.xhr = x.responseText; };\
+                 x.send();\
+                 </script>",
+            ),
+        );
+        s.origin
+            .route("/stubbed.json", MockResponse::html("real body"));
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "xhr stub and shadow removal",
+            "window.__r && window.__r.xhr !== undefined && \
+             !document.getElementById('host').shadowRoot.querySelector('.ad')",
+        )
+        .await;
+        // A real ResizeObserver reports the body at once; give it two frames to be sure.
+        s.eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            .await;
+        let r = s.eval("JSON.stringify(window.__r)").await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert_eq!(r["json"], 5, "{r}");
+        assert_eq!(r["gpt"], "function", "{r}");
+        assert_eq!(r["ro"], 0, "the constructor's callback must never run: {r}");
+        assert_eq!(r["popads"], "object", "{r}");
+        assert_eq!(r["eval"], "undefined", "{r}");
+        assert_eq!(r["xhr"], "literal body", "{r}");
+        assert_eq!(r["s"], "aa", "{r}");
+        assert_eq!(r["sc"], "function:true", "{r}");
+        // Running the whole scriptlet bundle again must not wrap `JSON.parse` a second time: the
+        // functions guard themselves with `uniqueId + name + args` on `Window.prototype`.
+        // The bundle's own tag is gone; a second copy goes in a tag with the same `data-r`.
+        let again = s
+            .eval(&format!(
+                "(async () => {{ const u = performance.getEntriesByType('resource').map(e => e.name)\
+                 .find(n => n.includes('__adblock__/s/')); const t = await fetch(u).then(r => r.text());\
+                 const sc = document.createElement('script'); sc.setAttribute('data-r', {RT_NAME});\
+                 sc.textContent = t; document.head.appendChild(sc);\
+                 return JSON.parse('{{\"s\":\"a\"}}').s }})()"
+            ))
+            .await;
+        assert_eq!(again, "aa", "the once-per-document guard");
+        // The guard leaves its keys on `Window.prototype.toString`; none may name the product,
+        // here or anywhere on `window`. They carry the document's random name.
+        let own = s
+            .eval(
+                "JSON.stringify([].concat(\
+                 Object.getOwnPropertyNames(Window.prototype.toString),\
+                 Object.getOwnPropertySymbols(Window.prototype.toString).map(String),\
+                 Object.getOwnPropertyNames(window),\
+                 Object.getOwnPropertyNames(Window.prototype)))",
+            )
+            .await;
+        let own: Vec<String> = serde_json::from_str(own.as_str().unwrap()).unwrap();
+        let argus: Vec<&String> = own
+            .iter()
+            .filter(|n| n.to_lowercase().contains("argus"))
+            .collect();
+        assert!(argus.is_empty(), "page-visible Argus marker: {argus:?}");
+        let keys = s
+            .eval(&format!(
+                "Object.getOwnPropertyNames(Window.prototype.toString).filter(n => n.startsWith({RT_NAME})).length"
+            ))
+            .await;
+        assert!(keys.as_u64().unwrap() >= 8, "the guard ran: {keys}");
+        assert_eq!(
+            s.eval("document.getElementById('host').shadowRoot.querySelectorAll('.keep').length")
+                .await,
+            1
+        );
+        s.assert_clean().await;
+        s.finish().await;
+    })
+    .await;
+}
+
+// A friendly frame whose markup is already there when the boot reaches it can hold a named element
+// that shadows `document.currentScript`; none of the injected code may read the property that way.
+const CLOBBER_FRAME: &str = "<!doctype html><title>t</title><iframe id=f srcdoc=\"<img name=currentScript data-r=evil>\"></iframe>";
+
+// The extended-rule runtime still runs in the frame: a scriptlet AdGuard alone has (`ag:` function
+// resource, so the bundled library is loaded) sets a global in it.
+dual_test!(
+    a_named_element_cannot_stand_in_for_the_current_script_in_a_frame,
+    Resources::Bundled,
+    ["csp.test#%#//scriptlet('set-popads-dummy')"],
+    |s, br| {
+        s.origin.route("/", MockResponse::html(CLOBBER_FRAME));
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "the frame's scriptlet",
+            "(() => { const w = document.getElementById('f').contentWindow; return w && typeof w.PopAds === 'object'; })()",
+        )
+        .await;
+        assert_eq!(
+            s.eval("!!document.getElementById('f').contentDocument.querySelector('img[name=currentScript]')")
+                .await,
+            true,
+            "{br}: the clobbering element is still there"
+        );
+    }
+);
+
+// AdGuard's once-per-window guard in the same frame keys on the frame's own runtime name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adguard_guard_in_a_clobbered_frame_uses_the_frames_name() {
+    let rules = ["csp.test##+js(ag:trusted-json-set, JSON.parse, s, replace:/a/aa/)"];
+    let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
+        return;
+    };
+    run_known("adguard_guard_in_a_clobbered_frame", async move {
+        s.origin.route("/", MockResponse::html(CLOBBER_FRAME));
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "the frame's guard",
+            "(() => { const w = document.getElementById('f').contentWindow; return w && w.Window.prototype.toString && Object.getOwnPropertyNames(w.Window.prototype.toString).length > 2; })()",
+        )
+        .await;
+        let r = s
+            .eval(
+                "(() => { const w = document.getElementById('f').contentWindow;
+                  const keys = Object.getOwnPropertyNames(w.Window.prototype.toString);
+                  const rt = Object.getOwnPropertyNames(w).find(n => { const d = Object.getOwnPropertyDescriptor(w, n);
+                    return d && !d.enumerable && 'value' in d && d.value && typeof d.value === 'object' && typeof d.value.run === 'function'; });
+                  return JSON.stringify({ own: keys.filter(k => rt && k.startsWith(rt)).length,
+                    evil: keys.filter(k => k.startsWith('evil')).length, s: w.JSON.parse('{\\\"s\\\":\\\"a\\\"}').s }); })()",
+            )
+            .await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert!(r["own"].as_u64().unwrap() >= 1, "{r}");
+        assert_eq!(r["evil"], 0, "the guard key is the frame's own: {r}");
+        assert_eq!(r["s"], "aa", "the scriptlet took effect once: {r}");
+        s.finish().await;
+    })
+    .await;
+}
+
+// ---- Adblock Plus snippets ----------------------------------------------------------------------------
+
+/// One `#$#` rule with two snippets (`;` between them, one with a quoted argument): each becomes its
+/// own scriptlet call and runs in the page before the page's own scripts. A third snippet nothing
+/// implements is handed off and does nothing, without disturbing the other two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abp_snippets_run_in_the_page() {
+    let rules = [
+        "csp.test#$#abort-on-property-read abpA; json-prune 'pruned.k'; hide-if-contains x",
+        "csp.test#$#override-property-read abpB false",
+        "csp.test##+js(set-constant, abpC, true)",
+    ];
+    let Some(s) = Session::start_full(EntryMode::Explicit, &rules, Resources::Bundled).await else {
+        return;
+    };
+    run_known("abp_snippets_run_in_the_page", async move {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><script>\
+                 var r = window.__r = {};\
+                 try { window.abpA; r.a = 'read'; } catch (e) { r.a = 'threw'; }\
+                 r.json = JSON.stringify(JSON.parse('{\"pruned\":{\"k\":1,\"j\":2}}'));\
+                 r.b = String(window.abpB); r.c = String(window.abpC);\
+                 </script>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "page script ran",
+            "window.__r && window.__r.b !== undefined",
+        )
+        .await;
+        let r = s.eval("JSON.stringify(window.__r)").await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert_eq!(r["a"], "threw", "abort-on-property-read: {r}");
+        assert_eq!(r["json"], "{\"pruned\":{\"j\":2}}", "json-prune: {r}");
+        assert_eq!(r["b"], "false", "override-property-read: {r}");
+        s.assert_clean().await;
+        s.finish().await;
+    })
+    .await;
+}
+
+// AdGuard's CSS injection under a media query (`#$#@media (q) { sel { style } }`): the style
+// applies only while the query matches. Two same-origin frames of different widths stand in for
+// two viewport sizes; each rule applies in one of them only.
+browser_test!(
+    css_injection_applies_only_when_the_media_query_matches,
+    [
+        "csp.test#$#@media (min-width: 700px) { #wide { display: none !important; } }",
+        "csp.test#$#@media (max-width: 500px) { #narrow { margin-top: 33px !important; } }",
+        "csp.test#$#@media (min-width: 700px) { #both { opacity: 0.5 !important; } }",
+    ],
+    |s| {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title>\
+                 <iframe id=n width=400 height=100 src='/f'></iframe>\
+                 <iframe id=w width=900 height=100 src='/f'></iframe>",
+            ),
+        );
+        s.origin.route(
+            "/f",
+            MockResponse::html(
+                "<!doctype html><title>f</title><div id=wide>a</div><div id=narrow>b</div>\
+                 <div id=both>c</div>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        let probe = "(() => { const r = {}; for (const id of ['n', 'w']) { \
+             const d = document.getElementById(id).contentDocument; \
+             if (!d || !d.getElementById('both')) return null; \
+             const c = x => getComputedStyle(d.getElementById(x)); \
+             r[id] = [c('wide').display, c('narrow').marginTop, c('both').opacity]; } \
+             return JSON.stringify(r); })()";
+        s.wait_for(
+            "the wide frame's style applied",
+            &format!("(() => {{ const p = {probe}; return p !== null && JSON.parse(p).w[0] === 'none'; }})()"),
+        )
+        .await;
+        let r = s.eval(probe).await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        // narrow frame: min-width rules do not apply, the max-width rule does.
+        assert_eq!(r["n"], serde_json::json!(["block", "33px", "1"]), "{r}");
+        // wide frame: the min-width rules apply, the max-width one does not.
+        assert_eq!(r["w"], serde_json::json!(["none", "0px", "0.5"]), "{r}");
+        s.assert_clean().await;
+    }
+);
+
+// A media-wrapped CSS injection is a site-specific rule: it also reaches an open shadow root, and
+// there too only while its query matches.
+browser_test!(
+    css_injection_under_a_media_query_applies_inside_an_open_shadow_root,
+    [
+        "csp.test#$#@media (min-width: 1px) { .m-yes { display: none !important; } }",
+        "csp.test#$#@media (max-width: 1px) { .m-no { display: none !important; } }",
+    ],
+    |s| {
+        s.origin.route(
+            "/",
+            MockResponse::html(
+                "<!doctype html><title>t</title><div id=host></div><p class=m-yes id=pd>x</p>\
+                 <script>const r = document.getElementById('host').attachShadow({mode:'open'});\
+                 r.innerHTML = '<p class=m-yes id=a>a</p><p class=m-no id=b>b</p>';</script>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/")).await;
+        let probe = "(() => { const r = document.getElementById('host').shadowRoot; \
+             return JSON.stringify([getComputedStyle(r.getElementById('a')).display, \
+             getComputedStyle(r.getElementById('b')).display, \
+             getComputedStyle(document.getElementById('pd')).display]); })()";
+        s.wait_for(
+            "the matching media rule applied in the shadow root",
+            &format!("JSON.parse({probe})[0] === 'none'"),
+        )
+        .await;
+        let r = s.eval(probe).await;
+        let r: serde_json::Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        assert_eq!(r, serde_json::json!(["none", "block", "none"]), "{r}");
+        s.assert_clean().await;
+    }
+);
+
 // ---- hostile lists ---------------------------------------------------------------------------------------
 
 // An untrusted list cannot loosen the site's own Permissions-Policy (`camera=*` after the site's
@@ -1038,16 +2042,20 @@ browser_test!(
             MockResponse::html("<!doctype html><title>t</title><p class=dyn-ad>x</p>"),
         );
         s.goto(&s.url("evil.test", "/")).await;
+        // The page's config (and its token) is gone from the document once boot has read it: the
+        // token a page would hold is the one the proxy issues for its host.
+        let token = s.proxy.ctx.internal().token_for("evil.test");
         let js = "(async () => {
-            const t = JSON.parse(document.getElementById('__ab_cfg').textContent).t;
+            const t = __TOKEN__;
             const ask = async (u, cls) => (await fetch('/__adblock__/cc', {method:'POST',
               headers:{'content-type':'application/json','x-adblock-token':t},
               body: JSON.stringify({url:u, classes:[cls], ids:[]})})).status;
             return JSON.stringify({own: await ask(location.href, 'dyn-ad'),
               other: await ask('https://victim.test/', 'secret')});
-        })()";
+        })()"
+            .replace("__TOKEN__", &format!("{token:?}"));
         let v: serde_json::Value =
-            serde_json::from_str(s.eval(js).await.as_str().unwrap()).unwrap();
+            serde_json::from_str(s.eval(&js).await.as_str().unwrap()).unwrap();
         assert_eq!(v["own"], 200, "{v}");
         assert_eq!(v["other"], 403, "{v}");
     }

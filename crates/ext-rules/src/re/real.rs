@@ -69,6 +69,7 @@ fn prefilter_is_superset() {
     use rand::{rngs::StdRng, Rng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(7);
     let mut seen = 0;
+    let mut gates = 0;
     for (n, lit, mc, pos, neg) in url_cases() {
         let src = &lit[1..lit.len() - 1];
         let Ok(re) = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)) else {
@@ -79,8 +80,11 @@ fn prefilter_is_superset() {
         };
         let Engine::Fancy(fb) = &*e else { continue };
         seen += 1;
-        let Some(pre) = &fb.prefilter else {
-            panic!("rule {n}: expected a prefilter")
+        gates += fb.gate.is_some() as usize;
+        let pre = match (&fb.prefilter, &fb.pre_src) {
+            (Some(p), _) => p.clone(),
+            (None, Some(s)) => regex::Regex::new(s).unwrap(),
+            _ => panic!("rule {n}: expected a prefilter"),
         };
         let alphabet: Vec<char> = pos
             .chars()
@@ -107,6 +111,14 @@ fn prefilter_is_superset() {
             inputs.push(s.into_iter().collect());
         }
         for s in &inputs {
+            if let Some(g) = &fb.gate {
+                // The gate is the prefilter's language, walked by hand.
+                assert_eq!(
+                    g.accepts(s),
+                    pre.is_match(s),
+                    "rule {n}: gate != prefilter on {s}"
+                );
+            }
             if fb.re.is_match(s).unwrap_or(false) {
                 assert!(
                     pre.is_match(s),
@@ -130,6 +142,7 @@ fn prefilter_is_superset() {
         }
     }
     assert_eq!(seen, 22, "fallback URL patterns in the table");
+    assert!(gates >= 10, "start gates built: {gates}");
 }
 
 #[test]
@@ -139,11 +152,12 @@ fn print_facts() {
         let src = &lit[1..lit.len() - 1];
         let re = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)).unwrap();
         eprintln!(
-            "FACT rule {n:2} tier {} lazy {} min_len {:4} token {:?}",
+            "FACT rule {n:2} tier {} lazy {} min_len {:4} token {:?} gate {} B",
             re.0.gated().map_or(1, |g| g.tier),
             re.is_lazy(),
             re.min_len(),
-            re.token()
+            re.token(),
+            re.gate_bytes()
         );
     }
 }
@@ -158,21 +172,28 @@ fn time_prefilters() {
         "https://i.imgur.com/media/thumbs/12/34/abcdef0123456789.jpg?w=320&h=240&q=80",
     ];
     for (n, lit, mc, _, _) in url_cases() {
-        if ![0, 2, 5, 7, 8, 9, 37].contains(&n) {
+        let only = std::env::var("ARGUS_RULE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        if only.map_or(![0, 5, 7, 8, 9, 35, 37].contains(&n), |o| o != n) {
             continue;
         }
+        let iters: usize = std::env::var("ARGUS_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20000);
         let src = &lit[1..lit.len() - 1];
         let re = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)).unwrap();
         let t = Instant::now();
         let mut hit = 0;
-        for _ in 0..20000 {
+        for _ in 0..iters {
             for u in urls {
                 hit += re.may_match(u) as usize;
             }
         }
         eprintln!(
-            "TIME rule {n:2} prefilter {:.0} ns/call (hit {hit})",
-            t.elapsed().as_nanos() as f64 / (20000.0 * urls.len() as f64)
+            "TIME rule {n:2} gate/prefilter {:.1} ns/call (hit {hit})",
+            t.elapsed().as_nanos() as f64 / (iters as f64 * urls.len() as f64)
         );
     }
 }

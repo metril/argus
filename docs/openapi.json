@@ -6011,6 +6011,10 @@
             "$ref": "#/components/schemas/BypassSourceDto",
             "description": "Source of the signed first-party lists."
           },
+          "close_popups": {
+            "description": "Close the tab of a pop-up or pop-under that a rule blocks (needs the extension).",
+            "type": "boolean"
+          },
           "cname": {
             "$ref": "#/components/schemas/CnameDto",
             "description": "CNAME uncloaking."
@@ -8348,6 +8352,13 @@
                 "$ref": "#/components/schemas/BypassSourceUpdate",
                 "description": "Source of the signed first-party lists; applied live."
               }
+            ]
+          },
+          "close_popups": {
+            "description": "Close pop-up and pop-under tabs that a rule blocks; applied live.",
+            "type": [
+              "boolean",
+              "null"
             ]
           },
           "cname": {

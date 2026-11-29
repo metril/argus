@@ -167,6 +167,67 @@ pub fn request_decision(
     (!d.is_noop()).then_some(d)
 }
 
+/// Which tab a `popcheck` is about (see `docs/USERSCRIPT-PROTOCOL.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopKind {
+    /// A new tab the page opened: the rule's pattern is matched against the new tab's URL and
+    /// `$domain` / `$third-party` against the opener's.
+    Popup,
+    /// The page navigated itself to an ad and left the content in the new tab: the roles are
+    /// swapped, the pattern is matched against the opener's new URL and `$domain` /
+    /// `$third-party` against the new tab's.
+    Popunder,
+}
+
+impl PopKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Popup => "popup",
+            Self::Popunder => "popunder",
+        }
+    }
+}
+
+fn pop_info<'a>(kind: PopKind, target: &'a str, opener: &'a str) -> RequestInfo<'a> {
+    let mut info = match kind {
+        PopKind::Popup => RequestInfo::new(target, "GET", ResourceType::Document),
+        PopKind::Popunder => RequestInfo::new(opener, "GET", ResourceType::Document),
+    };
+    info.popup_check = true;
+    match kind {
+        PopKind::Popup => {
+            info.source_url = Some(opener);
+            info.opened_as_popup = true;
+        }
+        PopKind::Popunder => {
+            info.source_url = Some(target);
+            info.popunder = true;
+        }
+    }
+    info
+}
+
+/// The rule that blocks a pop-up or pop-under (`None`: nothing does, or an exception of the same
+/// index wins). Only `$popup` rules answer a pop-up and only `$popunder` rules a pop-under;
+/// `$important` and exceptions work as for any request.
+pub fn pop_verdict(
+    idx: &ExtIndex,
+    kind: PopKind,
+    target: &str,
+    opener: &str,
+) -> Option<ext_rules::RuleId> {
+    if !idx.has_request_rules() {
+        return None;
+    }
+    idx.request_decision(&pop_info(kind, target, opener)).block
+}
+
+/// An exception of `idx` that could cancel a block of another index for this check
+/// (see [`ExtIndex::block_exception`]).
+pub fn pop_exception(idx: &ExtIndex, kind: PopKind, target: &str, opener: &str) -> Option<bool> {
+    idx.block_exception(&pop_info(kind, target, opener))
+}
+
 /// The redirect resource that answers a request judged blocked, with the rule that named it:
 /// `$redirect` and (because the request is blocked) `$redirect-rule`, the higher priority first
 /// and `$redirect` on a tie. `blocked` says something else blocks the request; without it only a
@@ -516,8 +577,16 @@ impl TransformSource for ExtTransformSource {
         }
         for inj in &plan.injections {
             match inj {
-                ext_rules::Injection::ProceduralCss { selector, style } => {
-                    t.procedural.push((selector.clone(), style.clone()));
+                ext_rules::Injection::ProceduralCss {
+                    selector,
+                    style,
+                    media,
+                } => {
+                    let item = (selector.clone(), style.clone(), media.clone());
+                    if plan.site_procedural.contains(inj) {
+                        t.procedural_site.push(item.clone());
+                    }
+                    t.procedural.push(item);
                 }
                 ext_rules::Injection::Scriptlet {
                     name,
@@ -646,6 +715,56 @@ mod tests {
         let i = idx(&["||pop.test^$popup,domain=opener.test"]);
         assert!(decide(&i, u, u, d, false, Some("https://opener.test/")));
         assert!(!decide(&i, u, u, d, false, Some("https://other.test/")));
+    }
+
+    #[test]
+    fn pop_verdict_popunder_roles_swapped() {
+        let i = idx(&[
+            "||ads.test^$popunder,domain=site.test",
+            "@@||fine.test^$popunder,domain=site.test",
+        ]);
+        let p = |t: &str, o: &str| pop_verdict(&i, PopKind::Popunder, t, o);
+        // the pattern is the opener's NEW url, `domain=` the new tab's
+        assert!(p("https://site.test/c", "https://ads.test/x").is_some());
+        assert!(p("https://ads.test/x", "https://site.test/c").is_none());
+        assert!(p("https://other.test/c", "https://ads.test/x").is_none());
+        assert!(p("https://site.test/c", "https://fine.test/x").is_none());
+        // a pop-under check never fires pop-up rules
+        let i = idx(&["||ads.test^$popup"]);
+        assert!(pop_verdict(
+            &i,
+            PopKind::Popunder,
+            "https://site.test/",
+            "https://ads.test/"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn pop_verdict_popup_matches_late_report() {
+        let i = idx(&["||pop.test^$popup,domain=opener.test"]);
+        let p = |t: &str, o: &str| pop_verdict(&i, PopKind::Popup, t, o);
+        assert!(p("https://pop.test/a", "https://opener.test/").is_some());
+        assert!(p("https://pop.test/a", "https://elsewhere.test/").is_none());
+        assert!(p("https://x.test/a", "https://opener.test/").is_none());
+        // the same verdict the request path gives a reported popup
+        assert!(decide(
+            &i,
+            "https://pop.test/a",
+            "https://pop.test/a",
+            RequestType::Document,
+            false,
+            Some("https://opener.test/")
+        ));
+        // `$popunder` rules never fire for a pop-up
+        let i = idx(&["||pop.test^$popunder"]);
+        assert!(pop_verdict(
+            &i,
+            PopKind::Popup,
+            "https://pop.test/a",
+            "https://opener.test/"
+        )
+        .is_none());
     }
 
     #[test]

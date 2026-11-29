@@ -209,7 +209,11 @@ disabled or the password is wrong.
   `network`, `cosmetic`, `extended` (with `kind`, `state`, `reason`), `duplicate` / `covered`
   (with the `list` that already provides it), `disabled` (a domain rule a `$badfilter` rule switches off; for engine rules the build keeps no
   per-rule record of `$badfilter`, so those show as `network`), `unsupported`, `invalid` (with
-  `stage`). `profile` judges against that profile's engine and list set (its own rules for the
+  `stage`). `$popup` and `$popunder` rules report the extended state `enforced` only while an
+  extension session is connected: with none, `state` is `needs_extension`, and a `$popunder` rule
+  reads `turned_off` while `close_popups` (`PUT /config`, default true) is off. These two states
+  are shown on the line only; the `status` filter and `counts` keep the build's `enforced`.
+  `profile` judges against that profile's engine and list set (its own rules for the
   custom route). `q` is at most 256 characters. Extended rules are judged per list. Line numbers
   are source lines; an `!#include`'s rules carry the include line. `status` is a comma-separated
   set (the names above, extended-rule states, or the groups `issues`, `applied`, `ignored`), `q` a

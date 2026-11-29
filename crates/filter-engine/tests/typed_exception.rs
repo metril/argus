@@ -11,6 +11,7 @@ fn engine(rules: &str) -> SharedEngine {
         allowlist: false,
         trusted: false,
         includes: Default::default(),
+        source_url: None,
     }])
     .install_into(&e);
     e

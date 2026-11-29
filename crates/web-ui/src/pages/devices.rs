@@ -2,6 +2,7 @@
 //! dialog with a copy button and the proxy URL to configure. Uses only the public
 //! `/api/v1/devices` API; every user-supplied name is rendered as text.
 
+use crate::components::select::{pair_options, Select, SelectOption};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -10,7 +11,7 @@ use crate::api::profiles::{
     parse_addresses, proxy_url, CreateDeviceRequest, DeviceDto, ProfileDto, UpdateDeviceRequest,
 };
 use crate::api::ApiClient;
-use crate::components::{ConfirmButton, Drawer, Icon, Layout};
+use crate::components::{ConfirmButton, Drawer, Icon, Layout, Menu, MenuItem};
 use crate::state::use_app_state;
 use crate::utils::format_number;
 use gloo_timers::callback::Timeout;
@@ -53,7 +54,20 @@ pub fn DevicesPage() -> impl IntoView {
     let debounce = StoredValue::new_local(None::<Timeout>);
     let anchor_t = StoredValue::new_local(None::<Timeout>);
     let dead = RwSignal::new(Vec::<char>::new());
-    let row_h = Signal::derive(move || if is_narrow() { 120.0 } else { 56.0 });
+    // Cards under 760px; from there to 1040px the actions sit on their own line (see main.css).
+    let row_h = Signal::derive(move || {
+        let w = web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1440.0);
+        if w < 760.0 {
+            120.0
+        } else if w <= 1040.0 {
+            92.0
+        } else {
+            56.0
+        }
+    });
     let profiles = RwSignal::new(Vec::<ProfileDto>::new());
     let reload = RwSignal::new(0u32);
     let busy = RwSignal::new(false);
@@ -312,22 +326,22 @@ pub fn DevicesPage() -> impl IntoView {
                                 value=q.get_untracked()
                                 on:input=move |ev| {
                                     let v = event_target_value(&ev);
-                                    debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                                    debounce.set_value(Some(Timeout::new(150, move || {
+                                        q.try_set(v);
+                                    })));
                                 } />
                         </div>
-                        <select class="select" aria-label="Filter by profile" prop:value=move || prof.get()
-                            on:change=move |ev| prof.set(event_target_value(&ev))>
-                            <option value="">{move || format!("All profiles ({})", format_number(profiles.with(|p| p.len()) as u64))}</option>
-                            {move || profiles.get().into_iter().map(|p| {
-                                let n = counts.get().and_then(|c| c.by_profile.get(&p.id).copied()).unwrap_or(0);
-                                view! { <option value=p.id.clone()>{format!("{} ({} {})", p.name, format_number(n as u64), if n == 1 { "device" } else { "devices" })}</option> }
-                            }).collect_view()}
-                        </select>
-                        <select class="select" aria-label="Sort" prop:value=move || sort.get()
-                            on:change=move |ev| sort.set(event_target_value(&ev))>
-                            <option value="name">"Name"</option>
-                            <option value="last_seen">"Last seen"</option>
-                        </select>
+                        <Select label="Filter by profile"
+                            options=Signal::derive(move || {
+                                let mut v = vec![SelectOption::new("", format!("All profiles ({})", format_number(profiles.with(|p| p.len()) as u64)))];
+                                v.extend(profiles.get().into_iter().map(|p| {
+                                    let n = counts.get().and_then(|c| c.by_profile.get(&p.id).copied()).unwrap_or(0);
+                                    SelectOption::new(p.id.clone(), format!("{} ({} {})", p.name, format_number(n as u64), if n == 1 { "device" } else { "devices" }))
+                                }));
+                                v
+                            })
+                            value=prof on_change=Callback::new(move |v: String| prof.set(v)) />
+                        <Select label="Sort" options=pair_options(&[("name", "Name"), ("last_seen", "Last seen")]) value=sort on_change=Callback::new(move |v: String| sort.set(v)) />
                         <button class="btn primary right" type="button" on:click=open_create><Icon name="plus" />"New device"</button>
                     </div>
                 </div>
@@ -346,6 +360,7 @@ pub fn DevicesPage() -> impl IntoView {
                             key=|d: &DeviceDto| format!("{}/{}/{}/{}/{:?}/{:?}", d.id, d.name, d.profile_id, d.ips.join(","), d.token_hint, d.last_seen)
                             render=Callback::new(move |d: DeviceDto| {
                                 let (de, di, dr, dd) = (d.clone(), d.clone(), d.clone(), d.clone());
+                                let arm = RwSignal::new(false);
                                 let has_token = d.has_token;
                                 let pid = d.profile_id.clone();
                                 view! {
@@ -356,17 +371,26 @@ pub fn DevicesPage() -> impl IntoView {
                                         </div>
                                         <span class="dim">{token_state(&d)}</span>
                                         <span class="dim">{d.last_seen.clone().unwrap_or_else(|| "never".to_string())}</span>
-                                        <div class="acts">
-                                            <button class="btn sm" on:click=move |_| issue(di.clone())>
-                                                {if has_token { "Reissue token" } else { "Issue token" }}
-                                            </button>
-                                            {has_token.then(|| view! {
-                                                <ConfirmButton no_icon=true label="Revoke token" confirm_label="Revoke?"
-                                                    on_confirm=Callback::new(move |()| revoke(dr.clone())) />
-                                            })}
-                                            <ConfirmButton label="Delete" confirm_label="Delete?"
-                                                on_confirm=Callback::new(move |()| delete(dd.clone())) />
+                                        <div class="acts rowacts arm">
                                             <button class="btn sm" on:click=move |_| open_edit(de.clone())>"Edit"</button>
+                                            <span class="ra ra-del">
+                                                <ConfirmButton label="Delete" confirm_label="Delete device?"
+                                                    on_confirm=Callback::new(move |()| delete(dd.clone())) />
+                                            </span>
+                                            <span class="ra ra-tok" class:armed=move || arm.get()>
+                                                <Menu label="Token" fixed=true>
+                                                    <MenuItem on_select=Callback::new({ let d = di.clone(); move |()| issue(d.clone()) })>
+                                                        {if has_token { "Reissue token" } else { "Issue token" }}
+                                                    </MenuItem>
+                                                    {has_token.then(|| view! {
+                                                        <MenuItem on_select=Callback::new(move |()| arm.set(true))>"Revoke token"</MenuItem>
+                                                    })}
+                                                </Menu>
+                                                {has_token.then(|| view! {
+                                                    <ConfirmButton armed=arm no_icon=true label="Revoke token" confirm_label="Revoke token?"
+                                                        on_confirm=Callback::new({ let d = dr.clone(); move |()| revoke(d.clone()) }) />
+                                                })}
+                                            </span>
                                         </div>
                                     </div>
                                 }.into_any()
@@ -414,24 +438,14 @@ pub fn DevicesPage() -> impl IntoView {
                         on:input=move |ev| name.set(event_target_value(&ev)) />
                 </div>
                 <div class="field">
-                    <label>"Profile"</label>
-                    <select class="input"
-                        prop:value=move || profile_id.get()
-                        on:change=move |ev| profile_id.set(event_target_value(&ev))>
-                        {move || profiles.get().into_iter().map(|p| {
-                            let id = p.id.clone();
-                            view! {
-                                <option value=p.id.clone() selected=move || profile_id.get() == id>
-                                    {p.name.clone()}
-                                </option>
-                            }
-                        }).collect_view()}
-                    </select>
+                    <label for="dev-profile">"Profile"</label>
+                    <Select id="dev-profile" options=Signal::derive(move || profiles.get().into_iter().map(|p| SelectOption::new(p.id, p.name)).collect::<Vec<_>>())
+                        value=profile_id on_change=Callback::new(move |v: String| profile_id.set(v)) />
                 </div>
                 <div class="field">
                     <label>"Addresses"</label>
                     <textarea class="input" rows="4" spellcheck="false"
-                        placeholder="192.168.1.20&#10;192.168.2.0/24"
+                        placeholder="192.168.1.20\n192.168.2.0/24"
                         prop:value=move || addresses.get()
                         on:input=move |ev| addresses.set(event_target_value(&ev))></textarea>
                     <p class="hint">

@@ -174,7 +174,7 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         id: "timeouts",
-        title: "Timeouts and limits",
+        title: "Connections and limits",
         sub: "Apply to new connections.",
         fields: &[
             Def {
@@ -200,10 +200,14 @@ const SECTIONS: &[Section] = &[
                 dep: None,
             },
             Def {
-                key: "block_response",
-                label: "Blocked requests",
-                desc: "Fail: a blocked script, fetch, stylesheet, ping, media, font or WebSocket fails like a network error, as with an extension blocker, so pages see the block. Documents still get the block page, frames a blank page and images a transparent pixel. Fake success answers every block with an empty success instead.",
-                kind: Kind::Seg(BLOCK_RESPONSES),
+                key: "max_conns",
+                label: "Max connections",
+                desc: "Across both listeners. 0 means automatic.",
+                kind: Kind::Num {
+                    unit: "connections",
+                    min: 0,
+                    max: 1_000_000,
+                },
                 dep: None,
             },
             Def {
@@ -211,6 +215,31 @@ const SECTIONS: &[Section] = &[
                 label: "Browser-like connections",
                 desc: "Connect to sites the way your browser does (same TLS and HTTP/2 fingerprint). Off uses the same client without the browser fingerprint.",
                 kind: Kind::Switch,
+                dep: None,
+            },
+            Def {
+                key: "log_cap",
+                label: "Request log size",
+                desc: "Requests kept in the Logs page, and again for blocked-only. Applies at once; shrinking keeps the newest.",
+                kind: Kind::Num {
+                    unit: "entries",
+                    min: 100,
+                    max: 500_000,
+                },
+                dep: None,
+            },
+        ],
+    },
+    Section {
+        id: "filtering",
+        title: "Filtering",
+        sub: "How blocked requests are answered and how pages are kept filtered.",
+        fields: &[
+            Def {
+                key: "block_response",
+                label: "Blocked requests",
+                desc: "Fail: a blocked script, fetch, stylesheet, ping, media, font or WebSocket fails like a network error, as with an extension blocker, so pages see the block. Documents still get the block page, frames a blank page and images a transparent pixel. Fake success answers every block with an empty success instead.",
+                kind: Kind::Seg(BLOCK_RESPONSES),
                 dep: None,
             },
             Def {
@@ -228,32 +257,24 @@ const SECTIONS: &[Section] = &[
                 dep: Some("guard_sw"),
             },
             Def {
+                key: "close_pop",
+                label: "Close pop-ups and pop-unders that a rule blocks",
+                desc: "Needs the Argus extension. Off: a blocked pop-up shows the block page and pop-unders stay open.",
+                kind: Kind::Switch,
+                dep: None,
+            },
+        ],
+    },
+    Section {
+        id: "userscripts",
+        title: "Userscripts",
+        sub: "Whether installed userscripts run. Manage the scripts on the Userscripts page.",
+        fields: &[
+            Def {
                 key: "us_on",
                 label: "Inject userscripts",
                 desc: "Installed userscripts run on the pages they match. Off: they stay installed but never run.",
                 kind: Kind::Switch,
-                dep: None,
-            },
-            Def {
-                key: "max_conns",
-                label: "Max connections",
-                desc: "Across both listeners. 0 means automatic.",
-                kind: Kind::Num {
-                    unit: "connections",
-                    min: 0,
-                    max: 1_000_000,
-                },
-                dep: None,
-            },
-            Def {
-                key: "log_cap",
-                label: "Request log size",
-                desc: "Requests kept in the Logs page, and again for blocked-only. Applies at once; shrinking keeps the newest.",
-                kind: Kind::Num {
-                    unit: "entries",
-                    min: 100,
-                    max: 500_000,
-                },
                 dep: None,
             },
         ],
@@ -654,6 +675,7 @@ fn defaults(key: &str) -> Val {
         "block_private" => Val::B(false),
         "browser_like" => Val::B(true),
         "block_response" => Val::S("fail".into()),
+        "close_pop" => Val::B(true),
         "guard_sw" | "us_on" | "cookie_prov" => Val::B(false),
         "guard_sw_exempt" => Val::T(Vec::new()),
         "cname_on" | "cname_1p" | "cname_exc" | "cname_root" => Val::B(true),
@@ -702,6 +724,7 @@ fn from_config(c: &ProxyConfigResponse) -> Vec<(&'static str, Val)> {
         ("block_private", Val::B(c.block_private_destinations)),
         ("browser_like", Val::B(c.browser_like_upstream)),
         ("block_response", Val::S(c.block_response.clone())),
+        ("close_pop", Val::B(c.close_popups)),
         ("guard_sw", Val::B(c.guard_service_workers)),
         ("us_on", Val::B(c.userscripts_enabled)),
         ("cookie_prov", Val::B(c.cookie_provenance)),
@@ -788,6 +811,7 @@ fn backend_names(key: &str) -> &'static [&'static str] {
         "block_private" => &["block_private_destinations"],
         "browser_like" => &["browser_like_upstream"],
         "block_response" => &["block_response"],
+        "close_pop" => &["close_popups"],
         "guard_sw" => &["guard_service_workers"],
         "us_on" => &["userscripts_enabled"],
         "cookie_prov" => &["cookie_provenance"],
@@ -1070,6 +1094,9 @@ fn build_request(all: &[F]) -> UpdateProxyConfigRequest {
     if dirty("block_response") {
         r.block_response = Some(val("block_response").s());
     }
+    if dirty("close_pop") {
+        r.close_popups = Some(val("close_pop").b());
+    }
     if dirty("guard_sw_exempt") {
         r.guard_service_workers_exempt = Some(val("guard_sw_exempt").t());
     }
@@ -1247,6 +1274,18 @@ fn SettingsInner() -> impl IntoView {
                 Ok(c) => {
                     apply_values(&c, false);
                     loaded.set(true);
+                    // A link such as /settings#set-timeouts lands on its card once it exists.
+                    gloo_timers::callback::Timeout::new(0, || {
+                        let hash = web_sys::window().and_then(|w| w.location().hash().ok());
+                        if let Some(el) = hash
+                            .and_then(|h| h.strip_prefix('#').map(str::to_string))
+                            .filter(|h| !h.is_empty())
+                            .and_then(|h| web_sys::window()?.document()?.get_element_by_id(&h))
+                        {
+                            el.scroll_into_view();
+                        }
+                    })
+                    .forget();
                 }
                 Err(e) => app.error(format!("Failed to load settings: {e}")),
             }
@@ -1766,6 +1805,27 @@ mod tests {
         assert!(log_cap_hint("abc").contains("per entry"));
     }
     use api_types::UpstreamProxyKind;
+
+    #[test]
+    fn userscripts_and_filtering_have_their_own_sections() {
+        let keys = |id: &str| -> Vec<&str> {
+            SECTIONS
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.fields.iter().map(|d| d.key).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(keys("userscripts"), ["us_on"]);
+        assert_eq!(
+            keys("filtering"),
+            ["block_response", "guard_sw", "guard_sw_exempt", "close_pop"]
+        );
+        assert!(keys("timeouts").iter().all(|k| *k != "us_on"));
+        let ids: Vec<_> = SECTIONS.iter().map(|s| s.id).collect();
+        let at = |id| ids.iter().position(|i| *i == id).unwrap();
+        assert!(at("timeouts") < at("filtering") && at("filtering") < at("userscripts"));
+        assert!(at("userscripts") < at("cname"));
+    }
 
     fn vals(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> String {
         move |k| {

@@ -463,6 +463,7 @@ impl ProxyControl {
         self.ctx
             .set_guard_service_workers(config.adblock.guard_service_workers);
         self.ctx.set_block_response(config.proxy.block_response);
+        self.ctx.set_close_popups(config.proxy.close_popups);
         self.ctx.set_userscripts_enabled(config.userscripts.enabled);
         self.ctx
             .set_cookie_provenance(config.privacy.cookie_provenance);
@@ -1015,6 +1016,7 @@ impl ProxyServer {
             .set_ev_gate(Arc::new(crate::ext_bridge::ProxyEvGate(Arc::downgrade(
                 &ctx,
             ))));
+        ctx.install_pop_judge();
         // Reject invalid CIDR lists at startup instead of silently ignoring entries.
         DestPolicy::from_config(&config)?;
         let client_acl = Arc::new(ArcSwap::from_pointee(ClientAcl::new(
@@ -1029,6 +1031,7 @@ impl ProxyServer {
         }
         ctx.set_require_device_token(config.proxy.require_device_token);
         ctx.set_block_response(config.proxy.block_response);
+        ctx.set_close_popups(config.proxy.close_popups);
         ctx.set_cname(&config.adblock.cname);
         ctx.set_request_timeout(std::time::Duration::from_secs(
             config.performance.request_timeout_secs,

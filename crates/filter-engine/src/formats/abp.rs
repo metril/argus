@@ -1,14 +1,21 @@
 //! ABP / uBlock Origin / AdGuard filter syntax: preprocessor directives, header metadata,
 //! translation of AdGuard-only constructs, and classification of rules the engine cannot run.
 //!
-//! Preprocessor environment (this is a proxy, not a browser extension): `ext_ublock` is true;
-//! `adguard`, `ext_abp`, `ext_ubol`, `env_chromium`, `env_firefox`, `env_edge`, `env_safari`,
-//! `env_mobile` and every unknown token are false. `cap_html_filtering` is true for trusted lists
-//! only (they run HTML filtering and `$replace`; an untrusted list keeps its `!#else` branch).
+//! Preprocessor environment (this is a proxy, not a browser extension), per list [`Origin`]:
+//! uBO-origin lists (the default) see uBO's own flavour: `ext_ublock`, `cap_ipaddress`,
+//! `env_chromium` and, as uBO maps them, `adguard_ext_chromium` / `adguard_ext_opera` are true;
+//! `cap_html_filtering` is true for trusted lists only (they run HTML filtering and `$replace`; an
+//! untrusted list keeps its `!#else` branch); every other token is false. As in uBO, an `!#if`
+//! with a token uBO does not know (or an expression it cannot read) keeps both branches. Raw
+//! AdGuard lists see AdGuard for Linux: `adguard` and `adguard_app_cli` are true, `cap_html_filtering`
+//! follows trust the same way, unknown tokens are false, and `!+ PLATFORM(..)` / `!+ NOT_PLATFORM(..)`
+//! hints (on the line right before a rule) are evaluated for platform `cli`.
 
 use std::collections::HashMap;
 
-use super::ext::{ubo_scriptlet_name, ExtKind, ExtRule};
+use super::ext::{
+    is_css_injection, parse_abp_snippets, scriptlet_target, snippet_target, ExtKind, ExtRule,
+};
 use super::{ConvertOptions, Converted, ListMeta, Out};
 
 const MAX_INCLUDE_DEPTH: usize = 3;
@@ -440,6 +447,121 @@ fn opt_is(tok: &str, name: &str) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case(name))
 }
 
+/// The canonical spelling of a network option written under a synonym, keeping `~` and the
+/// value. The sources are uBO's option table (`static-filtering-parser.js`, `netOptionTokenDescriptors`,
+/// its "synonym" rows) and AdGuard's KB; `None` for a token that needs no change. Options that
+/// the engine or the extended parser already read under both names are not listed.
+fn canonical_option(tok: &str) -> Option<String> {
+    let (neg, body) = match tok.strip_prefix('~') {
+        Some(b) => ("~", b),
+        None => ("", tok),
+    };
+    let (name, val) = match body.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (body, None),
+    };
+    let to = match name.to_ascii_lowercase().as_str() {
+        "strict-first-party" => "strict1p",
+        "strict-third-party" => "strict3p",
+        "queryprune" => "removeparam",
+        "responseheader" => "header",
+        // uBO: `rewrite` is `redirect`; ABP's `abp-resource:` prefix names the same resources.
+        "rewrite" => {
+            let v = val?.strip_prefix("abp-resource:").unwrap_or(val?);
+            return Some(format!("{neg}redirect={v}"));
+        }
+        _ => return None,
+    };
+    Some(match val {
+        Some(v) => format!("{neg}{to}={v}"),
+        None => format!("{neg}{to}"),
+    })
+}
+
+/// uBO's per-option checks (`validateNet` in `static-filtering-parser.js`) for the options this
+/// converter accepts under several names: `strict1p`/`strict3p` (`realBad = isNegated ||
+/// hasValue`), `responseheader`/`header` (`isNegated || hasValue === false`), `removeparam`/
+/// `queryprune` (`isNegated ||` another modifier) and `ping`/`beacon` (`hasValue`). `name` is
+/// lower case; `None` when the option is fine.
+pub fn ubo_option_misuse(name: &str, negated: bool, has_value: bool) -> Option<&'static str> {
+    match name {
+        "strict1p" | "strict3p" | "strict-first-party" | "strict-third-party"
+            if negated || has_value =>
+        {
+            Some("`$strict-*` takes no `~` and no value")
+        }
+        "responseheader" | "header" if negated => Some("`$responseheader` cannot be negated"),
+        "responseheader" if !has_value => Some("`$responseheader` needs a value"),
+        "removeparam" | "queryprune" if negated => Some("`$removeparam` cannot be negated"),
+        "ping" | "beacon" if has_value => Some("`$beacon` takes no value"),
+        _ => None,
+    }
+}
+
+/// uBO's check for `$mp4` (`validateNet`): it takes no `~` or value (not tested here) and no other
+/// modifier (`modifierType !== 0`: redirect, redirect-rule, empty, removeparam, csp, permissions,
+/// replace, urlskip, urltransform, cname, inline-*) in either order, no request type, document type,
+/// pop-up or element-hiding option (`requestTypeCount`, `docTypeCount`, `abstractTypeCount`,
+/// `behaviorTypeCount`, negated or not, `media` included), and `all` only before it.
+pub fn mp4_conflict(tokens: &[&str]) -> Option<&'static str> {
+    const OTHER: &[&str] = &[
+        "redirect",
+        "redirect-rule",
+        "rewrite",
+        "empty",
+        "removeparam",
+        "queryprune",
+        "csp",
+        "permissions",
+        "replace",
+        "urlskip",
+        "urltransform",
+        "uritransform",
+        "cname",
+        "inline-font",
+        "inline-script",
+        "css",
+        "stylesheet",
+        "font",
+        "image",
+        "media",
+        "other",
+        "script",
+        "xhr",
+        "xmlhttprequest",
+        "ping",
+        "beacon",
+        "websocket",
+        "doc",
+        "document",
+        "frame",
+        "subdocument",
+        "object",
+        "object-subrequest",
+        "popup",
+        "popunder",
+        "ehide",
+        "elemhide",
+        "ghide",
+        "generichide",
+        "shide",
+        "specifichide",
+    ];
+    let mut seen = false;
+    let mut has_other = false;
+    for t in tokens {
+        let n = opt_name(t);
+        match n.as_str() {
+            "mp4" if seen => return Some("`$mp4` twice"),
+            "mp4" => seen = true,
+            "all" if seen => return Some("`$mp4` before `$all`"),
+            n if OTHER.contains(&n) => has_other = true,
+            _ => {}
+        }
+    }
+    (seen && has_other).then_some("`$mp4` with another modifier or request type")
+}
+
 fn opt_name(tok: &str) -> String {
     tok.trim_start_matches('~')
         .split('=')
@@ -476,6 +598,7 @@ const KNOWN_OPTS: &[&str] = &[
     "domain",
     "important",
     "popup",
+    "popunder",
     "media",
     "font",
     "object",
@@ -498,6 +621,18 @@ const KNOWN_OPTS: &[&str] = &[
     "jsonprune",
     "inline-script",
     "inline-font",
+    "strict-first-party",
+    "strict-third-party",
+    "strict1p",
+    "strict3p",
+    "queryprune",
+    "beacon",
+    "mp4",
+    "rewrite",
+    "responseheader",
+    "header",
+    "object-subrequest",
+    "empty",
 ];
 
 pub(crate) fn is_abp_like(line: &str) -> bool {
@@ -593,11 +728,176 @@ pub(crate) fn scan_meta(content: &str) -> ListMeta {
 
 // ---- preprocessor ------------------------------------------------------------------------------
 
+/// Where a list comes from, which decides the preprocessor tokens (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Origin {
+    /// uBO flavour (every list that is not a raw AdGuard source, compiled AdGuard builds
+    /// included: AdGuard's compiler already resolved their conditions and hints).
+    #[default]
+    Ubo,
+    /// A raw AdGuard source: tokens and `!+` hints are those of AdGuard for Linux.
+    AdguardRaw,
+}
+
+impl Origin {
+    /// The origin of a list fetched from `url`. Raw AdGuard sources are the AdguardTeam
+    /// repositories (`raw.githubusercontent.com`, `github.com` and `cdn.jsdelivr.net/gh/`),
+    /// `adguardteam.github.io` and `adguard.com` / `adguard.org` hosts; everything else, notably
+    /// the per-product builds on `filters.adtidy.org`, is [`Origin::Ubo`]. The host comes from
+    /// the WHATWG URL parser, so userinfo, backslash and query tricks cannot pose as AdGuard.
+    pub fn of_url(url: &str) -> Origin {
+        let Ok(u) = url::Url::parse(url.trim()) else {
+            return Origin::Ubo;
+        };
+        let Some(host) = u.host_str() else {
+            return Origin::Ubo;
+        };
+        let host = host.trim_end_matches('.');
+        let mut seg = u.path_segments().into_iter().flatten();
+        let team = |s: Option<&str>| s.is_some_and(|o| o.eq_ignore_ascii_case("adguardteam"));
+        let domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+        let raw = matches!(u.scheme(), "http" | "https")
+            && match host {
+                "raw.githubusercontent.com" | "github.com" => team(seg.next()),
+                "cdn.jsdelivr.net" => seg.next() == Some("gh") && team(seg.next()),
+                "adguardteam.github.io" => true,
+                _ => domain("adguard.com") || domain("adguard.org"),
+            };
+        if raw {
+            Origin::AdguardRaw
+        } else {
+            Origin::Ubo
+        }
+    }
+}
+
+/// Is the list at `url` written in AdGuard syntax (so its `##` / `#@#` rules carry AdGuard's
+/// meaning for `:matches-css` and a target-less `:xpath`, see [`ConvertOptions::adguard_syntax`])?
+/// True for a raw AdGuard source ([`Origin::AdguardRaw`]) and for the `filters.adtidy.org` builds
+/// made for AdGuard's own products (`/extension/{chromium,firefox,edge,opera,safari}/`,
+/// `/windows/`, `/mac/`, `/android/`, `/ios/`, `/linux/`, `/cli/`). `/extension/ublock/` builds are
+/// AdGuard's translation to uBO syntax (extended `#?#` rules come out as `##`, `#$?#{remove}` as
+/// `:remove()`, argument text untouched) and read as uBO's. Anything else is uBO syntax.
+pub fn url_is_adguard_syntax(url: &str) -> bool {
+    if Origin::of_url(url) == Origin::AdguardRaw {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().map(|h| h.trim_end_matches('.')) != Some("filters.adtidy.org")
+    {
+        return false;
+    }
+    let mut seg = u.path_segments().into_iter().flatten();
+    match seg.next() {
+        Some("extension") => matches!(
+            seg.next(),
+            Some("chromium" | "firefox" | "edge" | "opera" | "safari")
+        ),
+        Some("windows" | "mac" | "android" | "ios" | "linux" | "cli") => true,
+        _ => false,
+    }
+}
+
+/// The preprocessor environment of one list.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreTokens {
+    pub origin: Origin,
+    /// The list is trusted (uBO origin: `cap_html_filtering`).
+    pub trusted: bool,
+}
+
+impl PreTokens {
+    pub(crate) fn new(origin: Origin, trusted: bool) -> Self {
+        PreTokens { origin, trusted }
+    }
+
+    /// uBO's preparser environment (`preparserTokens` in static-filtering-parser.js against the
+    /// flavour soup of vapi-common.js: `ublock` and `ipaddress` always, `chromium` here): the
+    /// value of one token, `None` for a token uBO does not know (a `cap_*` token it does not
+    /// know is known-false).
+    fn ubo_token(&self, name: &str) -> Option<bool> {
+        Some(match name {
+            "ext_ublock" | "cap_ipaddress" | "env_chromium" => true,
+            "adguard_ext_chromium" | "adguard_ext_opera" => true,
+            "cap_html_filtering" => self.trusted,
+            "ext_ubol"
+            | "ext_devbuild"
+            | "env_brave"
+            | "env_edge"
+            | "env_firefox"
+            | "env_legacy"
+            | "env_mobile"
+            | "env_mv3"
+            | "env_safari"
+            | "false"
+            | "ext_abp"
+            | "adguard"
+            | "adguard_app_android"
+            | "adguard_app_cli"
+            | "adguard_app_ios"
+            | "adguard_app_mac"
+            | "adguard_app_windows"
+            | "adguard_ext_android_cb"
+            | "adguard_ext_chromium_mv3"
+            | "adguard_ext_edge"
+            | "adguard_ext_firefox"
+            | "adguard_ext_safari" => false,
+            n if n.starts_with("cap_") => false,
+            _ => return None,
+        })
+    }
+
+    /// AdGuard for Linux's constants; any other token is false (FiltersDownloader
+    /// `resolveConditionConstant`).
+    fn ag_value(&self, name: &[u8]) -> bool {
+        match name {
+            b"adguard" | b"adguard_app_cli" => true,
+            b"cap_html_filtering" => self.trusted,
+            _ => false,
+        }
+    }
+
+    /// Whether `!+ PLATFORM(..)` hints apply.
+    fn hints(&self) -> bool {
+        self.origin == Origin::AdguardRaw
+    }
+}
+
+/// Platform AdGuard calls this product (AdGuard for Linux, the CoreLibs CLI).
+const HINT_PLATFORM: &str = "cli";
+
+/// Whether the line right after the `!+` hint line `t` is kept (FiltersCompiler `isPlatformSupported`): every `PLATFORM(..)` must list the
+/// platform and every `NOT_PLATFORM(..)` must not (`corelibs` stands for windows, mac, cli, android).
+fn hint_keeps_rule(t: &str) -> bool {
+    let list_has = |args: &str| {
+        args.split(',')
+            .map(str::trim)
+            .any(|p| p.eq_ignore_ascii_case(HINT_PLATFORM) || p.eq_ignore_ascii_case("corelibs"))
+    };
+    let (mut listed, mut any_listed, mut excluded) = (false, false, false);
+    let mut rest = t.trim_start_matches("!+");
+    while let Some(at) = rest.find("PLATFORM(") {
+        let negated = rest[..at].ends_with("NOT_");
+        let args = &rest[at + "PLATFORM(".len()..];
+        let (list, after) = args.split_once(')').unwrap_or((args, ""));
+        if negated {
+            excluded |= list_has(list);
+        } else {
+            any_listed = true;
+            listed |= list_has(list);
+        }
+        rest = after;
+    }
+    (!any_listed || listed) && !excluded
+}
+
 struct Cond<'a> {
     s: &'a [u8],
     i: usize,
-    /// Value of `cap_html_filtering`.
-    html: bool,
+    tokens: PreTokens,
 }
 
 impl Cond<'_> {
@@ -657,21 +957,66 @@ impl Cond<'_> {
             self.i = (self.i + 1).min(self.s.len()); // garbage: consume to guarantee progress
             return false;
         }
-        match &self.s[st..self.i] {
-            b"ext_ublock" => true,
-            b"cap_html_filtering" => self.html,
-            _ => false,
-        }
+        self.tokens.ag_value(&self.s[st..self.i])
     }
 }
 
-fn eval_cond(expr: &str, html: bool) -> bool {
-    Cond {
-        s: expr.as_bytes(),
-        i: 0,
-        html,
+/// uBO's `preparser.evaluateExpr`: `token (&& token | || token)*`, one optional pair of outer
+/// parentheses, evaluated left to right. `None` is "unknown" (a token uBO does not know, or an
+/// expression it cannot read): uBO then keeps both branches of the block.
+fn ubo_eval(expr: &str, tokens: PreTokens) -> Option<bool> {
+    let token = |t: &str| -> Option<bool> {
+        let (not, name) = t.strip_prefix('!').map_or((false, t), |r| (true, r));
+        tokens.ubo_token(name).map(|v| v != not)
+    };
+    let mut expr = expr.trim();
+    if expr.starts_with('(') && expr.ends_with(')') {
+        expr = &expr[1..expr.len() - 1];
     }
-    .or()
+    // Split like /(?:(?:&&|\|\|)\s+)?\S+/g.
+    let mut parts: Vec<(Option<&str>, &str)> = Vec::new();
+    let mut rest = expr.trim_start();
+    while !rest.is_empty() {
+        let op = ["&&", "||"].into_iter().find(|o| {
+            rest.strip_prefix(o)
+                .is_some_and(|r| r.starts_with(char::is_whitespace) && !r.trim_start().is_empty())
+        });
+        let (op, body) = match op {
+            Some(o) => (Some(o), rest[o.len()..].trim_start()),
+            None => (None, rest),
+        };
+        let end = body.find(char::is_whitespace).unwrap_or(body.len());
+        parts.push((op, &body[..end]));
+        rest = body[end..].trim_start();
+    }
+    let (first_op, first) = *parts.first()?;
+    if first_op.is_some() || first.starts_with(['|', '&']) {
+        return None;
+    }
+    let mut result = token(first);
+    for &(op, t) in &parts[1..] {
+        let state = token(t)?;
+        result = match op? {
+            "||" => Some(result == Some(true) || state),
+            _ => result.map(|r| r && state),
+        };
+    }
+    result
+}
+
+/// `Some(value)` of an `!#if` expression; `None` when the list's origin leaves it unknown.
+fn eval_cond(expr: &str, tokens: PreTokens) -> Option<bool> {
+    match tokens.origin {
+        Origin::Ubo => ubo_eval(expr, tokens),
+        Origin::AdguardRaw => Some(
+            Cond {
+                s: expr.as_bytes(),
+                i: 0,
+                tokens,
+            }
+            .or(),
+        ),
+    }
 }
 
 /// Names of `!#include` targets in `content`.
@@ -702,13 +1047,15 @@ fn preprocess_into<'a>(
     depth: usize,
     budget: &mut usize,
     base_line: Option<usize>,
-    html: bool,
+    tokens: PreTokens,
+    keep_next: &mut bool,
     out: &mut Vec<(usize, &'a str)>,
     mut trace: Option<&mut Vec<(usize, &'a str, Pre)>>,
 ) {
-    // Stack of (this branch active, any branch taken, parent active).
-    let mut stack: Vec<(bool, bool, bool)> = Vec::new();
-    let active = |s: &Vec<(bool, bool, bool)>| s.last().is_none_or(|t| t.0);
+    // Stack of (this branch active, any branch taken, parent active, condition known). An
+    // unknown condition (uBO origin) keeps both branches, like uBO's `splitter`.
+    let mut stack: Vec<(bool, bool, bool, bool)> = Vec::new();
+    let active = |s: &Vec<(bool, bool, bool, bool)>| s.last().is_none_or(|t| t.0);
     for (n, line) in content.lines().enumerate() {
         let t = line.trim();
         if base_line.is_none() {
@@ -727,12 +1074,16 @@ fn preprocess_into<'a>(
         }
         if let Some(rest) = t.strip_prefix("!#if") {
             let parent = active(&stack);
-            let v = parent && eval_cond(rest, html);
-            stack.push((v, v, parent));
+            match eval_cond(rest, tokens) {
+                Some(v) => stack.push((parent && v, parent && v, parent, true)),
+                None => stack.push((parent, parent, parent, false)),
+            }
         } else if t.starts_with("!#else") {
             if let Some(top) = stack.last_mut() {
-                let v = top.2 && !top.1;
-                *top = (v, top.1 || v, top.2);
+                if top.3 {
+                    let v = top.2 && !top.1;
+                    *top = (v, top.1 || v, top.2, true);
+                }
             }
         } else if t.starts_with("!#endif") {
             stack.pop();
@@ -746,13 +1097,28 @@ fn preprocess_into<'a>(
                         depth + 1,
                         budget,
                         Some(base_line.unwrap_or(n + 1)),
-                        html,
+                        tokens,
+                        keep_next,
                         out,
                         trace.as_deref_mut(),
                     );
                 }
             }
+        } else if active(&stack) && tokens.hints() && t.starts_with("!+") {
+            // FiltersCompiler reads the hint of the line right before a rule, after conditions
+            // and includes are resolved: only the last of stacked hints counts, and a comment or
+            // blank line in between cancels it. Directives and inactive lines are transparent.
+            *keep_next = hint_keeps_rule(t);
         } else if active(&stack) {
+            let keep = std::mem::replace(keep_next, true);
+            if !keep && !t.is_empty() && !t.starts_with('!') {
+                if base_line.is_none() {
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.push((n + 1, line, Pre::Inactive));
+                    }
+                }
+                continue;
+            }
             let at = base_line.unwrap_or(n + 1);
             out.push((at, line));
             if let Some(tr) = trace.as_deref_mut() {
@@ -768,7 +1134,7 @@ fn preprocess_into<'a>(
 pub(crate) fn preprocess_trace<'a>(
     content: &'a str,
     includes: &'a HashMap<String, String>,
-    trusted: bool,
+    tokens: PreTokens,
 ) -> Vec<(usize, &'a str, Pre)> {
     let mut out = Vec::new();
     let mut trace = Vec::new();
@@ -778,7 +1144,8 @@ pub(crate) fn preprocess_trace<'a>(
         0,
         &mut { MAX_INCLUDES },
         None,
-        trusted,
+        tokens,
+        &mut true,
         &mut out,
         Some(&mut trace),
     );
@@ -791,14 +1158,16 @@ pub fn preprocess_and_meta(
     content: &str,
     includes: &HashMap<String, String>,
 ) -> (String, ListMeta) {
-    preprocess_and_meta_for(content, includes, false)
+    preprocess_and_meta_for(content, includes, false, Origin::Ubo)
 }
 
-/// Like [`preprocess_and_meta`]; `trusted` lists see `cap_html_filtering` as true.
+/// Like [`preprocess_and_meta`] for a list of `origin`; `trusted` lists see `cap_html_filtering`
+/// as true (uBO origin).
 pub fn preprocess_and_meta_for(
     content: &str,
     includes: &HashMap<String, String>,
     trusted: bool,
+    origin: Origin,
 ) -> (String, ListMeta) {
     let mut lines = Vec::new();
     preprocess_into(
@@ -807,7 +1176,8 @@ pub fn preprocess_and_meta_for(
         0,
         &mut { MAX_INCLUDES },
         None,
-        trusted,
+        PreTokens::new(origin, trusted),
+        &mut true,
         &mut lines,
         None,
     );
@@ -821,6 +1191,9 @@ pub(crate) enum Rule {
     /// Rules to emit; `true` if rewritten from the input.
     Emit(Vec<String>, bool),
     Ext(ExtRule),
+    /// Part of the line is emitted, the rest handed off (an ABP snippet rule with several calls,
+    /// only some of which map to a scriptlet).
+    Split(Vec<String>, ExtRule),
     Error(&'static str),
 }
 
@@ -860,15 +1233,45 @@ fn network_rule(t: &str) -> Rule {
     let before = toks.len();
     toks.retain(|t| !opt_is(t, "reason"));
     changed |= toks.len() != before;
+    // `mp4` is `media,redirect=noopmp4-1s` (uBO's parser; AdGuard's KB says the same). Block-only.
+    if let Some(i) = toks.iter().position(|t| opt_is(t, "mp4")) {
+        if exception || toks[i].starts_with('~') || toks[i].contains('=') {
+            return Rule::Error("`$mp4` only works on a blocking rule, without `~` or a value");
+        }
+        let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+        if let Some(why) = mp4_conflict(&refs) {
+            return Rule::Error(why);
+        }
+        toks.splice(
+            i..=i,
+            ["media".to_string(), "redirect=noopmp4-1s".to_string()],
+        );
+        changed = true;
+    }
+    for t in &toks {
+        let (neg, body) = t
+            .strip_prefix('~')
+            .map_or((false, t.as_str()), |b| (true, b));
+        let (name, val) = body
+            .split_once('=')
+            .map_or((body, false), |(n, _)| (n, true));
+        if let Some(why) = ubo_option_misuse(&name.to_ascii_lowercase(), neg, val) {
+            return Rule::Error(why);
+        }
+    }
     for t in toks.iter_mut() {
-        if let Some(v) = t.strip_prefix("rewrite=abp-resource:") {
-            *t = format!("redirect={v}");
+        if let Some(c) = canonical_option(t) {
+            *t = c;
             changed = true;
         } else if let Some(v) = t.strip_prefix("uritransform=") {
             *t = format!("urltransform={v}");
             changed = true;
         } else if t == "uritransform" {
             *t = "urltransform".into();
+            changed = true;
+        } else if t == "empty" {
+            // AdGuard's deprecated `$empty` is `$redirect=nooptext`.
+            *t = "redirect=nooptext".into();
             changed = true;
         }
     }
@@ -902,18 +1305,15 @@ fn network_rule(t: &str) -> Rule {
         };
         return ext(kind);
     }
+    if has(&toks, "popunder") {
+        return ext(ExtKind::Popunder);
+    }
     if has(&toks, "popup") {
         if has(&toks, "document") || has(&toks, "doc") || has(&toks, "all") {
             toks.retain(|t| !opt_is(t, "popup"));
             changed = true;
         } else {
             return ext(ExtKind::Popup);
-        }
-    }
-    for t in toks.iter_mut() {
-        if t == "empty" {
-            *t = "redirect=nooptext".into();
-            changed = true;
         }
     }
     let join_opts = |toks: &[String]| {
@@ -965,7 +1365,7 @@ fn network_rule(t: &str) -> Rule {
     Rule::Emit(vec![t.to_string()], false)
 }
 
-/// Split quote-aware, comma-separated scriptlet arguments.
+/// Split quote-aware, comma-separated scriptlet arguments (empty ones keep their position).
 fn split_args(s: &str) -> Vec<String> {
     let (mut args, mut cur, mut quote) = (Vec::new(), String::new(), None::<char>);
     let mut chars = s.chars().peekable();
@@ -984,7 +1384,11 @@ fn split_args(s: &str) -> Vec<String> {
         }
     }
     args.push(cur.trim().to_string());
-    args.retain(|a| !a.is_empty());
+    // Empty arguments in the middle hold a position (`'x', '', 'url'` leaves the second
+    // parameter at its default); only trailing ones carry nothing.
+    while args.last().is_some_and(String::is_empty) {
+        args.pop();
+    }
     args
 }
 
@@ -1005,7 +1409,269 @@ fn remove_form(body: &str) -> Option<&str> {
     (is_remove_decl(inner) && !b[..i].trim().is_empty()).then(|| b[..i].trim_end())
 }
 
-fn cosmetic_rule(t: &str, c: &Cosmetic<'_>) -> Rule {
+/// AdGuard's backward-compatible attribute form of extended selectors, rewritten to the pseudo-class
+/// form: `div[-ext-has=".ad"]` is `div:has(.ad)`, `[-ext-contains="x"]` is `:has-text(x)`,
+/// `[-ext-matches-css="…"]` (and `-before` / `-after`) is `:matches-css(…)`. Only a bracket that
+/// starts with `-ext-` and names one of those is touched, so a class like `.x-ext-has` or an attribute
+/// like `[class*="-ext-has"]` stays as written, as does anything inside quotes.
+/// `None` when nothing changed.
+pub fn legacy_ext_to_pseudo(sel: &str) -> Option<String> {
+    if !sel.contains("[-ext-") {
+        return None;
+    }
+    let b = sel.as_bytes();
+    let mut out = String::with_capacity(sel.len());
+    let (mut i, mut last, mut changed) = (0, 0, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'[' => {
+                let end = bracket_end(b, i);
+                if let Some(p) = end.and_then(|e| legacy_bracket(&sel[i + 1..e - 1])) {
+                    out.push_str(&sel[last..i]);
+                    out.push_str(&p);
+                    last = end.unwrap_or(i);
+                    changed = true;
+                }
+                i = end.unwrap_or(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sel[last.min(sel.len())..]);
+    Some(out)
+}
+
+/// Index just past the `]` closing the bracket opened at `open` (quotes and escapes honoured).
+fn bracket_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b']' => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `-ext-has="x"` (the inside of a bracket) as `:has(x)`.
+fn legacy_bracket(inner: &str) -> Option<String> {
+    let rest = inner.trim().strip_prefix("-ext-")?;
+    let (name, val) = rest.split_once('=')?;
+    let pseudo = match name.trim() {
+        "has" => "has",
+        "contains" | "has-text" => "has-text",
+        "matches-css" => "matches-css",
+        "matches-css-before" => "matches-css-before",
+        "matches-css-after" => "matches-css-after",
+        _ => return None,
+    };
+    let val = val.trim();
+    let q = val.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let body = val.strip_prefix(q)?.strip_suffix(q)?;
+    // The quote that wraps the value is the only escape the old syntax has.
+    let esc = format!("\\{q}");
+    let mut arg = body.replace(&esc, &q.to_string());
+    if !balanced_parens(&arg) {
+        if pseudo != "has-text" || arg.starts_with('/') {
+            return None;
+        }
+        // Plain text with a stray parenthesis: a regex that matches the same text.
+        arg = format!("/{}/", regex_escape(&arg));
+    }
+    Some(format!(":{pseudo}({arg})"))
+}
+
+/// What AdGuard's extended-CSS syntax (`#?#`, `#$?#` and their exceptions) means where uBO's `##`
+/// differs, written into the rule itself so every later stage (the engine, the extended index, the
+/// in-page evaluator) sees one meaning: a rule that starts with `:xpath(` is evaluated from `body`
+/// (uBO: from the document), and a `:matches-css` value that is not a `/regex/` is a
+/// case-insensitive whole-value pattern (uBO: case-sensitive), written as `/^...$/i`.
+/// `None` when nothing changed.
+pub fn ag_semantics(body: &str) -> Option<String> {
+    let mut out = body.to_string();
+    let mut changed = false;
+    if out.trim_start().starts_with(":xpath(") {
+        out = format!("body{}", out.trim_start());
+        changed = true;
+    }
+    let mut from = 0;
+    while let Some(rel) = out[from..].find(":matches-css") {
+        let at = from + rel;
+        let mut i = at + ":matches-css".len();
+        for suffix in ["-before", "-after"] {
+            if out[i..].starts_with(suffix) {
+                i += suffix.len();
+                break;
+            }
+        }
+        if !out[i..].starts_with('(') {
+            from = i;
+            continue;
+        }
+        let Some(close) = matching_paren(&out, i) else {
+            break;
+        };
+        if let Some(arg) = css_arg_case_insensitive(&out[i + 1..close]) {
+            out.replace_range(i + 1..close, &arg);
+            changed = true;
+            from = i + 1 + arg.len();
+        } else {
+            from = close;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Index of the `)` closing the `(` at `open` (escapes and quotes honoured).
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut depth, mut i) = (0i32, open);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `[pseudo,] name: value` with a literal or `*` wildcard value as `[pseudo,] name: /^re$/i`.
+fn css_arg_case_insensitive(arg: &str) -> Option<String> {
+    let mut a = arg.trim();
+    let quoted = a
+        .chars()
+        .next()
+        .filter(|c| (*c == '"' || *c == '\'') && a.len() > 1 && a.ends_with(*c));
+    let unescaped;
+    if let Some(q) = quoted {
+        unescaped = a[1..a.len() - 1].replace(&format!("\\{q}"), &q.to_string());
+        a = &unescaped;
+    }
+    let mut pseudo = "";
+    let mut d = a;
+    if let Some((head, rest)) = a.split_once(',') {
+        let h = head.trim().trim_start_matches(':');
+        if !h.is_empty()
+            && h.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-')
+            && rest.contains(':')
+        {
+            pseudo = head.trim();
+            d = rest;
+        }
+    }
+    let (name, value) = d.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut v = value.trim();
+    let vq = v
+        .chars()
+        .next()
+        .filter(|c| (*c == '"' || *c == '\'') && v.len() > 1 && v.ends_with(*c));
+    let vu;
+    if let Some(q) = vq {
+        vu = v[1..v.len() - 1].replace(&format!("\\{q}"), &q.to_string());
+        v = &vu;
+    }
+    // Already a `/regex/flags`: nothing to translate.
+    if let Some(rest) = v.strip_prefix('/') {
+        if let Some(end) = rest.rfind('/') {
+            if end > 0
+                && rest[end + 1..]
+                    .bytes()
+                    .all(|c| matches!(c, b'i' | b'm' | b'u'))
+            {
+                return None;
+            }
+        }
+    }
+    let mut re = String::from("^");
+    for c in v.chars() {
+        match c {
+            '*' => re.push_str(".*"),
+            '.' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\' => {
+                re.push('\\');
+                re.push(c);
+            }
+            _ => re.push(c),
+        }
+    }
+    re.push('$');
+    let head = if pseudo.is_empty() {
+        String::new()
+    } else {
+        format!("{pseudo}, ")
+    };
+    Some(format!("{head}{name}: /{re}/i"))
+}
+
+fn balanced_parens(s: &str) -> bool {
+    let (mut depth, mut it) = (0i32, s.chars());
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => {
+                it.next();
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if "\\.*+?()|[]{}^$/".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `ag`: the list is AdGuard's (see [`ConvertOptions::adguard_syntax`]).
+fn cosmetic_rule(t: &str, c: &Cosmetic<'_>, ag: bool) -> Rule {
     if c.has_location_modifiers() {
         return Rule::Ext(ExtRule::new(ExtKind::CosmeticLocation, t));
     }
@@ -1014,11 +1680,66 @@ fn cosmetic_rule(t: &str, c: &Cosmetic<'_>) -> Rule {
     if c.is_location() {
         return Rule::Ext(ExtRule::new(ExtKind::CosmeticLocation, t));
     }
-    cosmetic_rule_inner(t, c)
+    cosmetic_rule_inner(t, c, ag, false)
 }
 
-fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
+/// `raw_form`: the body is already in the form to emit (no AdGuard rewrite).
+fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>, ag: bool, raw_form: bool) -> Rule {
     let exception = c.sep.starts_with("#@");
+    // AdGuard's old attribute form (`[-ext-has="x"]`) becomes `:has(x)` before anything else looks at the rule.
+    if matches!(
+        c.sep,
+        "##" | "#@#" | "#?#" | "#@?#" | "#$#" | "#@$#" | "#$?#" | "#@$?#"
+    ) && !c.body.starts_with('^')
+    {
+        if let Some(body) = legacy_ext_to_pseudo(c.body) {
+            let t2 = format!("{}{}{}{body}", c.prefix, c.domains, c.sep);
+            let c2 = Cosmetic {
+                domains: c.domains,
+                sep: c.sep,
+                body: &body,
+                modifiers: c.modifiers.clone(),
+                prefix: c.prefix,
+            };
+            return match cosmetic_rule_inner(&t2, &c2, ag, raw_form) {
+                Rule::Emit(r, _) => Rule::Emit(r, true),
+                o => o,
+            };
+        }
+    }
+    // AdGuard's `:xpath` and `:matches-css` mean something else than uBO's. The rewrite is written
+    // into the rule so every later stage sees one meaning. It applies to the extended-CSS
+    // separators (`#?#` family: AdGuard syntax by itself) and, in an AdGuard list, to `##` too
+    // (AdGuard lists write most extended rules that way). An exception names a rule by its text,
+    // and the rule it cancels may stand in either form (AdGuard's rewritten, uBO's as written, or
+    // in a user's list typed against the original), so an exception is emitted in both.
+    let ext_sep = matches!(c.sep, "#?#" | "#@?#" | "#$?#" | "#@$?#");
+    if !raw_form && !c.body.starts_with('^') && (ext_sep || ag || exception) {
+        if let Some(body) = ag_semantics(c.body) {
+            let t2 = format!("{}{}{}{body}", c.prefix, c.domains, c.sep);
+            let c2 = Cosmetic {
+                domains: c.domains,
+                sep: c.sep,
+                body: &body,
+                modifiers: c.modifiers.clone(),
+                prefix: c.prefix,
+            };
+            let rewritten = cosmetic_rule_inner(&t2, &c2, ag, true);
+            if !exception {
+                return match rewritten {
+                    Rule::Emit(r, _) => Rule::Emit(r, true),
+                    o => o,
+                };
+            }
+            return match (rewritten, cosmetic_rule_inner(t, c, ag, true)) {
+                (Rule::Emit(mut a, _), Rule::Emit(b, _)) => {
+                    a.extend(b);
+                    Rule::Emit(a, true)
+                }
+                (r, _) => r,
+            };
+        }
+    }
     if let Some(hosts) = c.plain_modifier_domains() {
         // `[$domain=a.com|b.com]##sel` is `a.com,b.com##sel`.
         let t2 = format!("{hosts}{}{}", c.sep, c.body);
@@ -1029,7 +1750,7 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
             modifiers: Vec::new(),
             prefix: "",
         };
-        return match cosmetic_rule(&t2, &c2) {
+        return match cosmetic_rule(&t2, &c2, ag) {
             Rule::Emit(r, _) => Rule::Emit(r, true),
             o => o,
         };
@@ -1045,8 +1766,20 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
         },
         "#$#" | "#@$#" | "#$?#" | "#@$?#" => {
             let body = c.body.trim();
+            // `#$#` is AdGuard's CSS injection (`sel { style }`) or an ABP snippet (`name args`).
+            let css = c.sep.contains('?') || is_css_injection(body);
             match (body.find('{'), body.ends_with('}')) {
-                (Some(open), true) => {
+                // The engine's `:style()` cannot carry an at-rule: a media-query block goes to
+                // the extended rules, which apply the style under the query in the page.
+                (Some(_), true)
+                    if css
+                        && body
+                            .get(..6)
+                            .is_some_and(|h| h.eq_ignore_ascii_case("@media")) =>
+                {
+                    ext(ExtKind::ExtendedCss)
+                }
+                (Some(open), true) if css => {
                     let sel = body[..open].trim();
                     let style = body[open + 1..body.len() - 1].trim().trim_end_matches(';');
                     let sep = if exception { "#@#" } else { "##" };
@@ -1057,7 +1790,8 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
                     };
                     Rule::Emit(vec![format!("{}{sep}{sel}{action}", c.domains)], true)
                 }
-                _ => ext(ExtKind::Snippet),
+                _ if c.sep.contains('?') => ext(ExtKind::Snippet),
+                _ => snippet_rule(t, c, exception),
             }
         }
         "#%#" | "#@%#" => {
@@ -1070,19 +1804,52 @@ fn cosmetic_rule_inner(t: &str, c: &Cosmetic<'_>) -> Rule {
                 return ext(ExtKind::JsInject);
             };
             let args = split_args(inner);
-            let Some(ubo) = args.first().and_then(|n| ubo_scriptlet_name(n)) else {
+            let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+            let Some(target) = args.first().and_then(|n| scriptlet_target(n, &rest)) else {
                 return ext(ExtKind::Scriptlet);
             };
-            let mut call = ubo.to_string();
-            for a in &args[1..] {
-                call.push_str(", ");
-                call.push_str(&a.replace(',', "\\,"));
-            }
+            let call = match crate::formats::scriptlet_call_text(&target, &args[1..]) {
+                Ok(c) => c,
+                Err(e) => return Rule::Error(e),
+            };
             let sep = if exception { "#@#" } else { "##" };
             Rule::Emit(vec![format!("{}{sep}+js({call})", c.domains)], true)
         }
         _ => Rule::Emit(vec![t.to_string()], false),
     }
+}
+
+/// An Adblock Plus snippet rule (`domain#$#name arg...; name2 arg...`): every call that maps to a
+/// scriptlet (`snippet_target`) becomes its own `+js()` rule, which then follows that scriptlet's
+/// own trust requirement; the calls nothing implements are handed off as an ABP snippet rule.
+fn snippet_rule(t: &str, c: &Cosmetic<'_>, exception: bool) -> Rule {
+    let calls = match parse_abp_snippets(c.body) {
+        Ok(v) if v.is_empty() => return Rule::Error("empty snippet"),
+        Ok(v) => v,
+        Err(e) => return Rule::Error(e),
+    };
+    let sep = if exception { "#@#" } else { "##" };
+    let (mut emit, mut left) = (Vec::new(), Vec::new());
+    for call in &calls {
+        let translated = crate::formats::translate_snippet_args(&call.name, &call.args)
+            .ok()
+            .and_then(|args| snippet_target(&call.name, &args).map(|t| (t, args)));
+        match translated {
+            Some((target, args)) => match crate::formats::scriptlet_call_text(&target, &args) {
+                Ok(text) => emit.push(format!("{}{sep}+js({text})", c.domains)),
+                Err(e) => return Rule::Error(e),
+            },
+            None => left.push(call.raw.as_str()),
+        }
+    }
+    if emit.is_empty() {
+        return Rule::Ext(ExtRule::new(ExtKind::Snippet, t));
+    }
+    if left.is_empty() {
+        return Rule::Emit(emit, true);
+    }
+    let rest = format!("{}{}{}", c.domains, c.sep, left.join("; "));
+    Rule::Split(emit, ExtRule::new(ExtKind::Snippet, &rest))
 }
 
 /// `rule` as an exception (`@@...` / `#@#`).
@@ -1104,7 +1871,13 @@ fn to_exception(rule: &str) -> String {
 }
 
 /// Convert one preprocessed line. `None` for blanks, comments and headers.
+#[cfg(test)]
 pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
+    convert_line_with(raw, allowlist, false)
+}
+
+/// [`convert_line`] for a list of AdGuard syntax (`ag`, see [`ConvertOptions::adguard_syntax`]).
+pub(crate) fn convert_line_with(raw: &str, allowlist: bool, ag: bool) -> Option<Rule> {
     let t = raw.trim();
     if t.is_empty() || t.starts_with('!') {
         return None;
@@ -1117,7 +1890,7 @@ pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
         return None; // `# comment`
     }
     let rule = match cosmetic {
-        Some(c) => cosmetic_rule(t, &c),
+        Some(c) => cosmetic_rule(t, &c, ag),
         None => network_rule(t),
     };
     Some(match rule {
@@ -1128,8 +1901,53 @@ pub(crate) fn convert_line(raw: &str, allowlist: bool) -> Option<Rule> {
             e.raw = to_exception(&e.raw);
             Rule::Ext(e)
         }
+        Rule::Split(rules, mut e) if allowlist => {
+            e.raw = to_exception(&e.raw);
+            Rule::Split(rules.iter().map(|r| to_exception(r)).collect(), e)
+        }
         r => r,
     })
+}
+
+/// Rules shorter than 4 characters are incorrect and ignored (AdGuard KB, "Basic rules": "Rules
+/// shorter than 4 characters are considered incorrect and will be ignored"). It sits in the
+/// section on network rules, so cosmetic rules are not held to it; it is AdGuard's, so only
+/// raw AdGuard lists are.
+pub(crate) const MIN_ADGUARD_RULE_LEN: usize = 4;
+
+/// tsurlfilter's `NetworkRule.isTooGeneral`: no modifiers and a pattern (the rule without `@@` and
+/// `$options`) shorter than 4 JavaScript characters, that is UTF-16 code units.
+fn is_too_general(rule: &str) -> bool {
+    let (pattern, modifiers) = split_options(rule);
+    let pattern = pattern.strip_prefix("@@").unwrap_or(pattern);
+    modifiers.is_none() && pattern.encode_utf16().count() < MIN_ADGUARD_RULE_LEN
+}
+
+/// [`convert_line_with`] under the rules of the list's origin (`ag`: see
+/// [`ConvertOptions::adguard_syntax`]).
+pub(crate) fn convert_line_in(
+    raw: &str,
+    allowlist: bool,
+    origin: Origin,
+    ag: bool,
+) -> Option<Rule> {
+    let t = raw.trim();
+    if origin == Origin::AdguardRaw
+        && !t.is_empty()
+        && !t.starts_with('!')
+        && !t.starts_with('#')
+        && !t.starts_with('[')
+        && split_cosmetic(t).is_none()
+        && is_too_general(t)
+    {
+        return Some(Rule::Error("rule shorter than 4 characters"));
+    }
+    convert_line_with(raw, allowlist, ag)
+}
+
+#[cfg(test)]
+pub(crate) fn convert_line_for(raw: &str, allowlist: bool, origin: Origin) -> Option<Rule> {
+    convert_line_in(raw, allowlist, origin, false)
 }
 
 pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
@@ -1141,15 +1959,27 @@ pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
         0,
         &mut { MAX_INCLUDES },
         None,
-        opts.trusted,
+        PreTokens::new(opts.origin, opts.trusted),
+        &mut true,
         &mut lines,
         None,
     );
     for (line_no, raw) in lines {
-        let Some(rule) = convert_line(raw, opts.allowlist) else {
+        let Some(rule) = convert_line_in(raw, opts.allowlist, opts.origin, opts.adguard_syntax)
+        else {
             continue;
         };
         match rule {
+            Rule::Split(rules, e) => {
+                out.stats.translated += 1;
+                for r in rules {
+                    out.buf.push_str(&r);
+                    out.buf.push('\n');
+                    out.stats.converted += 1;
+                }
+                out.stats.ext(e.kind);
+                out.ext.push(e);
+            }
             Rule::Emit(rules, translated) => {
                 if translated {
                     out.stats.translated += 1;
@@ -1184,7 +2014,164 @@ mod tests {
             None => "skip".into(),
             Some(Rule::Emit(r, _)) => format!("emit:{}", r.join("\n")),
             Some(Rule::Ext(e)) => format!("ext:{}", e.kind.as_str()),
+            Some(Rule::Split(r, e)) => format!("split:{}|{}", r.join("\n"), e.raw),
             Some(Rule::Error(e)) => format!("err:{e}"),
+        }
+    }
+
+    #[test]
+    fn old_ext_has_attr() {
+        // Every legacy name becomes its pseudo-class; rule and exception alike.
+        let cases = [
+            (r#"a.com##div[-ext-has=".ad"]"#, "a.com##div:has(.ad)"),
+            (
+                r#"a.com#?#div[-ext-has='a[href="x"]']"#,
+                r#"a.com#?#div:has(a[href="x"])"#,
+            ),
+            (
+                r#"a.com#?#p[-ext-contains="Sponsored"]"#,
+                "a.com#?#p:has-text(Sponsored)",
+            ),
+            (
+                r#"a.com#?#p[-ext-contains="/ad\d+/"]"#,
+                r"a.com#?#p:has-text(/ad\d+/)",
+            ),
+            (r#"a.com#?#p[-ext-has-text="x"]"#, "a.com#?#p:has-text(x)"),
+            (
+                r#"a.com#?#div[-ext-matches-css="background-image: url(data:*)"]"#,
+                r"a.com#?#div:matches-css(background-image: /^url\(data:.*\)$/i)",
+            ),
+            (
+                r#"a.com#?#div[-ext-matches-css-before="content: x"]"#,
+                "a.com#?#div:matches-css-before(content: /^x$/i)",
+            ),
+            (
+                r#"a.com#?#div[-ext-matches-css-after="content: x"]"#,
+                "a.com#?#div:matches-css-after(content: /^x$/i)",
+            ),
+            // Several in a row, with CSS between.
+            (
+                r#"a.com#?#div[-ext-has=".a"] > span[-ext-contains="b"]"#,
+                "a.com#?#div:has(.a) > span:has-text(b)",
+            ),
+            (r#"a.com#@#div[-ext-has=".ad"]"#, "a.com#@#div:has(.ad)"),
+            (r#"a.com#@?#div[-ext-has=".ad"]"#, "a.com#@?#div:has(.ad)"),
+            // A stray parenthesis in plain text becomes a regex that matches the same text.
+            (
+                r#"a.com#?#p[-ext-contains="a(b"]"#,
+                r"a.com#?#p:has-text(/a\(b/)",
+            ),
+            // An escaped quote of the wrapping kind.
+            (
+                r#"a.com#?#p[-ext-contains="say \"hi\""]"#,
+                r#"a.com#?#p:has-text(say "hi")"#,
+            ),
+        ];
+        for (raw, want) in cases {
+            let got = routed(raw);
+            let got = got.strip_prefix("emit:").unwrap_or(&got);
+            assert_eq!(got, want, "{raw}");
+        }
+        // The rewritten rule still counts as translated.
+        assert!(matches!(
+            convert_line(r#"a.com##div[-ext-has=".ad"]"#, false),
+            Some(Rule::Emit(_, true))
+        ));
+    }
+
+    #[test]
+    fn adguard_syntax_keeps_adguard_semantics() {
+        let cases = [
+            // AdGuard: wildcard values are case-insensitive, no target is the body.
+            (
+                "a.com#?#div:matches-css(content: *AD*)",
+                "a.com#?#div:matches-css(content: /^.*AD.*$/i)",
+            ),
+            (
+                r#"a.com#?#div:matches-css(before, content: "x*")"#,
+                "a.com#?#div:matches-css(before, content: /^x.*$/i)",
+            ),
+            (
+                "a.com#?#div:matches-css(content: /^AD$/)",
+                "a.com#?#div:matches-css(content: /^AD$/)",
+            ),
+            ("a.com#?#:xpath(//div)", "a.com#?#body:xpath(//div)"),
+            // An exception is emitted in both forms: the rule it cancels may stand in either.
+            (
+                "a.com#@?#:xpath(//div)",
+                "a.com#@?#body:xpath(//div)\na.com#@?#:xpath(//div)",
+            ),
+            ("a.com#?#div:xpath(//a)", "a.com#?#div:xpath(//a)"),
+            (
+                "a.com#$?#:xpath(//div) { remove: true }",
+                "a.com##body:xpath(//div):remove()",
+            ),
+            // uBO syntax is untouched.
+            (
+                "a.com##div:matches-css(content: *AD*)",
+                "a.com##div:matches-css(content: *AD*)",
+            ),
+            ("a.com##:xpath(//div)", "a.com##:xpath(//div)"),
+        ];
+        for (raw, want) in cases {
+            let got = routed(raw);
+            let got = got.strip_prefix("emit:").unwrap_or(&got);
+            assert_eq!(got, want, "{raw}");
+        }
+    }
+
+    /// In an AdGuard list `##` rules read as AdGuard writes them; elsewhere they keep uBO's meaning.
+    /// Exceptions of either separator match the rule in both forms, whatever list they are in.
+    #[test]
+    fn adguard_lists_and_exceptions_in_both_forms() {
+        let emit = |raw: &str, ag: bool| match convert_line_with(raw, false, ag) {
+            Some(Rule::Emit(r, _)) => r.join("\n"),
+            _ => panic!("{raw}: not an emitted rule"),
+        };
+        let raw = "a.com##div:matches-css(content: *AD*)";
+        let rewritten = "a.com##div:matches-css(content: /^.*AD.*$/i)";
+        assert_eq!(emit(raw, false), raw, "uBO list: as written");
+        assert_eq!(
+            emit(raw, true),
+            rewritten,
+            "AdGuard list: AdGuard's meaning"
+        );
+        assert_eq!(
+            emit("a.com##:xpath(//div)", true),
+            "a.com##body:xpath(//div)"
+        );
+        assert_eq!(emit("a.com##:xpath(//div)", false), "a.com##:xpath(//div)");
+        // `#@#` and `#@?#`, in any list: the rewritten and the written form.
+        for sep in ["#@#", "#@?#"] {
+            for ag in [false, true] {
+                let ex = format!("a.com{sep}div:matches-css(content: *AD*)");
+                assert_eq!(
+                    emit(&ex, ag),
+                    format!("a.com{sep}div:matches-css(content: /^.*AD.*$/i)\n{ex}"),
+                    "{sep} ag={ag}"
+                );
+            }
+        }
+        // Nothing to rewrite: one line, as before.
+        assert_eq!(emit("a.com#@#.ad", true), "a.com#@#.ad");
+        assert_eq!(emit("a.com##.ad", true), "a.com##.ad");
+    }
+
+    #[test]
+    fn ext_class_name_untouched() {
+        for sel in [
+            "div.x-ext-has",
+            ".-ext-has",
+            "div.foo-ext-contains > a",
+            r#"div[class*="-ext-has"]"#,
+            r#"div[data-x="[-ext-has='a']"]"#,
+            "div[-ext-unknown=\"x\"]",
+            "div[-ext-has]",
+            r#"a:has-text("[-ext-has='x']")"#,
+        ] {
+            assert_eq!(legacy_ext_to_pseudo(sel), None, "{sel}");
+            let raw = format!("a.com##{sel}");
+            assert!(!routed(&raw).contains(":has("), "{raw} -> {}", routed(&raw));
         }
     }
 
@@ -1721,6 +2708,322 @@ mod tests {
         assert_eq!(c(true), c(false));
     }
 
+    /// Active lines of `list` for a list of `origin`.
+    fn active(list: &str, origin: Origin, trusted: bool) -> Vec<String> {
+        preprocess_and_meta_for(list, &HashMap::new(), trusted, origin)
+            .0
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    // Real text from uBO's filters.min.txt.
+    const IPADDRESS: &str = "!#if cap_ipaddress\n\
+        *$strict3p,ipaddress=0.0.0.0,domain=~0.0.0.0|~127.0.0.1|~[::1]|~[::]|~local|~localhost\n\
+        !#endif\n";
+    const CHROMIUM: &str =
+        "||vidtech.cbsinteractive.com^*/tracking/$script,redirect=noop.js,important\n\
+        !#if env_chromium\n\
+        ||carsensor.net/usedcar/modules/clicklog_$xhr,1p,important,redirect=noop.txt\n\
+        !#endif\n\
+        /analytics/analytics.$~xmlhttprequest,3p\n";
+    const FIREFOX: &str = "!#if env_firefox\n\
+        forum.blu-ray.com##a[href][onclick*=\"this.href\"]:remove-attr(/^on(?:click|contextmenu|mouseover)$/)\n\
+        !#else\n\
+        forum.blu-ray.com##+js(ra, onclick|oncontextmenu|onmouseover, a[href][onclick*=\"this.href\"], stay)\n\
+        !#endif\n";
+    // Real text from AdGuard's base filter (hints kept in the raw source).
+    const AG_HINTS: &str = "!+ NOT_PLATFORM(windows, mac, android, cli)\n\
+        kinopoisk.ru##.block_social\n\
+        !+ NOT_PLATFORM(windows, mac, android, cli)\n\
+        !+ PLATFORM(ext_ublock)\n\
+        @@||rpc.meituan.com/api/foodorder$removeparam,xhr,domain=awp.meituan.com\n\
+        !+ NOT_OPTIMIZED PLATFORM(ext_ff, ext_opera, ios, ext_android_cb, ext_ublock)\n\
+        popsugar.com,popsugar.com.au,popsugar.co.uk#@##_evidon_banner\n\
+        !+ PLATFORM(windows, mac, android, cli, ext_chromium, ext_ff, ext_opera)\n\
+        ||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=noopjs,important,domain=radiotunes.com\n\
+        ||plain.example^\n";
+
+    #[test]
+    fn ubo_cap_ipaddress_on() {
+        assert_eq!(active(IPADDRESS, Origin::Ubo, false).len(), 1);
+        assert!(active(IPADDRESS, Origin::AdguardRaw, false).is_empty());
+    }
+
+    #[test]
+    fn env_chromium_block_active() {
+        let got = active(CHROMIUM, Origin::Ubo, false);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[1].starts_with("||carsensor.net"));
+        assert_eq!(active(CHROMIUM, Origin::AdguardRaw, false).len(), 2);
+    }
+
+    #[test]
+    fn firefox_else_branch_applies_to_chromium() {
+        let got = active(FIREFOX, Origin::Ubo, false);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("+js(ra,"), "{got:?}");
+        // uBO maps AdGuard's browser tokens to the flavour: chromium and opera are true here.
+        let ag = "!#if adguard_ext_chromium\na\n!#endif\n!#if adguard_ext_opera\nb\n!#endif\n\
+                  !#if adguard_ext_firefox\nc\n!#endif\n!#if adguard\nd\n!#endif\n\
+                  !#if env_mobile || env_mv3 || ext_ubol || env_safari\ne\n!#endif\n";
+        assert_eq!(active(ag, Origin::Ubo, false), ["a", "b"]);
+    }
+
+    #[test]
+    fn raw_ag_list_sees_adguard_app_cli() {
+        let list = "!#if adguard_app_cli\ncli\n!#endif\n!#if adguard\nag\n!#endif\n\
+                    !#if ext_ublock\nubo\n!#endif\n!#if adguard_app_windows\nwin\n!#endif\n\
+                    !#if adguard && !adguard_ext_chromium\nnot_ext\n!#endif\n\
+                    !#if cap_html_filtering\nhtml\n!#endif\n!#if env_chromium\nchrome\n!#endif\n";
+        assert_eq!(
+            active(list, Origin::AdguardRaw, true),
+            ["cli", "ag", "not_ext", "html"]
+        );
+        assert!(!active(list, Origin::AdguardRaw, false).contains(&"html".to_string()));
+    }
+
+    #[test]
+    fn raw_ag_platform_hint() {
+        let got = active(AG_HINTS, Origin::AdguardRaw, false);
+        // Dropped: NOT_PLATFORM(.. cli), the stacked NOT_PLATFORM + PLATFORM(ext_ublock), and
+        // PLATFORM(ext_ff, .., ext_ublock). Kept: PLATFORM(.. cli ..) and the unhinted rule
+        // (a hint covers the next rule line only).
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].starts_with("||pagead2"));
+        assert_eq!(got[1], "||plain.example^");
+        // `corelibs` stands for windows, mac, cli, android.
+        assert_eq!(
+            active(
+                "!+ PLATFORM(corelibs)\na\n!+ NOT_PLATFORM(corelibs)\nb\n",
+                Origin::AdguardRaw,
+                false
+            ),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn compiled_build_hints_ignored() {
+        let compiled = Origin::of_url(
+            "https://filters.adtidy.org/extension/ublock/filters/2_without_easylist.txt",
+        );
+        assert_eq!(compiled, Origin::Ubo);
+        let rules = |o, trusted| {
+            let all = active(AG_HINTS, o, trusted);
+            all.into_iter().filter(|l| !l.starts_with('!')).count()
+        };
+        assert_eq!(rules(compiled, false), 5);
+        // Same for a uBO-origin list that happens to carry a hint.
+        assert_eq!(rules(Origin::Ubo, true), 5);
+        assert_eq!(rules(Origin::AdguardRaw, false), 2);
+    }
+
+    const HTML_BLOCK: &str = "!#if cap_html_filtering\n\
+        farmersjournal.ie##^script:has-text(/detect|FingerprintJS/)\n\
+        !#else\n\
+        farmersjournal.ie##+js(rmnt, script, /detect|FingerprintJS/)\n\
+        !#endif\n";
+
+    #[test]
+    fn raw_ag_cap_html_follows_trust() {
+        for origin in [Origin::Ubo, Origin::AdguardRaw] {
+            let trusted = active(HTML_BLOCK, origin, true);
+            assert!(trusted[0].contains("##^script"), "{origin:?} {trusted:?}");
+            assert_eq!(trusted.len(), 1);
+            let untrusted = active(HTML_BLOCK, origin, false);
+            assert!(
+                untrusted[0].contains("+js(rmnt"),
+                "{origin:?} {untrusted:?}"
+            );
+            assert_eq!(untrusted.len(), 1);
+        }
+    }
+
+    fn rules_of(lines: Vec<String>) -> Vec<String> {
+        lines
+            .into_iter()
+            .filter(|l| !l.is_empty() && !l.starts_with('!'))
+            .collect()
+    }
+
+    #[test]
+    fn hint_applies_to_the_line_right_after_it_only() {
+        let ag = |t: &str| rules_of(active(t, Origin::AdguardRaw, false));
+        // A comment or blank line between hint and rule cancels it (FiltersCompiler reads
+        // `rules[i - 1]`), and a hint covers one line.
+        assert_eq!(ag("!+ NOT_PLATFORM(cli)\n! note\na\n"), ["a"]);
+        assert_eq!(ag("!+ NOT_PLATFORM(cli)\n\na\n"), ["a"]);
+        assert_eq!(ag("!+ NOT_PLATFORM(cli)\na\nb\n"), ["b"]);
+        // Only the last of stacked hints counts.
+        assert_eq!(ag("!+ NOT_PLATFORM(cli)\n!+ PLATFORM(cli)\na\n"), ["a"]);
+        assert!(ag("!+ PLATFORM(cli)\n!+ NOT_PLATFORM(cli)\na\n").is_empty());
+        // Several PLATFORM lists on one hint are a union.
+        assert_eq!(ag("!+ PLATFORM(ios) PLATFORM(cli)\na\n"), ["a"]);
+    }
+
+    #[test]
+    fn hint_skips_directives_and_inactive_lines_like_the_compiler() {
+        let ag = |t: &str| rules_of(active(t, Origin::AdguardRaw, false));
+        // Conditions are resolved first: a hint before a resolved `!#if` meets the rule inside.
+        assert!(ag("!+ NOT_PLATFORM(cli)\n!#if adguard\na\n!#endif\nb\n") == ["b"]);
+        // The inactive rule is gone, so the hint reaches the next active one.
+        assert_eq!(
+            ag("!+ NOT_PLATFORM(cli)\n!#if ext_ublock\nx\n!#endif\na\nb\n"),
+            ["b"]
+        );
+        // A hint inside an inactive branch is discarded with it and never leaks past `!#endif`.
+        assert_eq!(
+            ag("!#if ext_ublock\n!+ NOT_PLATFORM(cli)\nx\n!#endif\na\n"),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn hint_before_include_reaches_the_included_first_rule() {
+        let inc = HashMap::from([("inc.txt".to_string(), "i1\ni2\n".to_string())]);
+        let run = |t: &str| {
+            let (text, _) = preprocess_and_meta_for(t, &inc, false, Origin::AdguardRaw);
+            text.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        // The compiler splices the include first, so the hint sits right before `i1`.
+        assert_eq!(
+            rules_of(run("!+ NOT_PLATFORM(cli)\n!#include inc.txt\nafter\n")),
+            ["i2", "after"]
+        );
+    }
+
+    #[test]
+    fn ubo_unknown_token_keeps_both_branches() {
+        // uBO `splitter`: an unknown expression is neither discarded nor taken.
+        let both = "!#if env_newthing\nyes\n!#else\nelse\n!#endif\nafter\n";
+        assert_eq!(active(both, Origin::Ubo, false), ["yes", "else", "after"]);
+        // Also nested in a branch that is itself inactive.
+        let nested = "!#if env_firefox\n!#if env_newthing\nn\n!#endif\n!#endif\n";
+        assert!(active(nested, Origin::Ubo, false).is_empty());
+        // Unknown `cap_*` is known-false; `!` of an unknown stays unknown.
+        assert_eq!(
+            active(
+                "!#if cap_future\na\n!#else\nb\n!#endif\n",
+                Origin::Ubo,
+                false
+            ),
+            ["b"]
+        );
+        assert_eq!(
+            active(
+                "!#if !env_newthing\na\n!#else\nb\n!#endif\n",
+                Origin::Ubo,
+                false
+            ),
+            ["a", "b"]
+        );
+        // uBO evaluates left to right and only an unknown first token can be absorbed.
+        let case = |e: &str| {
+            active(
+                &format!("!#if {e}\na\n!#else\nb\n!#endif\n"),
+                Origin::Ubo,
+                false,
+            )
+        };
+        assert_eq!(case("env_newthing || ext_ublock"), ["a"]);
+        assert_eq!(case("env_newthing || env_firefox"), ["b"]);
+        assert_eq!(case("ext_ublock || env_newthing"), ["a", "b"]);
+        assert_eq!(case("(ext_ublock && env_chromium)"), ["a"]);
+        assert_eq!(case("ext_ublock && !env_chromium"), ["b"]);
+        assert_eq!(case("ext_ublock &&env_chromium"), ["a", "b"]);
+    }
+
+    #[test]
+    fn raw_ag_unknown_token_is_false() {
+        // FiltersDownloader `resolveConditionConstant`: anything not defined is false.
+        let t = "!#if env_newthing\nyes\n!#else\nelse\n!#endif\n";
+        assert_eq!(active(t, Origin::AdguardRaw, false), ["else"]);
+    }
+
+    #[test]
+    fn syntax_family_of_url_table() {
+        // `/extension/ublock/` is AdGuard's translation to uBO syntax; the other product builds and
+        // raw sources are AdGuard syntax. Evidence: the same filter 2 in both builds holds
+        // `site##sel:matches-css(...)` (ublock) where chromium has `site#?#sel:matches-css(...)`.
+        let cases = [
+            ("https://filters.adtidy.org/extension/ublock/filters/2.txt", false),
+            ("https://filters.adtidy.org/extension/ublock/filters/3.txt", false),
+            ("https://filters.adtidy.org/extension/chromium/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/chromium/filters/3.txt", true),
+            ("https://filters.adtidy.org/extension/firefox/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/edge/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/opera/filters/2.txt", true),
+            ("https://filters.adtidy.org/extension/safari/filters/2.txt", true),
+            ("https://filters.adtidy.org/windows/filters/2.txt", true),
+            ("https://filters.adtidy.org/mac/filters/2.txt", true),
+            ("https://filters.adtidy.org/android/filters/2.txt", true),
+            ("https://filters.adtidy.org/ios/filters/2.txt", true),
+            ("https://filters.adtidy.org/cli/filters/2.txt", true),
+            ("https://filters.adtidy.org/", false),
+            ("https://filters.adtidy.org/extension/", false),
+            ("https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/BaseFilter/sections/adservers.txt", true),
+            ("https://filters.adguard.com/filters/2.txt", true),
+            ("https://easylist.to/easylist/easylist.txt", false),
+            ("https://ublockorigin.github.io/uAssets/filters/filters.min.txt", false),
+            ("https://example.com/filters.adtidy.org/windows/filters/2.txt", false),
+            ("https://filters.adtidy.org.evil.test/windows/filters/2.txt", false),
+            ("https://evil.test\\@filters.adtidy.org/windows/filters/2.txt", false),
+            ("file:///extension/chromium/filters/2.txt", false),
+            ("not a url", false),
+        ];
+        for (url, want) in cases {
+            assert_eq!(url_is_adguard_syntax(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn origin_of_url_table() {
+        use Origin::{AdguardRaw as Ag, Ubo};
+        let cases = [
+            // The catalogue (crates/list-service/assets/catalogue/filters.json).
+            ("https://easylist.to/easylist/easylist.txt", Ubo),
+            ("https://easylist-downloads.adblockplus.org/easyprivacy.txt", Ubo),
+            ("https://ublockorigin.github.io/uAssets/filters/filters.min.txt", Ubo),
+            ("https://filters.adtidy.org/extension/ublock/filters/2_without_easylist.txt", Ubo),
+            ("https://filters.adtidy.org/extension/ublock/filters/3.txt", Ubo),
+            ("https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt", Ubo),
+            ("https://raw.githubusercontent.com/metril/argus-lists/main/filters/argus-base.txt", Ubo),
+            ("https://secure.fanboy.co.nz/fanboy-social.txt", Ubo),
+            // Raw AdGuard sources a user may add.
+            ("https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/BaseFilter/sections/adservers.txt", Ag),
+            ("https://raw.githubusercontent.com/adguardteam/AdGuardSDNSFilter/master/Filters/filter.txt", Ag),
+            ("https://github.com/AdguardTeam/AdguardFilters/raw/master/SpywareFilter/sections/tracking_servers.txt", Ag),
+            ("https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt", Ag),
+            ("https://filters.adguard.com/filters/2.txt", Ag),
+            ("https://cdn.adguard.org/public/Adguard/Filters/filter_2.txt", Ag),
+            // Compiled AdGuard builds and look-alikes are not raw.
+            ("https://filters.adtidy.org/windows/filters/2.txt", Ubo),
+            ("https://raw.githubusercontent.com/notadguardteam/x/master/a.txt", Ubo),
+            ("https://example.com/adguard.com/list.txt", Ubo),
+            ("https://notadguard.com/list.txt", Ubo),
+            ("https://cdn.jsdelivr.net/gh/AdguardTeam/AdguardFilters@master/BaseFilter/sections/adservers.txt", Ag),
+            ("https://cdn.jsdelivr.net/gh/someone/AdguardFilters@master/a.txt", Ubo),
+            ("https://cdn.jsdelivr.net/npm/AdguardTeam/a.txt", Ubo),
+            // Hostile spellings: the request goes to the real host the URL parser finds.
+            ("https://evil.test\\@raw.githubusercontent.com/AdguardTeam/x", Ubo),
+            ("https://evil.test?@raw.githubusercontent.com/AdguardTeam/x", Ubo),
+            ("https://evil.test#@raw.githubusercontent.com/AdguardTeam/x", Ubo),
+            ("https://raw.githubusercontent.com@evil.test/AdguardTeam/x", Ubo),
+            ("https://raw.githubusercontent.com:pw@evil.test/AdguardTeam/x", Ubo),
+            ("https://raw.githubusercontent.com.evil.test/AdguardTeam/x", Ubo),
+            ("https://evil.test/https://raw.githubusercontent.com/AdguardTeam/x", Ubo),
+            ("https://evil.test/?u=https://filters.adguard.com/x", Ubo),
+            ("https://evil.test@filters.adguard.com/x", Ag),
+            ("ftp://filters.adguard.com/x", Ubo),
+            ("https://RAW.GithubUserContent.com/AdguardTeam/x", Ag),
+            ("not a url", Ubo),
+        ];
+        for (url, want) in cases {
+            assert_eq!(Origin::of_url(url), want, "{url}");
+        }
+    }
+
     #[test]
     fn regex_end_anchor_rewrite_counts_backslashes() {
         // Odd run: `\$` is a literal dollar, left alone. Even run: a real anchor.
@@ -1776,5 +3079,513 @@ mod tests {
             rule_domains(r"||a^$script,domain=/x,y$/|b.com"),
             vec!["/x,y$/", "b.com"]
         );
+    }
+
+    // ---- ABP snippets ---------------------------------------------------------------------
+
+    fn emitted(line: &str) -> Vec<String> {
+        match convert_line(line, false) {
+            Some(Rule::Emit(r, _)) => r,
+            _ => panic!("{line}: {}", routed(line)),
+        }
+    }
+
+    #[test]
+    fn abp_semicolon_multi() {
+        assert_eq!(
+            emitted("a.com#$#abort-on-property-read foo; abort-on-property-write bar;"),
+            [
+                "a.com##+js(abort-on-property-read, foo)",
+                "a.com##+js(abort-on-property-write, bar)"
+            ]
+        );
+        // An exception turns every call into an exception.
+        assert_eq!(
+            emitted("a.com#@$#abort-on-property-read foo; abort-on-property-write bar"),
+            [
+                "a.com#@#+js(abort-on-property-read, foo)",
+                "a.com#@#+js(abort-on-property-write, bar)"
+            ]
+        );
+        // One call nothing implements: the others still apply, it is handed off alone.
+        let Some(Rule::Split(rules, e)) = convert_line(
+            "a.com#$#abort-on-property-read foo; hide-if-contains x",
+            false,
+        ) else {
+            panic!(
+                "{}",
+                routed("a.com#$#abort-on-property-read foo; hide-if-contains x")
+            );
+        };
+        assert_eq!(rules, ["a.com##+js(abort-on-property-read, foo)"]);
+        assert_eq!(
+            (e.kind, e.raw.as_str()),
+            (ExtKind::Snippet, "a.com#$#hide-if-contains x")
+        );
+    }
+
+    #[test]
+    fn abp_quoted_args() {
+        use crate::formats::parse_abp_snippets as parse;
+        // Only `'` quotes: a `"` is an ordinary character.
+        let c = parse(r#"log 'a b' "c;d" e\;f g\ h A; log x"#).unwrap();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].args, ["a b", "\"c"]);
+        assert_eq!(c[1].name, "d\"");
+        assert_eq!(c[1].args, ["e;f", "g h", "A"]);
+        assert_eq!(c[2].args, ["x"]);
+        assert_eq!(c[0].raw, r#"log 'a b' "c"#);
+        // An empty quoted argument is an argument; `;;` and a trailing `;` are empty calls.
+        let c = parse("x ''; ;; y").unwrap();
+        assert_eq!(c[0].args, [""]);
+        assert_eq!(c[1].name, "y");
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            emitted("a.com#$#abort-current-inline-script 'a b' 'c;d'"),
+            ["a.com##+js(abort-current-script, a b, c;d)"]
+        );
+        // A comma in an argument is escaped for the engine.
+        assert_eq!(
+            emitted("a.com#$#abort-on-property-read 'a,b'"),
+            [r"a.com##+js(abort-on-property-read, a\,b)"]
+        );
+    }
+
+    #[test]
+    fn abp_snippet_parse_follows_eyeo_parse_script() {
+        use crate::formats::parse_abp_snippets as parse;
+        let args = |s: &str| parse(s).unwrap().remove(0).args;
+        // `"` is literal, so these are valid rules.
+        assert_eq!(
+            args(r#"abort-current-inline-script document.write /src="http/"#),
+            ["document.write", "/src=\"http/"]
+        );
+        assert_eq!(args(r#"abort-on-property-read "x""#), ["\"x\""]);
+        // `\n \r \t` are control characters; any other escaped character is itself.
+        assert_eq!(args(r"log 'a\nb\rc\td\qe'"), ["a\nb\rc\tdqe"]);
+        // `\u` takes exactly four characters, with `parseInt(.., 16)` semantics.
+        assert_eq!(args(r"log \u0041\u00e9"), ["A\u{e9}"]);
+        assert_eq!(args(r"log \u00g1"), ["\u{0}"]);
+        assert_eq!(args(r"log \u0x41"), ["A"]);
+        assert_eq!(args(r"log \u+041"), ["A"]);
+        assert_eq!(args(r"log x\uzzzzy"), ["xy"]);
+        // Surrogate pairs join.
+        assert_eq!(args(r"log \ud83d\ude00"), ["\u{1F600}"]);
+        // An escaped quote and an escaped backslash.
+        assert_eq!(args(r"log \' \\"), ["'", "\\"]);
+        // Quote runs may hold `;` and white space; a closed quote makes an empty argument count.
+        assert_eq!(args("log '' 'a;b'"), ["", "a;b"]);
+        assert_eq!(args("log a'b c'd"), ["ab cd"]);
+        // The appended `;` is swallowed by an open quote, escape or `\u`: only the last call goes.
+        let c = parse("log x; abort-on-property-read 'foo").unwrap();
+        assert_eq!((c.len(), c[0].name.as_str()), (1, "log"));
+        let c = parse("log x; log y\\").unwrap();
+        assert_eq!((c.len(), c[0].args.clone()), (1, vec!["x".to_string()]));
+        assert_eq!(parse("log x; log y\\u12").unwrap().len(), 1);
+        assert!(parse("log 'open").unwrap().is_empty());
+        assert_eq!(
+            emitted("a.com#$#log x; abort-on-property-read 'foo"),
+            ["a.com##+js(ag:log, x)"]
+        );
+        // A negative `\u` value is a RangeError in `String.fromCodePoint`.
+        assert!(parse(r"log \u-001").is_err());
+        // JavaScript white space separates and trims.
+        assert_eq!(args("log\u{a0}a\u{3000}b"), ["a", "b"]);
+    }
+
+    #[test]
+    fn snippet_arguments_never_break_the_converter_output() {
+        // A newline in an argument would start another rule line.
+        for body in [
+            r"log 'x\u000a##+js(set, a, b)'",
+            r"log 'x\ny'",
+            r"log 'x\u000d'",
+            "log 'x\u{2028}y'",
+            r"log \u0009",
+        ] {
+            let line = format!("a.com#$#{body}");
+            assert!(
+                routed(&line).starts_with("err:"),
+                "{body}: {}",
+                routed(&line)
+            );
+        }
+        // Arguments the engine's reader would misread are written so it reads them back.
+        assert_eq!(
+            emitted(r"a.com#$#abort-current-inline-script document.write \'ad"),
+            [r#"a.com##+js(abort-current-script, document.write, "'ad")"#]
+        );
+        // A single backslash at the end can only be written in the last argument.
+        assert_eq!(
+            emitted(r"a.com#$#abort-current-inline-script 'foo\\'"),
+            [r"a.com##+js(abort-current-script, foo\)"]
+        );
+        assert_eq!(
+            emitted(r"a.com#$#abort-current-inline-script 'foo\\\\' bar"),
+            [r"a.com##+js(abort-current-script, 'foo\\', bar)"]
+        );
+        assert!(routed(r"a.com#$#abort-current-inline-script 'foo\\' bar").starts_with("err:"));
+        assert_eq!(
+            emitted("a.com#$#abort-current-inline-script ' x '"),
+            ["a.com##+js(abort-current-script, ' x ')"]
+        );
+        // Not representable: an argument holding every quote character.
+        assert!(routed(r#"a.com#$#abort-on-property-read '\'"`'"#).starts_with("err:"));
+    }
+
+    #[test]
+    fn abp_snippet_arguments_follow_the_scriptlets_parameters() {
+        // prevent-listener: ABP's third argument is a selector, AdGuard's is `elements, <sel>`.
+        let r = emitted("a.com#$#prevent-listener click foo .ad");
+        assert_eq!(r.len(), 1);
+        assert!(r[0].ends_with("click, foo, elements, .ad)"), "{}", r[0]);
+        assert!(emitted("a.com#$#prevent-listener click")[0].ends_with("click)"));
+        assert!(emitted("a.com#$#prevent-listener click foo")[0].ends_with("click, foo)"));
+        assert_eq!(routed("a.com#$#prevent-listener"), "ext:snippet");
+        assert_eq!(
+            routed("a.com#$#prevent-listener click '' window"),
+            "ext:snippet"
+        );
+        // cookie-remover: the second argument repeats the removal every second.
+        assert!(emitted("a.com#$#cookie-remover utm")[0].ends_with("utm)"));
+        assert_eq!(routed("a.com#$#cookie-remover utm true"), "ext:snippet");
+        assert_eq!(routed("a.com#$#cookie-remover utm false"), "ext:snippet");
+        assert!(emitted("a.com#$#cookie-remover utm ''")[0].ends_with("utm)"));
+        assert_eq!(routed("a.com#$#cookie-remover"), "ext:snippet");
+        // abort-on-property-*: `setConfigurable` is not a parameter of the AdGuard scriptlet.
+        assert_eq!(
+            emitted("a.com#$#abort-on-property-read foo true"),
+            ["a.com##+js(abort-on-property-read, foo)"]
+        );
+        assert_eq!(
+            routed("a.com#$#abort-on-property-write foo false"),
+            "ext:snippet"
+        );
+        // abort-on-stack-trace: ABP has no such snippet; AdGuard's own (property, stack).
+        assert_eq!(routed("a.com#$#abort-on-stack-trace foo"), "ext:snippet");
+        assert_eq!(
+            routed("a.com#$#abort-on-stack-trace foo a b"),
+            "ext:snippet"
+        );
+        assert!(matches!(
+            convert_line("a.com#$#abort-on-stack-trace foo bar", false),
+            Some(Rule::Emit(..))
+        ));
+        // override-property-read: value keywords, and `setConfigurable` (3rd) is not `stack`.
+        for (v, set) in [
+            ("false", "false"),
+            ("true", "true"),
+            ("null", "null"),
+            ("undefined", "undefined"),
+            ("noopFunc", "noopFunc"),
+            ("emptyArray", "emptyArr"),
+            ("emptyObj", "emptyObj"),
+            ("42", "42"),
+            ("007", "7"),
+            ("''", "\"''\""),
+        ] {
+            let r = emitted(&format!("a.com#$#override-property-read x {v}"));
+            assert!(r[0].contains("set-constant"), "{v}: {r:?}");
+            assert!(r[0].ends_with(&format!("x, {set})")), "{v}: {r:?}");
+        }
+        for bad in [
+            "a.com#$#override-property-read x",
+            "a.com#$#override-property-read x falseStr",
+            "a.com#$#override-property-read x trueStr",
+            "a.com#$#override-property-read x 40000",
+            "a.com#$#override-property-read x -1",
+            "a.com#$#override-property-read x hello",
+            "a.com#$#override-property-read x true false",
+        ] {
+            assert_eq!(routed(bad), "ext:snippet", "{bad}");
+        }
+        assert!(emitted("a.com#$#override-property-read x true true")[0].ends_with("x, true)"));
+        // json-prune: paths and needles are space lists in both; the stack is a needle list in ABP.
+        assert!(emitted("a.com#$#json-prune 'a.b c.d' 'a'")[0].ends_with("a.b c.d, a)"));
+        let r = emitted("a.com#$#json-prune a.b '' 'x.js y.js'");
+        assert!(r[0].ends_with(r"a.b, '', /x\.js|y\.js/)"), "{r:?}");
+        assert!(emitted("a.com#$#json-prune a.b '' /x/")[0].ends_with("a.b, '', /x/)"));
+        for bad in [
+            "a.com#$#json-prune 'a.[].b'",
+            "a.com#$#json-prune 'a.{-}.b'",
+            "a.com#$#json-prune 'jsonpath($.a)'",
+            "a.com#$#json-prune a '' '/x/i y'",
+            "a.com#$#json-prune",
+        ] {
+            assert_eq!(routed(bad), "ext:snippet", "{bad}");
+        }
+        // A path AdGuard would read as JSONPath is forced to its legacy reading.
+        assert!(emitted("a.com#$#json-prune '.a.b'")[0].ends_with(".a.b, '', '', legacy)"));
+        // strip-fetch-query-parameter: the name is one literal; the pattern is a URL pattern.
+        assert!(
+            emitted("a.com#$#strip-fetch-query-parameter utm /api/")[0].ends_with("utm, /api/)")
+        );
+        assert_eq!(
+            routed("a.com#$#strip-fetch-query-parameter 'a,b'"),
+            "ext:snippet"
+        );
+        assert_eq!(
+            routed("a.com#$#strip-fetch-query-parameter /^utm/"),
+            "ext:snippet"
+        );
+        // abort-current-inline-script: (api, search) in both; extras are ignored by ABP.
+        assert!(
+            emitted("a.com#$#abort-current-inline-script a.b /x/ extra")[0].ends_with("a.b, /x/)")
+        );
+        // log passes everything on.
+        assert!(emitted("a.com#$#log a b c")[0].ends_with("a, b, c)"));
+    }
+
+    #[test]
+    fn media_query_css_injection_goes_to_the_extended_rules() {
+        for line in [
+            "example.org#$#@media (min-width: 100px) { .sel { display: none !important; } }",
+            "example.org#@$#@media (min-width: 100px) { .sel { display: none !important; } }",
+            "example.org#$?#@media (min-width: 100px) { .sel:has(a) { display: none !important; } }",
+            "example.org#$#@MEDIA screen { .sel { top: 0 } }",
+        ] {
+            assert_eq!(routed(line), "ext:extended-css", "{line}");
+        }
+        // Plain CSS injection is unchanged.
+        assert_eq!(
+            emitted("example.org#$#.sel { display: none !important; }"),
+            ["example.org##.sel:style(display: none !important)"]
+        );
+    }
+
+    #[test]
+    fn mp4_follows_ubos_validation() {
+        for ok in [
+            "||a.com/v/^$mp4",
+            "||a.com/v/^$third-party,mp4",
+            "||a.com/v/^$all,mp4",
+        ] {
+            assert!(routed(ok).starts_with("emit:"), "{ok}: {}", routed(ok));
+        }
+        for bad in [
+            "||a.com/v/^$media,mp4",
+            "||a.com/v/^$mp4,media",
+            "||a.com/v/^$mp4,csp=script-src 'none'",
+            "||a.com/v/^$mp4,removeparam=x",
+            "||a.com/v/^$redirect=noopjs,mp4",
+            "||a.com/v/^$mp4,popup",
+            "||a.com/v/^$~script,mp4",
+            "||a.com/v/^$mp4,all",
+            "||a.com/v/^$mp4,mp4",
+            "||a.com/v/^$mp4,empty",
+        ] {
+            assert!(routed(bad).starts_with("err:"), "{bad}: {}", routed(bad));
+        }
+    }
+
+    #[test]
+    fn aliases_reject_negation_and_values_as_ubo_does() {
+        for bad in [
+            "||a.com^$~strict-first-party",
+            "||a.com^$strict-third-party=x",
+            "||a.com^$~strict1p",
+            "||a.com^$~responseheader=via",
+            "||a.com^$responseheader",
+            "||a.com^$~queryprune=utm",
+            "||a.com^$beacon=x",
+        ] {
+            assert!(routed(bad).starts_with("err:"), "{bad}: {}", routed(bad));
+        }
+        assert_eq!(emitted("||a.com^$~beacon"), ["||a.com^$~beacon"]);
+    }
+
+    #[test]
+    fn ag_too_general_is_tsurlfilters_pattern_length_without_modifiers() {
+        let ag = |l: &str| convert_line_for(l, false, Origin::AdguardRaw);
+        // The pattern excludes `@@`: `@@ads` has 3 characters.
+        for l in ["@@ads", "@@a", "||a", "ab"] {
+            assert!(matches!(ag(l), Some(Rule::Error(_))), "{l}");
+        }
+        // Any modifier lifts the limit; the pattern is what is left of `$`.
+        for l in ["||a$third-party", "@@a$script", "ad$important"] {
+            assert!(!matches!(ag(l), Some(Rule::Error(_))), "{l}");
+        }
+        assert!(matches!(ag("@@ads^"), Some(Rule::Emit(..))));
+        // JavaScript length: an astral character is two units.
+        assert!(matches!(ag("a😀"), Some(Rule::Error(_))));
+        assert!(matches!(ag("😀😀"), Some(Rule::Emit(..))));
+    }
+
+    #[test]
+    fn strip_fetch_query_parameter_maps() {
+        let r = emitted("a.com#$#strip-fetch-query-parameter utm_source");
+        assert_eq!(r.len(), 1);
+        assert!(
+            r[0].starts_with("a.com##+js(ag:remove-request-query-parameter, utm_source"),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn abp_snippet_names_are_the_ten_abp_aliases() {
+        let want = [
+            "abort-current-inline-script",
+            "abort-on-property-read",
+            "abort-on-property-write",
+            "abort-on-stack-trace",
+            "cookie-remover",
+            "json-prune",
+            "log",
+            "override-property-read",
+            "prevent-listener",
+            "strip-fetch-query-parameter",
+        ];
+        assert_eq!(crate::formats::mapped_abp_snippet_names(), want);
+        for n in want {
+            let more = match n {
+                "abort-on-stack-trace" => " y",
+                "override-property-read" => " true",
+                _ => "",
+            };
+            let line = format!("a.com#$#{n} x{more}");
+            assert!(
+                matches!(convert_line(&line, false), Some(Rule::Emit(..))),
+                "{n}: {}",
+                routed(&line)
+            );
+        }
+    }
+
+    #[test]
+    fn unmapped_snippet_unsupported() {
+        assert_eq!(routed("a.com#$#hide-if-contains 'x'"), "ext:snippet");
+        assert_eq!(routed("a.com#$#hide-if-contains x; trace y"), "ext:snippet");
+        assert_eq!(routed("a.com#@$#hide-if-contains x"), "ext:snippet");
+        assert_eq!(routed("a.com#$#"), "err:empty snippet");
+    }
+
+    #[test]
+    fn css_injection_and_snippet_readings_of_hash_dollar_hash() {
+        // CSS injection: a selector, then a declaration block.
+        assert_eq!(
+            emitted("a.com#$#.sel { color: red }"),
+            ["a.com##.sel:style(color: red)"]
+        );
+        assert_eq!(
+            emitted("a.com#@$#.sel { color: red }"),
+            ["a.com#@#.sel:style(color: red)"]
+        );
+        assert_eq!(
+            emitted("a.com#$#.sel { remove: true }"),
+            ["a.com##.sel:remove()"]
+        );
+        // A snippet whose arguments end in a brace is still the snippet when it starts with a
+        // snippet name...
+        assert_eq!(
+            emitted("a.com#$#abort-on-property-read x {}"),
+            ["a.com##+js(abort-on-property-read, x)"]
+        );
+        // ...while a first token that merely contains `{` is no snippet name.
+        assert!(emitted("a.com#$#foo{color:red}")[0].starts_with("a.com##foo:style("));
+        assert_eq!(routed("a.com#$#foo{bar} baz"), "ext:snippet");
+        assert_eq!(routed("a.com#$#abort-on-property-read{x} y"), "ext:snippet");
+        // `#$?#` is extended CSS only.
+        assert_eq!(
+            routed("a.com#$?#div:has(a) { color: red }"),
+            "emit:a.com##div:has(a):style(color: red)"
+        );
+    }
+
+    // ---- option aliases ---------------------------------------------------------------------
+
+    #[test]
+    fn strict_long_names() {
+        assert_eq!(
+            emitted("||a.com^$strict-first-party"),
+            ["||a.com^$strict1p"]
+        );
+        assert_eq!(
+            emitted("||a.com^$script,strict-third-party"),
+            ["||a.com^$script,strict3p"]
+        );
+        assert_eq!(
+            emitted("@@||a.com^$strict-third-party"),
+            ["@@||a.com^$strict3p"]
+        );
+    }
+
+    #[test]
+    fn queryprune_is_removeparam() {
+        assert_eq!(
+            emitted("||a.com^$queryprune=utm"),
+            ["||a.com^$removeparam=utm"]
+        );
+        assert_eq!(emitted("||a.com^$queryprune"), ["||a.com^$removeparam"]);
+        assert_eq!(
+            emitted("||a.com^$QueryPrune=/^u/"),
+            ["||a.com^$removeparam=/^u/"]
+        );
+    }
+
+    #[test]
+    fn beacon_is_ping() {
+        // The engine reads `beacon` itself; it is left alone there and in the extended parser.
+        assert_eq!(emitted("||a.com^$beacon"), ["||a.com^$beacon"]);
+    }
+
+    #[test]
+    fn rewrite_and_responseheader_synonyms() {
+        assert_eq!(
+            emitted("||a.com^$rewrite=noopjs"),
+            ["||a.com^$redirect=noopjs"]
+        );
+        assert_eq!(
+            emitted("||a.com^$rewrite=abp-resource:blank-js"),
+            ["||a.com^$redirect=blank-js"]
+        );
+        let Some(Rule::Ext(e)) = convert_line("||a.com^$responseheader=via", false) else {
+            panic!("{}", routed("||a.com^$responseheader=via"));
+        };
+        assert_eq!(
+            (e.kind, e.raw.as_str()),
+            (ExtKind::Header, "||a.com^$header=via")
+        );
+    }
+
+    #[test]
+    fn mp4_redirect() {
+        assert_eq!(
+            emitted("||a.com/v/^$mp4"),
+            ["||a.com/v/^$media,redirect=noopmp4-1s"]
+        );
+        assert_eq!(
+            emitted("||a.com/v/^$third-party,mp4"),
+            ["||a.com/v/^$third-party,media,redirect=noopmp4-1s"]
+        );
+        for bad in [
+            "@@||a.com/v/^$mp4",
+            "||a.com/v/^$~mp4",
+            "||a.com/v/^$mp4=1",
+            "||a.com/v/^$mp4,redirect=noopjs",
+            "||a.com/v/^$mp4,image",
+            "||a.com/v/^$mp4,media",
+        ] {
+            assert!(routed(bad).starts_with("err:"), "{bad}: {}", routed(bad));
+        }
+    }
+
+    #[test]
+    fn ag_rule_under_4_chars_dropped() {
+        let ag = |l: &str| convert_line_for(l, false, Origin::AdguardRaw);
+        let ubo = |l: &str| convert_line_for(l, false, Origin::Ubo);
+        // Network rules: a 3-character rule is dropped, a 4-character one kept.
+        for l in ["||a", "@@a", "ads", "a.b"] {
+            assert!(matches!(ag(l), Some(Rule::Error(_))), "{l}");
+            assert!(!matches!(ubo(l), Some(Rule::Error(_))), "{l}");
+        }
+        assert!(matches!(ag("||a^"), Some(Rule::Emit(..))));
+        assert!(matches!(ag("-ad-"), Some(Rule::Emit(..))));
+        // Only network rules: cosmetic rules, comments and blanks are not held to it.
+        assert!(matches!(ag("##a"), Some(Rule::Emit(..))));
+        assert!(matches!(ag("a##b"), Some(Rule::Emit(..))));
+        assert!(ag("!x").is_none() && ag("").is_none() && ag("  ").is_none());
+        // The count is characters, not bytes.
+        assert!(matches!(ag("äöü"), Some(Rule::Error(_))));
+        assert!(matches!(ag("äöüx"), Some(Rule::Emit(..))));
     }
 }

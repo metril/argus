@@ -73,7 +73,7 @@ pub struct KindStats {
     /// Parsed and matchable, but nothing in the proxy applies the verdict yet (not in `active`).
     #[serde(default)]
     pub not_enforced: usize,
-    /// Meaningless for a proxy (`$popunder`).
+    /// Meaningless for a proxy (none today; `$popunder` is judged by the extension bridge).
     #[serde(default)]
     pub not_applicable: usize,
 }
@@ -237,9 +237,12 @@ struct NetIdx {
     /// Gated regex rules (size retry or backtracking) with no rare token to key them by. They
     /// stay out of the host / source / generic buckets, which most requests visit; a request is
     /// offered them only when its URL is long enough for the shortest of them.
-    rx: Vec<u32>,
+    rx: Vec<(u16, u32)>,
     /// Smallest `min_url` among `rx`.
     rx_min: usize,
+    /// Union of the request types of `rx` (0 when empty): a request of another type is not
+    /// offered any of them.
+    rx_types: u16,
     /// Exact-name `$cookie` rules that would otherwise sit in `generic` (no host, source or token
     /// key), by cookie name. They can only act on a cookie of that name, so they are looked up
     /// only for the names a request's `Cookie` (or a response's `Set-Cookie`) header carries.
@@ -288,7 +291,8 @@ impl NetIdx {
                 } else {
                     self.rx_min.min(n.min_url as usize)
                 };
-                self.rx.push(id);
+                self.rx_types |= n.types;
+                self.rx.push((n.types, id));
             }
             return;
         }
@@ -346,8 +350,11 @@ impl NetIdx {
             });
         }
         self.generic.iter().for_each(|&i| f(i));
-        if ctx.url.len() >= self.rx_min && !self.rx.is_empty() {
-            self.rx.iter().for_each(|&i| f(i));
+        if self.rx_types & ctx.rt != 0 && ctx.url.len() >= self.rx_min {
+            self.rx
+                .iter()
+                .filter(|&&(t, _)| t & ctx.rt != 0)
+                .for_each(|&(_, i)| f(i));
         }
     }
 }
@@ -371,6 +378,8 @@ struct Ctx<'a> {
     rt: u16,
     method: &'a str,
     popup: bool,
+    popunder: bool,
+    popup_check: bool,
     third: Cell<Option<bool>>,
     /// Resolved upstream address, when the caller knows it (`$ipaddress`).
     ip: Option<IpAddr>,
@@ -401,6 +410,8 @@ impl<'a> Ctx<'a> {
             rt: r.resource_type.bit(),
             method: r.method,
             popup: r.opened_as_popup,
+            popunder: r.popunder,
+            popup_check: r.popup_check,
             third: Cell::new(r.third_party),
             ip: None,
             cname: false,
@@ -441,18 +452,53 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// A pop-up check is answered only by rules carrying `$popup` / `$popunder`; exceptions keep
+    /// their reach.
+    fn kind_ok(&self, r: &ParsedRule, n: &NetMatch) -> bool {
+        !self.popup_check || r.exception || n.popup || n.popunder
+    }
+
     fn matches(&self, n: &NetMatch) -> bool {
         #[cfg(test)]
         difftest::MATCH_CALLS.with(|c| c.set(c.get() + 1));
+        if n.special {
+            return self.matches_special(n);
+        }
         n.types & self.rt != 0
             && n.cname == self.cname
             && n.ip
                 .as_ref()
                 .is_none_or(|c| self.ip_any || self.ip.is_some_and(|ip| c.matches(ip)))
             && (!n.popup || self.popup)
+            && n.popunder == self.popunder
+            && n.method_ok(self.method)
+            && n.pat.matches(self.url, self.hr)
+            && (n.src.is_unrestricted() || n.src.matches_plain_set(&self.src_host))
+            && ((n.to.is_unrestricted() && n.deny.is_empty()) || n.host_ok(&self.host))
+            && match n.party {
+                Party::Any => true,
+                Party::Third => self.third_party(),
+                Party::First => !self.third_party(),
+                Party::StrictFirst => self.host == self.src_host,
+                Party::StrictThird => self.has_source && self.host != self.src_host,
+            }
+    }
+
+    /// [`Self::matches`] for a rule that can run a backtracking regex or give up: the cheap
+    /// conditions first, the regex last, every give-up spending the request's allowance.
+    #[inline(never)]
+    fn matches_special(&self, n: &NetMatch) -> bool {
+        n.types & self.rt != 0
+            && n.cname == self.cname
+            && n.ip
+                .as_ref()
+                .is_none_or(|c| self.ip_any || self.ip.is_some_and(|ip| c.matches(ip)))
+            && (!n.popup || self.popup)
+            && n.popunder == self.popunder
             && n.method_ok(self.method)
             && (n.pat_last || n.pat.matches(self.url, self.hr))
-            && (!n.pat_last || (self.url.len() >= n.min_url as usize && self.party_may_hold(n.party)))
+            && (!n.pat_last
+                || (self.url.len() >= n.min_url as usize && self.party_may_hold(n.party)))
             && (n.src.is_unrestricted() || n.src.matches_cell(&self.src_host, &self.budget))
             && ((n.to.is_unrestricted() && n.deny.is_empty())
                 || n.host_ok_cell(&self.host, &self.budget))
@@ -850,11 +896,12 @@ impl ExtIndex {
                 return;
             }
             cand!(1);
-            if let Some(n) = &self.rules[i as usize].net {
+            let r = &self.rules[i as usize];
+            if let Some(n) = &r.net {
                 if n.pat_last {
                     cand!(3);
                 }
-                if ctx.matches(n) {
+                if ctx.kind_ok(r, n) && ctx.matches(n) {
                     if out.capacity() == 0 {
                         out.reserve_exact(16);
                     }
@@ -938,6 +985,24 @@ impl ExtIndex {
                     out.reserve_exact(ids.len() - n_exc);
                 }
                 out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Does an exception that could cancel a block match the request? `Some(important)`: one
+    /// does, `important` when any matching exception is `$important` (only those beat an
+    /// `$important` block). For judging a block held by another index.
+    pub fn block_exception(&self, req: &RequestInfo<'_>) -> Option<bool> {
+        if self.req.len == 0 {
+            return None;
+        }
+        let ctx = Ctx::new(req)?;
+        let mut out: Option<bool> = None;
+        for i in self.net_ids(&self.req, &ctx) {
+            let r = &self.rules[i as usize];
+            if r.exception && r.target_mask() & target::BLOCK != 0 {
+                out = Some(out.unwrap_or(false) || r.important);
             }
         }
         out
@@ -1360,6 +1425,12 @@ impl ExtIndex {
                 }
                 Action::HtmlRemove(h) => plan.html_removals.push(h),
                 Action::Inject(i) => {
+                    if matches!(i, Injection::ProceduralCss { .. })
+                        && !r.is_generic_cosmetic()
+                        && !plan.site_procedural.contains(&i)
+                    {
+                        plan.site_procedural.push(i);
+                    }
                     if !plan.injections.contains(&i) {
                         plan.injections.push(i)
                     }
@@ -1459,7 +1530,10 @@ impl ExtIndex {
         (0..self.rules.len() as u32)
             .filter(|&i| {
                 let r = &self.rules[i as usize];
-                r.stage & bit != 0 && r.net.as_ref().is_some_and(|n| ctx.matches(n))
+                r.stage & bit != 0
+                    && r.net
+                        .as_ref()
+                        .is_some_and(|n| ctx.kind_ok(r, n) && ctx.matches(n))
             })
             .collect()
     }

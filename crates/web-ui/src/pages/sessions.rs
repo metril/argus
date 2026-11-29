@@ -159,7 +159,7 @@ fn SessionsInner() -> impl IntoView {
                                         <td role="cell" class="r">{if s.current {
                                             view! { <span class="dim">"current"</span> }.into_any()
                                         } else {
-                                            view! { <ConfirmButton no_icon=true label="Revoke" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
+                                            view! { <ConfirmButton no_icon=true label="Revoke" confirm_label="Revoke session?" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
                                         }}</td>
                                     </tr>
                                 }
@@ -191,7 +191,7 @@ fn SessionsInner() -> impl IntoView {
                                         <td role="cell" class="r">{if t.revoked {
                                             view! { <span class="dim">"revoked"</span> }.into_any()
                                         } else {
-                                            view! { <ConfirmButton no_icon=true label="Revoke" confirm_label="Confirm revoke" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
+                                            view! { <ConfirmButton no_icon=true label="Revoke" confirm_label="Revoke session?" on_confirm=Callback::new(move |_| revoke(id.clone())) /> }.into_any()
                                         }}</td>
                                     </tr>
                                 }

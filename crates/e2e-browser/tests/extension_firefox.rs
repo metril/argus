@@ -143,8 +143,8 @@ async fn containers_private_windows_and_per_store_relays_in_real_firefox() {
          user_pref('browser.privatebrowsing.autostart', false);\n\
          user_pref('privacy.userContext.enabled', true);\n\
          user_pref('network.websocket.allowInsecureFromHTTPS', true);\n\
-         user_pref('security.mixed_content.block_active_content', false);\n\
          user_pref('devtools.console.stdout.chrome', true);\n\
+         user_pref('security.mixed_content.block_active_content', false);\n\
          user_pref('devtools.console.stdout.content', true);\n"
     );
     std::fs::write(profile.path().join("user.js"), prefs).unwrap();
@@ -475,4 +475,276 @@ async fn containers_private_windows_and_per_store_relays_in_real_firefox() {
 
     let _ = child.kill().await;
     argus.stop().await;
+}
+
+mod popfix;
+
+struct FirefoxDrv {
+    m: Marionette,
+    ext: String,
+}
+
+fn unwrap_value(v: Value) -> Value {
+    v.get("value").cloned().unwrap_or(v)
+}
+
+impl FirefoxDrv {
+    async fn switch_to_ext(&mut self) {
+        let h = self.ext.clone();
+        self.m
+            .call(
+                "WebDriver:SwitchToWindow",
+                json!({"handle": h, "focus": false}),
+            )
+            .await
+            .expect("switch to the extension page");
+    }
+    /// Switch to the tab whose URL contains `needle`; false when none does.
+    async fn switch_to_tab(&mut self, needle: &str) -> bool {
+        let handles = self
+            .m
+            .call("WebDriver:GetWindowHandles", json!({}))
+            .await
+            .unwrap();
+        for h in handles.as_array().cloned().unwrap_or_default() {
+            if h.as_str() == Some(&self.ext) {
+                continue;
+            }
+            self.m
+                .call(
+                    "WebDriver:SwitchToWindow",
+                    json!({"handle": h, "focus": true}),
+                )
+                .await
+                .ok();
+            let u = unwrap_value(
+                self.m
+                    .call("WebDriver:GetCurrentURL", json!({}))
+                    .await
+                    .unwrap_or(Value::Null),
+            );
+            if u.as_str().is_some_and(|u| u.contains(needle)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl popfix::Drv for FirefoxDrv {
+    async fn open(&mut self, url: &str) {
+        popfix::Drv::ext_eval(
+            self,
+            &format!("await api.tabs.create(J({{ url: {url:?} }})); return true;"),
+        )
+        .await;
+    }
+    async fn page_has(&mut self, needle: &str, text: &str) -> bool {
+        let found = self.switch_to_tab(needle).await;
+        let src = if found {
+            unwrap_value(
+                self.m
+                    .call("WebDriver:GetPageSource", json!({}))
+                    .await
+                    .unwrap_or(Value::Null),
+            )
+            .as_str()
+            .is_some_and(|c| c.contains(text))
+        } else {
+            false
+        };
+        self.switch_to_ext().await;
+        src
+    }
+    async fn click(&mut self, needle: &str, sel: &str) {
+        for _ in 0..50 {
+            if self.switch_to_tab(needle).await {
+                let el = self
+                    .m
+                    .call(
+                        "WebDriver:FindElement",
+                        json!({"using": "css selector", "value": sel}),
+                    )
+                    .await;
+                if let Ok(el) = el {
+                    let id = unwrap_value(el)
+                        .as_object()
+                        .and_then(|o| o.values().next().cloned())
+                        .and_then(|v| v.as_str().map(String::from))
+                        .expect("element id");
+                    self.m
+                        .call("WebDriver:ElementClick", json!({"id": id}))
+                        .await
+                        .expect("trusted click");
+                    self.switch_to_ext().await;
+                    return;
+                }
+            }
+            self.switch_to_ext().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no tab with `{needle}` and `{sel}`");
+    }
+    /// Firefox reports every driven load (tabs.update, fixupAndLoadURIString, Marionette) as `link`:
+    /// only the real address bar yields `typed`, so that case is covered by the vitest suite here.
+    fn can_type_a_url(&self) -> bool {
+        false
+    }
+    async fn goto(&mut self, _needle: &str, _url: &str) {
+        unreachable!("a typed load cannot be driven in Firefox");
+    }
+    async fn restart_extension(&mut self) -> bool {
+        self.switch_to_ext().await;
+        let _ = self
+            .m
+            .run(
+                "window.wrappedJSObject.browser.runtime.reload(); return null;",
+                json!([]),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        self.m
+            .open_privileged(&format!("moz-extension://{UUID}/options.html"))
+            .await
+            .expect("reopen the options page");
+        let h = unwrap_value(
+            self.m
+                .call("WebDriver:GetWindowHandle", json!({}))
+                .await
+                .unwrap(),
+        );
+        self.ext = h.as_str().expect("handle").to_string();
+        true
+    }
+    async fn ext_eval(&mut self, body: &str) -> Value {
+        self.switch_to_ext().await;
+        let code = format!(
+            "const w = window.wrappedJSObject; const api = w.browser; const J = (o) => w.JSON.parse(JSON.stringify(o)); \
+             const r = await (async () => {{ {body} }})(); return JSON.parse(w.JSON.stringify(r === undefined ? null : r));"
+        );
+        self.m
+            .run(&code, json!([]))
+            .await
+            .unwrap_or_else(|e| panic!("ext_eval `{body}`: {e}"))
+    }
+}
+
+/// One browser, one Argus, one group of the pop-up scenarios, in real Firefox with the real extension.
+async fn popfix_firefox(group: popfix::Group) {
+    if !std::env::var("ARGUS_EXT_E2E").is_ok_and(|v| v == "1") {
+        skip("not asked");
+        return;
+    }
+    let ext_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension/.output/firefox-mv3");
+    if !ext_dir.join("manifest.json").is_file()
+        && skip("no Firefox build (cd extension && npx wxt build -b firefox)")
+    {
+        return;
+    }
+    let Some(bin) = firefox() else {
+        if skip("no firefox (set ARGUS_FIREFOX)") {
+            return;
+        }
+        unreachable!()
+    };
+    let ext_dir = ext_dir.canonicalize().unwrap();
+    let origin = TestOrigin::start().await;
+    popfix::routes(&origin);
+    let argus = Argus::start(origin.ca_pem()).await;
+    let port = origin.https_port();
+    let profile = tempfile::tempdir().unwrap();
+    let mport = free_port();
+    let prefs = format!(
+        "user_pref('marionette.port', {mport});\n\
+         user_pref('extensions.webextensions.uuids', '{{\"argus@metril.github.io\":\"{UUID}\"}}');\n\
+         user_pref('xpinstall.signatures.required', false);\n\
+         user_pref('extensions.autoDisableScopes', 0);\n\
+         user_pref('network.dns.localDomains', 'site-a.test,pop.test,ads.test,other.test');\n\
+         user_pref('app.update.enabled', false);\n\
+         user_pref('browser.shell.checkDefaultBrowser', false);\n\
+         user_pref('datareporting.policy.dataSubmissionEnabled', false);\n\
+         user_pref('toolkit.telemetry.enabled', false);\n\
+         user_pref('network.captive-portal-service.enabled', false);\n\
+         user_pref('network.websocket.allowInsecureFromHTTPS', true);\n\
+         user_pref('devtools.console.stdout.chrome', true);\n\
+         user_pref('security.mixed_content.block_active_content', false);\n"
+    );
+    std::fs::write(profile.path().join("user.js"), prefs).unwrap();
+    let log = std::fs::File::create(std::env::temp_dir().join(format!("ff-browser-{mport}.log")))
+        .unwrap();
+    let mut child = tokio::process::Command::new(&bin)
+        .args(["-headless", "-marionette", "-no-remote", "-profile"])
+        .arg(profile.path())
+        .arg("about:blank")
+        .env("MOZ_HEADLESS", "1")
+        .env("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS", "1")
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn firefox");
+    let mut m = Marionette::connect(mport).await.expect("marionette");
+    m.trust_ca(&String::from_utf8_lossy(&argus.ca_pem))
+        .await
+        .expect("trust the Argus CA");
+    m.trust_ca(origin.ca_pem())
+        .await
+        .expect("trust the origin CA");
+    m.install_addon(ext_dir.to_str().unwrap())
+        .await
+        .expect("install the add-on");
+    m.open_privileged(&format!("moz-extension://{UUID}/options.html"))
+        .await
+        .expect("open the options page");
+    let ext = unwrap_value(
+        m.call("WebDriver:GetWindowHandle", json!({}))
+            .await
+            .unwrap(),
+    )
+    .as_str()
+    .expect("handle")
+    .to_string();
+    let mut d = FirefoxDrv { m, ext };
+    use popfix::Drv;
+
+    // a tab opened before the extension connects (loads straight from the origin)
+    let early = "already_open_tab_is_guarded_after_connect";
+    if group == popfix::Group::Closes {
+        d.open(&origin.https_url("site-a.test", &format!("/pu?m=popup&c={early}&ad=")))
+            .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    popfix::connect(&mut d, &argus).await;
+    if group == popfix::Group::Closes {
+        popfix::already_open_tab_is_guarded(&mut d, &argus, &origin, early).await;
+    }
+
+    for k in popfix::cases(group) {
+        popfix::run_case(&mut d, &argus, &origin, port, &k).await;
+    }
+    match group {
+        popfix::Group::Closes => {
+            popfix::popup_closed_after_background_restart(&mut d, &argus, &origin).await
+        }
+        popfix::Group::Rules => popfix::bridge_down_not_closed(&mut d, &argus, &origin).await,
+        popfix::Group::User => {}
+    }
+
+    let _ = child.kill().await;
+    argus.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_closed_on_the_proxys_verdict_in_firefox() {
+    popfix_firefox(popfix::Group::Closes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_kept_when_the_user_acts_in_firefox() {
+    popfix_firefox(popfix::Group::User).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_kept_by_rules_and_settings_in_firefox() {
+    popfix_firefox(popfix::Group::Rules).await;
 }

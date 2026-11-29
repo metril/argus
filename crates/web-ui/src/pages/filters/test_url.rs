@@ -1,5 +1,6 @@
 //! Test a URL: which rule decides a request.
 
+use crate::components::select::{plain_options, Select};
 use api_types::TestUrlResponse;
 use leptos::prelude::*;
 
@@ -91,9 +92,8 @@ pub fn TestUrlTab() -> impl IntoView {
                 </div>
                 <div class="field">
                     <label for="tuType">"Type"</label>
-                    <select id="tuType" class="select tu-type" prop:value=move || kind.get() on:change=move |ev| kind.set(event_target_value(&ev))>
-                        {TYPES.iter().map(|t| view! { <option value=*t>{*t}</option> }).collect_view()}
-                    </select>
+                    <Select id="tuType" class="tu-type" options=plain_options(TYPES) value=kind
+                        on_change=Callback::new(move |v: String| kind.set(v)) />
                 </div>
                 <button type="button" class="btn primary" disabled=move || busy.get() on:click=move |_| run()>"Test"</button>
             </div>

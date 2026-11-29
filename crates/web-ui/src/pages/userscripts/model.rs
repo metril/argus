@@ -461,29 +461,18 @@ pub fn fmt_abs(iso: &str) -> String {
     iso.get(..16).unwrap_or(iso).replace('T', " ")
 }
 
-/// The warning shown on the master-switch card: scripts are enabled but injection is off.
-pub fn injection_warning(injecting: Option<bool>, enabled_scripts: usize) -> Option<String> {
-    (injecting == Some(false) && enabled_scripts > 0).then(|| {
-        let head = match enabled_scripts {
-            1 => "1 script is".to_string(),
-            n => format!("{n} scripts are"),
-        };
-        format!("{head} enabled, but injection is off. Nothing will run until you turn it on.")
-    })
-}
-
-/// What the signed-in user can do with the injection switch.
+/// What the signed-in user can do about injection being off (the switch is in Settings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MasterMode {
     /// Can read and change the setting.
     Editable,
-    /// Can read the setting but not change it: the switch shows the state, disabled.
+    /// Can read the setting but not change it: the notice tells them to ask an admin.
     ReadOnly,
-    /// Cannot even read it: the switch shows no state and is disabled.
+    /// Cannot even read it: no notice.
     NoAccess,
 }
 
-/// Pick the master card's mode from the user's scopes.
+/// Pick the notice's mode from the user's scopes.
 pub fn master_mode(scopes: &[api_types::Scope]) -> MasterMode {
     use api_types::Scope::{ConfigRead, ConfigWrite};
     if scopes.contains(&ConfigWrite) {
@@ -634,21 +623,6 @@ mod tests {
             v[k] = val.clone();
         }
         serde_json::from_value(v).unwrap()
-    }
-
-    #[test]
-    fn injection_warning_condition_and_text() {
-        assert_eq!(injection_warning(Some(true), 3), None);
-        assert_eq!(injection_warning(Some(false), 0), None);
-        assert_eq!(injection_warning(None, 3), None);
-        assert_eq!(
-            injection_warning(Some(false), 1).unwrap(),
-            "1 script is enabled, but injection is off. Nothing will run until you turn it on."
-        );
-        assert_eq!(
-            injection_warning(Some(false), 9).unwrap(),
-            "9 scripts are enabled, but injection is off. Nothing will run until you turn it on."
-        );
     }
 
     #[test]

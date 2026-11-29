@@ -5,7 +5,7 @@
 //! sets the passes. Prints `RES <metric> <ns/request>` and `ALLOC <metric> <allocs> <bytes>` per
 //! request; compare two builds by alternating their binaries. With `--features regex-stats` it
 //! also prints `STAT <metric> per1000 ...`: how many times a gated regex's prefilter / plain /
-//! backtracking engine ran per 1,000 requests, and `STATRULES` per rule (by minimum length).
+//! backtracking engine (and, separately, its start gate) ran per 1,000 requests, and `STATRULES` per rule (by minimum length).
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -298,11 +298,12 @@ fn index_speed() {
                         c[0], c[1], c[3]
                     );
                     println!(
-                        "STAT {name} per1000 prefilter {:.1} plain {:.1} backtracking {:.1} total {:.1}",
+                        "STAT {name} per1000 prefilter {:.1} plain {:.1} backtracking {:.1} total {:.1} gate {:.1}",
                         per(s[0]),
                         per(s[1]),
                         per(s[2]),
-                        per(s[0] + s[1] + s[2])
+                        per(s[0] + s[1] + s[2]),
+                        per(s[3])
                     );
                 }
             }

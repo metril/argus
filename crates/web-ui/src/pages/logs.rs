@@ -1,5 +1,6 @@
 //! Live request log: SSE stream, bounded buffer, windowed rendering, filters, pause, detail drawer.
 
+use crate::components::select::{Select, SelectOption};
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
 use wasm_bindgen::prelude::*;
@@ -627,18 +628,13 @@ pub fn LogsPage() -> impl IntoView {
                         on:input=move |ev| q.set(event_target_value(&ev))
                     />
                 </div>
-                <select
-                    class="select"
-                    aria-label="Client"
-                    prop:value=move || client.get()
-                    on:change=move |ev| client.set(event_target_value(&ev))
-                >
-                    <option value="">"All clients"</option>
-                    <For each=move || clients.get() key=|c| c.clone() children=move |c| {
-                        let v = c.clone();
-                        view! { <option value=v>{c}</option> }
-                    } />
-                </select>
+                <Select label="Client"
+                    options=Signal::derive(move || {
+                        let mut v = vec![SelectOption::new("", "All clients")];
+                        v.extend(clients.get().into_iter().map(|c| SelectOption::new(c.clone(), c)));
+                        v
+                    })
+                    value=client on_change=Callback::new(move |v: String| client.set(v)) />
                 <button
                     class="btn"
                     type="button"

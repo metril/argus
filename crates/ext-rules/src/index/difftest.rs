@@ -133,6 +133,7 @@ fn gen_rule(r: &mut StdRng) -> String {
                 r,
                 &[
                     "popup",
+                    "popunder",
                     "generichide",
                     "elemhide",
                     "specifichide",
@@ -309,6 +310,8 @@ struct Req {
     rt: ResourceType,
     third: Option<bool>,
     popup: bool,
+    popunder: bool,
+    popup_check: bool,
     headers: Vec<(String, String)>,
     drops: bool,
 }
@@ -361,8 +364,15 @@ fn random_req(r: &mut StdRng, hosts: &[String], paths: &[String], names: &[Strin
         ResourceType::Object,
         ResourceType::Other,
     ];
-    let rt = rts[r.gen_range(0..rts.len())];
-    let src = (rt != ResourceType::Document && r.gen_bool(0.8))
+    let popunder = r.gen_bool(0.04);
+    let popup_check = r.gen_bool(0.06);
+    // pop-up and pop-under checks are document requests
+    let rt = if popunder || popup_check {
+        ResourceType::Document
+    } else {
+        rts[r.gen_range(0..rts.len())]
+    };
+    let src = ((rt != ResourceType::Document || popunder || popup_check) && r.gen_bool(0.8))
         .then(|| format!("https://{}/", hosts[r.gen_range(0..hosts.len())]));
     Req {
         url: format!("https://{host}{path}"),
@@ -371,6 +381,8 @@ fn random_req(r: &mut StdRng, hosts: &[String], paths: &[String], names: &[Strin
         rt,
         third: r.gen_bool(0.4).then(|| r.gen_bool(0.5)),
         popup: r.gen_bool(0.05),
+        popunder,
+        popup_check,
         headers: random_cookie_header(r, names),
         drops: r.gen_bool(0.5),
     }
@@ -385,6 +397,8 @@ fn info<'a>(q: &'a Req, h: &'a [(&'a str, &'a str)]) -> RequestInfo<'a> {
         source_url: q.src.as_deref(),
         third_party: q.third,
         opened_as_popup: q.popup,
+        popunder: q.popunder,
+        popup_check: q.popup_check,
         headers: h,
         want_cookie_drops: q.drops,
         ..RequestInfo::new(&q.url, q.method, q.rt)
@@ -550,13 +564,15 @@ impl Harness {
         }
         let ids: Vec<u32> = old.matched.iter().chain(&new.matched).copied().collect();
         Err(format!(
-            "request {} src={:?} {} {:?} third={:?} popup={} headers={:?}{diffs}\n  rules: {}",
+            "request {} src={:?} {} {:?} third={:?} popup={} popunder={} popup_check={} headers={:?}{diffs}\n  rules: {}",
             q.url,
             q.src,
             q.method,
             q.rt,
             q.third,
             q.popup,
+            q.popunder,
+            q.popup_check,
             q.headers,
             self.rules(&ids)
         ))
@@ -821,6 +837,8 @@ fn map_cookie_rules_still_act() {
             rt: ResourceType::Xhr,
             third: None,
             popup: false,
+            popunder: false,
+            popup_check: false,
             headers: vec![("cookie".into(), hdr[0].1.into())],
             drops: true,
         };

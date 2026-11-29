@@ -29,3 +29,24 @@ Regenerate: download the files (and src/js/urlskip.js) at the desired commit int
     <redirect-resources.js> <web_accessible_resources dir> crates/filter-engine/resources/ubo-redirects.json \
     <AdGuard Scriptlets package/dist/redirects.json>
 and update this file.
+
+adguard-scriptlets.json: AdGuard Scriptlets snapshot (separate from the uBO files above).
+Upstream:   AdguardTeam/Scriptlets, npm package @adguard/scriptlets, dist/scriptlets.corelibs.json
+Version:    2.6.0 (released 2026-11-13; the newest release at least 14 days old on 2026-11-28)
+Commit:     9e2bdc7750dd72799870e82683f455e60c5805dd (tag v2.6.0)
+Licence:    GPL-3.0 (AdGuard Scriptlets).
+Contents:   `names` (all 101 documented scriptlets, 369 names with aliases: 81 in wiki/about-scriptlets.md,
+            20 `trusted-*` in wiki/about-trusted-scriptlets.md) and `resources` (73 function resources
+            `ag:<name>.js`: 46 for the scriptlets uBO has no endorsed equivalent of, and 27 for endorsed
+            ones whose arguments uBO reads differently (formats::ext ARG_SHAPES); each AdGuard's function
+            unchanged inside a wrapper that calls it as `fn(source, args)` with the corelibs `source`,
+            following src/helpers/injector.ts; the wrapper's `uniqueId` is the identifier
+            `argusGuardId`, a binding the proxy's scriptlet bundle defines per run: the document's
+            own random value). `trusted-*` resources carry the trust permission.
+Pinned:     the runtime refresh of the uBO library never replaces these; they are re-added from the
+            binary on every load (filter_engine::merge_with_bundled_extras).
+
+Regenerate: `npm pack @adguard/scriptlets@<version>`, unpack into an empty directory, then
+  cargo run -p filter-engine --example gen_resources -- adguard <dir>/package/dist/scriptlets.corelibs.json \
+    <tag commit> crates/filter-engine/resources/adguard-scriptlets.json
+and update this file.

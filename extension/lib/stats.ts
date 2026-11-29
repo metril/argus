@@ -146,7 +146,9 @@ export type StatsEvent =
   | { t: 'error'; tabId: number; main: boolean; url: string; now: number; error?: string }
   | { t: 'reconcile'; tabId: number; blocked: BlockedRef[]; now: number }
   | { t: 'attribute'; tabId: number; entries: LogRef[]; used: Set<string>; now: number }
-  | { t: 'close'; tabId: number };
+  | { t: 'close'; tabId: number }
+  /** A pop-up / pop-under tab was closed: counts as one block on the tab that stays. */
+  | { t: 'popclose'; tabId: number };
 
 export type StatsMap = Record<number, TabStats>;
 
@@ -159,6 +161,7 @@ export function reduce(m: StatsMap, e: StatsEvent): StatsMap {
     return rest;
   }
   let cur = m[e.tabId] ?? emptyStats();
+  if (e.t === 'popclose') return { ...m, [e.tabId]: { ...cur, blocked: cur.blocked + 1 } };
   if (e.t === 'attribute') return e.tabId in m ? { ...m, [e.tabId]: attribute(cur, e.entries, e.now, e.used) } : m;
   if (e.t === 'reconcile') return e.tabId in m ? { ...m, [e.tabId]: reconcile(cur, e.blocked, e.now) } : m;
   // A new page starts on a main-frame response or a real main-frame error, not on a cancel
