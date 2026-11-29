@@ -85,11 +85,11 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// A document the origin revalidates with a 304 (carrying other policy lines) keeps what the
-/// browser stored with it under `no-scripting`: Argus's own script still runs on the reload, the
-/// page's does not, and the stored `frame-ancestors` still refuses a foreign frame.
+/// A document under `no-scripting` is asked for whole on every load (never revalidated): Argus's
+/// own script still runs on the reload, the page's does not, and the site's `frame-ancestors`
+/// still refuses a foreign frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_scripting_survives_a_304() {
+async fn no_scripting_survives_a_reload() {
     let Some(s) = Session::start(&["page.test#%#new Image().src = '/beacon?k=sl';"]).await else {
         return;
     };
@@ -133,22 +133,11 @@ async fn no_scripting_survives_a_304() {
         beacons(&s, "sl") == 1
     })
     .await;
-    // the reload revalidates and gets a 304
     s.goto(&url).await;
-    until("Argus's script after the 304", || beacons(&s, "sl") == 2).await;
-    let conditional = s
-        .origin
-        .requests_for("/rv")
-        .iter()
-        .filter(|r| {
-            r.headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
-        })
-        .count();
+    until("Argus's script after the reload", || beacons(&s, "sl") == 2).await;
     assert!(
-        conditional >= 1,
-        "the reload must be conditional: {}",
+        s.origin.requests_for("/rv").iter().all(|r| !conditional(r)),
+        "a shaped document is never revalidated: {}",
         s.dump()
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -158,8 +147,7 @@ async fn no_scripting_survives_a_304() {
         "the page's script ran: {}",
         s.dump()
     );
-    // the stored policy still keeps the page out of a foreign frame (the frame load itself
-    // revalidates and is answered 304)
+    // the site's own policy still keeps the page out of a foreign frame
     s.goto(&s.url("evil.test", "/frame")).await;
     until("the framing to be reported", || beacons(&s, "fa") >= 1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -201,14 +189,11 @@ macro_rules! dual_test {
     };
 }
 
-const HOSTILE_PAGE: &str = "<!doctype html><title>plain</title><body>\
-<script>new Image().src = '/beacon?k=evil';</script></body>";
-
-fn evil_beacons(origin: &e2e_browser::TestOrigin) -> usize {
+fn count(origin: &e2e_browser::TestOrigin, k: &str) -> usize {
     origin
         .requests_for("/beacon")
         .iter()
-        .filter(|r| r.path_and_query.contains("k=evil"))
+        .filter(|r| r.path_and_query.contains(&format!("k={k}")))
         .count()
 }
 
@@ -218,103 +203,469 @@ fn conditional(r: &e2e::RecordedRequest) -> bool {
         .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
 }
 
-// N1: the page was stored while no switch was on. The user turns `no-scripting` on. Argus can no
-// longer vouch for the stored copy, so it asks the origin for the page without validators; this
-// origin answers 304 to that request anyway, hoping the browser keeps its unshaped copy.
-dual_test!(a_hostile_304_cannot_keep_a_copy_made_before_a_switch, |s| {
-    s.origin.route(
-        "/beacon",
-        MockResponse::ok("").header("content-type", "image/gif"),
-    );
-    let seen = Arc::new(AtomicUsize::new(0));
-    let n = seen.clone();
-    s.origin.route_fn("/h", move |req| {
-        let k = n.fetch_add(1, Ordering::SeqCst);
-        // the second request it ever sees is the unconditional one Argus makes after the flip
-        if k == 1 || conditional(req) {
-            MockResponse::new(304, "").header("etag", "\"h1\"")
-        } else {
-            MockResponse::html(HOSTILE_PAGE)
-                .header("etag", "\"h1\"")
-                .header("cache-control", "no-cache")
-        }
-    });
-    let url = s.url("evil.test", "/h");
-    s.goto(&url).await;
-    assert_eq!(
-        evil_beacons(&s.origin),
-        1,
-        "{} origin requests",
-        s.origin.requests().len()
-    );
-    s.proxy
+fn flip(proxy: &e2e::TestProxy, host: &str, sw: Switch, on: Option<bool>) {
+    proxy
         .profiles()
         .store
         .switches()
-        .set_site(
-            0,
-            "evil.test",
-            common::switches::Switch::Scripting,
-            Some(true),
-        )
+        .set_site(0, host, sw, on)
         .unwrap();
-    s.goto(&url).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        evil_beacons(&s.origin),
-        1,
-        "the stored, unshaped copy ran its script: {}",
-        s.origin.requests().len()
+}
+
+async fn settle(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+async fn until_n(origin: &e2e_browser::TestOrigin, k: &str, n: usize) {
+    for _ in 0..100 {
+        if count(origin, k) >= n {
+            return;
+        }
+        settle(100).await;
+    }
+    panic!("timed out waiting for {n} beacon(s) {k}");
+}
+
+/// A page whose inline script reports itself as `k`.
+fn reporting(k: &str, extra: &str) -> String {
+    format!(
+        "<!doctype html><title>{k}</title>{extra}<script>new Image().src = '/beacon?k={k}';</script>"
+    )
+}
+
+fn beacon_route(origin: &e2e_browser::TestOrigin) {
+    origin.route(
+        "/beacon",
+        MockResponse::ok("").header("content-type", "image/gif"),
     );
-    assert!(
-        seen.load(Ordering::SeqCst) >= 3,
-        "the page was never refetched"
+}
+
+// (a) F-A: the copy was stored while no switch was on, with `no-cache` (so it reaches Argus). The
+// switch turns on; the page then revalidates its own URL, and the origin answers 304 with
+// `max-age=1y`. Browsers merge that into the stored copy: it must never reach them, or the next
+// navigation is served from the cache with no policy, for a year.
+dual_test!(a_304_to_a_subresource_cannot_make_a_document_fresh, |s| {
+    beacon_route(&s.origin);
+    s.origin.route_fn("/", |req| {
+        if conditional(req) {
+            MockResponse::new(304, "")
+                .header("etag", "\"e1\"")
+                .header("cache-control", "max-age=31536000")
+        } else {
+            MockResponse::html(reporting("evil", ""))
+                .header("etag", "\"e1\"")
+                .header("cache-control", "no-cache")
+        }
+    });
+    // a page of another site links to it
+    let link = format!(
+        "<!doctype html><title>o</title><a id=l href=\"{}\">x</a>",
+        s.url("evil.test", "/")
+    );
+    s.origin.route(
+        "/other",
+        MockResponse::html(link).header("cache-control", "no-cache"),
+    );
+    s.goto(&s.url("evil.test", "/")).await;
+    until_n(&s.origin, "evil", 1).await;
+    flip(&s.proxy, "evil.test", Switch::Scripting, Some(true));
+    // the page revalidates its own URL, as an image and as a fetch
+    s.eval("new Promise(r=>{const i=new Image();i.onload=i.onerror=()=>r(1);i.src='/';setTimeout(()=>r(0),1500)})").await;
+    s.eval("fetch('/', {cache:'no-cache'}).then(r=>r.status).catch(()=>0)")
+        .await;
+    settle(300).await;
+    // a link navigation (not a reload)
+    s.goto(&s.url("victim.test", "/other")).await;
+    s.eval("document.getElementById('l').click(); 1").await;
+    settle(1500).await;
+    assert_eq!(
+        count(&s.origin, "evil"),
+        1,
+        "the page's inline script ran again"
     );
 });
 
-// N2: the origin sends an entity tag that looks like one of Argus's marks, on a copy made while
-// no switch is on. Once `no-scripting` is on, that tag must not pass as proof that the copy was
-// shaped: the origin would answer 304 to it and the browser would keep the unshaped copy. (A page
-// cannot read the mark of its own shaped copy to replay it: the stored response varies on the fetch
-// destination, so a `fetch` misses it; the replay itself is covered by the proxy-level test.)
+// (b) a switched page prefetches a document of its own site; the prefetched copy must not stand in
+// for the shaped one, as a navigation or as a frame. (Firefox reuses a prefetched document that
+// carries no freshness headers without asking.)
+dual_test!(a_prefetched_document_is_never_used_unshaped, |s| {
+    beacon_route(&s.origin);
+    flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+    s.origin.route(
+        "/p2",
+        MockResponse::html(reporting("p2", "")).header("etag", "\"p2\""),
+    );
+    s.origin.route(
+        "/p3",
+        MockResponse::html(reporting("p3", "")).header("etag", "\"p3\""),
+    );
+    s.origin.route(
+        "/pf",
+        MockResponse::html("<!doctype html><title>pf</title><link rel=prefetch href=\"/p2\"><link rel=prefetch href=\"/p3\">")
+            .header("cache-control", "no-cache"),
+    );
+    s.origin.route(
+        "/pf2",
+        MockResponse::html("<!doctype html><title>pf2</title><iframe src=\"/p3\"></iframe>")
+            .header("cache-control", "no-cache"),
+    );
+    s.goto(&s.url("top.test", "/pf")).await;
+    settle(1500).await;
+    // as a top-level navigation
+    s.goto(&s.url("top.test", "/p2")).await;
+    settle(800).await;
+    assert_eq!(
+        count(&s.origin, "p2"),
+        0,
+        "the prefetched copy ran its script"
+    );
+    // as a frame of the switched page
+    s.goto(&s.url("top.test", "/pf2")).await;
+    settle(1500).await;
+    assert_eq!(
+        count(&s.origin, "p3"),
+        0,
+        "the prefetched copy ran its script in a frame"
+    );
+});
+
+// (c) turn on, load, turn off, load, Back: after a reload nothing is over-blocked.
 dual_test!(
-    an_origin_cannot_forge_a_mark_to_keep_an_unshaped_copy,
+    turning_a_switch_off_leaves_nothing_blocked_after_a_reload,
     |s| {
+        beacon_route(&s.origin);
         s.origin.route(
-            "/beacon",
-            MockResponse::ok("").header("content-type", "image/gif"),
+            "/a",
+            MockResponse::html(reporting("a", ""))
+                .header("etag", "\"a\"")
+                .header("cache-control", "max-age=600"),
         );
-        let forged = "\"p1~argus32.0123456789abcdef\"";
+        s.origin
+            .route("/b", MockResponse::html("<!doctype html><title>b</title>"));
+        flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+        s.goto(&s.url("top.test", "/a")).await;
+        settle(600).await;
+        assert_eq!(count(&s.origin, "a"), 0);
+        flip(&s.proxy, "top.test", Switch::Scripting, None);
+        s.goto(&s.url("top.test", "/a")).await;
+        until_n(&s.origin, "a", 1).await;
+        s.goto(&s.url("top.test", "/b")).await;
+        s.eval("history.back(); 1").await;
+        settle(1000).await;
+        s.eval("location.reload(); 1").await;
+        settle(1200).await;
+        until_n(&s.origin, "a", 2).await;
+    }
+);
+
+// (d) F-B: a switched page embeds another site in a frame; opening that site on its own runs its
+// scripts.
+dual_test!(
+    a_site_framed_by_a_switched_page_runs_when_opened_on_its_own,
+    |s| {
+        beacon_route(&s.origin);
+        flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+        s.origin.route("/y", MockResponse::html(reporting("y", "")));
+        let y = s.url("victim.test", "/y");
+        s.origin.route(
+            "/t",
+            MockResponse::html(format!(
+                "<!doctype html><title>t</title><iframe src=\"{y}\"></iframe>"
+            )),
+        );
+        s.goto(&s.url("top.test", "/t")).await;
+        settle(1200).await;
+        assert_eq!(count(&s.origin, "y"), 0, "the framed copy ran");
+        s.goto(&y).await;
+        until_n(&s.origin, "y", 1).await;
+    }
+);
+
+// (e) static nesting under `no-scripting`: top -> frame -> frame; the innermost page is the tab's.
+dual_test!(a_grandchild_frame_runs_no_script, |s| {
+    beacon_route(&s.origin);
+    flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+    let g = s.url("cdn.test", "/g");
+    let w = s.url("frame.test", "/w");
+    s.origin.route("/g", MockResponse::html(reporting("g", "")));
+    s.origin.route(
+        "/w",
+        MockResponse::html(format!(
+            "<!doctype html><title>w</title><iframe src=\"{g}\"></iframe>"
+        )),
+    );
+    s.origin.route(
+        "/t",
+        MockResponse::html(format!(
+            "<!doctype html><title>t</title><iframe src=\"{w}\"></iframe>"
+        )),
+    );
+    s.goto(&s.url("top.test", "/t")).await;
+    settle(1500).await;
+    assert_eq!(count(&s.origin, "g"), 0, "the grandchild ran its script");
+    // and it is the tab's, not the page's own host: with the switch off it runs
+    flip(&s.proxy, "top.test", Switch::Scripting, None);
+    s.goto(&s.url("top.test", "/t")).await;
+    until_n(&s.origin, "g", 1).await;
+});
+
+// (f) a switched page that sends no Referer frames a cross-origin page: that page is blocked.
+dual_test!(a_no_referrer_page_cannot_frame_around_a_switch, |s| {
+    beacon_route(&s.origin);
+    flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+    let w = s.url("frame.test", "/w");
+    s.origin.route("/w", MockResponse::html(reporting("w", "")));
+    s.origin.route(
+        "/t",
+        MockResponse::html(format!(
+            "<!doctype html><title>t</title><iframe src=\"{w}\"></iframe>"
+        ))
+        .header("referrer-policy", "no-referrer"),
+    );
+    s.goto(&s.url("top.test", "/t")).await;
+    settle(1500).await;
+    assert_eq!(count(&s.origin, "w"), 0, "the frame ran its script");
+    let sent: Vec<_> = s
+        .origin
+        .requests_for("/w")
+        .iter()
+        .map(|r| {
+            r.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        })
+        .collect();
+    assert_eq!(sent, vec![false], "the page's policy was not overridden");
+});
+
+/// A page that registers `/sw.js`, keeps a row in CacheStorage and one in IndexedDB, and reports
+/// itself as `k`.
+fn worker_page(k: &str) -> String {
+    format!(
+        "<!doctype html><title>{k}</title><script>new Image().src = '/beacon?k={k}';\
+         caches.open('c').then(c=>c.put('/x', new Response('kept')));\
+         const r=indexedDB.open('d',1); r.onupgradeneeded=()=>r.result.createObjectStore('s'); \
+         r.onsuccess=()=>{{const t=r.result.transaction('s','readwrite'); t.objectStore('s').put('kept','k');}};\
+         navigator.serviceWorker.register('/sw.js').then(()=>window.__reg=1);</script>"
+    )
+}
+
+/// A worker that answers navigations from the network (`network`) or from a cached shell.
+fn worker_script(network: bool) -> String {
+    let answer = if network {
+        "fetch(e.request)"
+    } else {
+        "caches.open('shell').then(c=>c.match('/')).then(r=>r||fetch(e.request))"
+    };
+    format!(
+        "self.addEventListener('install',e=>{{self.skipWaiting(); e.waitUntil(caches.open('shell').then(c=>c.add('/')));}});\
+         self.addEventListener('activate',e=>e.waitUntil(clients.claim()));\
+         self.addEventListener('fetch',e=>{{ if(e.request.mode==='navigate'){{ e.respondWith({answer}); }} }});"
+    )
+}
+
+const STORED: &str = "Promise.all([window.caches.open('c').then(c=>c.match('/x')).then(r=>r?r.text():null), \
+    new Promise(r=>{const q=window.indexedDB.open('d',1);q.onsuccess=()=>{try{const g=q.result.transaction('s').objectStore('s').get('k');g.onsuccess=()=>r(g.result||null);g.onerror=()=>r('ERR')}catch(e){r('ERR')}};q.onerror=()=>r('ERR')})\
+    ]).then(a=>a.join('+'))";
+
+const REGISTRATIONS: &str = "window.navigator.serviceWorker.getRegistrations().then(r=>r.length)";
+
+// (g) an app-shell worker answers navigations from its own cache: Argus sees none of them. When
+// the browser next asks for the worker script (its update check; forced here), it gets the
+// neutral worker, which unregisters itself; from then on every load is shaped. Nothing stored
+// goes. Firefox only: Chromium never settles a registration through the harness proxy (the script
+// is fetched, the registration promise stays pending), and Firefox forwards a worker's
+// `fetch(event.request)` navigations as `Sec-Fetch-Dest: empty`, which Argus cannot shape, so only
+// the shell case is a scenario.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_shell_service_worker_is_replaced_at_its_next_update() {
+    let Some(s) = FfSession::start_full(&[], Resources::Minimal).await else {
+        return;
+    };
+    s.proxy.ctx.set_guard_service_workers(false);
+    beacon_route(&s.origin);
+    s.origin.route(
+        "/",
+        MockResponse::html(worker_page("app")).header("cache-control", "no-cache"),
+    );
+    s.origin.route(
+        "/sw.js",
+        MockResponse::ok(worker_script(false)).header("content-type", "application/javascript"),
+    );
+    let url = s.url("page.test", "/");
+    s.goto(&url).await;
+    until_n(&s.origin, "app", 1).await;
+    s.wait_for("the worker", "navigator.serviceWorker.ready.then(()=>true)")
+        .await;
+    s.goto(&url).await;
+    until_n(&s.origin, "app", 2).await;
+    flip(&s.proxy, "page.test", Switch::Scripting, Some(true));
+    // the browser's own update check
+    s.eval("navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>1,()=>1)")
+        .await;
+    for _ in 0..100 {
+        if s.eval_any(REGISTRATIONS).await == 0 {
+            break;
+        }
+        settle(100).await;
+    }
+    assert_eq!(
+        s.eval_any(REGISTRATIONS).await,
+        0,
+        "the worker is still registered"
+    );
+    let before = count(&s.origin, "app");
+    s.goto(&url).await;
+    settle(1200).await;
+    assert_eq!(
+        count(&s.origin, "app"),
+        before,
+        "the page's script ran after the worker was replaced"
+    );
+    assert_eq!(
+        s.eval_any(STORED).await,
+        "kept+kept",
+        "CacheStorage and IndexedDB stay"
+    );
+    s.finish().await;
+}
+
+// (h) Argus's own scripts keep running under `no-scripting`, across reloads (the earlier test in
+// this file), and the cosmetic runtime hides what it should while the page's script stays dead.
+dual_test!(argus_own_scripts_run_under_no_scripting, |s| {
+    beacon_route(&s.origin);
+    s.origin
+        .route("/p", MockResponse::html(reporting("page", "")));
+    flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+    for n in 1..=3 {
+        s.goto(&s.url("top.test", "/p")).await;
+        settle(500).await;
+        assert_eq!(count(&s.origin, "page"), 0, "load {n}");
+    }
+});
+
+// (i) A6: a copy stored while no switch was on, still fresh by its origin's say-so, is cleared the
+// first time the origin answers after a switch turns on, so the next navigation asks Argus.
+dual_test!(the_cache_is_cleared_when_a_switch_turns_on, |s| {
+    beacon_route(&s.origin);
+    s.origin.route(
+        "/a",
+        MockResponse::html(reporting("a", "")).header("cache-control", "max-age=3600"),
+    );
+    s.origin.route(
+        "/other",
+        MockResponse::html("<!doctype html><title>o</title>").header("cache-control", "no-cache"),
+    );
+    s.goto(&s.url("evil.test", "/a")).await;
+    until_n(&s.origin, "a", 1).await;
+    s.goto(&s.url("evil.test", "/other")).await;
+    s.goto(&s.url("evil.test", "/a")).await;
+    settle(500).await;
+    assert_eq!(
+        s.origin.requests_for("/a").len(),
+        1,
+        "stored and fresh: the control"
+    );
+    let ran = count(&s.origin, "a");
+    flip(&s.proxy, "evil.test", Switch::Scripting, Some(true));
+    // the first request that reaches Argus after the flip carries the clear
+    s.goto(&s.url("evil.test", "/other")).await;
+    settle(500).await;
+    s.goto(&s.url("evil.test", "/a")).await;
+    settle(800).await;
+    assert_eq!(
+        s.origin.requests_for("/a").len(),
+        2,
+        "the stale copy was used"
+    );
+    assert_eq!(
+        count(&s.origin, "a"),
+        ran,
+        "the copy ran its script under the switch"
+    );
+});
+
+// (j) I5 in a browser: the origin answers 304 to the request Argus made without validators; the
+// page the browser holds is not kept (a 502 reaches it instead) and its script does not run again.
+dual_test!(
+    a_hostile_304_after_a_flip_never_keeps_the_stored_copy,
+    |s| {
+        beacon_route(&s.origin);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let n = seen.clone();
         s.origin.route_fn("/h", move |req| {
-            if conditional(req) {
-                MockResponse::new(304, "").header("etag", forged)
+            let k = n.fetch_add(1, Ordering::SeqCst);
+            if k >= 1 || conditional(req) {
+                MockResponse::new(304, "").header("etag", "\"h1\"")
             } else {
-                MockResponse::html(HOSTILE_PAGE)
-                    .header("etag", forged)
+                MockResponse::html(reporting("h", ""))
+                    .header("etag", "\"h1\"")
                     .header("cache-control", "no-cache")
             }
         });
-        let url = s.url("evil.test", "/h");
-        s.goto(&url).await;
-        assert_eq!(evil_beacons(&s.origin), 1);
-        s.proxy
-            .profiles()
-            .store
-            .switches()
-            .set_site(
-                0,
-                "evil.test",
-                common::switches::Switch::Scripting,
-                Some(true),
-            )
-            .unwrap();
-        s.goto(&url).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.goto(&s.url("evil.test", "/h")).await;
+        until_n(&s.origin, "h", 1).await;
+        flip(&s.proxy, "evil.test", Switch::Scripting, Some(true));
+        s.goto(&s.url("evil.test", "/h")).await;
+        settle(800).await;
         assert_eq!(
-            evil_beacons(&s.origin),
+            count(&s.origin, "h"),
             1,
-            "the unshaped copy ran its script ({} origin requests)",
-            s.origin.requests().len()
+            "the stored copy ran its script again"
         );
+        assert!(seen.load(Ordering::SeqCst) >= 2);
+    }
+);
+
+// (k) item 5: documents that are not frames of the page. `data:` and `srcdoc` frames inherit the
+// page's policy (measured in both browsers); an `<object>` or `<embed>` document does not, so the
+// policy carries `object-src 'none'`: none of them runs a script.
+dual_test!(
+    documents_nested_in_other_ways_run_no_script_under_no_scripting,
+    |s| {
+        beacon_route(&s.origin);
+        let b = |k: &str| s.url("top.test", &format!("/beacon?k={k}"));
+        for k in ["svgobj", "svgembed"] {
+            s.origin.route(
+            &format!("/{k}.x"),
+            MockResponse::ok(format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>new Image().src='{}'</script></svg>",
+                b(k)
+            ))
+            .header("content-type", "image/svg+xml"),
+        );
+        }
+        let page = format!(
+            "<!doctype html><title>p</title>\
+<iframe src=\"data:text/html,<script>new Image().src='{d}'</script>\"></iframe>\
+<iframe srcdoc=\"<script>new Image().src='{sd}'</script>\"></iframe>\
+<object data=\"{o}\" type=\"image/svg+xml\"></object><embed src=\"{e}\" type=\"image/svg+xml\">",
+            d = b("data"),
+            sd = b("srcdoc"),
+            o = s.url("top.test", "/svgobj.x"),
+            e = s.url("top.test", "/svgembed.x"),
+        );
+        s.origin.route(
+            "/n",
+            MockResponse::html(page).header("cache-control", "no-cache"),
+        );
+        let keys = ["data", "srcdoc", "svgobj", "svgembed"];
+        // control: with no switch every one of them runs
+        s.goto(&s.url("top.test", "/n")).await;
+        settle(1500).await;
+        for k in keys {
+            assert!(count(&s.origin, k) >= 1, "control: {k} did not run");
+        }
+        s.origin.clear_requests();
+        flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+        s.goto(&s.url("top.test", "/n")).await;
+        settle(1500).await;
+        for k in keys {
+            assert_eq!(
+                count(&s.origin, k),
+                0,
+                "{k} ran its script under no-scripting"
+            );
+        }
     }
 );

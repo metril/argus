@@ -243,6 +243,10 @@ pub struct HtmlPlan {
     /// page runs no script, so the browser must not hide what a no-script visitor is meant to
     /// see). Independent of the script policy.
     pub unwrap_noscript: bool,
+    /// Called when the document sets a referrer policy that withholds the `Referer` from
+    /// cross-origin requests (`<meta name=referrer>`, or an `<iframe referrerpolicy>`), before
+    /// the markup that carries it reaches the browser.
+    pub withholds_referer: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl HtmlPlan {
@@ -253,6 +257,7 @@ impl HtmlPlan {
             && self.replacements.is_empty()
             && self.element_filters.is_empty()
             && !self.unwrap_noscript
+            && self.withholds_referer.is_none()
             && self.policy.is_none()
     }
 }

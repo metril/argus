@@ -253,6 +253,32 @@ impl RewriteStage {
             }));
         }
 
+        if let Some(note) = &plan.withholds_referer {
+            let on_meta = note.clone();
+            handlers.push(element!("meta[name]", move |el| {
+                if el
+                    .get_attribute("name")
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case("referrer"))
+                    && el
+                        .get_attribute("content")
+                        .is_some_and(|c| crate::switches::withholds_referer(&c))
+                {
+                    on_meta();
+                }
+                Ok(())
+            }));
+            let on_frame = note.clone();
+            handlers.push(element!("iframe[referrerpolicy]", move |el| {
+                if el
+                    .get_attribute("referrerpolicy")
+                    .is_some_and(|c| crate::switches::withholds_referer(&c))
+                {
+                    on_frame();
+                }
+                Ok(())
+            }));
+        }
+
         if let Some(ph) = &plan.policy {
             use script_policy::{HtmlOp, HtmlWhen};
             for rule in &ph.actions.rules {

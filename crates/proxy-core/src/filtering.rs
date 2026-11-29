@@ -1708,6 +1708,43 @@ impl ProxyContext {
             }
         }
 
+        // A service-worker script on a site a document switch applies to (A7): replaced by the
+        // neutral worker whatever the guard setting or its exempt list say, so a worker that
+        // would answer navigations from its own cache (no switch policy, no cosmetics) is
+        // replaced when the browser next checks it, and never refused (a refused update leaves
+        // the old worker running for good). Argus off for the site outranks the switch.
+        if !bypass_full
+            && req.method() == hyper::Method::GET
+            && is_service_worker_fetch(req.headers())
+        {
+            let prof = rctx.profile.load();
+            if prof.switches.is_some() && prof.engine.is_enabled() && rctx.adblock_on() {
+                let u = local_url();
+                let referer = req
+                    .headers()
+                    .get(hyper::header::REFERER)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|r| !r.is_empty());
+                let dev = device_key(rctx);
+                if let Some(on) = self.sw_document_switches(&prof, &dev, &u, referer) {
+                    debug!("Replaced a service worker script for {host}: {on:#b}");
+                    log_local(
+                        rctx,
+                        filter_engine::EventAction::Allowed,
+                        method.as_str(),
+                        &local_url(),
+                        "",
+                        hdr_type(req.headers()).as_str(),
+                        200,
+                        "service worker neutralised by a site switch",
+                    );
+                    return Ok(sw_noop_response(
+                        "service worker neutralised by a site switch",
+                    ));
+                }
+            }
+        }
+
         // Service-worker guard: a worker would answer navigations from its cache, so the page
         // never reaches the proxy and gets no injection. On filtered sites its script is replaced
         // by a worker that unregisters itself and never handles fetches (registration still
@@ -1719,24 +1756,8 @@ impl ProxyContext {
         {
             let prof = rctx.profile.load();
             let site = format!("{scheme}://{host}/");
-            // `no-scripting` for the page blocks the worker's script like any other (below), so
-            // it is not swapped for the neutral one. The page is computed exactly as the gate
-            // below computes it, so a worker is never left neither neutralised nor blocked.
-            let no_scripting = prof.switches.is_some() && {
-                let h = req.headers();
-                let u = local_url();
-                let rt = classify(&method, h, uri.path_and_query().map_or("/", |p| p.as_str()));
-                let dev = device_key(rctx);
-                let hint = self.internal.pages.hint(&dev, h, &u, rt);
-                let source = source_url_hinted(h, &u, rt, hint.as_deref());
-                let pages = self.switch_pages(&dev, source);
-                let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
-                crate::switches::lookup_pages(&prof, common::switches::bits::SCRIPTING, &pages)
-                    .is_some()
-            };
             if prof.engine.is_enabled()
                 && rctx.adblock_on()
-                && !no_scripting
                 && !self.sw_guard_exempt(rctx, &host, &site)
             {
                 debug!("Replaced a service worker script for {host}");
@@ -1750,15 +1771,7 @@ impl ProxyContext {
                     200,
                     "service worker neutralised",
                 );
-                return Ok(Response::builder()
-                    .status(hyper::StatusCode::OK)
-                    .header("content-type", "application/javascript; charset=utf-8")
-                    .header("cache-control", "no-store")
-                    .header("x-adblock-note", "service worker neutralised")
-                    .body(crate::inject::full_body(bytes::Bytes::from_static(
-                        SW_NOOP.as_bytes(),
-                    )))
-                    .expect("sw shim"));
+                return Ok(sw_noop_response("service worker neutralised"));
             }
         }
 
@@ -1827,16 +1840,6 @@ impl ProxyContext {
         // Referer-less requests), and the popup opener of a document navigation.
         let dev = device_key(rctx);
         let page_hint: Option<String> = self.internal.pages.hint(&dev, &headers, &url, rtype);
-        // Frame documents are remembered with the top-level page they belong to, so a switch
-        // judges a grandchild frame and every subresource by the tab, as uBO does.
-        if rtype.is_frame() {
-            self.internal.pages.note_frame(
-                &dev,
-                rtype,
-                &url,
-                source_url_hinted(&headers, &url, rtype, page_hint.as_deref()),
-            );
-        }
         // Only the extension knows an opener; a report that has not arrived yet fails open.
         let popup_opener: Option<String> = rctx
             .ext
@@ -1851,7 +1854,11 @@ impl ProxyContext {
         // Per-site switches that are on for the page of a document or frame request: their
         // effects land on the response (headers, `<noscript>`, cosmetics).
         let mut sw_on: u8 = 0;
-        // The profile keeps per-site switches (its entity tags may carry a mark).
+        // The part of `sw_on` that comes from the request URL's own host (`H`).
+        let mut sw_own: u8 = 0;
+        // The profile has a switch table (some switch is on): documents are never fresh and
+        // never stored under a switch. A profile without one is served exactly as without the
+        // feature.
         let sw_gate: bool;
         // A document the user switched ad blocking off for (see `SharedEngine::site_off`): no
         // cosmetics, scriptlets or extended rules for it.
@@ -1872,13 +1879,16 @@ impl ProxyContext {
         {
             let profile = rctx.profile.load();
             let engine = &profile.engine;
-            sw_gate = profile.switches.is_some();
+            sw_gate = profile
+                .switches
+                .as_ref()
+                .is_some_and(|c| c.load().is_some());
             if engine.is_enabled() && rctx.adblock_on() && !bypass_full {
                 let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
                 // Per-site switches come before the filters (uBO: a switch outranks static
                 // filtering, exceptions included). Nothing is looked up unless the profile has
                 // a switch on that can affect this request.
-                if profile.switches.is_some() {
+                if sw_gate {
                     use common::switches::{bits, Switch};
                     // The pop-up's own document, reported by the extension as opened by a page
                     // whose site has `no-popups`: blocked like a closed pop-up (never a clicked
@@ -1910,40 +1920,73 @@ impl ProxyContext {
                         && crate::switches::is_csp_report(&method, &headers);
                     let want = crate::switches::relevant(rtype, csp_report);
                     if want != 0 {
-                        // uBO judges a CSP report by the report's own host, everything else by
-                        // the tab's: the source page, and the top-level pages the proxy has
-                        // recorded for it (fail closed: on for any of them).
-                        let hit = if csp_report {
-                            let trust = if source.is_empty() {
-                                url.as_str()
-                            } else {
-                                source
-                            };
-                            crate::switches::lookup(&profile, want, url.as_str(), trust)
-                        } else {
-                            let pages = self.switch_pages(&dev, source);
-                            let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
-                            crate::switches::lookup_pages(&profile, want, &pages)
-                        };
-                        if let Some(hit) = hit {
-                            let (bit, sw) = match rtype {
-                                RequestType::Script => (bits::SCRIPTING, Switch::Scripting),
-                                RequestType::Font => (bits::REMOTE_FONTS, Switch::RemoteFonts),
-                                _ => (bits::CSP_REPORTS, Switch::CspReports),
-                            };
-                            if !rtype.is_frame() && hit.on & bit != 0 {
-                                return self.switch_block(
-                                    rctx,
-                                    &profile,
-                                    &method,
-                                    &url,
-                                    source,
-                                    rtype,
-                                    hit.rule(sw),
-                                );
+                        let referer = headers
+                            .get(hyper::header::REFERER)
+                            .and_then(|v| v.to_str().ok())
+                            .filter(|r| !r.is_empty());
+                        match rtype {
+                            // B1: a top-level document answers to its own host and nothing
+                            // else; it reads nothing from the frame map and writes nothing.
+                            RequestType::Document => {
+                                sw_on = crate::switches::lookup(&profile, want, &url, &url)
+                                    .map_or(0, |h| h.on);
+                                sw_own = sw_on;
                             }
-                            if rtype.is_frame() {
-                                sw_on = hit.on;
+                            // B2/B3: a frame answers to its own host, its parent's own switches
+                            // and everything recorded for the parent's origin.
+                            RequestType::Subdocument => {
+                                (sw_on, sw_own) = self
+                                    .frame_switches(&profile, &dev, &url, &headers, referer, want);
+                            }
+                            // uBO judges a CSP report by the report's own host.
+                            _ if csp_report => {
+                                let trust = if source.is_empty() {
+                                    url.as_str()
+                                } else {
+                                    source
+                                };
+                                if let Some(hit) =
+                                    crate::switches::lookup(&profile, want, url.as_str(), trust)
+                                {
+                                    return self.switch_block(
+                                        rctx,
+                                        &profile,
+                                        &method,
+                                        &url,
+                                        source,
+                                        rtype,
+                                        hit.rule(Switch::CspReports),
+                                    );
+                                }
+                            }
+                            // B6: a script or font request is blocked on the literal `Referer`
+                            // host only: a strict subset of what the page's own policy already
+                            // blocks (that policy is decided per document, from its request), kept
+                            // for the log and the saved bandwidth. Never the stylesheet hint,
+                            // never the frame map.
+                            _ => {
+                                if let Some(r) = referer {
+                                    if let Some(hit) = crate::switches::lookup(&profile, want, r, r)
+                                    {
+                                        let (bit, sw) = match rtype {
+                                            RequestType::Script => {
+                                                (bits::SCRIPTING, Switch::Scripting)
+                                            }
+                                            _ => (bits::REMOTE_FONTS, Switch::RemoteFonts),
+                                        };
+                                        if hit.on & bit != 0 {
+                                            return self.switch_block(
+                                                rctx,
+                                                &profile,
+                                                &method,
+                                                &url,
+                                                source,
+                                                rtype,
+                                                hit.rule(sw),
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2343,17 +2386,15 @@ impl ProxyContext {
         }
 
         ext::apply_request_edits(&mut headers, &request_edits);
-        // The document's validators speak for the switches it was served under: a copy made
-        // under another mask is not revalidated (see `switches::strip_conditionals`).
+        // A document that a switch shapes is fetched whole (A1): no stored or partial copy may
+        // stand in for it, and the response is never stored (see the end of this function).
         let sw_mask = crate::switches::document_mask(sw_on);
-        let etag_mac = |m: &str| self.internal.etag_mac(m);
-        let marker = crate::switches::Marker::new(&host, &etag_mac);
-        // Set when the browser asked about a stored copy and no proof of that copy's mask went
-        // upstream: the origin's `304` to such a request is not about the stored copy.
-        let unproven_validators =
-            rtype.is_frame() && crate::switches::strip_conditionals(&mut headers, sw_mask, &marker);
-        // The mark never reaches the origin, on any request type (documents were compared above).
-        crate::switches::strip_marks(&mut headers, &marker);
+        if sw_gate && rtype.is_frame() && sw_mask != 0 {
+            crate::switches::strip_conditionals(&mut headers);
+        }
+        // On such a profile a `304` to a request that asked about nothing is the origin talking
+        // to nobody (I5): never passed on, never answered with a second request.
+        let asked_to_validate = crate::switches::has_validators(&headers);
         if let (Some(sid), false) = (rctx.ext, cookie_drops.is_empty()) {
             let page = if rtype == RequestType::Document {
                 host.as_str()
@@ -2625,41 +2666,8 @@ impl ProxyContext {
                 }
             }
         };
-        // The origin answered `304` to a request that carried no proof of the browser's copy
-        // (validators were dropped or made under another mask): it knows nothing of that copy,
-        // so asking again with no validators at all gets the page itself.
-        let sent = match sent {
-            Ok(r) if unproven_validators && !has_body && r.status() == StatusCode::NOT_MODIFIED => {
-                let mut plain = headers.clone();
-                plain.remove(hyper::header::IF_NONE_MATCH);
-                plain.remove(hyper::header::IF_MODIFIED_SINCE);
-                drop(r);
-                let again = make_rb(&plain).send();
-                if timeout_ms == 0 {
-                    again.await
-                } else {
-                    match tokio::time::timeout(
-                        Duration::from_millis(timeout_ms).saturating_sub(started.elapsed()),
-                        again,
-                    )
-                    .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => {
-                            common::faults::note(common::faults::Fault::UpstreamTimeout, &host);
-                            return Ok(status_response(
-                                StatusCode::GATEWAY_TIMEOUT,
-                                "Upstream timeout",
-                            ));
-                        }
-                    }
-                }
-            }
-            other => other,
-        };
         let resp = match sent {
-            Ok(r) if unproven_validators && r.status() == StatusCode::NOT_MODIFIED => {
-                // Still `304` with nothing to be validated: fail closed, never pass it on.
+            Ok(r) if sw_gate && !asked_to_validate && r.status() == StatusCode::NOT_MODIFIED => {
                 return Ok(bad_gateway(
                     "Upstream answered 304 to an unconditional request",
                 ));
@@ -3201,6 +3209,9 @@ impl ProxyContext {
                     && enabled
                     && !page_off
                     && !self.sw_guard_exempt(rctx, &host, &url);
+                // A document a switch shapes also unregisters the site's workers (A8), whatever the
+                // guard setting or its exempt list say: a worker that answers navigations from
+                // its cache is no friend of a switch. (CacheStorage and IndexedDB stay.)
                 let unregister_sw = !blocks_scripts
                     && ((us.is_some()
                         && rctx.profile.load().script_index.as_ref().is_some_and(|ix| {
@@ -3208,7 +3219,8 @@ impl ProxyContext {
                                 .gm
                                 .blocks_service_workers_in(&ix.load(), &host)
                         }))
-                        || sw_guard);
+                        || sw_guard
+                        || (sw_gate && sw_mask != 0));
                 let generic: Vec<_> = {
                     let prof = rctx.profile.load();
                     std::iter::once(Arc::new(ext_generic))
@@ -3270,6 +3282,16 @@ impl ProxyContext {
                 } else {
                     None
                 };
+                // B4: a switched page that withholds the `Referer` from its frames cannot be named
+                // by them; while it is served its switches go to the device's register, which
+                // such frames then inherit. (Argus does not override the policy: that would
+                // leak the page's origin to third parties.)
+                let referer_register: Option<Arc<dyn Fn() + Send + Sync>> =
+                    (sw_gate && sw_mask != 0).then(|| {
+                        let (internal, dev, mask) = (self.internal.clone(), dev.clone(), sw_mask);
+                        Arc::new(move || internal.pages.note_register(&dev, mask, &[]))
+                            as Arc<dyn Fn() + Send + Sync>
+                    });
                 let plan = HtmlPlan {
                     head_html: head.html,
                     injections: transforms.injections.clone(),
@@ -3279,6 +3301,7 @@ impl ProxyContext {
                     meta_csp,
                     policy: spol.as_ref().and_then(|e| e.html.clone()),
                     unwrap_noscript: sw_on & common::switches::bits::SCRIPTING != 0,
+                    withholds_referer: referer_register.clone(),
                 };
                 // `$replace` & co. on a document run on the decoded text first; the HTML stages
                 // (removals, injections, cosmetics) then see the result.
@@ -3347,13 +3370,23 @@ impl ProxyContext {
             server_timing = None;
         }
 
+        if sw_gate
+            && sw_mask != 0
+            && resp_headers
+                .get_all("referrer-policy")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .next_back()
+                .is_some_and(crate::switches::withholds_referer)
+        {
+            self.internal.pages.note_register(&dev, sw_mask, &[]);
+        }
         let listed_resp = connection_listed(&resp_headers);
-        // A `304` for a document Argus shapes: the browser merges its headers into the stored
-        // response, so any policy header it carries replaces the stored (adapted) one. The stored
-        // copy already holds the right policies for this mask (a copy under another mask is never
-        // revalidated: `strip_conditionals`), so the `304` carries none of ours, and none of the
-        // origin's policy headers either (they are the unadapted ones Argus rewrote or merged
-        // into on the `200`).
+        // A `304`: the browser merges its headers into the stored response (Cache-Control,
+        // Content-Disposition and the like; measured), so on a profile with switches none that
+        // speaks for freshness, type or policy may reach it (A5): the stored copy keeps its own,
+        // and what the origin or a rule says now only reaches a `200`. A document with a script
+        // policy keeps its stored policy lines the same way, on any profile.
         // (A `304` has no body kind, so `spol` is empty for it: the script policy is asked again.)
         let doc_policy: Option<Arc<crate::scriptctl::DocEntry>> =
             if status == StatusCode::NOT_MODIFIED && rtype.is_frame() && !bypass_full {
@@ -3367,9 +3400,8 @@ impl ProxyContext {
             } else {
                 None
             };
-        let revalidated_doc = status == StatusCode::NOT_MODIFIED
-            && rtype.is_frame()
-            && (enabled || doc_policy.is_some() || sw_mask != 0 || csp.is_some());
+        let revalidated_doc =
+            status == StatusCode::NOT_MODIFIED && (sw_gate || doc_policy.is_some());
         let mut builder = Response::builder().status(status);
         let mut csp_idx = 0usize;
         let mut csp_ro_idx = 0usize;
@@ -3384,32 +3416,16 @@ impl ProxyContext {
             }
             if revalidated_doc {
                 let n = name.as_str();
-                if n == "content-security-policy"
+                if sw_gate {
+                    if crate::switches::strips_on_304(name) {
+                        continue;
+                    }
+                } else if n == "content-security-policy"
                     || n == "content-security-policy-report-only"
                     || (n == "permissions-policy"
                         && doc_policy.as_ref().is_some_and(|e| e.permissions.is_some()))
                 {
                     continue;
-                }
-            }
-            if name == hyper::header::ETAG && (rtype.is_frame() || sw_gate) {
-                // Every tag of a document carries the proof of the switches it was shaped under
-                // (nothing at mask 0), and no tag from the origin can pose as ours.
-                if let Ok(v) = value.to_str() {
-                    let tag = if rtype.is_frame() {
-                        Some(crate::switches::mark_etag(
-                            v,
-                            sw_mask,
-                            changed || sw_mask != 0,
-                            &marker,
-                        ))
-                    } else {
-                        crate::switches::escape_etag(v)
-                    };
-                    if let Some(hv) = tag.and_then(|t| HeaderValue::from_str(&t).ok()) {
-                        builder = builder.header(name, hv);
-                        continue;
-                    }
                 }
             }
             if changed {
@@ -3424,6 +3440,19 @@ impl ProxyContext {
                     )
                 {
                     continue;
+                }
+                if name == hyper::header::ETAG {
+                    if let Ok(v) = value.to_str() {
+                        let weak = if v.starts_with("W/") {
+                            v.to_string()
+                        } else {
+                            format!("W/{v}")
+                        };
+                        if let Ok(hv) = HeaderValue::from_str(&weak) {
+                            builder = builder.header(name, hv);
+                            continue;
+                        }
+                    }
                 }
                 if name == CONTENT_TYPE && utf8_charset {
                     if let Ok(v) = value.to_str() {
@@ -3467,18 +3496,6 @@ impl ProxyContext {
             }
             builder = builder.header(name, value);
         }
-        // A document copy shaped by switches must never be replaced by (or revalidated into) the
-        // response to a request that is not a navigation: such a request is not shaped, and
-        // browsers key their cache on the URL. Varying on the fetch destination makes the two
-        // kinds of request different entries for the same URL.
-        if sw_gate
-            && !rtype.is_frame()
-            && crate::switches::document_like(
-                resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-            )
-        {
-            builder = builder.header(hyper::header::VARY, "Sec-Fetch-Dest");
-        }
         if changed {
             if !vary_seen {
                 builder = builder.header(hyper::header::VARY, vary_additions(origin_coded));
@@ -3509,25 +3526,6 @@ impl ProxyContext {
         let mut response = builder
             .body(body)
             .map_err(|e| Error::Connection(format!("build response: {e}")))?;
-        if sw_mask != 0 && rtype.is_frame() {
-            // The page was shaped by per-site switches. A flip must show on the next load, so a
-            // stored copy is revalidated every time (`no-cache`, not `no-store`: the entity tag
-            // carries the switch mask, so an unchanged page still costs only a 304). A date
-            // without a tag cannot tell the mask: it goes.
-            let h = response.headers_mut();
-            let origin: Vec<&str> = h
-                .get_all(hyper::header::CACHE_CONTROL)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .collect();
-            if let Some(v) = bundle_cache_control(&origin) {
-                h.insert(hyper::header::CACHE_CONTROL, v);
-                h.remove(hyper::header::EXPIRES);
-            }
-            if !h.contains_key(hyper::header::ETAG) {
-                h.remove(hyper::header::LAST_MODIFIED);
-            }
-        }
         if us_bundled && rewritten {
             // Bundle ids are single use: a cached copy (or a conditional hit on it) would carry
             // a consumed one, so the browser must fetch the document again.
@@ -3574,18 +3572,174 @@ impl ProxyContext {
                 &host,
             );
         }
+        if sw_gate && status != StatusCode::NOT_MODIFIED {
+            let profile = rctx.profile.load();
+            let kind = if rtype == RequestType::Document {
+                SwFrame::Top
+            } else if rtype.is_frame() {
+                SwFrame::Frame
+            } else {
+                SwFrame::Other
+            };
+            self.shape_switched_response(
+                &mut response,
+                &profile,
+                &SwShape {
+                    kind,
+                    dev: &dev,
+                    url: &url,
+                    https: scheme != "http",
+                    sw_mask,
+                    sw_own,
+                    prefetch: is_prefetch(&headers) && rtype != RequestType::Document,
+                    service_worker: is_service_worker_fetch(&headers),
+                },
+            );
+        }
         Ok(response)
     }
 
-    /// The pages a per-site switch judges a request by: the request's own source (Referer,
-    /// Origin or the stylesheet's page) first, then the top-level pages the proxy has recorded
-    /// for it (uBO evaluates switches on the tab's hostname). A switch applies when it is on for
-    /// any of them (`switches::lookup_pages`), so a recorded top can impose a switch but never
-    /// lift the source page's own.
-    fn switch_pages(&self, dev: &str, source: &str) -> Vec<String> {
-        let mut pages = vec![source.to_string()];
-        pages.extend(self.internal.pages.tops_of(dev, source));
-        pages
+    /// The cache and storage rules of a profile with switches, applied to a finished response
+    /// (never to a `304`): a document a switch shapes is never stored; every other document is
+    /// never fresh, so each navigation reaches Argus; a service-worker script is never fresh; and
+    /// when a switch turns on for an origin, its HTTP cache is cleared once.
+    fn shape_switched_response(
+        &self,
+        response: &mut Response<ProxyBody>,
+        profile: &Profile,
+        c: &SwShape<'_>,
+    ) {
+        use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, EXPIRES, LAST_MODIFIED};
+        let status = response.status();
+        let ct = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let has_body = !(status.is_informational()
+            || status.is_redirection()
+            || matches!(status.as_u16(), 204 | 205));
+        let doc_like = has_body && crate::switches::document_like(ct.as_deref());
+        let doc_bits = crate::switches::document_mask(u8::MAX);
+        let origin_cc = |h: &hyper::HeaderMap| -> Vec<String> {
+            h.get_all(CACHE_CONTROL)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_string))
+                .collect()
+        };
+        if doc_like {
+            // `H`: the request URL's own host (a frame already knows it).
+            let h = match c.kind {
+                SwFrame::Other => {
+                    crate::switches::lookup(profile, doc_bits, c.url, c.url).map_or(0, |h| h.on)
+                }
+                _ => c.sw_own,
+            };
+            let shaped = c.kind != SwFrame::Other && crate::switches::document_mask(c.sw_mask) != 0;
+            let hm = response.headers_mut();
+            let origin = origin_cc(hm);
+            let refs: Vec<&str> = origin.iter().map(String::as_str).collect();
+            match crate::switches::cache_rule(shaped, h, c.prefetch, &refs) {
+                crate::switches::CacheRule::NoStore => {
+                    hm.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    hm.remove(ETAG);
+                    hm.remove(LAST_MODIFIED);
+                    hm.remove(EXPIRES);
+                }
+                crate::switches::CacheRule::Stale(v) => {
+                    if let Ok(v) = HeaderValue::from_str(&v) {
+                        hm.insert(CACHE_CONTROL, v);
+                    }
+                    hm.remove(EXPIRES);
+                }
+                crate::switches::CacheRule::Untouched => {}
+            }
+        } else if c.service_worker && status.is_success() {
+            // A worker script is asked about every time (`updateViaCache: 'all'` would otherwise
+            // serve a stale one for the whole of its lifetime).
+            let hm = response.headers_mut();
+            let origin = origin_cc(hm);
+            let refs: Vec<&str> = origin.iter().map(String::as_str).collect();
+            if let Some(v) = crate::switches::stale_cache_control(&refs) {
+                if let Ok(v) = HeaderValue::from_str(&v) {
+                    hm.insert(CACHE_CONTROL, v);
+                }
+                hm.remove(EXPIRES);
+            }
+        }
+        // A6: the first document response after a switch turns on clears the origin's HTTP
+        // cache (and, in Chromium, its prefetched documents), so a copy stored while no switch
+        // was on cannot be used again without asking. Never `storage` or `cookies`.
+        if c.kind != SwFrame::Other
+            && c.https
+            && self.internal.pages.clear_due(
+                profile.id,
+                c.dev,
+                c.url,
+                c.kind == SwFrame::Top,
+                crate::switches::document_mask(c.sw_own),
+            )
+        {
+            response
+                .headers_mut()
+                .append("clear-site-data", HeaderValue::from_static("\"cache\""));
+        }
+    }
+
+    /// The document switches in force for a frame document (B2) and the part that comes from
+    /// its own host (`H`). The parent is the `Referer`; with none, a same-origin frame's own
+    /// origin; with none otherwise (a `no-referrer` page framed it), the device's register of
+    /// pages that withhold the `Referer` stands in for it. The result is recorded for the
+    /// frame's origin (B3) so its own frames inherit it. Switches only add up.
+    fn frame_switches(
+        &self,
+        profile: &Profile,
+        dev: &str,
+        url: &str,
+        headers: &hyper::HeaderMap,
+        referer: Option<&str>,
+        want: u8,
+    ) -> (u8, u8) {
+        let same_origin = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"));
+        let parent = referer.or_else(|| same_origin.then_some(url));
+        let pages = &self.internal.pages;
+        let mut inherited = Vec::new();
+        match parent {
+            Some(p) => inherited.extend(pages.inherited(dev, p)),
+            None => inherited.extend(pages.register(dev)),
+        }
+        let Some((hit, own)) = crate::switches::frame_hit(profile, want, url, parent, &inherited)
+        else {
+            return (0, 0);
+        };
+        if hit.on != 0 {
+            pages.note_frame(dev, url, hit.on, hit.hosts());
+        }
+        (hit.on, own)
+    }
+
+    /// The document switches that apply to a service-worker script (A7): its own host's, and
+    /// whatever was recorded for its origin (a worker registered in a frame of a switched
+    /// page), and its `Referer` page's. `None` when no document switch applies.
+    fn sw_document_switches(
+        &self,
+        profile: &Profile,
+        dev: &str,
+        url: &str,
+        referer: Option<&str>,
+    ) -> Option<u8> {
+        let want = crate::switches::document_mask(u8::MAX);
+        let inherited: Vec<_> = self
+            .internal
+            .pages
+            .inherited(dev, url)
+            .into_iter()
+            .collect();
+        let (hit, _) = crate::switches::frame_hit(profile, want, url, referer, &inherited)?;
+        (hit.on != 0).then_some(hit.on)
     }
 
     /// Add the generated policy as separate headers (never merged into the site's own: browsers
@@ -3711,6 +3865,52 @@ fn bad_gateway(msg: &str) -> Response<ProxyBody> {
 /// are not reloaded; their next navigation goes through the proxy).
 const SW_NOOP: &str = "self.addEventListener('install',function(){self.skipWaiting();});\
 self.addEventListener('activate',function(e){e.waitUntil(self.registration.unregister().catch(function(){}));});\n";
+
+/// What kind of request a response answers, for the cache rules of a profile with switches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SwFrame {
+    /// A top-level navigation.
+    Top,
+    /// A frame (`iframe`, `frame`, `fencedframe`).
+    Frame,
+    /// Anything else: `fetch`, prefetch, `<object>`, a worker script, a subresource.
+    Other,
+}
+
+/// The facts [`ProxyContext::shape_switched_response`] needs about the request and its page.
+struct SwShape<'a> {
+    kind: SwFrame,
+    dev: &'a str,
+    url: &'a str,
+    https: bool,
+    /// The document switches in force for this request (`E`), and the part from its own host (`H`).
+    sw_mask: u8,
+    sw_own: u8,
+    prefetch: bool,
+    service_worker: bool,
+}
+
+/// A request a browser made ahead of need (`<link rel=prefetch>`, speculation rules).
+fn is_prefetch(h: &hyper::HeaderMap) -> bool {
+    ["sec-purpose", "purpose", "x-moz"].iter().any(|n| {
+        h.get(*n)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("prefetch"))
+    })
+}
+
+/// The neutral worker as a response: never cached, so the next check asks again.
+fn sw_noop_response(note: &'static str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(hyper::StatusCode::OK)
+        .header("content-type", "application/javascript; charset=utf-8")
+        .header("cache-control", "no-store")
+        .header("x-adblock-note", note)
+        .body(crate::inject::full_body(bytes::Bytes::from_static(
+            SW_NOOP.as_bytes(),
+        )))
+        .expect("sw shim")
+}
 
 /// A request that fetches a service worker's script: `Service-Worker: script` (set by the browser
 /// for the main script and its updates) or `Sec-Fetch-Dest: serviceworker`.

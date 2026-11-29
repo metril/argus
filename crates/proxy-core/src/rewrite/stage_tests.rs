@@ -268,6 +268,7 @@ fn removal_replacement_and_extra_injections() {
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} added")))),
         policy: None,
         unwrap_noscript: false,
+        withholds_referer: None,
     };
     let input = "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"a\"></head><body><div class=\"ad\">no</div><p>a secret and another secret</p></body></html>";
     for sizes in [&[usize::MAX][..], &[1], &[7]] {
@@ -304,6 +305,7 @@ fn meta_csp_with_character_references_is_decoded_and_encoded() {
         })),
         policy: None,
         unwrap_noscript: false,
+        withholds_referer: None,
     };
     let input = "<html><head><meta http-equiv=\"content-security-policy\" content=\"default-src &#39;none&#39;; script-src &#39;nonce-x&#39; a&amp;b\"></head><body></body></html>";
     let out = String::from_utf8(run_chunked(
@@ -336,6 +338,7 @@ fn meta_csp_encoded_http_equiv_and_breakout_stay_inert() {
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} x")))),
         policy: None,
         unwrap_noscript: false,
+        withholds_referer: None,
     };
     let input = "<html><head><meta http-equiv=\"content-security-p&#111;licy\" content=\"a &quot;&gt;&lt;script&gt;bad()&lt;/script&gt;\"></head><body></body></html>";
     let out = String::from_utf8(run_chunked(

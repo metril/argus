@@ -504,15 +504,6 @@ impl Internal {
         format!("{exp:x}.{}", self.mac(host, exp))
     }
 
-    /// Keyed proof for a document's entity tag (see `switches::Marker`): 64 bits of an HMAC under
-    /// the install's secret, which never leaves it.
-    pub fn etag_mac(&self, msg: &str) -> String {
-        hmac_sha256(&self.key, msg.as_bytes())[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
-
     fn mac(&self, host: &str, exp: u64) -> String {
         let msg = format!("{}\n{exp}", host.to_ascii_lowercase());
         URL_SAFE_NO_PAD.encode(&hmac_sha256(&self.key, msg.as_bytes())[..16])

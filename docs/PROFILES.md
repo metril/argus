@@ -111,27 +111,46 @@ An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `
   `application/reports+json`) are blocked. As in uBO the switch is looked up by the report's own
   host, not the page's.
 
-A switch is judged by the page of the tab. The proxy sees no tab, so it judges a request by its
-own source page (`Referer`, `Origin` or the stylesheet's page) and by the top-level pages it has
-recorded for that page's frames, and a switch is on when it is on for any of them: a recorded top
-page can impose a switch, never lift the source page's own. A frame document is recorded per
-device with the top page of the navigation that led to it; a frame never repoints a page a
-top-level navigation recorded, and the same embed open in two tabs (a video player) keeps both
-tops (up to four). When two tabs disagree, the switch is on for that embed in both. A device's
-frames cannot evict another device's. A fully qualified name
-(`example.com.`) is the same site as `example.com`. A document served under `no-scripting`,
-`no-remote-fonts` or `no-cosmetic-filtering` gets an entity tag that carries the set of those
-switches that apply, `Cache-Control: private, no-cache` (kept as `no-store` when the site says
-so) and no `Last-Modified` without a tag, and a conditional request made under another set is
-answered with the full page: a flip shows on the next load, and an unchanged page still costs
-only a `304`. The mark never leaves Argus: on every request type (fetch, XHR, prefetch, service
-worker) a marked tag is dropped from `If-None-Match` and `If-Range` (with `If-Modified-Since` and
-`Range`, so the origin sends a whole response) and restored in `If-Match`. A `304` for a document
-Argus shapes carries none of Argus's policy headers (the switch policy, `$csp`, the script
-policy's `Content-Security-Policy` and `Permissions-Policy`) and drops the origin's own
-`Content-Security-Policy`, `Content-Security-Policy-Report-Only` and, with a script policy,
-`Permissions-Policy` lines, because the browser merges a `304`'s headers into the stored response
-and the stored one already holds the right set.
+A switch is judged by the page of the tab, which the proxy cannot see, so each kind of request
+answers to what it can know:
+
+* A top-level document answers to its own host only. Nothing recorded from other pages affects it
+  and it records nothing.
+* A frame document answers to its own host, to its parent's own switches (the `Referer` page) and
+  to everything recorded for its parent's origin: the document switches that were in force for any
+  frame document of that origin on that device in the last 30 minutes. Switches only add up, so a
+  frame, a navigation or a flood from another page cannot lift one. A frame the browser sent no
+  `Referer` for (its parent has `Referrer-Policy: no-referrer` or `same-origin`, by header,
+  `<meta name=referrer>` or `<iframe referrerpolicy>`) inherits what such pages on the device have
+  recorded. The record is origin-keyed and bounded in memory (32 MiB, all devices together); when
+  an entry is evicted only inheritance two or more levels up is lost, never a direct parent's own
+  switch. The same origin framed in a switched tab and open in another tab is switched in both for
+  its own frames, for up to 30 minutes.
+* A script or font request is blocked on the host of its literal `Referer` only, which is a strict
+  subset of what the page's own policy blocks; the policy decides the rest (a font fetched by a
+  CDN stylesheet is stopped by `font-src 'none'`, not by the request block).
+* A CSP report is judged by the report's own host.
+
+A fully qualified name (`example.com.`) is the same site as `example.com`.
+
+On a profile with at least one switch on, no HTML document is ever fresh: Argus rewrites its
+`Cache-Control` to drop `max-age`, `s-maxage`, `immutable` and the stale directives and adds
+`no-cache` (an origin `no-store` stays), so every navigation reaches Argus and unswitched sites
+keep their `304`s. A document a switch shapes, and any HTML of a switched host whatever asked for
+it (a `fetch`, a prefetch, an `<object>`), is `no-store` with no validators, and is requested from
+the origin with no `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range` or
+`Range`: a copy made under a switch is never stored, so none can be revalidated, merged or
+prefetched into a page without the policy. A `304` on such a profile loses `Cache-Control`,
+`Expires`, `Pragma`, `Content-Type`, `Content-Disposition`, `X-Content-Type-Options`,
+`Content-Security-Policy`, its report-only form and `Permissions-Policy` (browsers merge a `304`'s
+headers into the stored entry), and a `304` to a request that carried no validator is a 502. When
+a switch turns on for an origin, the first document or frame response from it adds
+`Clear-Site-Data: "cache"` (never `storage` or `cookies`), once per change. A service worker
+script of a site a document switch applies to is replaced by a worker that unregisters itself,
+whatever the service-worker guard setting and its exempt list say, and every document a switch
+shapes unregisters the site's workers; CacheStorage and IndexedDB are never touched. A worker
+script on such a profile is never fresh. `no-scripting` also sets `object-src 'none'` (an
+`<object>` or `<embed>` document does not inherit the page's policy).
 
 A site Argus is switched off for (the per-site "ad blocking off", or an `@@...$document`
 exception) is left alone by every switch. A flip is saved and live on the next request: the

@@ -292,6 +292,18 @@ impl Session {
         rules: &[&str],
         resources: Resources,
     ) -> Option<Session> {
+        Self::start_args(mode, rules, resources, &[]).await
+    }
+
+    /// As [`Self::start_full`], with extra Chromium switches (e.g. `--ignore-certificate-errors`,
+    /// which service workers need: they refuse a page whose certificate chain was only accepted
+    /// by the SPKI list).
+    pub async fn start_args(
+        mode: EntryMode,
+        rules: &[&str],
+        resources: Resources,
+        extra: &[&str],
+    ) -> Option<Session> {
         let Some(bin) = find_browser() else {
             let msg = "no Chromium found (set ARGUS_BROWSER=/path/to/chrome)";
             if common::env::var("REQUIRE_BROWSER").is_some_and(|v| v == "1") {
@@ -336,6 +348,7 @@ impl Session {
         .map(|s| s.to_string())
         .collect();
         args.push(format!("--ignore-certificate-errors-spki-list={spki}"));
+        args.extend(extra.iter().map(|a| a.to_string()));
         if let Some(p) = common::env::var("BROWSER_NETLOG") {
             args.push(format!("--log-net-log={p}"));
         }
@@ -513,6 +526,12 @@ impl Session {
             Ok(r) => r.value().cloned().unwrap_or(serde_json::Value::Null),
             Err(e) => panic!("eval `{js}`: {e}\n{}", self.dump()),
         }
+    }
+
+    /// As [`Self::eval`]; the name `FfSession::eval_any` shares, for scenarios whose page carries a
+    /// policy that forbids `eval`.
+    pub async fn eval_any(&self, js: &str) -> serde_json::Value {
+        self.eval(js).await
     }
 
     /// A second tab in the same browser profile (same origin storage and BroadcastChannels).
@@ -836,6 +855,21 @@ impl FfSession {
             .run(body, serde_json::json!([js]))
             .await
             .unwrap_or_else(|e| panic!("eval `{js}`: {e}"))
+    }
+
+    /// Evaluate `js` in Marionette's own sandbox, not in the page: a page policy that forbids
+    /// `eval` (`script-src` without `unsafe-eval`) does not apply. The page is `window`, so write
+    /// `window.navigator`, `window.caches`; its promises are awaited.
+    pub async fn eval_any(&self, js: &str) -> serde_json::Value {
+        let body =
+            "const v = await eval(args[0]); const s = JSON.stringify(v === undefined ? null : v); \
+                    return s === undefined ? null : JSON.parse(s);";
+        self.m
+            .lock()
+            .await
+            .run(body, serde_json::json!([js]))
+            .await
+            .unwrap_or_else(|e| panic!("eval_any `{js}`: {e}"))
     }
 
     /// Poll `js` until it is truthy; panics on timeout.

@@ -1,11 +1,14 @@
-//! Which page a request belongs to when its own headers do not say.
+//! What the proxy remembers across requests (per *device*, the key `RequestCtx::device` carries):
 //!
-//! Browsers spread one page over many connections, so the state is per *device* (the key
-//! `RequestCtx::device` already carries). One bounded, expiring map: stylesheet URL -> the
-//! document that loaded it (transitively through `@import`), so a font or image fetched by CSS
-//! (`Referer` = the stylesheet) resolves to the page. The first mapping of a sheet wins, and
-//! only mappings learned from a document `Referer` or an already-known sheet are recorded.
-//! URLs are truncated to [`MAX_URL`] bytes, which bounds memory.
+//! * stylesheet URL -> the document that loaded it (transitively through `@import`), so a font or
+//!   image fetched by CSS (`Referer` = the stylesheet) resolves to the page. The first mapping of
+//!   a sheet wins, and only mappings learned from a document `Referer` or an already-known sheet
+//!   are recorded. URLs are truncated to [`MAX_URL`] bytes, which bounds memory.
+//! * per-site switches a frame inherits: origin of a frame document -> the document switches that
+//!   were in force for it (one `u8`, only ever OR-ed), plus a per-device register for frames the
+//!   browser sent no `Referer` for. Bounded in bytes and expiring when idle.
+//! * the last document switches served per origin, so `Clear-Site-Data: "cache"` goes out once
+//!   when a switch turns on.
 
 use crate::request_type::RequestType;
 use hyper::header::{HeaderMap, REFERER};
@@ -14,46 +17,41 @@ use std::time::Duration;
 const TTL: Duration = Duration::from_secs(30 * 60);
 /// Longest URL kept (keys and values are cut to it).
 const MAX_URL: usize = 2048;
-
-/// Most inherited top-level pages one frame key remembers (the same embed open in several tabs).
-/// A page's own entry is not counted and never evicted.
-const MAX_TOPS: usize = 16;
 /// Memory the frame map may hold, across all devices: entries are weighed by the bytes of their
 /// strings, so a client that rotates source addresses or opens many long URLs fills this budget
 /// and no more.
-const DOCS_BUDGET: u64 = 32 * 1024 * 1024;
+const FRAMES_BUDGET: u64 = 32 * 1024 * 1024;
+/// Origins the clear-once record keeps (least recently used out first).
+const CLEARED_MAX: u64 = 16_384;
 
-/// What a frame key (a frame document's URL or origin) is known to belong to.
+/// The switches recorded for an origin: the union of what was in force for its frame documents,
+/// and the pages that contributed (for the log text, at most [`crate::switches::MAX_HOSTS`]).
+pub type Recorded = (u8, Vec<(String, u8)>);
+
 #[derive(Clone, Default)]
 struct Entry {
-    /// Set by a top-level navigation to this key: the page itself. Only ever replaced by
-    /// another navigation, never evicted by frames.
-    own: Option<String>,
-    /// The top-level pages of the tabs this frame was seen in (newest last). Only ever grows by
-    /// union: no navigation or frame lifts a page a frame inherited (the proxy cannot tie a frame
-    /// to one tab, so a switch on any page it may belong to applies).
-    tops: Vec<String>,
+    mask: u8,
+    hosts: Vec<(String, u8)>,
 }
 
 #[allow(clippy::ptr_arg)] // the cache's key type is `String`
 fn weigh(k: &String, e: &Entry) -> u32 {
-    let n = k.len()
-        + 64
-        + e.own.as_ref().map_or(0, String::len)
-        + e.tops.iter().map(|t| t.len() + 24).sum::<usize>();
+    let n = k.len() + 48 + e.hosts.iter().map(|(h, _)| h.len() + 24).sum::<usize>();
     n.min(u32::MAX as usize) as u32
 }
 
 pub struct PageTracker {
     sheets: moka::sync::Cache<String, String>,
-    /// Per device (`dev\0key`): frame document (its URL and its origin) -> the top-level pages
-    /// it belongs to. One cache for every device, bounded in bytes.
-    docs: moka::sync::Cache<String, Entry>,
+    /// `dev\0origin` (and `dev\0*`, the no-referrer register) -> switches recorded. One cache for
+    /// every device, bounded in bytes.
+    frames: moka::sync::Cache<String, Entry>,
+    /// `profile\0dev\0origin\0kind` -> the document switches last served there.
+    cleared: moka::sync::Cache<String, u8>,
 }
 
 impl Default for PageTracker {
     fn default() -> Self {
-        Self::with_budget(DOCS_BUDGET)
+        Self::with_limits(FRAMES_BUDGET, TTL)
     }
 }
 
@@ -70,95 +68,96 @@ fn key(dev: &str, url: &str) -> String {
     format!("{dev}\0{}", cut(url))
 }
 
-/// `scheme://authority/` of a URL (the form a cross-origin `Referer` takes), or `None`.
+/// `scheme://authority/` of a URL in lower case (the form a cross-origin `Referer` takes), or
+/// `None`.
 fn origin_key(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    Some(format!("{scheme}://{authority}/"))
+    Some(format!("{scheme}://{authority}/").to_ascii_lowercase())
 }
 
 impl PageTracker {
-    fn with_budget(bytes: u64) -> Self {
+    fn with_limits(bytes: u64, ttl: Duration) -> Self {
         Self {
             sheets: moka::sync::Cache::builder()
                 .max_capacity(16_384)
-                .time_to_idle(TTL)
+                .time_to_idle(ttl)
                 .build(),
-            docs: moka::sync::Cache::builder()
+            frames: moka::sync::Cache::builder()
                 .weigher(weigh)
                 .max_capacity(bytes)
-                .time_to_idle(TTL)
+                .time_to_idle(ttl)
+                .build(),
+            cleared: moka::sync::Cache::builder()
+                .max_capacity(CLEARED_MAX)
                 .build(),
         }
     }
 
-    /// Remember a frame document with its top-level pages: a top-level navigation is its own
-    /// page; a sub-frame inherits the pages its parent (named by `source`: `Referer`) belongs
-    /// to. Unknown parent: nothing is recorded. Keyed by URL and by origin, because a
-    /// cross-origin `Referer` carries only the origin.
-    ///
-    /// Nothing is ever overwritten: a navigation sets the key's own page and keeps what frames
-    /// inherited, a sub-frame adds to the key (up to [`MAX_TOPS`], oldest first out) and leaves
-    /// its own page alone.
-    pub fn note_frame(&self, dev: &str, ty: RequestType, url: &str, source: &str) {
-        let keys: Vec<String> = origin_key(url)
-            .into_iter()
-            .chain(std::iter::once(cut(url).to_string()))
-            .map(|u| key(dev, &u))
-            .collect();
-        match ty {
-            RequestType::Document => {
-                for k in keys {
-                    self.docs.entry(k).and_compute_with(|cur| {
-                        use moka::ops::compute::Op;
-                        let mut e = cur.map(|c| c.into_value()).unwrap_or_default();
-                        e.own = Some(cut(url).to_string());
-                        Op::Put(e)
-                    });
+    fn or_into(&self, k: String, mask: u8, hosts: &[(String, u8)]) {
+        use moka::ops::compute::Op;
+        self.frames.entry(k).and_compute_with(|cur| {
+            let mut e = cur.map(|c| c.into_value()).unwrap_or_default();
+            e.mask |= mask;
+            for (h, on) in hosts {
+                if let Some(x) = e.hosts.iter_mut().find(|(n, _)| n == h) {
+                    x.1 |= on;
+                } else if e.hosts.len() < crate::switches::MAX_HOSTS {
+                    e.hosts.push((h.clone(), *on));
                 }
             }
-            RequestType::Subdocument => {
-                let tops = self.tops_of(dev, source);
-                if tops.is_empty() {
-                    return;
-                }
-                for k in keys {
-                    self.docs.entry(k).and_compute_with(|cur| {
-                        use moka::ops::compute::Op;
-                        let mut e = cur.map(|c| c.into_value()).unwrap_or_default();
-                        for t in &tops {
-                            e.tops.retain(|x| x != t);
-                            e.tops.push(t.clone());
-                        }
-                        let extra = e.tops.len().saturating_sub(MAX_TOPS);
-                        e.tops.drain(..extra);
-                        Op::Put(e)
-                    });
-                }
-            }
-            _ => {}
+            Op::Put(e)
+        });
+    }
+
+    fn recorded(&self, k: &str) -> Option<Recorded> {
+        self.frames.get(k).map(|e| (e.mask, e.hosts))
+    }
+
+    /// What was recorded for the origin of `parent_url`: the document switches in force for any
+    /// frame document of that origin seen on this device (B2's map term).
+    pub fn inherited(&self, dev: &str, parent_url: &str) -> Option<Recorded> {
+        self.recorded(&key(dev, &origin_key(parent_url)?))
+    }
+
+    /// Remember that a frame document of `frame_url`'s origin was served under `mask` (B3). Only
+    /// ever adds: nothing lifts a switch recorded for an origin before the entry expires.
+    pub fn note_frame(&self, dev: &str, frame_url: &str, mask: u8, hosts: &[(String, u8)]) {
+        if let (true, Some(o)) = (mask != 0, origin_key(frame_url)) {
+            self.or_into(key(dev, &o), mask, hosts);
         }
     }
 
-    /// The top-level pages of the tabs a request with this `source` page may belong to (empty:
-    /// unknown): the page itself when it was navigated to, then every page that framed it. The
-    /// proxy sees no tab, so a caller must treat every one as possible.
-    pub fn tops_of(&self, dev: &str, source: &str) -> Vec<String> {
-        if source.is_empty() {
-            return Vec::new();
+    /// The device's no-referrer register (B4): switches of pages that withhold the `Referer`
+    /// from their frames, which then cannot be tied to a parent.
+    pub fn register(&self, dev: &str) -> Option<Recorded> {
+        self.recorded(&format!("{dev}\0*"))
+    }
+
+    pub fn note_register(&self, dev: &str, mask: u8, hosts: &[(String, u8)]) {
+        if mask != 0 {
+            self.or_into(format!("{dev}\0*"), mask, hosts);
         }
-        let mut out: Vec<String> = Vec::new();
-        let by_origin = origin_key(source).filter(|o| o != source);
-        for k in std::iter::once(source.to_string()).chain(by_origin) {
-            if let Some(e) = self.docs.get(&key(dev, &k)) {
-                for t in e.own.into_iter().chain(e.tops) {
-                    if !out.contains(&t) {
-                        out.push(t);
-                    }
-                }
+    }
+
+    /// Is `Clear-Site-Data: "cache"` due on this frame response (A6)? `h` is the document
+    /// switches of the response's own host; `top` tells a top-level document from a frame (a
+    /// browser may keep separate caches for the two). True once per change of `h` to a non-zero
+    /// value; a change to zero is remembered and needs no clear (switched documents are never
+    /// stored). A forgotten entry only costs one more clear.
+    pub fn clear_due(&self, profile: u64, dev: &str, url: &str, top: bool, h: u8) -> bool {
+        let Some(o) = origin_key(url) else {
+            return false;
+        };
+        let k = format!("{profile}\0{dev}\0{o}\0{}", u8::from(top));
+        match self.cleared.get(&k) {
+            Some(prev) if prev == h => false,
+            None if h == 0 => false,
+            _ => {
+                self.cleared.insert(k, h);
+                h != 0
             }
         }
-        out
     }
 
     /// Record a stylesheet request and return the page a request resolves to when its
@@ -206,126 +205,113 @@ mod tests {
         h
     }
 
+    fn mask_of(r: Option<Recorded>) -> u8 {
+        r.map_or(0, |r| r.0)
+    }
+
+    /// B3: values only ever add up, are keyed by origin (path, case and scheme default aside),
+    /// and belong to one device.
     #[test]
-    fn frames_resolve_to_the_top_level_page() {
+    fn frame_switches_are_or_only_and_keyed_by_origin() {
         let t = PageTracker::default();
-        let top = "https://top.test/page";
-        t.note_frame("d", RequestType::Document, top, top);
-        // A child frame: cross-origin Referer carries only the origin.
-        let child = "https://child.test/f1";
-        t.note_frame("d", RequestType::Subdocument, child, "https://top.test/");
-        assert_eq!(t.tops_of("d", child), vec![top.to_string()]);
-        // A grandchild frame inside the child (same-origin Referer: the full URL).
-        let grand = "https://grand.test/f2";
-        t.note_frame("d", RequestType::Subdocument, grand, child);
-        assert_eq!(t.tops_of("d", grand), vec![top.to_string()]);
-        // A script the grandchild loads names the grandchild as its Referer (origin only).
-        assert_eq!(t.tops_of("d", "https://grand.test/"), vec![top.to_string()]);
-        // Unknown parent: nothing is guessed; no Referer; another device.
         t.note_frame(
             "d",
-            RequestType::Subdocument,
-            "https://x.test/",
-            "https://unknown.test/",
+            "https://W.test/a/b?x#y",
+            0b001,
+            &[("t.test".into(), 0b001)],
         );
-        assert!(t.tops_of("d", "https://x.test/").is_empty());
-        assert!(t.tops_of("d", "").is_empty());
-        assert!(t.tops_of("other", child).is_empty());
-    }
-
-    #[test]
-    fn a_frame_never_repoints_a_top_level_page() {
-        let t = PageTracker::default();
-        let bank = "https://bank.test/";
-        let evil = "https://evil.test/";
-        t.note_frame("d", RequestType::Document, bank, bank);
-        t.note_frame("d", RequestType::Document, evil, evil);
-        // evil frames the bank (Referer: evil): the bank stays its own page, first
-        t.note_frame("d", RequestType::Subdocument, bank, evil);
-        assert_eq!(t.tops_of("d", bank)[0], bank);
-        // the bank's own child frame resolves to the bank
-        t.note_frame("d", RequestType::Subdocument, "https://w.test/f", bank);
-        assert_eq!(t.tops_of("d", "https://w.test/")[0], bank.to_string());
-    }
-
-    /// N4: a top-level navigation to a framed page, or more tops than the bound, never lifts a
-    /// page the frame inherited.
-    #[test]
-    fn a_navigation_or_a_flood_of_tops_never_lifts_an_inherited_page() {
-        let t = PageTracker::default();
-        let bank = "https://bank.test/";
-        let w = "https://widget.test/";
-        t.note_frame("d", RequestType::Document, bank, bank);
-        t.note_frame("d", RequestType::Subdocument, w, bank);
-        // evil opens the widget as a top-level page
-        t.note_frame("d", RequestType::Document, w, w);
-        let got = t.tops_of("d", w);
-        assert!(got.contains(&bank.to_string()) && got.contains(&w.to_string()));
-        // the widget's own page is never pushed out either, nor by sub-frame floods of other tops
-        for i in 0..(MAX_TOPS * 3) {
-            let top = format!("https://t{i}.test/");
-            t.note_frame("d", RequestType::Document, &top, &top);
-            t.note_frame("d", RequestType::Subdocument, w, &top);
+        t.note_frame(
+            "d",
+            "https://w.test/other",
+            0b100,
+            &[("u.test".into(), 0b100)],
+        );
+        let got = t.inherited("d", "https://w.test/").unwrap();
+        assert_eq!(got.0, 0b101);
+        assert_eq!(got.1.len(), 2);
+        // a frame with nothing on records nothing and lifts nothing
+        t.note_frame("d", "https://w.test/", 0, &[]);
+        assert_eq!(mask_of(t.inherited("d", "https://w.test/x")), 0b101);
+        // another origin, another device, another scheme
+        assert!(t.inherited("d", "https://w2.test/").is_none());
+        assert!(t.inherited("other", "https://w.test/").is_none());
+        assert!(t.inherited("d", "http://w.test/").is_none());
+        // hosts are capped for the log text
+        for i in 0..10 {
+            t.note_frame("d", "https://w.test/", 1, &[(format!("h{i}.test"), 1)]);
         }
-        let got = t.tops_of("d", w);
-        assert!(got.contains(&w.to_string()));
-        assert!(got.len() <= MAX_TOPS + 1);
+        assert_eq!(
+            t.inherited("d", "https://w.test/").unwrap().1.len(),
+            crate::switches::MAX_HOSTS
+        );
     }
 
     #[test]
-    fn one_embed_in_two_tabs_keeps_both_tops() {
+    fn the_no_referrer_register_is_per_device_and_or_only() {
         let t = PageTracker::default();
-        let (a, b) = ("https://a.test/", "https://b.test/");
-        t.note_frame("d", RequestType::Document, a, a);
-        t.note_frame("d", RequestType::Document, b, b);
-        let yt = "https://yt.test/embed/1";
-        t.note_frame("d", RequestType::Subdocument, yt, a);
-        t.note_frame("d", RequestType::Subdocument, yt, b);
-        let mut got = t.tops_of("d", "https://yt.test/");
-        got.sort();
-        assert_eq!(got, vec![a.to_string(), b.to_string()]);
-        // bounded
-        for i in 0..40 {
-            let top = format!("https://t{i}.test/");
-            t.note_frame("d", RequestType::Document, &top, &top);
-            t.note_frame("d", RequestType::Subdocument, yt, &top);
-        }
-        assert_eq!(t.tops_of("d", yt).len(), MAX_TOPS);
+        assert!(t.register("d").is_none());
+        t.note_register("d", 1, &[("a.test".into(), 1)]);
+        t.note_register("d", 2, &[("b.test".into(), 2)]);
+        t.note_register("d", 0, &[]);
+        assert_eq!(mask_of(t.register("d")), 3);
+        assert!(t.register("other").is_none());
     }
 
-    /// N3: the frame map's memory is bounded across all devices, whatever the keys and devices.
+    #[test]
+    fn entries_expire_when_idle() {
+        let t = PageTracker::with_limits(1 << 20, Duration::from_millis(80));
+        t.note_frame("d", "https://w.test/", 1, &[]);
+        t.note_register("d", 1, &[]);
+        assert!(t.inherited("d", "https://w.test/").is_some());
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(t.inherited("d", "https://w.test/").is_none());
+        assert!(t.register("d").is_none());
+    }
+
+    /// B5: the map's memory is bounded in bytes across all devices, whatever the keys and devices.
     #[test]
     fn the_frame_map_is_bounded_in_bytes_across_devices() {
         let budget = 256 * 1024;
-        let t = PageTracker::with_budget(budget);
-        let pad = "p".repeat(2000);
-        for i in 0..4_000 {
-            // a new "device" (source address) each time, long URLs
+        let t = PageTracker::with_limits(budget, TTL);
+        for i in 0..8_000 {
             let dev = format!("10.0.{}.{}", i / 250, i % 250);
-            let u = format!("https://noisy{i}.test/{pad}");
-            t.note_frame(&dev, RequestType::Document, &u, &u);
-            t.note_frame(&dev, RequestType::Subdocument, &format!("{u}f"), &u);
+            let u = format!("https://noisy{i}.test/");
+            t.note_frame(&dev, &u, 1, &[(format!("host-{i}.example"), 1)]);
         }
-        t.docs.run_pending_tasks();
+        t.frames.run_pending_tasks();
         assert!(
-            t.docs.weighted_size() <= budget,
-            "weighted {}",
-            t.docs.weighted_size()
+            t.frames.weighted_size() <= budget,
+            "{}",
+            t.frames.weighted_size()
         );
-        assert!(t.docs.entry_count() < 4_000);
+        assert!(t.frames.entry_count() < 8_000);
     }
 
+    /// A6: once per switch turning on, per origin, per profile, device and kind of document.
     #[test]
-    fn a_moderate_flood_from_one_device_leaves_another_alone() {
+    fn clear_site_data_is_due_once_per_transition() {
         let t = PageTracker::default();
-        let top = "https://a.test/";
-        t.note_frame("quiet", RequestType::Document, top, top);
-        for i in 0..8_192 {
-            let u = format!("https://noisy.test/{i}");
-            t.note_frame("noisy", RequestType::Document, &u, &u);
-        }
-        t.docs.run_pending_tasks();
-        assert_eq!(t.tops_of("quiet", top), vec![top.to_string()]);
+        let u = "https://a.test/p";
+        assert!(
+            !t.clear_due(0, "d", u, true, 0),
+            "nothing on: no record, no clear"
+        );
+        assert!(t.clear_due(0, "d", u, true, 1));
+        assert!(!t.clear_due(0, "d", "https://a.test/other", true, 1));
+        assert!(
+            t.clear_due(0, "d", u, true, 3),
+            "another mask is another transition"
+        );
+        assert!(
+            !t.clear_due(0, "d", u, true, 0),
+            "turning off needs no clear"
+        );
+        assert!(t.clear_due(0, "d", u, true, 1), "turning on again does");
+        // separate records for a frame, another device, another profile
+        assert!(t.clear_due(0, "d", u, false, 1));
+        assert!(t.clear_due(0, "e", u, true, 1));
+        assert!(t.clear_due(7, "d", u, true, 1));
+        assert!(!t.clear_due(0, "d", "not a url", true, 1));
     }
 
     #[test]

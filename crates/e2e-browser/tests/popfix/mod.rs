@@ -1074,11 +1074,11 @@ fn beacons(origin: &TestOrigin, tag: &str, k: &str) -> usize {
         .count()
 }
 
-/// A document the origin revalidates with a 304 keeps what the browser stored with it under
-/// `no-scripting`: Argus's own script still runs on the reload, the page's does not, and the
-/// stored `frame-ancestors` still refuses a cross-site frame.
-pub async fn no_scripting_survives_a_304<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin) {
-    let tag = "no_scripting_survives_a_304";
+/// A document under `no-scripting` is asked for whole on every load, never revalidated: Argus's
+/// own script still runs on the reload, the page's does not, and the site's `frame-ancestors`
+/// still refuses a cross-site frame.
+pub async fn no_scripting_survives_a_reload<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin) {
+    let tag = "no_scripting_survives_a_reload";
     eprintln!("CASE {tag}");
     let t0 = std::time::Instant::now();
     let url = origin.https_url("site-a.test", &format!("/rv?c={tag}"));
@@ -1102,29 +1102,21 @@ pub async fn no_scripting_survives_a_304<D: Drv>(d: &mut D, argus: &Argus, origi
     })
     .await;
     cleanup(d, tag).await;
-    // the reload: the browser revalidates and the origin answers 304
+    // the reload: a shaped document is never stored, so it is asked for whole, not revalidated
     d.open(&url).await;
-    until("Argus's script to run again after the 304", async || {
+    until("Argus's script to run again after the reload", async || {
         beacons(origin, tag, "sl") == 2
     })
     .await;
-    let asked = origin
-        .requests_for("/rv")
-        .iter()
-        .filter(|r| {
-            r.headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
-        })
-        .count();
+    let reqs = origin.requests_for("/rv");
+    assert_eq!(reqs.len(), 2, "{tag}: both loads reached the origin");
     assert!(
-        asked >= 1,
-        "{tag}: the reload must have been conditional: {:?}",
-        origin
-            .requests_for("/rv")
+        reqs.iter().all(|r| !r
+            .headers
             .iter()
-            .map(|r| r.headers.clone())
-            .collect::<Vec<_>>()
+            .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))),
+        "{tag}: a shaped document must never be revalidated: {:?}",
+        reqs.iter().map(|r| r.headers.clone()).collect::<Vec<_>>()
     );
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(

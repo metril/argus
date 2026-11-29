@@ -47,6 +47,9 @@ pub(crate) struct Hit {
     table: Arc<SwitchTable>,
 }
 
+/// Most hosts a recorded entry keeps for the log text.
+pub(crate) const MAX_HOSTS: usize = 4;
+
 impl Hit {
     /// The rule text a block by `sw` is logged with: uBO's `no-scripting: example.com true`.
     pub fn rule(&self, sw: Switch) -> String {
@@ -56,6 +59,11 @@ impl Hit {
             .find(|(_, on)| on & sw.bit() != 0)
             .map_or("", |(h, _)| h.as_str());
         format!("{}: {} true", sw.name(), self.table.scope_of(host, sw))
+    }
+
+    /// The pages that contributed (at most [`MAX_HOSTS`]), with the switches each one has on.
+    pub fn hosts(&self) -> &[(String, u8)] {
+        &self.hosts
     }
 }
 
@@ -69,6 +77,23 @@ pub(crate) fn lookup(profile: &Profile, want: u8, eval_url: &str, trust_url: &st
     if table.any_on() & want == 0 {
         return None;
     }
+    let (host, on) = eval_host(profile, cell, table, want, eval_url, trust_url)?;
+    Some(Hit {
+        on,
+        hosts: vec![(host, on)],
+        table: table.clone(),
+    })
+}
+
+/// One walk of the table for the host of `eval_url`.
+fn eval_host(
+    profile: &Profile,
+    cell: &common::switches::SwitchCell,
+    table: &SwitchTable,
+    want: u8,
+    eval_url: &str,
+    trust_url: &str,
+) -> Option<(String, u8)> {
     cell.note_walk();
     let raw = filter_engine::RequestMatcher::host_of(eval_url);
     if raw.is_empty() {
@@ -83,47 +108,62 @@ pub(crate) fn lookup(profile: &Profile, want: u8, eval_url: &str, trust_url: &st
     if on == 0 || crate::filtering::urlskip_suppressed(profile, trust_url) {
         return None;
     }
-    Some(Hit {
-        on,
-        hosts: vec![(host, on)],
-        table: table.clone(),
-    })
+    Some((host, on))
 }
 
-/// Fail-closed evaluation over every page a request may belong to: its direct source page
-/// followed by the recorded top-level pages (see `PageTracker::tops_of`). A switch is on when it
-/// is on for any of them, and never off because of a recorded top: the proxy cannot tie a frame
-/// to one tab, so a lifted switch could be another site's doing. A page Argus is off for
-/// contributes nothing.
-pub(crate) fn lookup_pages(profile: &Profile, want: u8, pages: &[&str]) -> Option<Hit> {
+/// The document switches in force for a frame document (B2): its own host's, its parent's own
+/// (the `Referer` page), and what was recorded for the parent's origin (`inherited`, plus the
+/// device's no-referrer register). Switches only ever add up: nothing recorded elsewhere can
+/// lift one of the first two. Returns the union and the frame host's own part (`H`).
+pub(crate) fn frame_hit(
+    profile: &Profile,
+    want: u8,
+    frame_url: &str,
+    parent: Option<&str>,
+    inherited: &[(u8, Vec<(String, u8)>)],
+) -> Option<(Hit, u8)> {
     let cell = profile.switches.as_ref()?;
     let guard = cell.load();
     let table = guard.as_ref()?;
     if table.any_on() & want == 0 {
         return None;
     }
-    let mut seen: Vec<String> = Vec::new();
-    let mut hosts: Vec<(String, u8)> = Vec::new();
-    let mut on = 0u8;
-    for page in pages {
-        let raw = filter_engine::RequestMatcher::host_of(page);
-        let host = raw.trim_end_matches('.').to_ascii_lowercase();
-        if host.is_empty() || seen.contains(&host) {
-            continue;
-        }
-        seen.push(host.clone());
-        cell.note_walk();
-        let here = table.eval(&host, want);
-        if here != 0 && !crate::filtering::urlskip_suppressed(profile, page) {
-            on |= here;
-            hosts.push((host, here));
+    let mut hit = Hit {
+        on: 0,
+        hosts: Vec::new(),
+        table: table.clone(),
+    };
+    let mut own = 0u8;
+    if let Some((h, on)) = eval_host(profile, cell, table, want, frame_url, frame_url) {
+        own = on;
+        hit.add(h, on);
+    }
+    if let Some(p) = parent {
+        if let Some((h, on)) = eval_host(profile, cell, table, want, p, p) {
+            hit.add(h, on);
         }
     }
-    (on != 0).then(|| Hit {
-        on,
-        hosts,
-        table: table.clone(),
-    })
+    for (mask, hosts) in inherited {
+        for (h, on) in hosts {
+            hit.add(h.clone(), on & want);
+        }
+        hit.on |= mask & want;
+    }
+    Some((hit, own))
+}
+
+impl Hit {
+    fn add(&mut self, host: String, on: u8) {
+        if on == 0 {
+            return;
+        }
+        self.on |= on;
+        if let Some(e) = self.hosts.iter_mut().find(|(h, _)| *h == host) {
+            e.1 |= on;
+        } else if self.hosts.len() < MAX_HOSTS {
+            self.hosts.push((host, on));
+        }
+    }
 }
 
 /// The part of `on` that changes a document's response (its policy header, `<noscript>`,
@@ -132,168 +172,122 @@ pub(crate) fn document_mask(on: u8) -> u8 {
     on & (bits::SCRIPTING | bits::REMOTE_FONTS | bits::COSMETIC)
 }
 
-const MARK: &str = "~argus";
-
-/// Proof that a tag was issued by this install, for this site, under this mask: a keyed MAC over
-/// (host, mask, tag), so an origin can neither write a mark nor replay one for another mask or
-/// another site (the key never leaves the install). The MAC is per site and per tag, so it is no
-/// identifier a page can carry from one site to another.
-pub(crate) struct Marker<'a> {
-    host: &'a str,
-    mac: &'a (dyn Fn(&str) -> String + Sync),
-}
-
-impl<'a> Marker<'a> {
-    pub(crate) fn new(host: &'a str, mac: &'a (dyn Fn(&str) -> String + Sync)) -> Self {
-        Self { host, mac }
-    }
-
-    fn tag(&self, mask: u8, inner: &str) -> String {
-        (self.mac)(&format!(
-            "etag\n{}\n{mask}\n{inner}",
-            self.host.to_ascii_lowercase()
-        ))
+/// Take every validator and range off a request for a document that is about to be shaped by
+/// switches (A1): the origin must send the page itself, never a `304` or a part of it, so no
+/// stored or partial copy can ever stand in for a shaped one.
+pub(crate) fn strip_conditionals(headers: &mut HeaderMap) {
+    use hyper::header::{IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, RANGE};
+    for h in [
+        IF_NONE_MATCH,
+        IF_MODIFIED_SINCE,
+        IF_UNMODIFIED_SINCE,
+        IF_RANGE,
+        RANGE,
+    ] {
+        headers.remove(h);
     }
 }
 
-/// The `ETag` a document under switch mask `mask` is sent with: weak when `weaken`, and carrying
-/// the mask with its proof, so a copy made under one set of switches is never revalidated into
-/// another (a 304 would keep the stored `Content-Security-Policy`, or lack it). Mask 0 adds
-/// nothing: a copy made under no switch needs no protection, and every tag the origin sent that
-/// already contains the mark text is escaped, so no origin tag can pose as one of ours.
-pub(crate) fn mark_etag(etag: &str, mask: u8, weaken: bool, m: &Marker) -> String {
-    let mut out = if etag.contains(MARK) {
-        etag.replace(MARK, "~argu_")
+/// Does this request ask the origin to validate a stored copy?
+pub(crate) fn has_validators(headers: &HeaderMap) -> bool {
+    headers.contains_key(hyper::header::IF_NONE_MATCH)
+        || headers.contains_key(hyper::header::IF_MODIFIED_SINCE)
+}
+
+/// The headers a `304` must not carry on a profile with switches (A5): browsers merge a `304`'s
+/// headers into the stored entry, so none that speak for freshness, type or policy may reach it.
+pub(crate) fn strips_on_304(name: &hyper::header::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "cache-control"
+            | "expires"
+            | "pragma"
+            | "content-type"
+            | "content-disposition"
+            | "x-content-type-options"
+            | "content-security-policy"
+            | "content-security-policy-report-only"
+            | "permissions-policy"
+    )
+}
+
+/// The `Referrer-Policy` of a response (header value, or a `<meta name=referrer>` content): does
+/// it stop a cross-origin frame request from carrying a `Referer`? The last token the browser
+/// recognises wins.
+pub(crate) fn withholds_referer(value: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "no-referrer",
+        "no-referrer-when-downgrade",
+        "same-origin",
+        "origin",
+        "strict-origin",
+        "origin-when-cross-origin",
+        "strict-origin-when-cross-origin",
+        "unsafe-url",
+        "never",
+        "default",
+        "always",
+        "origin-when-crossorigin",
+    ];
+    value
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .rfind(|t| KNOWN.contains(&t.as_str()))
+        .is_some_and(|t| matches!(t.as_str(), "no-referrer" | "same-origin" | "never"))
+}
+
+/// What a document-like response's caching becomes on a profile with switches.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CacheRule {
+    /// A1: never stored, never revalidated (`Cache-Control: no-store`, no validators, no
+    /// `Expires`).
+    NoStore,
+    /// A2: never fresh (this `Cache-Control`, no `Expires`); validators stay.
+    Stale(String),
+    /// The origin said `no-store` itself: left alone.
+    Untouched,
+}
+
+/// The rule for a document-like response: `shaped` when a document switch shaped it for this
+/// request (a frame request with `E != 0`), `h` the switches of the request URL's own host,
+/// `prefetch` when the browser asked ahead of need for something that is not a navigation, and
+/// `origin` the response's `Cache-Control` values.
+pub(crate) fn cache_rule(shaped: bool, h: u8, prefetch: bool, origin: &[&str]) -> CacheRule {
+    if shaped || h != 0 || prefetch {
+        CacheRule::NoStore
     } else {
-        etag.to_string()
-    };
-    if weaken && !out.starts_with("W/") {
-        out = format!("W/{out}");
+        stale_cache_control(origin).map_or(CacheRule::Untouched, CacheRule::Stale)
     }
-    if mask != 0 && out.ends_with('"') {
-        let mac = m.tag(mask, &out);
-        out.pop();
-        out = format!("{out}{MARK}{mask}.{mac}\"");
-    }
-    out
 }
 
-/// Escape the mark text in an entity tag (the origin's own, on a response Argus does not mark).
-pub(crate) fn escape_etag(etag: &str) -> Option<String> {
-    etag.contains(MARK).then(|| etag.replace(MARK, "~argu_"))
-}
-
-/// Split our mark off one entity tag: the tag as the origin knows it and the mask it was made
-/// under. Anything without a valid proof (unmarked, forged, made for another site) is mask 0.
-fn unmark(tag: &str, m: &Marker) -> (String, u8) {
-    if let Some(body) = tag.strip_suffix('"') {
-        if let Some(i) = body.rfind(MARK) {
-            if let Some((digits, mac)) = body[i + MARK.len()..].split_once('.') {
-                if let Ok(mask) = digits.parse::<u8>() {
-                    let inner = format!("{}\"", &body[..i]);
-                    let want = m.tag(mask, &inner);
-                    let same = want.len() == mac.len()
-                        && want
-                            .bytes()
-                            .zip(mac.bytes())
-                            .fold(0u8, |a, (x, y)| a | (x ^ y))
-                            == 0;
-                    if mask != 0 && same {
-                        return (inner, mask);
-                    }
-                }
-            }
+/// Cache-Control for a document-like response that no switch shaped (A2): nothing fresh, ever,
+/// so every navigation reaches Argus. `private`/`public` and the validators stay (an unswitched
+/// site still gets its `304`s); an origin `no-store` stays too. `None` when the origin already
+/// said `no-store`.
+pub(crate) fn stale_cache_control(origin: &[&str]) -> Option<String> {
+    let mut keep: Vec<String> = Vec::new();
+    for d in origin.iter().flat_map(|v| v.split(',')) {
+        let d = d.trim();
+        let name = d
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "" => {}
+            "no-store" => return None,
+            "max-age"
+            | "s-maxage"
+            | "immutable"
+            | "stale-while-revalidate"
+            | "stale-if-error"
+            | "no-cache" => {}
+            _ => keep.push(d.to_string()),
         }
     }
-    (tag.to_string(), 0)
-}
-
-/// Make a conditional document request honest about the switches: the browser's copy answers
-/// only if it was made under the current mask. Entity tags in `If-None-Match` made under another
-/// mask are dropped, the others lose their mark so the origin can still answer `304`; when no
-/// tag is left, `If-None-Match` and `If-Modified-Since` go, and the origin sends the page. A
-/// copy with only a date (no tag) cannot tell its mask, so under any mask its date is dropped.
-///
-/// Returns `true` when the browser sent a validator and none that Argus can prove was made under
-/// this mask went upstream. An origin's `304` to such a request says nothing about the browser's
-/// copy (it was not asked about it), so the caller must not pass it on.
-#[must_use]
-pub(crate) fn strip_conditionals(headers: &mut HeaderMap, mask: u8, m: &Marker) -> bool {
-    use hyper::header::{IF_MODIFIED_SINCE, IF_NONE_MATCH};
-    let inm = headers
-        .get(IF_NONE_MATCH)
-        .map(|v| v.to_str().ok().map(str::to_string));
-    let drop_all = |headers: &mut HeaderMap| {
-        headers.remove(IF_NONE_MATCH);
-        headers.remove(IF_MODIFIED_SINCE);
-        true
-    };
-    match inm {
-        Some(Some(list)) => {
-            if list.trim() == "*" {
-                return mask != 0 && drop_all(headers);
-            }
-            let kept: Vec<String> = list
-                .split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .filter_map(|t| {
-                    let (orig, tm) = unmark(t, m);
-                    (tm == mask).then_some(orig)
-                })
-                .collect();
-            if kept.is_empty() {
-                drop_all(headers)
-            } else {
-                if let Ok(v) = hyper::header::HeaderValue::from_str(&kept.join(", ")) {
-                    headers.insert(IF_NONE_MATCH, v);
-                }
-                false
-            }
-        }
-        // Not valid text: cannot be judged.
-        Some(None) => drop_all(headers),
-        None => mask != 0 && headers.remove(IF_MODIFIED_SINCE).is_some(),
-    }
-}
-
-/// Keep the mark off the wire for every request, whatever its type: a `fetch`, XHR, prefetch or
-/// service-worker request for a document URL reuses the stored (marked) entry, and the mark
-/// would tell the origin that the user runs Argus and which switches are on. Marked tags in
-/// `If-Match` are restored to the origin's own tag. A marked tag in `If-None-Match` or `If-Range`
-/// cannot be answered by the origin (the stored body is Argus's, not the origin's), so the
-/// validators go with it (`If-None-Match` and `If-Modified-Since`; `If-Range` and `Range`) and
-/// the origin sends a whole, fresh response. Documents go through [`strip_conditionals`] first,
-/// which compares the mask.
-pub(crate) fn strip_marks(headers: &mut HeaderMap, m: &Marker) {
-    use hyper::header::{HeaderValue, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE};
-    let marked = |v: &HeaderValue| {
-        v.to_str()
-            .map(|s| s.contains(MARK) && s.split(',').any(|t| unmark(t.trim(), m).1 != 0))
-            .unwrap_or(false)
-    };
-    if headers.get(IF_NONE_MATCH).is_some_and(marked) {
-        headers.remove(IF_NONE_MATCH);
-        headers.remove(IF_MODIFIED_SINCE);
-    }
-    if headers.get(IF_RANGE).is_some_and(marked) {
-        headers.remove(IF_RANGE);
-        headers.remove(RANGE);
-    }
-    let if_match = headers
-        .get(IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .filter(|l| l.contains(MARK))
-        .map(|l| {
-            l.split(',')
-                .map(|t| unmark(t.trim(), m).0)
-                .collect::<Vec<_>>()
-        });
-    if let Some(plain) = if_match {
-        if let Ok(v) = HeaderValue::from_str(&plain.join(", ")) {
-            headers.insert(IF_MATCH, v);
-        }
-    }
+    keep.push("no-cache".to_string());
+    Some(keep.join(", "))
 }
 
 /// Is a response with this `Content-Type` one a browser may show as a document (or runs as one:
@@ -316,14 +310,20 @@ pub(crate) fn document_like(content_type: Option<&str>) -> bool {
 /// `Referer`, and scripts from the browser cache. uBO's `script-src http: https:` leaves those
 /// open (it relies on webRequest knowing the tab).
 ///
+/// `object-src 'none'` goes with it: an `<object>` or `<embed>` document (SVG, HTML) is loaded by
+/// a request that is neither a frame nor a script, and the browser does not hand it the parent's
+/// policy (measured in Chromium and Firefox), so its inline script would run. Cost: plug-in style
+/// `<object>`/`<embed>` content does not load on such a page. `data:` and `srcdoc` frames inherit
+/// the policy (measured), so no `frame-src` limit is needed.
+///
 /// `no-remote-fonts` is `font-src 'none'`: uBO's `font-src *` stops `data:` fonts and its request
 /// block the remote ones; one directive does both, cached fonts included.
 pub(crate) fn document_csp(on: u8, nonce: Option<&str>) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if on & bits::SCRIPTING != 0 {
         parts.push(match nonce {
-            Some(n) => format!("script-src 'nonce-{n}'"),
-            None => "script-src 'none'".to_string(),
+            Some(n) => format!("script-src 'nonce-{n}'; object-src 'none'"),
+            None => "script-src 'none'; object-src 'none'".to_string(),
         });
     }
     if on & bits::REMOTE_FONTS != 0 {
@@ -379,120 +379,17 @@ mod tests {
         assert!(!is_csp_report(&hyper::Method::POST, &HeaderMap::new()));
     }
 
-    fn key_a(m: &str) -> String {
-        blake3::hash(format!("A{m}").as_bytes()).to_hex()[..16].to_string()
-    }
-    fn key_b(m: &str) -> String {
-        blake3::hash(format!("B{m}").as_bytes()).to_hex()[..16].to_string()
-    }
-
-    #[test]
-    fn etags_carry_the_switch_mask() {
-        let m = Marker::new("a.test", &key_a);
-        assert_eq!(mark_etag("\"abc\"", 0, false, &m), "\"abc\"");
-        assert_eq!(mark_etag("\"abc\"", 0, true, &m), "W/\"abc\"");
-        let t = mark_etag("\"abc\"", 3, true, &m);
-        assert!(t.starts_with("W/\"abc~argus3.") && t.ends_with('"'));
-        assert_eq!(unmark(&t, &m), ("W/\"abc\"".to_string(), 3));
-        assert_eq!(unmark("\"abc\"", &m), ("\"abc\"".to_string(), 0));
-        assert_eq!(unmark("\"a~argusx\"", &m), ("\"a~argusx\"".to_string(), 0));
-    }
-
-    /// N2: an origin cannot write a mark, replay one for another mask, or lift one from another
-    /// site; a tag of its own that looks marked is escaped on the way out.
-    #[test]
-    fn an_origin_cannot_forge_a_mark() {
-        let m = Marker::new("a.test", &key_a);
-        // a bare mark, and one with a made-up proof
-        assert_eq!(unmark("\"x~argus1\"", &m).1, 0);
-        assert_eq!(unmark("\"x~argus1.0000000000000000\"", &m).1, 0);
-        // a genuine mark for mask 1 does not pass as mask 3, nor on another site or install
-        let real = mark_etag("\"x\"", 1, false, &m);
-        assert_eq!(unmark(&real, &m).1, 1);
-        let other_mask = real.replace("argus1.", "argus3.");
-        assert_eq!(unmark(&other_mask, &m).1, 0);
-        assert_eq!(unmark(&real, &Marker::new("b.test", &key_a)).1, 0);
-        assert_eq!(unmark(&real, &Marker::new("a.test", &key_b)).1, 0);
-        // the origin replays a tag it saw (at mask 0 it is escaped, so it never verifies later)
-        let stored = mark_etag(&real, 0, false, &m);
-        assert!(!stored.contains(MARK));
-        assert_eq!(unmark(&stored, &m).1, 0);
-        // and at mask 3 the replay is wrapped, so only the outer mark counts
-        let wrapped = mark_etag(&real, 3, false, &m);
-        assert_eq!(unmark(&wrapped, &m).1, 3);
-        assert_eq!(escape_etag("\"x~argus1\"").as_deref(), Some("\"x~argu_1\""));
-        assert_eq!(escape_etag("\"x\""), None);
-    }
-
-    #[test]
-    fn conditionals_survive_only_under_the_same_mask() {
-        let m = Marker::new("a.test", &key_a);
-        let t3 = mark_etag("\"abc\"", 3, true, &m);
-        let t1 = mark_etag("\"abc\"", 1, true, &m);
-        let h = |inm: Option<&str>, ims: bool| {
-            let mut hm = HeaderMap::new();
-            if let Some(v) = inm {
-                hm.insert("if-none-match", v.parse().unwrap());
-            }
-            if ims {
-                hm.insert(
-                    "if-modified-since",
-                    "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
-                );
-            }
-            hm
-        };
-        // same mask: marks removed, origin can answer 304, nothing altered
-        let mut hd = h(Some(&t3), true);
-        assert!(!strip_conditionals(&mut hd, 3, &m));
-        assert_eq!(hd["if-none-match"], "W/\"abc\"");
-        assert!(hd.contains_key("if-modified-since"));
-        // switch turned off: the marked copy is not revalidated (and a 304 must not pass)
-        let mut hd = h(Some(&t3), true);
-        assert!(strip_conditionals(&mut hd, 0, &m));
-        assert!(hd.is_empty());
-        // switch turned on: an unmarked copy is of unknown mask
-        let mut hd = h(Some("\"abc\""), true);
-        assert!(strip_conditionals(&mut hd, 3, &m));
-        assert!(hd.is_empty());
-        // another mask
-        let mut hd = h(Some(&t1), false);
-        assert!(strip_conditionals(&mut hd, 3, &m));
-        assert!(hd.is_empty());
-        // no switch at all: untouched
-        let mut hd = h(Some("\"abc\""), true);
-        assert!(!strip_conditionals(&mut hd, 0, &m));
-        assert_eq!(hd.len(), 2);
-        // a list keeps the tags of the current mask
-        let mut hd = h(Some(&format!("\"x\", {t3}")), false);
-        assert!(!strip_conditionals(&mut hd, 3, &m));
-        assert_eq!(hd["if-none-match"], "W/\"abc\"");
-        // a date alone cannot tell its mask
-        let mut hd = h(None, true);
-        assert!(strip_conditionals(&mut hd, 3, &m));
-        assert!(hd.is_empty());
-        let mut hd = h(None, true);
-        assert!(!strip_conditionals(&mut hd, 0, &m));
-        assert_eq!(hd.len(), 1);
-        // `*` is no proof under a switch
-        let mut hd = h(Some("*"), true);
-        assert!(strip_conditionals(&mut hd, 1, &m));
-        assert!(hd.is_empty());
-        // nothing sent, nothing altered
-        assert!(!strip_conditionals(&mut h(None, false), 3, &m));
-    }
-
     #[test]
     fn document_csp_text() {
         assert_eq!(document_csp(0, None), None);
         assert_eq!(document_csp(bits::POPUPS | bits::COSMETIC, Some("n")), None);
         assert_eq!(
             document_csp(bits::SCRIPTING, None).as_deref(),
-            Some("script-src 'none'")
+            Some("script-src 'none'; object-src 'none'")
         );
         assert_eq!(
             document_csp(bits::SCRIPTING, Some("AbC+/=")).as_deref(),
-            Some("script-src 'nonce-AbC+/='")
+            Some("script-src 'nonce-AbC+/='; object-src 'none'")
         );
         assert_eq!(
             document_csp(bits::REMOTE_FONTS, Some("n")).as_deref(),
@@ -500,7 +397,7 @@ mod tests {
         );
         assert_eq!(
             document_csp(bits::SCRIPTING | bits::REMOTE_FONTS, None).as_deref(),
-            Some("script-src 'none', font-src 'none'")
+            Some("script-src 'none'; object-src 'none', font-src 'none'")
         );
     }
 
@@ -573,34 +470,239 @@ mod tests {
         time("switches on, walk and hit", &on);
     }
 
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                hyper::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    /// A1: a shaped document is asked for whole: no validator and no range goes upstream.
     #[test]
-    fn marks_never_stay_on_conditional_headers() {
-        use hyper::header::HeaderValue as V;
-        let m = Marker::new("a.test", &key_a);
-        let t = mark_etag("\"a\"", 3, true, &m);
-        let mut h = HeaderMap::new();
-        h.insert(
-            "if-none-match",
-            V::from_str(&format!("{t}, \"b\"")).unwrap(),
+    fn a_shaped_document_is_requested_whole() {
+        let mut h = hm(&[
+            ("if-none-match", "\"a\""),
+            ("if-modified-since", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("if-unmodified-since", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("if-range", "\"a\""),
+            ("range", "bytes=0-1"),
+            ("accept", "text/html"),
+        ]);
+        assert!(has_validators(&h));
+        strip_conditionals(&mut h);
+        assert!(!has_validators(&h));
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert!(h.contains_key("accept"));
+    }
+
+    /// I4/A5: what a `304` may not carry to the browser's stored entry.
+    #[test]
+    fn a_304_loses_every_header_that_speaks_for_freshness_type_or_policy() {
+        for n in [
+            "cache-control",
+            "expires",
+            "pragma",
+            "content-type",
+            "content-disposition",
+            "x-content-type-options",
+            "content-security-policy",
+            "content-security-policy-report-only",
+            "permissions-policy",
+        ] {
+            assert!(strips_on_304(&n.parse().unwrap()), "{n}");
+        }
+        for n in [
+            "etag",
+            "date",
+            "vary",
+            "last-modified",
+            "x-argus",
+            "set-cookie",
+        ] {
+            assert!(!strips_on_304(&n.parse().unwrap()), "{n}");
+        }
+    }
+
+    /// I2: nothing a document-like response says can make it fresh.
+    #[test]
+    fn stale_cache_control_removes_every_freshness_directive() {
+        let s = |o: &[&str]| stale_cache_control(o);
+        assert_eq!(s(&[]).as_deref(), Some("no-cache"));
+        assert_eq!(
+            s(&["max-age=31536000, immutable"]).as_deref(),
+            Some("no-cache")
         );
-        h.insert(
-            "if-modified-since",
-            V::from_static("Sat, 01 Jan 2000 00:00:00 GMT"),
+        assert_eq!(
+            s(&[
+                "public, s-maxage=60, max-age=5",
+                "stale-while-revalidate=9, stale-if-error=9"
+            ])
+            .as_deref(),
+            Some("public, no-cache")
         );
-        h.insert("if-match", V::from_str(&format!("{t}, *")).unwrap());
-        h.insert("if-range", V::from_str(&t).unwrap());
-        h.insert("range", V::from_static("bytes=0-1"));
-        strip_marks(&mut h, &m);
-        assert!(h.get("if-none-match").is_none() && h.get("if-modified-since").is_none());
-        assert!(h.get("if-range").is_none() && h.get("range").is_none());
-        assert_eq!(h["if-match"], "W/\"a\", *");
-        // unmarked validators stay, and so does a tag that only looks marked
-        let mut h = HeaderMap::new();
-        h.insert("if-none-match", V::from_static("\"b~argus3.00\""));
-        h.insert("range", V::from_static("bytes=0-1"));
-        strip_marks(&mut h, &m);
-        assert_eq!(h["if-none-match"], "\"b~argus3.00\"");
-        assert!(h.get("range").is_some());
+        assert_eq!(
+            s(&["private, must-revalidate, max-age=1"]).as_deref(),
+            Some("private, must-revalidate, no-cache")
+        );
+        assert_eq!(s(&["MAX-AGE=5, No-Cache"]).as_deref(), Some("no-cache"));
+        // the origin's own `no-store` stays
+        assert_eq!(s(&["max-age=5, no-store"]), None);
+        assert_eq!(s(&["private", "No-Store"]), None);
+    }
+
+    /// I2/I3: every combination of what shapes a response, and of what the origin said.
+    #[test]
+    fn cache_rule_for_every_shaping_and_origin_header() {
+        for shaped in [false, true] {
+            for h in [0u8, 1, 3] {
+                for prefetch in [false, true] {
+                    for origin in [
+                        &[][..],
+                        &["max-age=999"],
+                        &["public, immutable"],
+                        &["no-store"],
+                        &["no-cache, max-age=3"],
+                    ] {
+                        let r = cache_rule(shaped, h, prefetch, origin);
+                        if shaped || h != 0 || prefetch {
+                            assert_eq!(r, CacheRule::NoStore, "{shaped} {h} {prefetch} {origin:?}");
+                        } else if origin.iter().any(|v| v.contains("no-store")) {
+                            assert_eq!(r, CacheRule::Untouched);
+                        } else {
+                            let CacheRule::Stale(v) = r else {
+                                panic!("{shaped} {h} {prefetch} {origin:?}: {r:?}")
+                            };
+                            assert!(v.ends_with("no-cache") && !v.contains("max-age"), "{v}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn referrer_policies_that_withhold_the_referer() {
+        for v in [
+            "no-referrer",
+            "same-origin",
+            "NO-REFERRER",
+            " same-origin ",
+            "origin, no-referrer",
+            "never",
+        ] {
+            assert!(withholds_referer(v), "{v}");
+        }
+        for v in [
+            "origin",
+            "strict-origin-when-cross-origin",
+            "unsafe-url",
+            "no-referrer, origin",
+            "bogus",
+            "",
+            "no-referrer, bogus origin",
+        ] {
+            // the last token the browser knows wins: a later known one overrides, an unknown one does not
+            let want = v == "no-referrer, bogus origin";
+            assert_eq!(withholds_referer(v), want, "{v}");
+        }
+    }
+
+    /// B2: a frame document answers to its own host, its parent's own switches and what was
+    /// recorded for the parent's origin; nothing recorded lifts the first two.
+    #[test]
+    fn a_frame_gets_its_own_its_parents_and_what_was_recorded() {
+        let p = profile("no-scripting: t.test true\nno-remote-fonts: w.test true\nno-cosmetic-filtering: g.test true\n");
+        let all = document_mask(u8::MAX);
+        let (hit, own) =
+            frame_hit(&p, all, "https://w.test/f", Some("https://t.test/"), &[]).unwrap();
+        assert_eq!(hit.on, bits::SCRIPTING | bits::REMOTE_FONTS);
+        assert_eq!(own, bits::REMOTE_FONTS);
+        // a grandchild: neither its own host nor its parent (w.test, fonts) has scripting, but
+        // the record for w.test's origin does
+        let rec = vec![(
+            bits::SCRIPTING,
+            vec![("t.test".to_string(), bits::SCRIPTING)],
+        )];
+        let (hit, own) =
+            frame_hit(&p, all, "https://x.test/g", Some("https://w.test/"), &rec).unwrap();
+        assert_eq!(hit.on, bits::SCRIPTING | bits::REMOTE_FONTS);
+        assert_eq!(own, 0);
+        assert_eq!(hit.rule(Switch::Scripting), "no-scripting: t.test true");
+        // nothing recorded can take a direct parent's own switch away
+        let none: Vec<(u8, Vec<(String, u8)>)> = vec![(0, vec![])];
+        let (hit, _) =
+            frame_hit(&p, all, "https://x.test/", Some("https://t.test/"), &none).unwrap();
+        assert_eq!(hit.on, bits::SCRIPTING);
+        // masked by what is asked for
+        let (hit, _) = frame_hit(
+            &p,
+            bits::SCRIPTING,
+            "https://w.test/",
+            None,
+            &[(all, vec![])],
+        )
+        .unwrap();
+        assert_eq!(hit.on, bits::SCRIPTING);
+        // no switch table, or no switch that applies: nothing
+        assert!(frame_hit(
+            &Profile::new(0, 0, Arc::new(filter_engine::SharedEngine::new())),
+            all,
+            "https://w.test/",
+            None,
+            &[]
+        )
+        .is_none());
+        assert!(frame_hit(&p, bits::POPUPS, "https://w.test/", None, &[]).is_none());
+    }
+
+    /// I9: a flood that evicts every recorded entry costs inheritance two or more hops up, never
+    /// the direct parent's own switch (a table lookup, no memory).
+    #[test]
+    fn evicting_the_frame_map_never_costs_a_direct_parents_own_switch() {
+        let p = profile("no-scripting: t.test true\n");
+        let pages = crate::pages::PageTracker::default();
+        let all = document_mask(u8::MAX);
+        // t frames w (records scripting for w's origin); w frames g
+        let (hit, _) = frame_hit(&p, all, "https://w.test/", Some("https://t.test/"), &[]).unwrap();
+        pages.note_frame("d", "https://w.test/", hit.on, hit.hosts());
+        let rec: Vec<_> = pages
+            .inherited("d", "https://w.test/")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            frame_hit(&p, all, "https://g.test/", Some("https://w.test/"), &rec)
+                .unwrap()
+                .0
+                .on,
+            bits::SCRIPTING
+        );
+        // forget everything the map holds (a flood, an idle timeout)
+        drop(pages);
+        let pages = crate::pages::PageTracker::default();
+        let rec: Vec<_> = pages
+            .inherited("d", "https://w.test/")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            frame_hit(&p, all, "https://g.test/", Some("https://w.test/"), &rec)
+                .unwrap()
+                .0
+                .on,
+            0,
+            "two hops up is lost"
+        );
+        assert_eq!(
+            frame_hit(&p, all, "https://w.test/", Some("https://t.test/"), &rec)
+                .unwrap()
+                .0
+                .on,
+            bits::SCRIPTING,
+            "one hop is not"
+        );
     }
 
     #[test]
