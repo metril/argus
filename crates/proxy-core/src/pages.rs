@@ -9,50 +9,51 @@
 
 use crate::request_type::RequestType;
 use hyper::header::{HeaderMap, REFERER};
-use std::sync::Arc;
 use std::time::Duration;
 
 const TTL: Duration = Duration::from_secs(30 * 60);
 /// Longest URL kept (keys and values are cut to it).
 const MAX_URL: usize = 2048;
 
-/// Most top-level pages one frame key remembers (the same embed open in several tabs).
-const MAX_TOPS: usize = 4;
-/// Frame keys one device may hold, and devices tracked: one device's frames cannot evict another
-/// device's.
-const DOCS_PER_DEVICE: u64 = 4_096;
-const DEVICES: u64 = 4_096;
+/// Most inherited top-level pages one frame key remembers (the same embed open in several tabs).
+/// A page's own entry is not counted and never evicted.
+const MAX_TOPS: usize = 16;
+/// Memory the frame map may hold, across all devices: entries are weighed by the bytes of their
+/// strings, so a client that rotates source addresses or opens many long URLs fills this budget
+/// and no more.
+const DOCS_BUDGET: u64 = 32 * 1024 * 1024;
 
 /// What a frame key (a frame document's URL or origin) is known to belong to.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Entry {
-    /// Written by a top-level navigation: the key is itself a top-level page, so no frame may
-    /// repoint it while the entry lives.
-    top_doc: bool,
-    /// The top-level pages of the tabs this frame was seen in (newest last).
+    /// Set by a top-level navigation to this key: the page itself. Only ever replaced by
+    /// another navigation, never evicted by frames.
+    own: Option<String>,
+    /// The top-level pages of the tabs this frame was seen in (newest last). Only ever grows by
+    /// union: no navigation or frame lifts a page a frame inherited (the proxy cannot tie a frame
+    /// to one tab, so a switch on any page it may belong to applies).
     tops: Vec<String>,
 }
 
-type Docs = moka::sync::Cache<String, Entry>;
+#[allow(clippy::ptr_arg)] // the cache's key type is `String`
+fn weigh(k: &String, e: &Entry) -> u32 {
+    let n = k.len()
+        + 64
+        + e.own.as_ref().map_or(0, String::len)
+        + e.tops.iter().map(|t| t.len() + 24).sum::<usize>();
+    n.min(u32::MAX as usize) as u32
+}
 
 pub struct PageTracker {
     sheets: moka::sync::Cache<String, String>,
-    /// Per device: frame document (its URL and its origin) -> the top-level pages it belongs to.
-    docs: moka::sync::Cache<String, Arc<Docs>>,
+    /// Per device (`dev\0key`): frame document (its URL and its origin) -> the top-level pages
+    /// it belongs to. One cache for every device, bounded in bytes.
+    docs: moka::sync::Cache<String, Entry>,
 }
 
 impl Default for PageTracker {
     fn default() -> Self {
-        Self {
-            sheets: moka::sync::Cache::builder()
-                .max_capacity(16_384)
-                .time_to_idle(TTL)
-                .build(),
-            docs: moka::sync::Cache::builder()
-                .max_capacity(DEVICES)
-                .time_to_idle(TTL)
-                .build(),
-        }
+        Self::with_budget(DOCS_BUDGET)
     }
 }
 
@@ -69,11 +70,6 @@ fn key(dev: &str, url: &str) -> String {
     format!("{dev}\0{}", cut(url))
 }
 
-/// The key of a frame URL inside one device's frame map.
-fn key_of(url: &str) -> String {
-    cut(url.split('#').next().unwrap_or(url)).to_string()
-}
-
 /// `scheme://authority/` of a URL (the form a cross-origin `Referer` takes), or `None`.
 fn origin_key(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -82,15 +78,18 @@ fn origin_key(url: &str) -> Option<String> {
 }
 
 impl PageTracker {
-    fn dev_docs(&self, dev: &str) -> Arc<Docs> {
-        self.docs.get_with(dev.to_string(), || {
-            Arc::new(
-                moka::sync::Cache::builder()
-                    .max_capacity(DOCS_PER_DEVICE)
-                    .time_to_idle(TTL)
-                    .build(),
-            )
-        })
+    fn with_budget(bytes: u64) -> Self {
+        Self {
+            sheets: moka::sync::Cache::builder()
+                .max_capacity(16_384)
+                .time_to_idle(TTL)
+                .build(),
+            docs: moka::sync::Cache::builder()
+                .weigher(weigh)
+                .max_capacity(bytes)
+                .time_to_idle(TTL)
+                .build(),
+        }
     }
 
     /// Remember a frame document with its top-level pages: a top-level navigation is its own
@@ -98,26 +97,24 @@ impl PageTracker {
     /// to. Unknown parent: nothing is recorded. Keyed by URL and by origin, because a
     /// cross-origin `Referer` carries only the origin.
     ///
-    /// A top-level navigation always writes its keys. A sub-frame never overwrites a key a
-    /// top-level navigation wrote while that entry lives, and only adds to what another
-    /// sub-frame wrote (the same embed in two tabs keeps both tops, up to [`MAX_TOPS`]).
+    /// Nothing is ever overwritten: a navigation sets the key's own page and keeps what frames
+    /// inherited, a sub-frame adds to the key (up to [`MAX_TOPS`], oldest first out) and leaves
+    /// its own page alone.
     pub fn note_frame(&self, dev: &str, ty: RequestType, url: &str, source: &str) {
-        let docs = self.dev_docs(dev);
-        let keys = || {
-            origin_key(url)
-                .into_iter()
-                .chain(std::iter::once(cut(url).to_string()))
-                .map(|u| key_of(&u))
-                .collect::<Vec<_>>()
-        };
+        let keys: Vec<String> = origin_key(url)
+            .into_iter()
+            .chain(std::iter::once(cut(url).to_string()))
+            .map(|u| key(dev, &u))
+            .collect();
         match ty {
             RequestType::Document => {
-                let e = Entry {
-                    top_doc: true,
-                    tops: vec![cut(url).to_string()],
-                };
-                for k in keys() {
-                    docs.insert(k, e.clone());
+                for k in keys {
+                    self.docs.entry(k).and_compute_with(|cur| {
+                        use moka::ops::compute::Op;
+                        let mut e = cur.map(|c| c.into_value()).unwrap_or_default();
+                        e.own = Some(cut(url).to_string());
+                        Op::Put(e)
+                    });
                 }
             }
             RequestType::Subdocument => {
@@ -125,17 +122,10 @@ impl PageTracker {
                 if tops.is_empty() {
                     return;
                 }
-                for k in keys() {
-                    docs.entry(k).and_compute_with(|cur| {
+                for k in keys {
+                    self.docs.entry(k).and_compute_with(|cur| {
                         use moka::ops::compute::Op;
-                        let mut e = match cur {
-                            Some(c) if c.value().top_doc => return Op::Nop,
-                            Some(c) => c.into_value(),
-                            None => Entry {
-                                top_doc: false,
-                                tops: Vec::new(),
-                            },
-                        };
+                        let mut e = cur.map(|c| c.into_value()).unwrap_or_default();
                         for t in &tops {
                             e.tops.retain(|x| x != t);
                             e.tops.push(t.clone());
@@ -151,20 +141,17 @@ impl PageTracker {
     }
 
     /// The top-level pages of the tabs a request with this `source` page may belong to (empty:
-    /// unknown). One page unless the same frame is open under several tops (an embed shown in
-    /// two tabs): the proxy sees no tab, so a caller must treat every one as possible.
+    /// unknown): the page itself when it was navigated to, then every page that framed it. The
+    /// proxy sees no tab, so a caller must treat every one as possible.
     pub fn tops_of(&self, dev: &str, source: &str) -> Vec<String> {
         if source.is_empty() {
             return Vec::new();
         }
-        let Some(docs) = self.docs.get(dev) else {
-            return Vec::new();
-        };
         let mut out: Vec<String> = Vec::new();
         let by_origin = origin_key(source).filter(|o| o != source);
-        for k in std::iter::once(key_of(source)).chain(by_origin.map(|o| key_of(&o))) {
-            if let Some(e) = docs.get(&k) {
-                for t in e.tops {
+        for k in std::iter::once(source.to_string()).chain(by_origin) {
+            if let Some(e) = self.docs.get(&key(dev, &k)) {
+                for t in e.own.into_iter().chain(e.tops) {
                     if !out.contains(&t) {
                         out.push(t);
                     }
@@ -253,12 +240,36 @@ mod tests {
         let evil = "https://evil.test/";
         t.note_frame("d", RequestType::Document, bank, bank);
         t.note_frame("d", RequestType::Document, evil, evil);
-        // evil frames the bank (Referer: evil): the bank stays its own page
+        // evil frames the bank (Referer: evil): the bank stays its own page, first
         t.note_frame("d", RequestType::Subdocument, bank, evil);
-        assert_eq!(t.tops_of("d", bank), vec![bank.to_string()]);
+        assert_eq!(t.tops_of("d", bank)[0], bank);
         // the bank's own child frame resolves to the bank
         t.note_frame("d", RequestType::Subdocument, "https://w.test/f", bank);
-        assert_eq!(t.tops_of("d", "https://w.test/"), vec![bank.to_string()]);
+        assert_eq!(t.tops_of("d", "https://w.test/")[0], bank.to_string());
+    }
+
+    /// N4: a top-level navigation to a framed page, or more tops than the bound, never lifts a
+    /// page the frame inherited.
+    #[test]
+    fn a_navigation_or_a_flood_of_tops_never_lifts_an_inherited_page() {
+        let t = PageTracker::default();
+        let bank = "https://bank.test/";
+        let w = "https://widget.test/";
+        t.note_frame("d", RequestType::Document, bank, bank);
+        t.note_frame("d", RequestType::Subdocument, w, bank);
+        // evil opens the widget as a top-level page
+        t.note_frame("d", RequestType::Document, w, w);
+        let got = t.tops_of("d", w);
+        assert!(got.contains(&bank.to_string()) && got.contains(&w.to_string()));
+        // the widget's own page is never pushed out either, nor by sub-frame floods of other tops
+        for i in 0..(MAX_TOPS * 3) {
+            let top = format!("https://t{i}.test/");
+            t.note_frame("d", RequestType::Document, &top, &top);
+            t.note_frame("d", RequestType::Subdocument, w, &top);
+        }
+        let got = t.tops_of("d", w);
+        assert!(got.contains(&w.to_string()));
+        assert!(got.len() <= MAX_TOPS + 1);
     }
 
     #[test]
@@ -274,7 +285,7 @@ mod tests {
         got.sort();
         assert_eq!(got, vec![a.to_string(), b.to_string()]);
         // bounded
-        for i in 0..10 {
+        for i in 0..40 {
             let top = format!("https://t{i}.test/");
             t.note_frame("d", RequestType::Document, &top, &top);
             t.note_frame("d", RequestType::Subdocument, yt, &top);
@@ -282,12 +293,34 @@ mod tests {
         assert_eq!(t.tops_of("d", yt).len(), MAX_TOPS);
     }
 
+    /// N3: the frame map's memory is bounded across all devices, whatever the keys and devices.
     #[test]
-    fn one_device_cannot_evict_another() {
+    fn the_frame_map_is_bounded_in_bytes_across_devices() {
+        let budget = 256 * 1024;
+        let t = PageTracker::with_budget(budget);
+        let pad = "p".repeat(2000);
+        for i in 0..4_000 {
+            // a new "device" (source address) each time, long URLs
+            let dev = format!("10.0.{}.{}", i / 250, i % 250);
+            let u = format!("https://noisy{i}.test/{pad}");
+            t.note_frame(&dev, RequestType::Document, &u, &u);
+            t.note_frame(&dev, RequestType::Subdocument, &format!("{u}f"), &u);
+        }
+        t.docs.run_pending_tasks();
+        assert!(
+            t.docs.weighted_size() <= budget,
+            "weighted {}",
+            t.docs.weighted_size()
+        );
+        assert!(t.docs.entry_count() < 4_000);
+    }
+
+    #[test]
+    fn a_moderate_flood_from_one_device_leaves_another_alone() {
         let t = PageTracker::default();
         let top = "https://a.test/";
         t.note_frame("quiet", RequestType::Document, top, top);
-        for i in 0..(DOCS_PER_DEVICE * 2) {
+        for i in 0..8_192 {
             let u = format!("https://noisy.test/{i}");
             t.note_frame("noisy", RequestType::Document, &u, &u);
         }

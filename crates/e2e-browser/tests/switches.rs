@@ -4,7 +4,9 @@
 //! `extension_{chromium,firefox}.rs` (`popfix::noscript_content_revealed`).
 
 use common::switches::Switch;
-use e2e_browser::{MockResponse, Session};
+use e2e_browser::{run_known, EntryMode, FfSession, MockResponse, Resources, Session};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const PAGE: &str = "<!doctype html><html><head><title>plain</title></head><body>\
@@ -164,3 +166,155 @@ async fn no_scripting_survives_a_304() {
     assert_eq!(beacons(&s, "sl"), 2, "the framed page loaded: {}", s.dump());
     s.finish().await;
 }
+
+/// The same body in Chromium and Firefox (`$s` is a `Session` or an `FfSession`); each test is
+/// skipped without its browser.
+macro_rules! dual_test {
+    ($name:ident, |$s:ident| $body:block) => {
+        mod $name {
+            use super::*;
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn chromium() {
+                let Some($s) = Session::start_full(EntryMode::Explicit, &[], Resources::Minimal).await
+                else {
+                    return;
+                };
+                $s.enable_cache().await;
+                run_known(stringify!($name), async move {
+                    $body
+                    $s.finish().await;
+                })
+                .await;
+            }
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn firefox() {
+                let Some($s) = FfSession::start_full(&[], Resources::Minimal).await else {
+                    return;
+                };
+                run_known(stringify!($name), async move {
+                    $body
+                    $s.finish().await;
+                })
+                .await;
+            }
+        }
+    };
+}
+
+const HOSTILE_PAGE: &str = "<!doctype html><title>plain</title><body>\
+<script>new Image().src = '/beacon?k=evil';</script></body>";
+
+fn evil_beacons(origin: &e2e_browser::TestOrigin) -> usize {
+    origin
+        .requests_for("/beacon")
+        .iter()
+        .filter(|r| r.path_and_query.contains("k=evil"))
+        .count()
+}
+
+fn conditional(r: &e2e::RecordedRequest) -> bool {
+    r.headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+}
+
+// N1: the page was stored while no switch was on. The user turns `no-scripting` on. Argus can no
+// longer vouch for the stored copy, so it asks the origin for the page without validators; this
+// origin answers 304 to that request anyway, hoping the browser keeps its unshaped copy.
+dual_test!(a_hostile_304_cannot_keep_a_copy_made_before_a_switch, |s| {
+    s.origin.route(
+        "/beacon",
+        MockResponse::ok("").header("content-type", "image/gif"),
+    );
+    let seen = Arc::new(AtomicUsize::new(0));
+    let n = seen.clone();
+    s.origin.route_fn("/h", move |req| {
+        let k = n.fetch_add(1, Ordering::SeqCst);
+        // the second request it ever sees is the unconditional one Argus makes after the flip
+        if k == 1 || conditional(req) {
+            MockResponse::new(304, "").header("etag", "\"h1\"")
+        } else {
+            MockResponse::html(HOSTILE_PAGE)
+                .header("etag", "\"h1\"")
+                .header("cache-control", "no-cache")
+        }
+    });
+    let url = s.url("evil.test", "/h");
+    s.goto(&url).await;
+    assert_eq!(
+        evil_beacons(&s.origin),
+        1,
+        "{} origin requests",
+        s.origin.requests().len()
+    );
+    s.proxy
+        .profiles()
+        .store
+        .switches()
+        .set_site(
+            0,
+            "evil.test",
+            common::switches::Switch::Scripting,
+            Some(true),
+        )
+        .unwrap();
+    s.goto(&url).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        evil_beacons(&s.origin),
+        1,
+        "the stored, unshaped copy ran its script: {}",
+        s.origin.requests().len()
+    );
+    assert!(
+        seen.load(Ordering::SeqCst) >= 3,
+        "the page was never refetched"
+    );
+});
+
+// N2: the origin sends an entity tag that looks like one of Argus's marks, on a copy made while
+// no switch is on. Once `no-scripting` is on, that tag must not pass as proof that the copy was
+// shaped: the origin would answer 304 to it and the browser would keep the unshaped copy. (A page
+// cannot read the mark of its own shaped copy to replay it: the stored response varies on the fetch
+// destination, so a `fetch` misses it; the replay itself is covered by the proxy-level test.)
+dual_test!(
+    an_origin_cannot_forge_a_mark_to_keep_an_unshaped_copy,
+    |s| {
+        s.origin.route(
+            "/beacon",
+            MockResponse::ok("").header("content-type", "image/gif"),
+        );
+        let forged = "\"p1~argus32.0123456789abcdef\"";
+        s.origin.route_fn("/h", move |req| {
+            if conditional(req) {
+                MockResponse::new(304, "").header("etag", forged)
+            } else {
+                MockResponse::html(HOSTILE_PAGE)
+                    .header("etag", forged)
+                    .header("cache-control", "no-cache")
+            }
+        });
+        let url = s.url("evil.test", "/h");
+        s.goto(&url).await;
+        assert_eq!(evil_beacons(&s.origin), 1);
+        s.proxy
+            .profiles()
+            .store
+            .switches()
+            .set_site(
+                0,
+                "evil.test",
+                common::switches::Switch::Scripting,
+                Some(true),
+            )
+            .unwrap();
+        s.goto(&url).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            evil_beacons(&s.origin),
+            1,
+            "the unshaped copy ran its script ({} origin requests)",
+            s.origin.requests().len()
+        );
+    }
+);

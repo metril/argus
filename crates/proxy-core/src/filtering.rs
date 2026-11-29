@@ -1851,6 +1851,8 @@ impl ProxyContext {
         // Per-site switches that are on for the page of a document or frame request: their
         // effects land on the response (headers, `<noscript>`, cosmetics).
         let mut sw_on: u8 = 0;
+        // The profile keeps per-site switches (its entity tags may carry a mark).
+        let sw_gate: bool;
         // A document the user switched ad blocking off for (see `SharedEngine::site_off`): no
         // cosmetics, scriptlets or extended rules for it.
         let mut page_off = false;
@@ -1870,6 +1872,7 @@ impl ProxyContext {
         {
             let profile = rctx.profile.load();
             let engine = &profile.engine;
+            sw_gate = profile.switches.is_some();
             if engine.is_enabled() && rctx.adblock_on() && !bypass_full {
                 let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
                 // Per-site switches come before the filters (uBO: a switch outranks static
@@ -2343,11 +2346,14 @@ impl ProxyContext {
         // The document's validators speak for the switches it was served under: a copy made
         // under another mask is not revalidated (see `switches::strip_conditionals`).
         let sw_mask = crate::switches::document_mask(sw_on);
-        if rtype.is_frame() {
-            crate::switches::strip_conditionals(&mut headers, sw_mask);
-        }
+        let etag_mac = |m: &str| self.internal.etag_mac(m);
+        let marker = crate::switches::Marker::new(&host, &etag_mac);
+        // Set when the browser asked about a stored copy and no proof of that copy's mask went
+        // upstream: the origin's `304` to such a request is not about the stored copy.
+        let unproven_validators =
+            rtype.is_frame() && crate::switches::strip_conditionals(&mut headers, sw_mask, &marker);
         // The mark never reaches the origin, on any request type (documents were compared above).
-        crate::switches::strip_marks(&mut headers);
+        crate::switches::strip_marks(&mut headers, &marker);
         if let (Some(sid), false) = (rctx.ext, cookie_drops.is_empty()) {
             let page = if rtype == RequestType::Document {
                 host.as_str()
@@ -2484,33 +2490,37 @@ impl ProxyContext {
                 }
             }
         }
-        let mut rb = client.request(method.clone(), &dial_url);
-        if let Some(c) = &ip_check {
-            let c = c.clone();
-            rb = rb.ip_gate(move |ip| c.verdict(ip));
-        }
-        if let Some(s) = rctx.upstream_scope() {
-            rb = rb.scope(s);
-        }
-        if let Some(h) = host_override {
-            rb = rb.header(HOST, h);
-        }
-        for (name, value) in headers.iter() {
-            // the client sets Host itself; don't forward hop-by-hop headers. Content-Length is only
-            // kept for streamed bodies (it keeps the upload un-chunked); the client derives it
-            // otherwise.
-            if is_hop_by_hop(name)
-                || listed.contains(name)
-                || name == HOST
-                // A document we may rewrite must come back whole, never as a 206 fragment.
-                || (transformable_request
-                    && (name == hyper::header::RANGE || name == hyper::header::IF_RANGE))
-                || (!has_body && name.as_str().eq_ignore_ascii_case("content-length"))
-            {
-                continue;
+        let make_rb = |headers: &HeaderMap| {
+            let mut rb = client.request(method.clone(), &dial_url);
+            if let Some(c) = &ip_check {
+                let c = c.clone();
+                rb = rb.ip_gate(move |ip| c.verdict(ip));
             }
-            rb = rb.header(name, value);
-        }
+            if let Some(s) = rctx.upstream_scope() {
+                rb = rb.scope(s);
+            }
+            if let Some(h) = &host_override {
+                rb = rb.header(HOST, h.clone());
+            }
+            for (name, value) in headers.iter() {
+                // the client sets Host itself; don't forward hop-by-hop headers. Content-Length is
+                // only kept for streamed bodies (it keeps the upload un-chunked); the client
+                // derives it otherwise.
+                if is_hop_by_hop(name)
+                    || listed.contains(name)
+                    || name == HOST
+                    // A document we may rewrite must come back whole, never as a 206 fragment.
+                    || (transformable_request
+                        && (name == hyper::header::RANGE || name == hyper::header::IF_RANGE))
+                    || (!has_body && name.as_str().eq_ignore_ascii_case("content-length"))
+                {
+                    continue;
+                }
+                rb = rb.header(name, value);
+            }
+            rb
+        };
+        let mut rb = make_rb(&headers);
         // One deadline for the whole request: reading a held body and sending it.
         let started = std::time::Instant::now();
         let timeout_ms = self.request_timeout_ms.load(Ordering::Relaxed);
@@ -2615,7 +2625,45 @@ impl ProxyContext {
                 }
             }
         };
+        // The origin answered `304` to a request that carried no proof of the browser's copy
+        // (validators were dropped or made under another mask): it knows nothing of that copy,
+        // so asking again with no validators at all gets the page itself.
+        let sent = match sent {
+            Ok(r) if unproven_validators && !has_body && r.status() == StatusCode::NOT_MODIFIED => {
+                let mut plain = headers.clone();
+                plain.remove(hyper::header::IF_NONE_MATCH);
+                plain.remove(hyper::header::IF_MODIFIED_SINCE);
+                drop(r);
+                let again = make_rb(&plain).send();
+                if timeout_ms == 0 {
+                    again.await
+                } else {
+                    match tokio::time::timeout(
+                        Duration::from_millis(timeout_ms).saturating_sub(started.elapsed()),
+                        again,
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => {
+                            common::faults::note(common::faults::Fault::UpstreamTimeout, &host);
+                            return Ok(status_response(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "Upstream timeout",
+                            ));
+                        }
+                    }
+                }
+            }
+            other => other,
+        };
         let resp = match sent {
+            Ok(r) if unproven_validators && r.status() == StatusCode::NOT_MODIFIED => {
+                // Still `304` with nothing to be validated: fail closed, never pass it on.
+                return Ok(bad_gateway(
+                    "Upstream answered 304 to an unconditional request",
+                ));
+            }
             Ok(r) => r,
             Err(e) if ip_check.is_some() && e.blocked_rule().is_some() => {
                 // The connection's address matched an `$ipaddress` rule: nothing was sent.
@@ -3344,6 +3392,26 @@ impl ProxyContext {
                     continue;
                 }
             }
+            if name == hyper::header::ETAG && (rtype.is_frame() || sw_gate) {
+                // Every tag of a document carries the proof of the switches it was shaped under
+                // (nothing at mask 0), and no tag from the origin can pose as ours.
+                if let Ok(v) = value.to_str() {
+                    let tag = if rtype.is_frame() {
+                        Some(crate::switches::mark_etag(
+                            v,
+                            sw_mask,
+                            changed || sw_mask != 0,
+                            &marker,
+                        ))
+                    } else {
+                        crate::switches::escape_etag(v)
+                    };
+                    if let Some(hv) = tag.and_then(|t| HeaderValue::from_str(&t).ok()) {
+                        builder = builder.header(name, hv);
+                        continue;
+                    }
+                }
+            }
             if changed {
                 // The body is new: framing, encoding, validators and digests no longer describe it.
                 let n = name.as_str();
@@ -3356,15 +3424,6 @@ impl ProxyContext {
                     )
                 {
                     continue;
-                }
-                if name == hyper::header::ETAG {
-                    if let Ok(v) = value.to_str() {
-                        let weak = crate::switches::mark_etag(v, sw_mask, true);
-                        if let Ok(hv) = HeaderValue::from_str(&weak) {
-                            builder = builder.header(name, hv);
-                            continue;
-                        }
-                    }
                 }
                 if name == CONTENT_TYPE && utf8_charset {
                     if let Ok(v) = value.to_str() {
@@ -3390,18 +3449,6 @@ impl ProxyContext {
                     }
                 }
             }
-            if !changed && sw_mask != 0 && rtype.is_frame() && name == hyper::header::ETAG {
-                // A document served under switches (not rewritten, so not weakened above).
-                if let Ok(hv) = value
-                    .to_str()
-                    .map(|v| crate::switches::mark_etag(v, sw_mask, true))
-                    .map_err(|_| ())
-                    .and_then(|v| HeaderValue::from_str(&v).map_err(|_| ()))
-                {
-                    builder = builder.header(name, hv);
-                    continue;
-                }
-            }
             if rewritten && name.as_str() == "content-security-policy" {
                 let adapted = csp_values.get(csp_idx).cloned().flatten();
                 csp_idx += 1;
@@ -3419,6 +3466,18 @@ impl ProxyContext {
                 }
             }
             builder = builder.header(name, value);
+        }
+        // A document copy shaped by switches must never be replaced by (or revalidated into) the
+        // response to a request that is not a navigation: such a request is not shaped, and
+        // browsers key their cache on the URL. Varying on the fetch destination makes the two
+        // kinds of request different entries for the same URL.
+        if sw_gate
+            && !rtype.is_frame()
+            && crate::switches::document_like(
+                resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            )
+        {
+            builder = builder.header(hyper::header::VARY, "Sec-Fetch-Dest");
         }
         if changed {
             if !vary_seen {

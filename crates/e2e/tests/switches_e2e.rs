@@ -712,6 +712,18 @@ async fn cond(env: &TestEnv, etag: &str) -> reqwest::Response {
         .expect("conditional document")
 }
 
+async fn cond_to(env: &TestEnv, path: &str, etag: &str) -> reqwest::Response {
+    env.client()
+        .request(reqwest::Method::GET, &env.origin.https_url(H, path))
+        .header("sec-fetch-dest", "document")
+        .header("sec-fetch-mode", "navigate")
+        .header("accept", "text/html")
+        .header("if-none-match", etag)
+        .send()
+        .await
+        .expect("conditional document")
+}
+
 fn header(r: &reqwest::Response, name: &str) -> String {
     r.headers()
         .get(name)
@@ -989,12 +1001,6 @@ e2e_test!(
         assert!(!was_blocked(
             &sub_ref(&env, "evil.test", "/app.js", "script", &evil).await
         ));
-        // and the other order: the attacker frames the bank before the bank is opened
-        let env2_frames = sub_ref(&env, "bank.test", "/f", "iframe", &evil).await;
-        env2_frames.unwrap();
-        assert!(was_blocked(
-            &sub_ref(&env, "widget.test", "/app.js", "script", &bank_origin).await
-        ));
     }
 );
 
@@ -1036,5 +1042,246 @@ e2e_test!(
         assert!(!was_blocked(
             &sub_ref(&env, "yt.test", "/app.js", "script", &e("yt.test")).await
         ));
+    }
+);
+
+// The bank is not known to the proxy yet (no document of it was seen) when the attacker's page
+// frames it: only the fail-closed source check can still judge the bank's children by the bank.
+e2e_test!(
+    a_frame_before_the_bank_is_opened_cannot_lift_its_switch,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/f", MockResponse::html(PAGE));
+        env.origin.route("/app.js", js("1"));
+        flip(&api, "bank.test", "no-scripting", true).await;
+        let evil = env.origin.https_url("evil.test", "/p");
+        let bank_origin = env.origin.https_url("bank.test", "/");
+        doc(&env, "evil.test", "/p").await;
+        sub_ref(&env, "bank.test", "/f", "iframe", &evil)
+            .await
+            .unwrap();
+        // no `doc(bank)` yet: the widget the bank frames is still judged by the bank
+        assert!(was_blocked(
+            &sub_ref(&env, "widget.test", "/app.js", "script", &bank_origin).await
+        ));
+        let w = sub_ref(&env, "widget.test", "/f", "iframe", &bank_origin)
+            .await
+            .unwrap();
+        assert!(nonce_only(&csp(&w)), "{:?}", csp(&w));
+    }
+);
+
+// Each page passes its switch down the frame chain; another page that frames a middle frame
+// adds to it and never replaces it.
+e2e_test!(
+    a_second_framer_cannot_lift_a_switch_passed_down_a_frame,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/p", MockResponse::html(PAGE));
+        env.origin.route("/f", MockResponse::html(PAGE));
+        env.origin.route("/app.js", js("1"));
+        flip(&api, "bank.test", "no-scripting", true).await;
+        let (bank, evil) = (
+            env.origin.https_url("bank.test", "/p"),
+            env.origin.https_url("evil.test", "/p"),
+        );
+        let (widget_origin, grand_origin) = (
+            env.origin.https_url("widget.test", "/"),
+            env.origin.https_url("grand.test", "/"),
+        );
+        doc(&env, "bank.test", "/p").await;
+        doc(&env, "evil.test", "/p").await;
+        sub_ref(&env, "widget.test", "/f", "iframe", &bank)
+            .await
+            .unwrap();
+        // the attacker frames the same widget
+        sub_ref(&env, "widget.test", "/f", "iframe", &evil)
+            .await
+            .unwrap();
+        // the widget's own child frame still carries the bank's switch
+        sub_ref(&env, "grand.test", "/f", "iframe", &widget_origin)
+            .await
+            .unwrap();
+        assert!(was_blocked(
+            &sub_ref(&env, "grand.test", "/app.js", "script", &grand_origin).await
+        ));
+        // the attacker's own page is untouched
+        assert!(!was_blocked(
+            &sub_ref(&env, "evil.test", "/app.js", "script", &evil).await
+        ));
+    }
+);
+
+// The attacker opens the framed widget as a page of its own: the bank's switch stays on what
+// the widget frames afterwards (the proxy cannot tell the widget's tabs apart).
+e2e_test!(
+    opening_a_framed_page_on_its_own_cannot_lift_a_switch_it_inherited,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/p", MockResponse::html(PAGE));
+        env.origin.route("/f", MockResponse::html(PAGE));
+        env.origin.route("/app.js", js("1"));
+        flip(&api, "bank.test", "no-scripting", true).await;
+        let bank = env.origin.https_url("bank.test", "/p");
+        let (widget_origin, grand_origin) = (
+            env.origin.https_url("widget.test", "/"),
+            env.origin.https_url("grand.test", "/"),
+        );
+        doc(&env, "bank.test", "/p").await;
+        sub_ref(&env, "widget.test", "/f", "iframe", &bank)
+            .await
+            .unwrap();
+        doc(&env, "widget.test", "/p").await;
+        sub_ref(&env, "grand.test", "/f", "iframe", &widget_origin)
+            .await
+            .unwrap();
+        assert!(was_blocked(
+            &sub_ref(&env, "grand.test", "/app.js", "script", &grand_origin).await
+        ));
+    }
+);
+
+/// A hostile origin: answers `304` whenever it is asked conditionally, and once when it is not
+/// (it answers `200` otherwise), always with the entity tag `etag`.
+fn hostile(env: &TestEnv, path: &str, etag: &str, always_304: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (etag, seen) = (etag.to_string(), Arc::new(AtomicUsize::new(0)));
+    env.origin.route_fn(path, move |req| {
+        let cond = req.headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("if-none-match") || k.eq_ignore_ascii_case("if-modified-since")
+        });
+        let n = seen.fetch_add(1, Ordering::SeqCst);
+        // the request after the first one it ever served is answered 304 without a condition
+        if cond || (always_304 && n >= 1) || n == 1 {
+            MockResponse::new(304, "").header("etag", &etag)
+        } else {
+            MockResponse::html(PAGE).header("etag", &etag)
+        }
+    });
+}
+
+fn conditional_to(env: &TestEnv, path: &str) -> Vec<bool> {
+    env.origin
+        .requests()
+        .iter()
+        .filter(|r| r.path() == path)
+        .map(|r| {
+            r.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+        })
+        .collect()
+}
+
+// N1: a copy stored under no switch, the switch is turned on, the origin answers 304 to the
+// request Argus made unconditional.
+e2e_test!(
+    an_origin_304_to_an_unconditional_request_never_keeps_an_unshaped_copy,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        // the origin says 304 to the very next request, conditional or not
+        hostile(&env, "/h", "\"x\"", false);
+        let r = doc(&env, H, "/h").await;
+        assert_eq!(r.status().as_u16(), 200);
+        let stored = header(&r, "etag");
+        flip(&api, H, "no-scripting", true).await;
+        // the browser revalidates its (unshaped) copy
+        let r = cond_to(&env, "/h", &stored).await;
+        // the 304 was not about that copy: the page itself comes, shaped
+        assert_eq!(r.status().as_u16(), 200);
+        assert!(nonce_only(&csp(&r)), "{:?}", csp(&r));
+        let tag = header(&r, "etag");
+        assert!(tag.contains("~argus32."), "{tag}");
+        assert_eq!(conditional_to(&env, "/h"), vec![false, false, false]);
+    }
+);
+
+// N1, sticky half: an origin that answers 304 to everything gets no 304 through, and the page
+// fails closed instead of keeping the stored copy.
+e2e_test!(
+    an_origin_that_always_answers_304_fails_closed_under_a_switch,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        hostile(&env, "/h", "\"x\"", true);
+        let stored = header(&doc(&env, H, "/h").await, "etag");
+        flip(&api, H, "no-scripting", true).await;
+        let r = cond_to(&env, "/h", &stored).await;
+        assert_eq!(r.status().as_u16(), 502);
+        assert!(csp(&r).is_empty());
+        // and nothing was marked as revalidated
+        assert!(r.headers().get("etag").is_none());
+    }
+);
+
+// N2: the origin sends a tag that already carries a mark, then a replay of a mark Argus issued.
+e2e_test!(an_origin_cannot_forge_the_etag_mark, rules = [], |env| {
+    let api = env.proxy.api().await;
+    // 1. a bare mark under no switch
+    hostile(&env, "/h", "\"x~argus32.0123456789abcdef\"", false);
+    let stored = header(&doc(&env, H, "/h").await, "etag");
+    flip(&api, H, "no-scripting", true).await;
+    let r = cond_to(&env, "/h", &stored).await;
+    assert_eq!(r.status().as_u16(), 200, "{stored}");
+    assert!(nonce_only(&csp(&r)), "{:?}", csp(&r));
+    // a made-up mark sent straight back (a stored copy that never passed through Argus)
+    let r = cond_to(&env, "/h", "\"x~argus32.0123456789abcdef\"").await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(nonce_only(&csp(&r)), "{:?}", csp(&r));
+    // 2. a replay of a genuine mark (seen through a same-site fetch) while the switch is off
+    env.origin
+        .route("/g", MockResponse::html(PAGE).header("etag", "\"g\""));
+    let genuine = header(&doc(&env, H, "/g").await, "etag");
+    assert!(genuine.contains("~argus32."), "{genuine}");
+    unflip(&api, H, "no-scripting").await;
+    hostile(&env, "/r", &genuine, false);
+    let stored = header(&doc(&env, H, "/r").await, "etag");
+    assert!(!stored.contains("~argus"), "{stored}");
+    flip(&api, H, "no-scripting", true).await;
+    let r = cond_to(&env, "/r", &stored).await;
+    assert_eq!(r.status().as_u16(), 200, "{stored}");
+    assert!(nonce_only(&csp(&r)), "{:?}", csp(&r));
+});
+
+// N5: a request that is not a navigation never leaves the browser a copy that a navigation could
+// reuse: the cache entry is told apart by the fetch destination.
+e2e_test!(
+    a_non_navigation_copy_of_a_document_is_set_apart_in_the_cache,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin
+            .route("/h", MockResponse::html(PAGE).header("etag", "\"h\""));
+        env.origin.route(
+            "/j",
+            MockResponse::ok("{}").header("content-type", "application/json"),
+        );
+        flip(&api, H, "no-scripting", true).await;
+        let get = |path: &'static str| {
+            let env = &env;
+            async move {
+                env.client()
+                    .request(reqwest::Method::GET, &env.origin.https_url(H, path))
+                    .header("sec-fetch-dest", "empty")
+                    .header("referer", env.origin.https_url(H, "/p"))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let vary = |r: &reqwest::Response| {
+            r.headers()
+                .get_all("vary")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert!(vary(&get("/h").await).contains("sec-fetch-dest"));
+        assert!(!vary(&get("/j").await).contains("sec-fetch-dest"));
     }
 );

@@ -134,32 +134,73 @@ pub(crate) fn document_mask(on: u8) -> u8 {
 
 const MARK: &str = "~argus";
 
-/// The `ETag` a document under switch mask `mask` is sent with: weak, and carrying the mask, so
-/// a copy made under one set of switches is never revalidated into another (a 304 would keep
-/// the stored `Content-Security-Policy`, or lack it). Mask 0 adds nothing.
-pub(crate) fn mark_etag(etag: &str, mask: u8, weaken: bool) -> String {
-    let weak = etag.starts_with("W/");
-    let mut out = if weaken && !weak {
-        format!("W/{etag}")
+/// Proof that a tag was issued by this install, for this site, under this mask: a keyed MAC over
+/// (host, mask, tag), so an origin can neither write a mark nor replay one for another mask or
+/// another site (the key never leaves the install). The MAC is per site and per tag, so it is no
+/// identifier a page can carry from one site to another.
+pub(crate) struct Marker<'a> {
+    host: &'a str,
+    mac: &'a (dyn Fn(&str) -> String + Sync),
+}
+
+impl<'a> Marker<'a> {
+    pub(crate) fn new(host: &'a str, mac: &'a (dyn Fn(&str) -> String + Sync)) -> Self {
+        Self { host, mac }
+    }
+
+    fn tag(&self, mask: u8, inner: &str) -> String {
+        (self.mac)(&format!(
+            "etag\n{}\n{mask}\n{inner}",
+            self.host.to_ascii_lowercase()
+        ))
+    }
+}
+
+/// The `ETag` a document under switch mask `mask` is sent with: weak when `weaken`, and carrying
+/// the mask with its proof, so a copy made under one set of switches is never revalidated into
+/// another (a 304 would keep the stored `Content-Security-Policy`, or lack it). Mask 0 adds
+/// nothing: a copy made under no switch needs no protection, and every tag the origin sent that
+/// already contains the mark text is escaped, so no origin tag can pose as one of ours.
+pub(crate) fn mark_etag(etag: &str, mask: u8, weaken: bool, m: &Marker) -> String {
+    let mut out = if etag.contains(MARK) {
+        etag.replace(MARK, "~argu_")
     } else {
         etag.to_string()
     };
-    if mask != 0 {
-        if let Some(q) = out.strip_suffix('"') {
-            out = format!("{q}{MARK}{mask}\"");
-        }
+    if weaken && !out.starts_with("W/") {
+        out = format!("W/{out}");
+    }
+    if mask != 0 && out.ends_with('"') {
+        let mac = m.tag(mask, &out);
+        out.pop();
+        out = format!("{out}{MARK}{mask}.{mac}\"");
     }
     out
 }
 
-/// Split the mark off one entity tag: the original tag and the mask it was made under.
-fn unmark(tag: &str) -> (String, u8) {
+/// Escape the mark text in an entity tag (the origin's own, on a response Argus does not mark).
+pub(crate) fn escape_etag(etag: &str) -> Option<String> {
+    etag.contains(MARK).then(|| etag.replace(MARK, "~argu_"))
+}
+
+/// Split our mark off one entity tag: the tag as the origin knows it and the mask it was made
+/// under. Anything without a valid proof (unmarked, forged, made for another site) is mask 0.
+fn unmark(tag: &str, m: &Marker) -> (String, u8) {
     if let Some(body) = tag.strip_suffix('"') {
         if let Some(i) = body.rfind(MARK) {
-            let digits = &body[i + MARK.len()..];
-            if let Ok(m) = digits.parse::<u8>() {
-                if m != 0 {
-                    return (format!("{}\"", &body[..i]), m);
+            if let Some((digits, mac)) = body[i + MARK.len()..].split_once('.') {
+                if let Ok(mask) = digits.parse::<u8>() {
+                    let inner = format!("{}\"", &body[..i]);
+                    let want = m.tag(mask, &inner);
+                    let same = want.len() == mac.len()
+                        && want
+                            .bytes()
+                            .zip(mac.bytes())
+                            .fold(0u8, |a, (x, y)| a | (x ^ y))
+                            == 0;
+                    if mask != 0 && same {
+                        return (inner, mask);
+                    }
                 }
             }
         }
@@ -172,42 +213,47 @@ fn unmark(tag: &str) -> (String, u8) {
 /// mask are dropped, the others lose their mark so the origin can still answer `304`; when no
 /// tag is left, `If-None-Match` and `If-Modified-Since` go, and the origin sends the page. A
 /// copy with only a date (no tag) cannot tell its mask, so under any mask its date is dropped.
-pub(crate) fn strip_conditionals(headers: &mut HeaderMap, mask: u8) {
+///
+/// Returns `true` when the browser sent a validator and none that Argus can prove was made under
+/// this mask went upstream. An origin's `304` to such a request says nothing about the browser's
+/// copy (it was not asked about it), so the caller must not pass it on.
+#[must_use]
+pub(crate) fn strip_conditionals(headers: &mut HeaderMap, mask: u8, m: &Marker) -> bool {
     use hyper::header::{IF_MODIFIED_SINCE, IF_NONE_MATCH};
     let inm = headers
         .get(IF_NONE_MATCH)
         .map(|v| v.to_str().ok().map(str::to_string));
+    let drop_all = |headers: &mut HeaderMap| {
+        headers.remove(IF_NONE_MATCH);
+        headers.remove(IF_MODIFIED_SINCE);
+        true
+    };
     match inm {
         Some(Some(list)) => {
             if list.trim() == "*" {
-                return;
+                return mask != 0 && drop_all(headers);
             }
             let kept: Vec<String> = list
                 .split(',')
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .filter_map(|t| {
-                    let (orig, m) = unmark(t);
-                    (m == mask).then_some(orig)
+                    let (orig, tm) = unmark(t, m);
+                    (tm == mask).then_some(orig)
                 })
                 .collect();
             if kept.is_empty() {
-                headers.remove(IF_NONE_MATCH);
-                headers.remove(IF_MODIFIED_SINCE);
-            } else if let Ok(v) = hyper::header::HeaderValue::from_str(&kept.join(", ")) {
-                headers.insert(IF_NONE_MATCH, v);
+                drop_all(headers)
+            } else {
+                if let Ok(v) = hyper::header::HeaderValue::from_str(&kept.join(", ")) {
+                    headers.insert(IF_NONE_MATCH, v);
+                }
+                false
             }
         }
         // Not valid text: cannot be judged.
-        Some(None) => {
-            headers.remove(IF_NONE_MATCH);
-            headers.remove(IF_MODIFIED_SINCE);
-        }
-        None => {
-            if mask != 0 {
-                headers.remove(IF_MODIFIED_SINCE);
-            }
-        }
+        Some(None) => drop_all(headers),
+        None => mask != 0 && headers.remove(IF_MODIFIED_SINCE).is_some(),
     }
 }
 
@@ -219,11 +265,11 @@ pub(crate) fn strip_conditionals(headers: &mut HeaderMap, mask: u8) {
 /// validators go with it (`If-None-Match` and `If-Modified-Since`; `If-Range` and `Range`) and
 /// the origin sends a whole, fresh response. Documents go through [`strip_conditionals`] first,
 /// which compares the mask.
-pub(crate) fn strip_marks(headers: &mut HeaderMap) {
+pub(crate) fn strip_marks(headers: &mut HeaderMap, m: &Marker) {
     use hyper::header::{HeaderValue, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE};
     let marked = |v: &HeaderValue| {
         v.to_str()
-            .map(|s| s.split(',').any(|t| unmark(t.trim()).1 != 0))
+            .map(|s| s.contains(MARK) && s.split(',').any(|t| unmark(t.trim(), m).1 != 0))
             .unwrap_or(false)
     };
     if headers.get(IF_NONE_MATCH).is_some_and(marked) {
@@ -238,12 +284,25 @@ pub(crate) fn strip_marks(headers: &mut HeaderMap) {
         .get(IF_MATCH)
         .and_then(|v| v.to_str().ok())
         .filter(|l| l.contains(MARK))
-        .map(|l| l.split(',').map(|t| unmark(t.trim()).0).collect::<Vec<_>>());
+        .map(|l| {
+            l.split(',')
+                .map(|t| unmark(t.trim(), m).0)
+                .collect::<Vec<_>>()
+        });
     if let Some(plain) = if_match {
         if let Ok(v) = HeaderValue::from_str(&plain.join(", ")) {
             headers.insert(IF_MATCH, v);
         }
     }
+}
+
+/// Is a response with this `Content-Type` one a browser may show as a document (or runs as one:
+/// SVG and XML documents run script)? No type counts: the browser sniffs.
+pub(crate) fn document_like(content_type: Option<&str>) -> bool {
+    content_type.is_none_or(|ct| {
+        let ct = ct.to_ascii_lowercase();
+        ct.contains("html") || ct.contains("xml") || ct.contains("svg")
+    })
 }
 
 /// The `Content-Security-Policy` a document gets for the switches on. A separate header: the
@@ -320,64 +379,107 @@ mod tests {
         assert!(!is_csp_report(&hyper::Method::POST, &HeaderMap::new()));
     }
 
+    fn key_a(m: &str) -> String {
+        blake3::hash(format!("A{m}").as_bytes()).to_hex()[..16].to_string()
+    }
+    fn key_b(m: &str) -> String {
+        blake3::hash(format!("B{m}").as_bytes()).to_hex()[..16].to_string()
+    }
+
     #[test]
     fn etags_carry_the_switch_mask() {
-        assert_eq!(mark_etag("\"abc\"", 0, false), "\"abc\"");
-        assert_eq!(mark_etag("\"abc\"", 0, true), "W/\"abc\"");
-        assert_eq!(mark_etag("\"abc\"", 3, true), "W/\"abc~argus3\"");
-        assert_eq!(mark_etag("W/\"abc\"", 3, false), "W/\"abc~argus3\"");
-        assert_eq!(unmark("W/\"abc~argus3\""), ("W/\"abc\"".to_string(), 3));
-        assert_eq!(unmark("\"abc\""), ("\"abc\"".to_string(), 0));
-        assert_eq!(unmark("\"a~argusx\""), ("\"a~argusx\"".to_string(), 0));
+        let m = Marker::new("a.test", &key_a);
+        assert_eq!(mark_etag("\"abc\"", 0, false, &m), "\"abc\"");
+        assert_eq!(mark_etag("\"abc\"", 0, true, &m), "W/\"abc\"");
+        let t = mark_etag("\"abc\"", 3, true, &m);
+        assert!(t.starts_with("W/\"abc~argus3.") && t.ends_with('"'));
+        assert_eq!(unmark(&t, &m), ("W/\"abc\"".to_string(), 3));
+        assert_eq!(unmark("\"abc\"", &m), ("\"abc\"".to_string(), 0));
+        assert_eq!(unmark("\"a~argusx\"", &m), ("\"a~argusx\"".to_string(), 0));
+    }
+
+    /// N2: an origin cannot write a mark, replay one for another mask, or lift one from another
+    /// site; a tag of its own that looks marked is escaped on the way out.
+    #[test]
+    fn an_origin_cannot_forge_a_mark() {
+        let m = Marker::new("a.test", &key_a);
+        // a bare mark, and one with a made-up proof
+        assert_eq!(unmark("\"x~argus1\"", &m).1, 0);
+        assert_eq!(unmark("\"x~argus1.0000000000000000\"", &m).1, 0);
+        // a genuine mark for mask 1 does not pass as mask 3, nor on another site or install
+        let real = mark_etag("\"x\"", 1, false, &m);
+        assert_eq!(unmark(&real, &m).1, 1);
+        let other_mask = real.replace("argus1.", "argus3.");
+        assert_eq!(unmark(&other_mask, &m).1, 0);
+        assert_eq!(unmark(&real, &Marker::new("b.test", &key_a)).1, 0);
+        assert_eq!(unmark(&real, &Marker::new("a.test", &key_b)).1, 0);
+        // the origin replays a tag it saw (at mask 0 it is escaped, so it never verifies later)
+        let stored = mark_etag(&real, 0, false, &m);
+        assert!(!stored.contains(MARK));
+        assert_eq!(unmark(&stored, &m).1, 0);
+        // and at mask 3 the replay is wrapped, so only the outer mark counts
+        let wrapped = mark_etag(&real, 3, false, &m);
+        assert_eq!(unmark(&wrapped, &m).1, 3);
+        assert_eq!(escape_etag("\"x~argus1\"").as_deref(), Some("\"x~argu_1\""));
+        assert_eq!(escape_etag("\"x\""), None);
     }
 
     #[test]
     fn conditionals_survive_only_under_the_same_mask() {
+        let m = Marker::new("a.test", &key_a);
+        let t3 = mark_etag("\"abc\"", 3, true, &m);
+        let t1 = mark_etag("\"abc\"", 1, true, &m);
         let h = |inm: Option<&str>, ims: bool| {
-            let mut m = HeaderMap::new();
+            let mut hm = HeaderMap::new();
             if let Some(v) = inm {
-                m.insert("if-none-match", v.parse().unwrap());
+                hm.insert("if-none-match", v.parse().unwrap());
             }
             if ims {
-                m.insert(
+                hm.insert(
                     "if-modified-since",
                     "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
                 );
             }
-            m
+            hm
         };
-        // same mask: marks removed, origin can answer 304
-        let mut m = h(Some("W/\"abc~argus3\""), true);
-        strip_conditionals(&mut m, 3);
-        assert_eq!(m["if-none-match"], "W/\"abc\"");
-        assert!(m.contains_key("if-modified-since"));
-        // switch turned off: the marked copy is not revalidated
-        let mut m = h(Some("W/\"abc~argus3\""), true);
-        strip_conditionals(&mut m, 0);
-        assert!(m.is_empty());
-        // switch turned on: an unmarked copy is not revalidated
-        let mut m = h(Some("\"abc\""), true);
-        strip_conditionals(&mut m, 3);
-        assert!(m.is_empty());
+        // same mask: marks removed, origin can answer 304, nothing altered
+        let mut hd = h(Some(&t3), true);
+        assert!(!strip_conditionals(&mut hd, 3, &m));
+        assert_eq!(hd["if-none-match"], "W/\"abc\"");
+        assert!(hd.contains_key("if-modified-since"));
+        // switch turned off: the marked copy is not revalidated (and a 304 must not pass)
+        let mut hd = h(Some(&t3), true);
+        assert!(strip_conditionals(&mut hd, 0, &m));
+        assert!(hd.is_empty());
+        // switch turned on: an unmarked copy is of unknown mask
+        let mut hd = h(Some("\"abc\""), true);
+        assert!(strip_conditionals(&mut hd, 3, &m));
+        assert!(hd.is_empty());
         // another mask
-        let mut m = h(Some("W/\"abc~argus1\""), false);
-        strip_conditionals(&mut m, 3);
-        assert!(m.is_empty());
+        let mut hd = h(Some(&t1), false);
+        assert!(strip_conditionals(&mut hd, 3, &m));
+        assert!(hd.is_empty());
         // no switch at all: untouched
-        let mut m = h(Some("\"abc\""), true);
-        strip_conditionals(&mut m, 0);
-        assert_eq!(m.len(), 2);
+        let mut hd = h(Some("\"abc\""), true);
+        assert!(!strip_conditionals(&mut hd, 0, &m));
+        assert_eq!(hd.len(), 2);
         // a list keeps the tags of the current mask
-        let mut m = h(Some("\"x\", W/\"y~argus3\""), false);
-        strip_conditionals(&mut m, 3);
-        assert_eq!(m["if-none-match"], "W/\"y\"");
+        let mut hd = h(Some(&format!("\"x\", {t3}")), false);
+        assert!(!strip_conditionals(&mut hd, 3, &m));
+        assert_eq!(hd["if-none-match"], "W/\"abc\"");
         // a date alone cannot tell its mask
-        let mut m = h(None, true);
-        strip_conditionals(&mut m, 3);
-        assert!(m.is_empty());
-        let mut m = h(None, true);
-        strip_conditionals(&mut m, 0);
-        assert_eq!(m.len(), 1);
+        let mut hd = h(None, true);
+        assert!(strip_conditionals(&mut hd, 3, &m));
+        assert!(hd.is_empty());
+        let mut hd = h(None, true);
+        assert!(!strip_conditionals(&mut hd, 0, &m));
+        assert_eq!(hd.len(), 1);
+        // `*` is no proof under a switch
+        let mut hd = h(Some("*"), true);
+        assert!(strip_conditionals(&mut hd, 1, &m));
+        assert!(hd.is_empty());
+        // nothing sent, nothing altered
+        assert!(!strip_conditionals(&mut h(None, false), 3, &m));
     }
 
     #[test]
@@ -474,25 +576,40 @@ mod tests {
     #[test]
     fn marks_never_stay_on_conditional_headers() {
         use hyper::header::HeaderValue as V;
+        let m = Marker::new("a.test", &key_a);
+        let t = mark_etag("\"a\"", 3, true, &m);
         let mut h = HeaderMap::new();
-        h.insert("if-none-match", V::from_static("W/\"a~argus3\", \"b\""));
+        h.insert(
+            "if-none-match",
+            V::from_str(&format!("{t}, \"b\"")).unwrap(),
+        );
         h.insert(
             "if-modified-since",
             V::from_static("Sat, 01 Jan 2000 00:00:00 GMT"),
         );
-        h.insert("if-match", V::from_static("W/\"a~argus3\", *"));
-        h.insert("if-range", V::from_static("W/\"a~argus3\""));
+        h.insert("if-match", V::from_str(&format!("{t}, *")).unwrap());
+        h.insert("if-range", V::from_str(&t).unwrap());
         h.insert("range", V::from_static("bytes=0-1"));
-        strip_marks(&mut h);
+        strip_marks(&mut h, &m);
         assert!(h.get("if-none-match").is_none() && h.get("if-modified-since").is_none());
         assert!(h.get("if-range").is_none() && h.get("range").is_none());
         assert_eq!(h["if-match"], "W/\"a\", *");
-        // unmarked validators stay
+        // unmarked validators stay, and so does a tag that only looks marked
         let mut h = HeaderMap::new();
-        h.insert("if-none-match", V::from_static("\"b\""));
+        h.insert("if-none-match", V::from_static("\"b~argus3.00\""));
         h.insert("range", V::from_static("bytes=0-1"));
-        strip_marks(&mut h);
-        assert_eq!(h["if-none-match"], "\"b\"");
+        strip_marks(&mut h, &m);
+        assert_eq!(h["if-none-match"], "\"b~argus3.00\"");
         assert!(h.get("range").is_some());
+    }
+
+    #[test]
+    fn document_like_types() {
+        assert!(document_like(None));
+        assert!(document_like(Some("text/html; charset=utf-8")));
+        assert!(document_like(Some("application/xhtml+xml")));
+        assert!(document_like(Some("image/svg+xml")));
+        assert!(!document_like(Some("application/json")));
+        assert!(!document_like(Some("image/png")));
     }
 }
