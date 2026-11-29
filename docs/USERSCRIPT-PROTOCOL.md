@@ -408,6 +408,11 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
     explicit `$document` block never answers it) and a pop-under check only by `$popunder` rules;
     exceptions keep their usual reach. Whether a
     pop-under is cross-site is the rule's business (`3p`, `domain=`), not the proxy's. Any doubt answers `false`.
+    The per-site switch `no-popups` (see `docs/PROFILES.md`) of the opener's site answers a pop-up check
+    `close:true` with the rule `no-popups: <site> true` and no filter rule, ahead of any exception
+    (a pop-under is never judged by it); the same gates apply (`proxy.close_popups`, Argus not off for
+    either tab, `clicked`, an Argus host). The document request of such a pop-up (the `popup` report
+    below) is blocked by the switch too, with the same rule in the log.
   * ext to server `{"t":"popclosed","id":<u32>,"outcome":"removed"|"blanked"|"kept","why":
     "rate"|"moved"|"gone"|"focus"|"clicked"|"unguarded"|"user"?}`: what the extension did. The proxy keeps
     an answer in which a rule matched (whatever `close` said, which it also remembers: a `removed`

@@ -42,7 +42,7 @@ scopes! {
     ListsWrite => "lists:write", "Add, edit, remove and refresh filter lists; change the update schedule.";
     RulesRead => "rules:read", "Read custom rules; validate rules and test URLs against the engine (no changes).";
     RulesWrite => "rules:write", "Replace the custom rules.";
-    RulesSite => "rules:site", "Switch ad blocking off or on for a single site (a document exception in the custom rules); nothing else in the rules.";
+    RulesSite => "rules:site", "Switch ad blocking off or on for a single site (a document exception in the custom rules), or flip a per-site switch (pop-ups, scripts, web fonts, element hiding) for one site; nothing else in the rules.";
     RulesExt => "rules:ext", "Add or remove one custom rule at a time through the browser extension (a single validated line); nothing else in the rules.";
     BypassSite => "bypass:site", "Stop Argus decrypting a single site (a no-decrypt bypass entry made through the browser extension); nothing else in the bypass lists. A profile-restricted token can only read it, unless it includes the default profile.";
     EngineReload => "engine:reload", "Trigger a rebuild of the blocking engine.";

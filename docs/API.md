@@ -87,7 +87,7 @@ bundles of scopes (table below), so a session's permissions are its role's scope
 | `lists:write` | - | yes | yes | Add, edit, remove and refresh filter lists; change the update schedule. |
 | `rules:read` | yes | yes | yes | Read custom rules; validate rules and test URLs against the engine (no changes). |
 | `rules:write` | - | yes | yes | Replace the custom rules. |
-| `rules:site` | - | yes | yes | Switch ad blocking off or on for a single site (a document exception in the custom rules); nothing else in the rules. |
+| `rules:site` | - | yes | yes | Switch ad blocking off or on for a single site (a document exception in the custom rules), or flip a per-site switch (pop-ups, scripts, web fonts, element hiding) for one site; nothing else in the rules. |
 | `rules:ext` | - | yes | yes | Add or remove one custom rule at a time through the browser extension (a single validated line); nothing else in the rules. |
 | `bypass:site` | - | yes | yes | Stop Argus decrypting a single site (a no-decrypt bypass entry made through the browser extension); nothing else in the bypass lists. A profile-restricted token can only read it, unless it includes the default profile. |
 | `engine:reload` | - | - | yes | Trigger a rebuild of the blocking engine. |

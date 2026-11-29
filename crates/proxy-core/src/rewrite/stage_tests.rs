@@ -267,6 +267,7 @@ fn removal_replacement_and_extra_injections() {
         }],
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} added")))),
         policy: None,
+        unwrap_noscript: false,
     };
     let input = "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"a\"></head><body><div class=\"ad\">no</div><p>a secret and another secret</p></body></html>";
     for sizes in [&[usize::MAX][..], &[1], &[7]] {
@@ -302,6 +303,7 @@ fn meta_csp_with_character_references_is_decoded_and_encoded() {
             Some(format!("{c}; connect-src 'self'"))
         })),
         policy: None,
+        unwrap_noscript: false,
     };
     let input = "<html><head><meta http-equiv=\"content-security-policy\" content=\"default-src &#39;none&#39;; script-src &#39;nonce-x&#39; a&amp;b\"></head><body></body></html>";
     let out = String::from_utf8(run_chunked(
@@ -333,6 +335,7 @@ fn meta_csp_encoded_http_equiv_and_breakout_stay_inert() {
         replacements: vec![],
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} x")))),
         policy: None,
+        unwrap_noscript: false,
     };
     let input = "<html><head><meta http-equiv=\"content-security-p&#111;licy\" content=\"a &quot;&gt;&lt;script&gt;bad()&lt;/script&gt;\"></head><body></body></html>";
     let out = String::from_utf8(run_chunked(
@@ -557,4 +560,20 @@ fn prefix_sniffing_separates_not_yet_from_not_html() {
     ] {
         assert_eq!(sniff_prefix(no.as_bytes()), Sniff::NotHtml, "{no:?}");
     }
+}
+
+#[test]
+fn unwrap_noscript_keeps_content_and_nothing_else() {
+    let input = b"<html><head><noscript><style>.a{}</style></noscript></head><body><p>x</p><noscript><img src=\"a.png\"><b>no js</b></noscript></body></html>";
+    let on = HtmlPlan {
+        unwrap_noscript: true,
+        ..Default::default()
+    };
+    assert!(!on.is_empty());
+    let out = run_chunked(&on, encoding_rs::UTF_8, false, 0, input, &[7, 3, 64]);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "<html><head><style>.a{}</style></head><body><p>x</p><img src=\"a.png\"><b>no js</b></body></html>"
+    );
+    assert!(HtmlPlan::default().is_empty());
 }

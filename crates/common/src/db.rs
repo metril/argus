@@ -81,6 +81,8 @@ pub mod tables {
     pub const DEVICES: TableDefinition<u64, &[u8]> = TableDefinition::new("devices");
     /// BLAKE3 digest of a device token -> device id. Raw tokens are never stored.
     pub const DEVICE_TOKENS: TableDefinition<&[u8], u64> = TableDefinition::new("device_tokens");
+    /// profile id (0 is the default profile) -> JSON per-site switches ("My rules").
+    pub const SWITCHES: TableDefinition<u64, &[u8]> = TableDefinition::new("switches");
 }
 
 /// Database error.
@@ -468,6 +470,7 @@ fn init_schema(db: &Database, path: &Path) -> Result<(), DbError> {
         txn.open_table(PROFILES)?;
         txn.open_table(DEVICES)?;
         txn.open_table(DEVICE_TOKENS)?;
+        txn.open_table(SWITCHES)?;
         let mut meta = txn.open_table(META)?;
         let found = meta
             .get("schema_version")?

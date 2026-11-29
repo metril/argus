@@ -77,6 +77,44 @@ rules; keep those in the global lists or rules.
 The in-page panel writes the exception to the rules of the requesting device's profile only. For
 the `default` profile it uses the global custom rules as before.
 
+## Per-site switches ("My rules")
+
+Each profile (the default one too) has its own per-site switches, after uBlock Origin's "My rules":
+`no-popups`, `no-scripting`, `no-remote-fonts`, `no-cosmetic-filtering`, `no-csp-reports` and
+`no-large-media` (stored and exported; large media is not held back yet), each `on` or `off` for a
+site or for every site (`*`). For a page, the most specific entry wins (the host, then each parent
+domain, then `*`) and an explicit `off` beats an inherited `on`; a switch nothing sets is off.
+An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `*`), as in uBO.
+
+* `no-popups`: every pop-up the site opens is closed, with or without a `$popup` rule and before
+  any exception is looked at; links you click still open, pop-unders are left to `$popunder`
+  rules. It needs the browser extension and the `close_popups` setting, which stays the master
+  switch for all closing.
+* `no-scripting`: the page runs no script: script and worker requests are blocked (whatever the
+  filters say), the document gets `Content-Security-Policy: script-src http: https:` (no inline
+  script, no `eval`; the site's own policy stays) and `<noscript>` content shows. Argus's own
+  injected scripts (element hiding by procedural selectors, scriptlets, userscripts) do not run
+  either.
+* `no-remote-fonts`: font requests are blocked, first and third party, and the document gets
+  `font-src *` (no `data:` fonts).
+* `no-cosmetic-filtering`: nothing is hidden on the page (as `$elemhide`); scriptlets and HTML
+  filters stay on.
+* `no-csp-reports`: CSP violation reports (a `POST` with `application/csp-report` or
+  `application/reports+json`) are blocked. As in uBO the switch is looked up by the report's own
+  host, not the page's.
+
+A site Argus is switched off for (the per-site "ad blocking off", or an `@@...$document`
+exception) is left alone by every switch. A flip is saved and live on the next request: the
+switches live in their own table, so no engine or profile is rebuilt, and a profile without
+switches costs one atomic read per request. Deleting a profile deletes its switches.
+
+The API is `GET`/`PUT`/`DELETE /my-rules/switches/site/{host}` (the extension's `rules:site` is
+enough; hosts are lowercase, IDNs as punycode, no port or path), `GET`/`PUT /my-rules/text` (uBO
+"My rules" text, import as merge or replace; dynamic filtering lines, URL rules and unsupported
+switches are reported as skipped; `behind-the-scene` lines are kept and never apply; at most
+256 KiB and 4096 sites) and `GET`/`PUT /my-rules/settings` (`large_media_kib`, default 50). Each
+takes `?profile=`.
+
 ## Editing and rebuilding
 
 Changes to profiles, devices or lists are compiled in the background and debounced. Profile edits

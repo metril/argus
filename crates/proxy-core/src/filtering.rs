@@ -250,7 +250,7 @@ pub struct UpgradeVerdict {
 
 /// Is filtering off for the page at `url` in either of the profile's engines: the per-site
 /// switch, or an `@@...$document` exception? `$urlskip` then does nothing (as in uBO).
-fn urlskip_suppressed(profile: &Profile, url: &str) -> bool {
+pub(crate) fn urlskip_suppressed(profile: &Profile, url: &str) -> bool {
     let probe = SharedEngine::site_probe(url);
     profile.engine.site_off_with(&probe)
         || document_excepted(&profile.engine, url)
@@ -654,6 +654,22 @@ impl ProxyContext {
             || was.is_some_and(|u| hub.own_url(u))
         {
             return none;
+        }
+        // `no-popups` for the opener's site closes every pop-up it opens, rule or no rule, and
+        // before any exception is looked at (uBO `popupMatch` checks the switch first, and only
+        // for `popup`, never a pop-under). The extension's clicked-link refusal still comes first.
+        if chk.kind == ext::PopKind::Popup {
+            if let Some(hit) = crate::switches::lookup(
+                &profile,
+                common::switches::bits::POPUPS,
+                &chk.opener,
+                &chk.opener,
+            ) {
+                return crate::ext_bridge::PopJudged {
+                    close: true,
+                    rule: Some((hit.rule(common::switches::Switch::Popups), None)),
+                };
+            }
         }
         if chk.kind == ext::PopKind::Popunder && was.is_none() {
             return none;
@@ -1346,6 +1362,14 @@ impl ProxyContext {
         store: Arc<common::profile_store::ProfileStore>,
         builder: Arc<crate::profile_build::ProfileBuilder>,
     ) {
+        // The default profile's switches live in the same store as every other profile's.
+        let cell = store
+            .switches()
+            .cell(crate::request_ctx::DEFAULT_PROFILE_ID);
+        let slot = &self.default_slot;
+        slot.store(Arc::new(
+            slot.load().with(|p| p.switches = Some(cell.clone())),
+        ));
         let _ = self.profile_store.set(store);
         let _ = self.profile_builder.set(builder);
     }
@@ -1440,6 +1464,38 @@ impl ProxyContext {
             .flatten()
             .map(Arc::new);
         UpgradeVerdict { blocked, ip_check }
+    }
+
+    /// Answer a request a per-site switch blocks: logged and counted like a filter block, with the
+    /// switch's `name: scope true` as the rule (uBO's log line).
+    #[allow(clippy::too_many_arguments)]
+    fn switch_block(
+        &self,
+        rctx: &RequestCtx,
+        profile: &Profile,
+        method: &hyper::Method,
+        url: &str,
+        source: &str,
+        rtype: RequestType,
+        rule: String,
+    ) -> Result<Response<ProxyBody>> {
+        debug!("Blocked {url} ({}) by {rule}", rtype.as_str());
+        let mode = self.block_response();
+        let verdict = profile.engine.record_verdict_meta(
+            filter_engine::MatchResult::blocked(rule),
+            url,
+            source,
+            rtype.as_str(),
+            &profile.label,
+            method.as_str(),
+            event_mode(rctx),
+            Some(log_outcome(mode, rtype)),
+            rctx.ext,
+        );
+        if let Some(sc) = &profile.script_control {
+            count_page_block(sc, source);
+        }
+        block_outcome(mode, rtype, &verdict, url).into_result()
     }
 
     /// Count and log a request an `$ipaddress` rule refused on its connected address (nothing was
@@ -1636,8 +1692,17 @@ impl ProxyContext {
         {
             let prof = rctx.profile.load();
             let site = format!("{scheme}://{host}/");
+            // `no-scripting` for the page blocks the worker's script like any other (below), so
+            // it is not swapped for the neutral one.
+            let no_scripting = prof.switches.is_some() && {
+                let page =
+                    crate::request_type::source_url(req.headers(), &site, RequestType::Script);
+                crate::switches::lookup(&prof, common::switches::bits::SCRIPTING, page, page)
+                    .is_some()
+            };
             if prof.engine.is_enabled()
                 && rctx.adblock_on()
+                && !no_scripting
                 && !self.sw_guard_exempt(rctx, &host, &site)
             {
                 debug!("Replaced a service worker script for {host}");
@@ -1744,6 +1809,9 @@ impl ProxyContext {
                     .bound_document(s, &url, &rctx.profile)
             });
         let mut csp: Option<String> = None;
+        // Per-site switches that are on for the page of a document or frame request: their
+        // effects land on the response (headers, `<noscript>`, cosmetics).
+        let mut sw_on: u8 = 0;
         // A document the user switched ad blocking off for (see `SharedEngine::site_off`): no
         // cosmetics, scriptlets or extended rules for it.
         let mut page_off = false;
@@ -1765,6 +1833,78 @@ impl ProxyContext {
             let engine = &profile.engine;
             if engine.is_enabled() && rctx.adblock_on() && !bypass_full {
                 let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
+                // Per-site switches come before the filters (uBO: a switch outranks static
+                // filtering, exceptions included). Nothing is looked up unless the profile has
+                // a switch on that can affect this request.
+                if profile.switches.is_some() {
+                    use common::switches::{bits, Switch};
+                    // The pop-up's own document, reported by the extension as opened by a page
+                    // whose site has `no-popups`: blocked like a closed pop-up (never a clicked
+                    // link, which the extension does not report).
+                    if let Some(op) = popup_opener
+                        .as_deref()
+                        .filter(|o| !o.is_empty() && self.close_popups())
+                    {
+                        let hub = self.internal.gm.ext();
+                        if !hub.own_url(&url) && !hub.own_url(op) {
+                            if let Some(hit) =
+                                crate::switches::lookup(&profile, bits::POPUPS, op, op)
+                            {
+                                if !urlskip_suppressed(&profile, &url) {
+                                    return self.switch_block(
+                                        rctx,
+                                        &profile,
+                                        &method,
+                                        &url,
+                                        op,
+                                        rtype,
+                                        hit.rule(Switch::Popups),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let csp_report = rtype == RequestType::Ping
+                        && crate::switches::is_csp_report(&method, &headers);
+                    let want = crate::switches::relevant(rtype, csp_report);
+                    if want != 0 {
+                        // uBO judges a CSP report by the report's own host, everything else by
+                        // the page's.
+                        let (eval, trust) = if csp_report {
+                            (
+                                url.as_str(),
+                                if source.is_empty() {
+                                    url.as_str()
+                                } else {
+                                    source
+                                },
+                            )
+                        } else {
+                            (source, source)
+                        };
+                        if let Some(hit) = crate::switches::lookup(&profile, want, eval, trust) {
+                            let (bit, sw) = match rtype {
+                                RequestType::Script => (bits::SCRIPTING, Switch::Scripting),
+                                RequestType::Font => (bits::REMOTE_FONTS, Switch::RemoteFonts),
+                                _ => (bits::CSP_REPORTS, Switch::CspReports),
+                            };
+                            if !rtype.is_frame() && hit.on & bit != 0 {
+                                return self.switch_block(
+                                    rctx,
+                                    &profile,
+                                    &method,
+                                    &url,
+                                    source,
+                                    rtype,
+                                    hit.rule(sw),
+                                );
+                            }
+                            if rtype.is_frame() {
+                                sw_on = hit.on;
+                            }
+                        }
+                    }
+                }
                 let q = filter_engine::Query::new(&url, source, rtype.as_str());
                 let (verdict, gen_) = engine.check_gen_deferred_q(&q);
                 let mut verdict = apply_overlay(&profile, verdict, &q);
@@ -2694,6 +2834,11 @@ impl ProxyContext {
         } else {
             ResponseTransforms::default()
         };
+        if sw_on & common::switches::bits::COSMETIC != 0 {
+            // `no-cosmetic-filtering`: what `$elemhide` does. Scriptlets and HTML filters stay on
+            // (uBO does not gate them on this switch).
+            transforms.disabled |= ext_rules::target::PCSS;
+        }
         if let Some(rule) = transforms.block.take() {
             // A `$header` rule matched the response: answer with the block response instead.
             debug!("Blocked {} by response rule {}", url, rule);
@@ -2995,6 +3140,7 @@ impl ProxyContext {
                     element_filters: transforms.element_filters.clone(),
                     meta_csp,
                     policy: spol.as_ref().and_then(|e| e.html.clone()),
+                    unwrap_noscript: sw_on & common::switches::bits::SCRIPTING != 0,
                 };
                 // `$replace` & co. on a document run on the decoded text first; the HTML stages
                 // (removals, injections, cosmetics) then see the result.
@@ -3155,6 +3301,13 @@ impl ProxyContext {
             if let Ok(v) = HeaderValue::from_str(&csp) {
                 builder = builder.header("content-security-policy", v);
             }
+        }
+        // Per-site switches (`no-scripting`, `no-remote-fonts`): one more policy header; the
+        // browser enforces the intersection with every other policy.
+        if let Some(v) =
+            crate::switches::document_csp(sw_on).and_then(|c| HeaderValue::from_str(&c).ok())
+        {
+            builder = builder.header("content-security-policy", v);
         }
         if let Some(m) = server_timing {
             // Appended, so the site's own timing entries survive.

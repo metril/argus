@@ -22,6 +22,7 @@ pub mod profiles;
 pub mod proxy;
 pub mod rules;
 pub mod stats;
+pub mod switches;
 pub mod tokens;
 pub mod users;
 pub mod userscripts;

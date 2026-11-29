@@ -243,6 +243,44 @@ fn spec_emits_one_requirement_per_alternative_for_both_credentials() {
     ));
 }
 
+#[test]
+fn switch_routes_declare_site_and_whole_text_scopes() {
+    let (doc, table) = spec();
+    let scopes = |method: &str, path: &str| -> Vec<String> {
+        doc["paths"][path][method]["security"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{method} {path} has no security"))
+            .iter()
+            .filter(|r| r.get("bearer_auth").is_some())
+            .flat_map(|r| r["bearer_auth"].as_array().unwrap().clone())
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect()
+    };
+    let site = "/api/v1/my-rules/switches/site/{host}";
+    // one site's switch: the extension's `rules:site` is enough; the whole text is not
+    assert_eq!(scopes("put", site), ["rules:site", "rules:write"]);
+    assert_eq!(scopes("delete", site), ["rules:site", "rules:write"]);
+    assert_eq!(
+        scopes("get", site),
+        ["rules:site", "rules:write", "rules:read"]
+    );
+    assert_eq!(scopes("get", "/api/v1/my-rules/text"), ["rules:read"]);
+    assert_eq!(scopes("put", "/api/v1/my-rules/text"), ["rules:write"]);
+    assert_eq!(scopes("get", "/api/v1/my-rules/settings"), ["rules:read"]);
+    assert_eq!(scopes("put", "/api/v1/my-rules/settings"), ["rules:write"]);
+    for (m, p) in [
+        ("PUT", site),
+        ("DELETE", site),
+        ("GET", "/api/v1/my-rules/text"),
+        ("PUT", "/api/v1/my-rules/text"),
+    ] {
+        assert!(
+            table.get(m, p).is_some(),
+            "{m} {p} is not in the route table"
+        );
+    }
+}
+
 // ------------------------------------------------------------------ (c) authorization matrix
 
 fn fill_path(path: &str) -> String {

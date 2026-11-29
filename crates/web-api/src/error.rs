@@ -239,6 +239,17 @@ impl From<common::profile_store::ProfileError> for ApiError {
     }
 }
 
+impl From<common::switches::SwitchError> for ApiError {
+    fn from(e: common::switches::SwitchError) -> Self {
+        use common::switches::SwitchError as E;
+        match e {
+            E::Invalid(m) => ApiError::ValidationError(m),
+            E::TooLarge(m) => ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, "too_large", m),
+            E::Db(e) => e.into(),
+        }
+    }
+}
+
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
         ApiError::Internal(err.to_string())

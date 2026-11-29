@@ -103,6 +103,13 @@ document.getElementById('go').onclick = () => {
 <script>document.getElementById('nx').href = 'https://other.test:' + location.port + '/next' + location.search;</script>"#,
         ),
     );
+    // a page with `<noscript>` content and a script that renames the title when it runs
+    origin.route(
+        "/ns",
+        MockResponse::html(
+            r#"<!doctype html><html><head><title>plain</title></head><body><noscript><p id="ns">NSMARK</p></noscript><script>document.title = 'ran';</script></body></html>"#,
+        ),
+    );
     for p in ["/content", "/ad", "/next"] {
         origin.route(
             p,
@@ -243,6 +250,8 @@ pub enum Group {
     User,
     /// Rules, exceptions and settings keep the tab.
     Rules,
+    /// The per-site `no-popups` switch, and `no-scripting` showing `<noscript>` content.
+    Switches,
 }
 
 impl Case {
@@ -261,6 +270,8 @@ pub struct Case {
     pub ad: &'static str,
     pub expect: Expect,
     pub special: Special,
+    /// The site `no-popups` is turned on for while the case runs (`""`: none).
+    pub switch: &'static str,
 }
 
 const POPUP: &str = "||pop.test^$popup";
@@ -289,10 +300,44 @@ pub fn cases(group: Group) -> Vec<Case> {
         ad,
         expect,
         special,
+        switch: "",
     };
     use Expect::*;
     use Special::*;
+    // The switch cases: no rule at all, the switch is what decides.
+    let sw = |name, mode, ad, expect, special, switch| Case {
+        group: Group::Switches,
+        rules: "",
+        switch,
+        ..c(name, "", mode, ad, expect, special)
+    };
     vec![
+        sw(
+            "no_popups_closes_unruled_popup",
+            "popup",
+            "",
+            PopupClosed,
+            None,
+            "site-a.test",
+        ),
+        sw(
+            "no_popups_keeps_clicked_link",
+            "link",
+            "",
+            Kept,
+            LinkClick,
+            "site-a.test",
+        ),
+        // the switch is on for the site the pop-under sends the opener to: pop-unders are not
+        // its business, and the content tab is opened by `site-a.test`, which has none
+        sw(
+            "no_popups_leaves_popunder",
+            "popunder",
+            "ads.test",
+            Kept,
+            None,
+            "ads.test",
+        ),
         c("popup_closed", POPUP, "popup", "", PopupClosed, None),
         c(
             "popup_about_blank_then_navigate_closed",
@@ -451,6 +496,15 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
     argus.set_custom_rules(k.rules).await;
     if k.special == Special::SettingOff {
         argus.set_close_popups(false).await;
+    }
+    if !k.switch.is_empty() {
+        argus
+            .admin(
+                "PUT",
+                &format!("/api/v1/my-rules/switches/site/{}", k.switch),
+                Some(json!({"switch": "no-popups", "on": true})),
+            )
+            .await;
     }
     if k.special == Special::SiteOff {
         argus
@@ -624,6 +678,13 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
             }
             let e = ev.iter().find(|e| e["action"] == "blocked").unwrap();
             assert!(e["rule"].is_string(), "{tag}: {e}");
+            if !k.switch.is_empty() {
+                assert_eq!(
+                    e["rule"],
+                    format!("no-popups: {} true", k.switch),
+                    "{tag}: the switch is the reason"
+                );
+            }
             let u = e["url"].as_str().unwrap_or_default();
             assert!(
                 !u.contains(['#', '?']),
@@ -647,6 +708,18 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
         );
     }
     // restore
+    if !k.switch.is_empty() {
+        argus
+            .admin(
+                "DELETE",
+                &format!(
+                    "/api/v1/my-rules/switches/site/{}?switch=no-popups",
+                    k.switch
+                ),
+                None,
+            )
+            .await;
+    }
     if k.special == Special::SettingOff {
         argus.set_close_popups(true).await;
     }
@@ -755,6 +828,57 @@ pub async fn popup_closed_after_background_restart<D: Drv>(
         diag(d, argus).await
     );
     assert!(has(d, &["/pu", &format!("c={tag}")]).await);
+    cleanup(d, tag).await;
+    eprintln!("CASE {tag} took {:?}", t0.elapsed());
+}
+
+/// `no-scripting` shows `<noscript>` content and the page's own script does not run; without the
+/// switch the same page runs its script and keeps `<noscript>` hidden.
+pub async fn noscript_content_revealed<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin) {
+    let tag = "noscript_content_revealed";
+    eprintln!("CASE {tag}");
+    let t0 = std::time::Instant::now();
+    let url = origin.https_url("site-a.test", &format!("/ns?c={tag}"));
+    let shown = "<p id=\"ns\">NSMARK</p>";
+    // control: scripts run, the noscript content stays text
+    argus.set_custom_rules("").await;
+    d.open(&url).await;
+    until("the control page to run its script", async || {
+        d.page_has(&format!("c={tag}"), "<title>ran</title>").await
+    })
+    .await;
+    assert!(
+        d.page_has(&format!("c={tag}"), "<noscript>").await,
+        "{tag}: the noscript element stays while scripts run"
+    );
+    cleanup(d, tag).await;
+    argus
+        .admin(
+            "PUT",
+            "/api/v1/my-rules/switches/site/site-a.test",
+            Some(json!({"switch": "no-scripting", "on": true})),
+        )
+        .await;
+    d.open(&url).await;
+    until("the noscript content to show", async || {
+        d.page_has(&format!("c={tag}"), shown).await
+    })
+    .await;
+    assert!(
+        !d.page_has(&format!("c={tag}"), "<noscript>").await,
+        "{tag}: the noscript element is gone, its content is part of the page"
+    );
+    assert!(
+        !d.page_has(&format!("c={tag}"), "<title>ran</title>").await,
+        "{tag}: the page's script must not run"
+    );
+    argus
+        .admin(
+            "DELETE",
+            "/api/v1/my-rules/switches/site/site-a.test?switch=no-scripting",
+            None,
+        )
+        .await;
     cleanup(d, tag).await;
     eprintln!("CASE {tag} took {:?}", t0.elapsed());
 }

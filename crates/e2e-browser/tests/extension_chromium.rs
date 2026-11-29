@@ -895,6 +895,7 @@ async fn popfix_chromium(group: popfix::Group) {
         }
         popfix::Group::Rules => popfix::bridge_down_not_closed(&mut d, &argus, &origin).await,
         popfix::Group::User => {}
+        popfix::Group::Switches => popfix::noscript_content_revealed(&mut d, &argus, &origin).await,
     }
 
     let _ = d.browser.close().await;
@@ -915,4 +916,9 @@ async fn popups_kept_when_the_user_acts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn popups_kept_by_rules_and_settings() {
     popfix_chromium(popfix::Group::Rules).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn popups_closed_by_the_site_switch() {
+    popfix_chromium(popfix::Group::Switches).await;
 }
