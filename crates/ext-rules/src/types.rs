@@ -132,7 +132,9 @@ pub struct RequestDecision {
     pub redirect: Option<(String, RuleId)>,
     /// `$redirect-rule=name`: use this resource only if something else blocks the request.
     pub redirect_rule: Option<(String, RuleId)>,
-    /// Every rule that took part (for logging).
+    /// For logging: the rules that matched and could act. Exact-name `$cookie` rules whose
+    /// cookie is absent from the request's `Cookie` / the response's `Set-Cookie` headers are
+    /// not listed.
     pub matched: Vec<RuleId>,
     /// Names (never values) of the cookies `$cookie` rules removed from the `Cookie` header, with
     /// the rule that did.
@@ -195,7 +197,9 @@ pub struct ResponsePlan<'a> {
     pub html_removals: Vec<&'a HtmlRemoval>,
     /// Script / procedural-CSS injections for the page.
     pub injections: Vec<&'a Injection>,
-    /// Every rule that took part (for logging).
+    /// For logging: the rules that matched and could act. Exact-name `$cookie` rules whose
+    /// cookie is absent from the request's `Cookie` / the response's `Set-Cookie` headers are
+    /// not listed.
     pub matched: Vec<RuleId>,
     /// [`crate::target`] bits switched off for this page by matching URL-scoped exceptions
     /// (`@@||x^$elemhide`, `$specifichide`, `$jsinject`, `$content`, `$document`...). Besides

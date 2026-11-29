@@ -244,7 +244,13 @@ fn gen_dom_rule(r: &mut StdRng) -> String {
 }
 
 /// Rules whose cookie rules are numerous, so the cookie map is exercised heavily.
-fn synthetic_rules(seed: u64, net: usize, dom: usize, bulk_cookie: usize) -> Vec<ExtRule> {
+fn synthetic_rules(
+    seed: u64,
+    net: usize,
+    dom: usize,
+    bulk_cookie: usize,
+    half_untrusted: bool,
+) -> Vec<ExtRule> {
     let mut r = StdRng::seed_from_u64(seed);
     let mut v: Vec<String> = (0..net).map(|_| gen_rule(&mut r)).collect();
     v.extend((0..dom).map(|_| gen_dom_rule(&mut r)));
@@ -275,9 +281,10 @@ fn synthetic_rules(seed: u64, net: usize, dom: usize, bulk_cookie: usize) -> Vec
         .map(String::from),
     );
     v.into_iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(i, t)| {
             let mut e = ExtRule::new(filter_engine::formats::ExtKind::Other, &t);
-            e.trusted = true;
+            e.trusted = !(half_untrusted && i % 2 == 0);
             e
         })
         .collect()
@@ -694,8 +701,14 @@ fn strings(v: &[&str]) -> Vec<String> {
 fn synthetic_rules_decide_like_the_reference() {
     let mut total = 0;
     let mut nontrivial = 0;
-    for seed in 0..3u64 {
-        let rules = synthetic_rules(0xC00C1E + seed, 450, 60, 120 * seed as usize);
+    for (seed, untrusted) in [(0u64, false), (1, false), (2, false), (3, true), (4, true)] {
+        let rules = synthetic_rules(
+            0xC00C1E + seed,
+            450,
+            60,
+            120 * (seed as usize % 3),
+            untrusted,
+        );
         let mut h = Harness::new(&rules);
         assert!(
             h.idx.len() > rules.len() / 2,
@@ -712,7 +725,7 @@ fn synthetic_rules_decide_like_the_reference() {
         assert!(!h.idx.req.cookie.is_empty() && !h.idx.resp.cookie.is_empty());
     }
     eprintln!("synthetic: {total} decisions compared, {nontrivial} non-trivial");
-    assert!(total > 15_000 && nontrivial > 400, "{total} {nontrivial}");
+    assert!(total > 20_000 && nontrivial > 500, "{total} {nontrivial}");
 }
 
 #[test]
@@ -832,60 +845,64 @@ fn real_lists_decide_like_the_reference() {
     }
     inputs.sort_by(|a, b| a.id.cmp(&b.id));
     let built = filter_engine::pipeline::build_set(&inputs);
-    let mut ext = built.ext.clone();
-    for r in &mut ext {
-        r.trusted = true;
-    }
-    let mut h = Harness::new(&ext);
-    eprintln!(
-        "real: {} rules, {} cookie-map entries (req)",
-        h.idx.len(),
-        h.idx.req.cookie.len()
-    );
-    // hosts and cookie names taken from the rules themselves, so ext rules actually match
-    let mut hosts: Vec<String> = strings(HOSTS);
-    let mut names: Vec<String> = COOKIES.iter().map(|s| s.to_string()).collect();
-    for r in &ext {
-        if let Some(rest) = r.raw.strip_prefix("||") {
-            let e = rest.find(['^', '/', '$', '*', ':']).unwrap_or(rest.len());
-            let host = &rest[..e];
-            if host.contains('.')
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-            {
-                hosts.push(host.to_string());
+    for half_untrusted in [false, true] {
+        let mut ext = built.ext.clone();
+        for r in &mut ext {
+            // deterministic: in the second pass the lists whose id bytes sum to odd are untrusted
+            let odd = r.list.bytes().map(|b| b as u32).sum::<u32>() % 2 == 1;
+            r.trusted = !(half_untrusted && odd);
+        }
+        let mut h = Harness::new(&ext);
+        eprintln!(
+            "real: {} rules, {} cookie-map entries (req)",
+            h.idx.len(),
+            h.idx.req.cookie.len()
+        );
+        // hosts and cookie names taken from the rules themselves, so ext rules actually match
+        let mut hosts: Vec<String> = strings(HOSTS);
+        let mut names: Vec<String> = COOKIES.iter().map(|s| s.to_string()).collect();
+        for r in &ext {
+            if let Some(rest) = r.raw.strip_prefix("||") {
+                let e = rest.find(['^', '/', '$', '*', ':']).unwrap_or(rest.len());
+                let host = &rest[..e];
+                if host.contains('.')
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                {
+                    hosts.push(host.to_string());
+                }
+            }
+            if let Some(v) = r.raw.split("$cookie=").nth(1) {
+                let n = v.split([',', ';']).next().unwrap_or("");
+                if !n.is_empty() && !n.starts_with('/') {
+                    names.push(n.to_string());
+                }
             }
         }
-        if let Some(v) = r.raw.split("$cookie=").nth(1) {
-            let n = v.split([',', ';']).next().unwrap_or("");
-            if !n.is_empty() && !n.starts_with('/') {
-                names.push(n.to_string());
-            }
-        }
-    }
-    hosts.sort();
-    hosts.dedup();
-    names.sort();
-    names.dedup();
-    let mut paths = strings(PATHS);
-    paths.extend(strings(&[
-        "/watch?v=abc&utm_source=nl&fbclid=IwAR0",
-        "/js/app.js?utm_content=z",
-        "/collect?v=1&t=pageview",
-        "/pagead/js/adsbygoogle.js",
-        "/ads/banner/300x250.gif",
-        "/embed/player?id=abc",
-    ]));
-    let n: usize = std::env::var("ARGUS_DIFF_REQUESTS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(6000);
-    run(&mut h, 99, n, &hosts, &paths, &names);
-    eprintln!(
-        "real: {} decisions compared over {n} requests + responses, {} non-trivial",
+        hosts.sort();
+        hosts.dedup();
+        names.sort();
+        names.dedup();
+        let mut paths = strings(PATHS);
+        paths.extend(strings(&[
+            "/watch?v=abc&utm_source=nl&fbclid=IwAR0",
+            "/js/app.js?utm_content=z",
+            "/collect?v=1&t=pageview",
+            "/pagead/js/adsbygoogle.js",
+            "/ads/banner/300x250.gif",
+            "/embed/player?id=abc",
+        ]));
+        let n: usize = std::env::var("ARGUS_DIFF_REQUESTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6000);
+        run(&mut h, 99, n, &hosts, &paths, &names);
+        eprintln!(
+        "real (half untrusted: {half_untrusted}): {} decisions compared over {n} requests + responses, {} non-trivial",
         h.compared, h.nontrivial
     );
+    }
 }
 
 #[cfg(test)]
