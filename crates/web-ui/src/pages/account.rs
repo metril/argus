@@ -150,7 +150,7 @@ pub fn AccountPage() -> impl IntoView {
                                             </div>
                                         </div>
                                         <ConfirmButton no_icon=true
-                                            label="Revoke"
+                                            label="Revoke" confirm_label="Revoke session?"
                                             on_confirm=Callback::new(move |()| revoke_id.set(Some(session_id.clone())))
                                         />
                                     </div>

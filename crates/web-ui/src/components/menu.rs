@@ -150,6 +150,13 @@ pub fn Menu(
             <button type="button" class=if icon.is_empty() { "btn" } else { "icon-btn sm" } aria-haspopup="menu" node_ref=btn
                 aria-label=if icon.is_empty() { None } else { Some(label.clone()) }
                 aria-expanded=move || open.get().to_string()
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    // ArrowDown (or ArrowUp) opens the menu from the button, like Enter and Space.
+                    if (ev.key() == "ArrowDown" || ev.key() == "ArrowUp") && !open.get_untracked() {
+                        ev.prevent_default();
+                        open.set(true);
+                    }
+                }
                 on:click=move |ev: web_sys::MouseEvent| {
                     ev.stop_propagation();
                     open.update(|o| *o = !*o)

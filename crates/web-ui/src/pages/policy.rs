@@ -1,6 +1,7 @@
 //! Script policy page: script policy + page changes, temporary permissions, site rules (server
 //! side search/filter/sort/paging), third-party source matrix and an "explain this URL" box.
 
+use crate::components::select::{pair_options, plain_options, Select};
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 
@@ -294,15 +295,12 @@ fn PolicyTop(reload: RwSignal<u32>) -> impl IntoView {
                 </div>
                 <div class="irow">
                     <div class="lbl"><label for="menu-btn-sel">"Userscript menu button"</label><small>"Corner button listing GM menu commands, without the panel"</small></div>
-                    <select class="select cap" id="menu-btn-sel"
-                        prop:value=move || panel.get().map(|p| p.menu_button).unwrap_or_default()
-                        on:change=move |ev| ep_menu(PanelSettingsInput {
-                            menu_button: Some(event_target_value(&ev)), ..Default::default()
-                        })>
-                        <option value="off">"Off"</option>
-                        <option value="on_demand">"When scripts register commands"</option>
-                        <option value="always">"Always"</option>
-                    </select>
+                    <Select class="cap" id="menu-btn-sel"
+                        options=pair_options(&[("off", "Off"), ("on_demand", "When scripts register commands"), ("always", "Always")])
+                        value=Signal::derive(move || panel.get().map(|p| p.menu_button).unwrap_or_default())
+                        on_change=Callback::new(move |v: String| ep_menu(PanelSettingsInput {
+                            menu_button: Some(v), ..Default::default()
+                        })) />
                     <div></div>
                 </div>
             </div>
@@ -373,7 +371,7 @@ fn TempCard(reload: RwSignal<u32>) -> impl IntoView {
                                     <span class="mono th" title=title>{what}</span>
                                     <span class="tm dim">{fmt_remaining(g.remaining_secs)}</span>
                                     <ConfirmButton no_icon=true
-                                        label="Revoke"
+                                        label="Revoke" confirm_label="Revoke grant?"
                                         on_confirm=Callback::new(move |()| {
                                             let id = id.clone();
                                             run(&app, async move {
@@ -681,7 +679,9 @@ fn SitesCard(reload: RwSignal<u32>) -> impl IntoView {
                             value=q.get_untracked()
                             on:input=move |ev| {
                                 let v = event_target_value(&ev);
-                                debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
+                                debounce.set_value(Some(Timeout::new(150, move || {
+                                    q.try_set(v);
+                                })));
                             }
                         />
                     </div>
@@ -706,11 +706,7 @@ fn SitesCard(reload: RwSignal<u32>) -> impl IntoView {
                             })
                             .collect_view()}
                     </div>
-                    <select class="select" aria-label="Sort" prop:value=move || sort.get()
-                        on:change=move |ev| sort.set(event_target_value(&ev))>
-                        <option value="recent">"Recently changed"</option>
-                        <option value="az">"A to Z"</option>
-                    </select>
+                    <Select label="Sort" options=pair_options(&[("recent", "Recently changed"), ("az", "A to Z")]) value=sort on_change=Callback::new(move |v: String| sort.set(v)) />
                 </div>
             </div>
             <Show
@@ -839,7 +835,7 @@ fn SiteRow(
                 value=cur
                 on_change=Callback::new(move |k: String| change(k))
             />
-            <ConfirmButton label="Delete" confirm_label="Delete?" on_confirm=remove />
+            <ConfirmButton label="Delete" confirm_label="Delete rule?" on_confirm=remove />
         </div>
     }
 }
@@ -960,7 +956,7 @@ fn SourceMatrix(page_scope: String) -> impl IntoView {
                                                 <td>
                                                     <ConfirmButton
                                                         label="Remove"
-                                                        confirm_label="Remove?"
+                                                        confirm_label="Remove rule?"
                                                         on_confirm=Callback::new(move |()| {
                                                             let rid = rid_del.clone();
                                                             run(&app_del, async move {
@@ -989,13 +985,8 @@ fn SourceMatrix(page_scope: String) -> impl IntoView {
                         prop:value=move || new_source.get()
                         on:input=move |ev| new_source.set(event_target_value(&ev))
                     />
-                    <select class="select" on:change=move |ev| new_effect.set(event_target_value(&ev))>
-                        <option value="allow">"allow"</option>
-                        <option value="deny">"deny"</option>
-                    </select>
-                    <select class="select" on:change=move |ev| new_cap.set(event_target_value(&ev))>
-                        {SOURCE_CAPS.iter().map(|c| view! { <option value=*c>{*c}</option> }).collect_view()}
-                    </select>
+                    <Select label="Effect" options=plain_options(&["allow", "deny"]) value=new_effect on_change=Callback::new(move |v: String| new_effect.set(v)) />
+                    <Select label="Capability" options=plain_options(&SOURCE_CAPS) value=new_cap on_change=Callback::new(move |v: String| new_cap.set(v)) />
                     <button class="btn primary" on:click=move |_| add()>"Add rule"</button>
                 </div>
                 <p class="stat-label">

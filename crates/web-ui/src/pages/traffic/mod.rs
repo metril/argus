@@ -897,7 +897,7 @@ fn TrafficBody() -> impl IntoView {
                         else { view! { <Icon name="pause" /><span>"Pause"</span> }.into_any() }}
                 </button>
                 <Show when=move || reset_ok.get()>
-                    <span class="rstslot"><ConfirmButton large=true cancel=true icon="reset" label="Reset counters"
+                    <span class="rstslot"><ConfirmButton large=true icon="reset" label="Reset counters"
                         confirm_label="Reset all counters?" on_confirm=on_reset /></span>
                 </Show>
             </div>

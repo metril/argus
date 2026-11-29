@@ -308,7 +308,7 @@ pub fn ExtensionPage() -> impl IntoView {
                                                 </div>
                                             </div>
                                             <ConfirmButton no_icon=true
-                                                label="Sign out"
+                                                label="Sign out" confirm_label="Sign out?"
                                                 on_confirm=Callback::new(move |()| revoke(id.clone()))
                                             />
                                         </div>
