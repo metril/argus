@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::pattern::Pattern;
+use crate::replace::ReplaceSpec;
 use crate::util::host_range;
 
 fn m(p: &Pattern, url: &str) -> bool {
@@ -70,10 +71,13 @@ fn prefilter_is_superset() {
     let mut seen = 0;
     for (n, lit, mc, pos, neg) in url_cases() {
         let src = &lit[1..lit.len() - 1];
-        let Ok(JsRegex(e)) = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)) else {
+        let Ok(re) = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)) else {
             continue;
         };
-        let Engine::Fancy(fb) = &e else { continue };
+        let Some(e) = re.0.gated().and_then(|g| g.engine()) else {
+            continue;
+        };
+        let Engine::Fancy(fb) = &*e else { continue };
         seen += 1;
         let Some(pre) = &fb.prefilter else {
             panic!("rule {n}: expected a prefilter")
@@ -108,8 +112,206 @@ fn prefilter_is_superset() {
                     pre.is_match(s),
                     "rule {n}: prefilter rejects a real match: {s}"
                 );
+                // What the index relies on: no match is shorter than `min_len`, and every match
+                // contains the rule's token.
+                assert!(
+                    s.len() >= re.min_len(),
+                    "rule {n}: min_len {} > {}",
+                    re.min_len(),
+                    s.len()
+                );
+                if let Some(t) = re.token() {
+                    assert!(
+                        s.to_ascii_lowercase().contains(t),
+                        "rule {n}: token {t} missing from a real match: {s}"
+                    );
+                }
             }
         }
     }
     assert_eq!(seen, 22, "fallback URL patterns in the table");
+}
+
+#[test]
+#[ignore]
+fn print_facts() {
+    for (n, lit, mc, _, _) in url_cases() {
+        let src = &lit[1..lit.len() - 1];
+        let re = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)).unwrap();
+        eprintln!(
+            "FACT rule {n:2} tier {} lazy {} min_len {:4} token {:?}",
+            re.0.gated().map_or(1, |g| g.tier),
+            re.is_lazy(),
+            re.min_len(),
+            re.token()
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn time_prefilters() {
+    let urls = [
+        "https://www.nytimes.com/news/2026/11/some-long-article-slug-12345678",
+        "https://cdnjs.cloudflare.com/static/js/main.4f8a2c1d.chunk.js",
+        "https://www.reddit.com/api/v3/feed?cursor=eyJwIjoyLCJ0IjoxNzMwfQ&limit=25&include=author,comments&lang=en-US",
+        "https://i.imgur.com/media/thumbs/12/34/abcdef0123456789.jpg?w=320&h=240&q=80",
+    ];
+    for (n, lit, mc, _, _) in url_cases() {
+        if ![0, 2, 5, 7, 8, 9, 37].contains(&n) {
+            continue;
+        }
+        let src = &lit[1..lit.len() - 1];
+        let re = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)).unwrap();
+        let t = Instant::now();
+        let mut hit = 0;
+        for _ in 0..20000 {
+            for u in urls {
+                hit += re.may_match(u) as usize;
+            }
+        }
+        eprintln!(
+            "TIME rule {n:2} prefilter {:.0} ns/call (hit {hit})",
+            t.elapsed().as_nanos() as f64 / (20000.0 * urls.len() as f64)
+        );
+    }
+}
+
+/// Release-build figures: resident state after parse and the latency of the first hit of every
+/// lazy pattern. `cargo test --release -p ext-rules --lib first_hit_latency -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn first_hit_latency() {
+    let mut lazy = 0;
+    for (n, lit, mc, pos, neg) in url_cases() {
+        let src = &lit[1..lit.len() - 1];
+        let re = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)).unwrap();
+        if !re.is_lazy() {
+            continue;
+        }
+        lazy += 1;
+        let (c0, b0) = cache_stats();
+        let t = Instant::now();
+        let hit = re.is_match(&pos);
+        let first = t.elapsed();
+        let (c1, b1) = cache_stats();
+        let t = Instant::now();
+        let again = re.is_match(&pos);
+        let second = t.elapsed();
+        eprintln!(
+            "LAZY url rule {n:2} resident-before {c0}/{b0} B; first hit {first:?} (match {hit}), cache {c1}/{b1} B; second {second:?} ({again}); {}",
+            re.is_match(&neg)
+        );
+        drop(re);
+    }
+    // html-filter text predicates and `$replace` (bytes) patterns.
+    let hf = crate::parse::re_from(
+        r"/^\(async\(\)=>\{function.{1,200}\.head.{1,100}\.bind.{1,900}location\.href.{1,100}\}\)\(\);$/",
+    )
+    .unwrap();
+    let body = "(async()=>{function a(){x.head.y.bind.z.location.href.w}})();";
+    let t = Instant::now();
+    let hit = hf.is_match(body);
+    eprintln!(
+        "LAZY html-filter dnevnik: lazy {} first hit {:?} ({hit}); second {:?}",
+        hf.is_lazy(),
+        t.elapsed(),
+        {
+            let t = Instant::now();
+            hf.is_match(body);
+            t.elapsed()
+        }
+    );
+    let any = crate::parse::re_from(r"/[\w\W]{14000}/").unwrap();
+    let t = Instant::now();
+    let hit = any.is_match(&"x".repeat(14000));
+    eprintln!(
+        "COUNT newsbreak24 [\\w\\W]{{14000}}: lazy {} gated {} first hit {:?} ({hit})",
+        any.is_lazy(),
+        any.is_gated(),
+        t.elapsed()
+    );
+    for (n, v, body) in [
+        (
+            25,
+            r"/(;\}\}function [A-Za-z]+\([A-Za-z]?\)\{const [a-z]+=[A-Z],(?:const )?[a-z]+=[A-Z]).{500,2000}\]\(\);\}\}/\$1}/",
+            format!(
+                ";}}}}function abc(d){{const e=A,f=B{}]();}}}}",
+                "x".repeat(600)
+            ),
+        ),
+        (
+            26,
+            r"/(\);\}\}function [A-Za-z]+\([A-Za-z]?\)\{const [a-z]+=[A-Z],(?:const )?[a-z]+=[A-Z]).{500,2000}\]\(\)\)\);\}/\$1}/",
+            format!(
+                ");}}}}function abc(d){{const e=A,f=B{}]()));}}}}",
+                "x".repeat(600)
+            ),
+        ),
+    ] {
+        let s = ReplaceSpec::parse(v).unwrap();
+        let t = Instant::now();
+        let out = crate::replace::apply_replace(body.as_bytes(), &s);
+        let first = t.elapsed();
+        let t = Instant::now();
+        let _ = crate::replace::apply_replace(body.as_bytes(), &s);
+        eprintln!(
+            "LAZY replace rule {n}: lazy {} first {first:?} (changed {}); second {:?}; cache {:?}",
+            s.is_lazy(),
+            matches!(out, Cow::Owned(_)),
+            t.elapsed(),
+            cache_stats()
+        );
+    }
+    eprintln!("LAZY url patterns lazy: {lazy}");
+}
+
+/// Release-build figures for big bodies. `cargo test --release -p ext-rules --lib big_body_figures -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn big_body_figures() {
+    let spec = ReplaceSpec::parse(
+        r#"/\{"id":\d{9,11}(?:(?!"ads":\{"id":"").)+?"ads":\{"id":"\d+".+?"__typename":"ProductCarouselV2"\},?//g"#,
+    )
+    .unwrap();
+    let organic =
+        r#"{"id":111111111,"name":"item","ads":{"id":""},"__typename":"ProductCarouselV2"},"#;
+    let ad = r#"{"id":222222222,"name":"ad","ads":{"id":"77"},"__typename":"ProductCarouselV2"},"#;
+    let n = 3_000_000 / organic.len() - 2;
+    let mk = |ad_at: Option<usize>, all_ads: bool| {
+        let mut s = String::from("[");
+        for i in 0..n {
+            s.push_str(if all_ads || Some(i) == ad_at {
+                ad
+            } else {
+                organic
+            });
+        }
+        s.push(']');
+        s
+    };
+    for (name, body, expect_changed) in [
+        (
+            "3 MB organic + 1 ad at the end",
+            mk(Some(n - 1), false),
+            true,
+        ),
+        (
+            "3 MB organic + 1 ad in the middle",
+            mk(Some(n / 2), false),
+            true,
+        ),
+        ("3 MB organic, no ad", mk(None, false), false),
+        ("3 MB all ads (35k matches)", mk(None, true), true),
+    ] {
+        let t = Instant::now();
+        let out = crate::replace::apply_replace(body.as_bytes(), &spec);
+        let took = t.elapsed();
+        eprintln!(
+            "BIG {name}: {} bytes -> {} bytes in {took:?}; changed {} (expected {expect_changed})",
+            body.len(),
+            out.len(),
+            matches!(out, Cow::Owned(_))
+        );
+    }
 }

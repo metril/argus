@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::re::{JsFlags, JsRegex};
+use crate::re::{Budget, JsFlags, JsRegex};
 
 /// Fx-style hasher: fast for short strings and integer keys. Keys are rule-derived; request data
 /// is only ever probed, never inserted, so hash flooding is not a concern.
@@ -181,6 +181,11 @@ pub(crate) fn host_is_or_under(host: &str, d: &str) -> bool {
             && host.as_bytes()[host.len() - d.len() - 1] == b'.')
 }
 
+#[inline(never)]
+fn regex_dom(r: &HostRe, host: &str) -> bool {
+    r.re.is_match(host)
+}
+
 /// A `/regex/` hostname entry; compared by its source text.
 #[derive(Debug, Clone)]
 pub(crate) struct HostRe {
@@ -216,9 +221,10 @@ impl Dom {
             _ => Dom::Suffix(s.into()),
         })
     }
-    fn matches(&self, host: &str) -> bool {
+    #[inline(always)]
+    fn matches_plain(&self, host: &str) -> bool {
         match self {
-            Dom::Regex(r) => r.re.is_match(host),
+            Dom::Regex(r) => regex_dom(r, host),
             Dom::Suffix(d) => host_is_or_under(host, d),
             Dom::Entity(base) => suffixes(host).any(|s| {
                 s.strip_prefix(&**base)
@@ -251,12 +257,15 @@ impl Dom {
 pub(crate) struct DomainSet {
     pub include: Vec<Dom>,
     pub exclude: Vec<Dom>,
+    /// Some entry is a `/regex/` (the only kind that can give up).
+    has_regex: bool,
 }
 
 impl DomainSet {
     /// Parse entries separated by `sep`; `Err` on a malformed entry.
     pub fn parse(list: &str, sep: char) -> Result<Self, String> {
         let mut out = DomainSet::default();
+        let (mut include, mut exclude) = (Vec::new(), Vec::new());
         for part in split_items(list, sep) {
             let part = part.trim();
             if part.is_empty() {
@@ -274,24 +283,34 @@ impl DomainSet {
             } else {
                 Dom::parse(name).ok_or_else(|| format!("bad domain `{part}`"))?
             };
+            out.has_regex |= matches!(d, Dom::Regex(_));
             if neg {
-                out.exclude.push(d)
+                exclude.push(d)
             } else {
-                out.include.push(d)
+                include.push(d)
             }
         }
+        out.include = include;
+        out.exclude = exclude;
         Ok(out)
     }
     pub fn is_unrestricted(&self) -> bool {
         self.include.is_empty() && self.exclude.is_empty()
     }
     pub fn matches(&self, host: &str) -> bool {
+        if self.has_regex {
+            return self
+                .matches_regex(host, &mut Budget::new())
+                .unwrap_or(false);
+        }
         let mut best: Option<(usize, bool)> = None;
         for (set, inc) in [(&self.include, true), (&self.exclude, false)] {
-            for d in set {
-                let w = d.weight(!inc);
-                if d.matches(host) && best.is_none_or(|(b, _)| w > b) {
-                    best = Some((w, inc));
+            for d in set.iter() {
+                if d.matches_plain(host) {
+                    let w = d.weight(!inc);
+                    if best.is_none_or(|(b, _)| w > b) {
+                        best = Some((w, inc));
+                    }
                 }
             }
         }
@@ -299,6 +318,43 @@ impl DomainSet {
             Some((_, inc)) => inc,
             None => self.include.is_empty(),
         }
+    }
+
+    /// [`Self::matches`] for a caller that keeps its budget in a cell (a give-up reads as "no
+    /// match", for an included regex and for an excluded one alike, because the rule that carries
+    /// the set then counts as absent); sets without a regex entry never touch it.
+    #[inline]
+    pub fn matches_cell(&self, host: &str, budget: &std::cell::RefCell<Budget>) -> bool {
+        if !self.has_regex {
+            return self.matches(host);
+        }
+        self.matches_regex(host, &mut budget.borrow_mut())
+            .unwrap_or(false)
+    }
+
+    #[inline(never)]
+    fn matches_regex(&self, host: &str, budget: &mut Budget) -> Option<bool> {
+        let mut best: Option<(usize, bool)> = None;
+        for (set, inc) in [(&self.include, true), (&self.exclude, false)] {
+            for d in set.iter() {
+                // Only a regex entry can give up; the plain entries (the long lists) take the
+                // same path as in a set without one.
+                let hit = match d {
+                    Dom::Regex(r) => r.re.try_match(host, budget)?,
+                    _ => d.matches_plain(host),
+                };
+                if hit {
+                    let w = d.weight(!inc);
+                    if best.is_none_or(|(b, _)| w > b) {
+                        best = Some((w, inc));
+                    }
+                }
+            }
+        }
+        Some(match best {
+            Some((_, inc)) => inc,
+            None => self.include.is_empty(),
+        })
     }
     /// Host-bucket plan for page-scoped rules: the plain-suffix keys, the entity bases
     /// (`example.*` -> `example`), and whether the rule must also be scanned for every page (it

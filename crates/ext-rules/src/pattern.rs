@@ -6,7 +6,7 @@
 //! end of the address; `||` anchors at a hostname label start; `|` anchors at either end; matching
 //! is case-insensitive unless `$match-case`.
 
-use crate::re::{JsFlags, JsRegex};
+use crate::re::{Budget, JsFlags, JsRegex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Anchor {
@@ -52,9 +52,26 @@ impl Pattern {
         }
     }
 
-    /// A regex on the backtracking engine: costly enough that cheaper conditions go first.
-    pub fn is_fallback(&self) -> bool {
-        matches!(self, Pattern::Regex(r) if r.is_fallback())
+    /// A regex that needs more than the plain engine (size retry or backtracking): costly
+    /// enough that cheaper conditions go first, and kept out of the hot index buckets.
+    pub fn is_gated(&self) -> bool {
+        matches!(self, Pattern::Regex(r) if r.is_gated())
+    }
+
+    /// Fewest bytes of URL a match needs (0 for everything but a gated regex).
+    pub fn min_len(&self) -> usize {
+        match self {
+            Pattern::Regex(r) if r.is_gated() => r.min_len(),
+            _ => 0,
+        }
+    }
+
+    /// A rare whole URL token a gated regex's every match contains (lowercase).
+    pub fn regex_token(&self) -> Option<&str> {
+        match self {
+            Pattern::Regex(r) if r.is_gated() => r.token(),
+            _ => None,
+        }
     }
 
     pub fn parse(p: &str, match_case: bool) -> Result<Pattern, String> {
@@ -124,6 +141,27 @@ impl Pattern {
         match self {
             Pattern::Any => true,
             Pattern::Regex(r) => r.is_match(url),
+            Pattern::Glob(g) => g.matches(url.as_bytes(), host),
+        }
+    }
+
+    /// [`Self::matches`] spending the request's `budget`; a regex that gave up does not match.
+    /// `prefiltered`: [`Self::may_match`] already said yes for `url`.
+    pub fn matches_with(
+        &self,
+        url: &str,
+        host: (usize, usize),
+        budget: &mut Budget,
+        prefiltered: bool,
+    ) -> bool {
+        match self {
+            Pattern::Any => true,
+            Pattern::Regex(r) => if prefiltered {
+                r.try_match_prefiltered(url, budget)
+            } else {
+                r.try_match(url, budget)
+            }
+            .unwrap_or(false),
             Pattern::Glob(g) => g.matches(url.as_bytes(), host),
         }
     }

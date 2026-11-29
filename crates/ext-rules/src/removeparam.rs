@@ -2,7 +2,7 @@
 //! engine cannot express: regex, negated and bare. Untouched parameters keep their exact bytes
 //! and order; the fragment is preserved.
 
-use crate::re::{JsFlags, JsRegex};
+use crate::re::{Budget, JsFlags, JsRegex};
 
 /// Compiled-regex size cap (bytes) so a list cannot allocate unbounded automata.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -65,7 +65,14 @@ impl RemoveParam {
         })
     }
 
-    fn hits(&self, seg: &str) -> bool {
+    /// Can the regex give up (a backtracking one)? The others answer every segment.
+    fn can_give_up(&self) -> bool {
+        matches!(&self.matcher, Matcher::Regex(re) if re.is_fallback())
+    }
+
+    /// [`Self::hits`] for a matcher that cannot give up (everything but a backtracking regex).
+    #[inline]
+    fn hits_plain(&self, seg: &str) -> bool {
         match &self.matcher {
             Matcher::All => true,
             Matcher::Name(n) => {
@@ -78,11 +85,41 @@ impl RemoveParam {
         }
     }
 
-    /// Should `seg` (one `name=value` piece) be removed?
-    fn removes(&self, seg: &str) -> bool {
+    /// [`Self::removes`] for a matcher that cannot give up.
+    #[inline]
+    fn removes_plain(&self, seg: &str) -> bool {
         match self.matcher {
             Matcher::All => true,
-            _ => self.hits(seg) != self.negate,
+            _ => self.hits_plain(seg) != self.negate,
+        }
+    }
+
+    /// Does the matcher hit `seg`? `None`: the regex gave up.
+    fn hits(&self, seg: &str, budget: &mut Budget) -> Option<bool> {
+        match &self.matcher {
+            Matcher::All => Some(true),
+            Matcher::Name(n) => {
+                let raw = seg.split_once('=').map_or(seg, |(k, _)| k);
+                Some(raw == n || (needs_decode(raw) && decode(raw) == *n))
+            }
+            Matcher::Regex(re) => {
+                if re.try_match(seg, budget)? {
+                    return Some(true);
+                }
+                if needs_decode(seg) {
+                    return re.try_match(&decode(seg), budget);
+                }
+                Some(false)
+            }
+        }
+    }
+
+    /// Should `seg` (one `name=value` piece) be removed? `None`: the regex gave up; negated
+    /// (`~/re/`) or not, the answer is then "no opinion", never "remove".
+    fn removes(&self, seg: &str, budget: &mut Budget) -> Option<bool> {
+        match self.matcher {
+            Matcher::All => Some(true),
+            _ => Some(self.hits(seg, budget)? != self.negate),
         }
     }
 }
@@ -126,11 +163,38 @@ fn split(url: &str) -> Option<(&str, &str, &str)> {
 
 /// Apply `specs` in order to the query of `url`. `None` when nothing was removed.
 pub fn apply(url: &str, specs: &[&RemoveParam]) -> Option<String> {
+    apply_with(url, specs, &mut Budget::new())
+}
+
+/// [`apply`] spending the request's `budget` over every parameter and rule. A rule whose regex
+/// gave up on any parameter removes nothing at all (as if it were absent), whether or not it
+/// is negated.
+pub fn apply_with(url: &str, specs: &[&RemoveParam], budget: &mut Budget) -> Option<String> {
     let (base, query, frag) = split(url)?;
     let mut segs: Vec<&str> = query.split('&').collect();
     let before = segs.len();
+    let mut verdicts: Vec<bool> = Vec::new();
     for s in specs {
-        segs.retain(|seg| !s.removes(seg));
+        if !s.can_give_up() {
+            segs.retain(|seg| !s.removes_plain(seg));
+            continue;
+        }
+        verdicts.clear();
+        let mut gave_up = false;
+        for seg in &segs {
+            match s.removes(seg, budget) {
+                Some(v) => verdicts.push(v),
+                None => {
+                    gave_up = true;
+                    break;
+                }
+            }
+        }
+        if gave_up {
+            continue;
+        }
+        let mut it = verdicts.iter();
+        segs.retain(|_| !it.next().copied().unwrap_or(false));
     }
     if segs.len() == before {
         return None;

@@ -2,42 +2,131 @@
 //!
 //! 1. **Fast**: the `regex` crate with exactly the options the site always used. Every pattern
 //!    that compiles that way stays there and behaves byte for byte as before.
-//! 2. **Fast, JS meaning**: only when tier 1 fails with a size-limit error. The source is
-//!    rewritten to JavaScript's meaning of `\d`, `\w`, `\b`, `.`, `[^]`, `\uXXXX`, `\cX` (ASCII
-//!    classes are much smaller than Unicode ones) and rebuilt with larger limits.
+//! 2. **Fast, JS meaning**: only when tier 1 fails with a size-limit error (or a syntax error JS
+//!    reads differently). The source is rewritten to JavaScript's meaning of `\d`, `\w`, `\s`,
+//!    `\b`, `.`, `[^]`, `\uXXXX`, `\cX` and rebuilt with larger limits.
 //! 3. **Backtracking**: only when tier 1 fails because the pattern uses look-around or
 //!    back-references. `fancy-regex` with a backtrack limit. A linear prefilter (the same pattern
 //!    with look-arounds removed and back-references widened to "anything") skips the real match
 //!    whenever it cannot succeed.
 //!
-//! Failing closed: a match that hits the backtrack limit (or the per-response [`Budget`]) is "no
-//! match" and is counted, so a blocking rule does not block and an exception does not except.
+//! Failing closed: a match that hits the backtrack limit (or the [`Budget`]) is *given up*, which
+//! every call site reads as "as if the rule were absent": a block rule does not block, an `@@`
+//! does not except, a positive or negated condition (`~/re/`) does not hold either way. The
+//! tri-state [`JsRegex::try_match`] reports it as `None`.
+//!
+//! Memory: a tier 2 or tier 3 pattern whose compiled form is over [`EAGER_BYTES`] is validated at
+//! parse and then dropped; it is compiled again on first use (after the caller's cheap checks)
+//! into a process-wide byte-capped LRU ([`cache_cap`]), so a rule for a site nobody visits costs
+//! no resident memory.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use fancy_regex::Expr;
+use regex_syntax::hir::{Class, Hir, HirKind};
 
 #[cfg(test)]
 mod real;
 #[cfg(test)]
 mod tests;
 
-/// Backtracking steps one fallback match may take before it is given up.
+/// Backtracking steps one fallback match may take on a body (`$replace`, `$hls`, html text).
 pub(crate) const FALLBACK_STEPS: usize = 1_000_000;
-/// Fallback match attempts one response may spend, over all its `$replace` rules.
+/// ... and on a URL, header value, cookie name, host or query parameter (a few KB at most).
+pub(crate) const SHORT_STEPS: usize = 100_000;
+/// Fallback match attempts one response (or one request evaluation) may spend.
 pub(crate) const MAX_FALLBACK_ATTEMPTS: u32 = 20_000;
-/// Wall-clock time one response may spend in fallback matching (checked between attempts).
+/// Wall-clock time one response or request evaluation may spend in fallback matching (checked
+/// between attempts), plus [`FALLBACK_PER_MIB`] for every MiB of body it is asked to scan.
 #[cfg(not(test))]
 pub(crate) const FALLBACK_DEADLINE: Duration = Duration::from_millis(50);
 /// Unoptimised test builds are far slower; the deadline itself is tested on its own.
 #[cfg(test)]
 pub(crate) const FALLBACK_DEADLINE: Duration = Duration::from_secs(30);
-const TIER2_SIZE: usize = 16 << 20;
-const TIER2_DFA: usize = 1 << 20;
+#[cfg(not(test))]
+const FALLBACK_PER_MIB: Duration = Duration::from_millis(50);
+#[cfg(test)]
+const FALLBACK_PER_MIB: Duration = Duration::from_secs(30);
+/// Compile-size ladder of the second tier; the rung a pattern fits in is its cost in the cache.
+const RUNGS: [usize; 4] = [256 << 10, 1 << 20, 4 << 20, 16 << 20];
+/// Compiled patterns up to this size stay resident; larger ones compile on first use.
+pub const EAGER_BYTES: usize = RUNGS[0];
+/// Lazy-DFA cache a second-tier pattern gets by default (per thread that runs it).
+const TIER2_DFA: usize = 256 << 10;
+/// Size of the window a backtracking `$replace` searches at a time on a big body.
+const WINDOW: usize = 256 << 10;
+
+/// Executions of a gated regex since the last reset: `[prefilter, plain engine, backtracking]`.
+#[cfg(feature = "regex-stats")]
+static STATS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+#[cfg(feature = "regex-stats")]
+pub fn regex_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| STATS[i].load(Ordering::Relaxed))
+}
+
+#[cfg(feature = "regex-stats")]
+pub fn reset_regex_stats() {
+    STATS.iter().for_each(|s| s.store(0, Ordering::Relaxed));
+}
+
+/// Prefilter runs per rule (keyed by the pattern's minimum length), for the benchmarks.
+#[cfg(feature = "regex-stats")]
+static BY_RULE: Mutex<std::collections::BTreeMap<usize, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(feature = "regex-stats")]
+pub fn regex_stats_by_rule() -> Vec<(usize, u64)> {
+    let mut m = BY_RULE.lock().unwrap_or_else(PoisonError::into_inner);
+    let v = m.iter().map(|(k, v)| (*k, *v)).collect();
+    m.clear();
+    v
+}
+
+macro_rules! stat_rule {
+    ($g:expr) => {
+        #[cfg(feature = "regex-stats")]
+        {
+            *BY_RULE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry($g.min_len)
+                .or_default() += 1;
+        }
+    };
+}
+
+macro_rules! stat {
+    ($i:expr) => {
+        #[cfg(feature = "regex-stats")]
+        STATS[$i].fetch_add(1, Ordering::Relaxed);
+    };
+}
+
+static CACHE_CAP: AtomicUsize = AtomicUsize::new(24 << 20);
+
+/// Byte cap of the lazily compiled patterns kept resident (all patterns together).
+pub fn cache_cap() -> usize {
+    CACHE_CAP.load(Ordering::Relaxed)
+}
+
+/// Change the cap (a test or a setting); evicts nothing until the next compile.
+pub fn set_cache_cap(bytes: usize) {
+    CACHE_CAP.store(bytes, Ordering::Relaxed);
+}
+
+/// What the lazy cache holds right now: `(patterns, accounted bytes)`.
+pub fn cache_stats() -> (usize, usize) {
+    let l = LRU.lock().unwrap_or_else(PoisonError::into_inner);
+    (l.entries.len(), l.used)
+}
 
 /// What a site wants from its regex: JS flags plus the limits it always used.
 #[derive(Debug, Clone, Copy)]
@@ -47,10 +136,16 @@ pub struct JsFlags {
     pub multiline: bool,
     pub size_limit: usize,
     pub dfa_limit: Option<usize>,
+    /// Backtracking steps per match (backtracking tier only).
+    pub steps: usize,
+    /// Runs over a response body: a look-around or back-reference whose length has no upper
+    /// bound is refused at build (its cost is outside the step count).
+    pub body: bool,
 }
 
 impl JsFlags {
-    /// `size_limit` is the site's own limit (tier 1).
+    /// `size_limit` is the site's own limit (tier 1). Short inputs (URL, header, cookie) by
+    /// default; see [`Self::body`].
     pub fn new(size_limit: usize) -> Self {
         Self {
             icase: false,
@@ -58,6 +153,8 @@ impl JsFlags {
             multiline: false,
             size_limit,
             dfa_limit: None,
+            steps: SHORT_STEPS,
+            body: false,
         }
     }
     pub fn icase(mut self, v: bool) -> Self {
@@ -76,19 +173,36 @@ impl JsFlags {
         self.dfa_limit = Some(v);
         self
     }
+    /// A pattern run over response bodies: the larger step limit and the build-time refusal of
+    /// unbounded look-around / back-references.
+    pub fn body(mut self) -> Self {
+        self.steps = FALLBACK_STEPS;
+        self.body = true;
+        self
+    }
 }
 
-/// Time and attempt allowance for the fallback matches of one response, shared by all its rules.
+/// Time and attempt allowance for the backtracking matches of one response or one request
+/// evaluation, shared by every rule and every loop iteration of it.
 #[derive(Debug, Default)]
 pub struct Budget {
     start: Option<Instant>,
     attempts: u32,
     tripped: bool,
+    extra: Duration,
 }
 
 impl Budget {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// An allowance of `n` attempts (tests: the deadline is far away).
+    #[cfg(test)]
+    pub(crate) fn limited(n: u32) -> Self {
+        Self {
+            attempts: MAX_FALLBACK_ATTEMPTS - n,
+            ..Self::default()
+        }
     }
     /// Spend one attempt; false when the allowance is gone (and stays gone).
     fn charge(&mut self) -> bool {
@@ -97,10 +211,20 @@ impl Budget {
         }
         let start = *self.start.get_or_insert_with(Instant::now);
         self.attempts += 1;
-        if self.attempts > MAX_FALLBACK_ATTEMPTS || start.elapsed() > FALLBACK_DEADLINE {
+        if self.attempts > MAX_FALLBACK_ATTEMPTS || start.elapsed() > FALLBACK_DEADLINE + self.extra
+        {
             self.tripped = true;
         }
         !self.tripped
+    }
+    /// A body of `n` bytes is about to be scanned: the time allowance grows with it
+    /// ([`FALLBACK_PER_MIB`] per MiB), so a big body is not given up for being big.
+    pub fn allow_bytes(&mut self, n: usize) {
+        self.extra += FALLBACK_PER_MIB.mul_f64(n as f64 / (1 << 20) as f64);
+    }
+    /// Has the allowance run out?
+    pub fn exhausted(&self) -> bool {
+        self.tripped
     }
 }
 
@@ -117,9 +241,10 @@ pub(crate) fn collecting<T>(f: impl FnOnce() -> T) -> (T, Vec<Arc<AtomicU32>>) {
 }
 
 /// `regex` or `regex::bytes` built from a source and limits.
-pub(crate) trait Fast: Sized {
+pub(crate) trait Fast: Sized + Send + Sync + 'static {
     fn build(src: &str, f: &JsFlags, size: usize, dfa: Option<usize>)
         -> Result<Self, regex::Error>;
+    fn caps_len(&self) -> usize;
 }
 
 macro_rules! impl_fast {
@@ -141,6 +266,9 @@ macro_rules! impl_fast {
                 }
                 b.build()
             }
+            fn caps_len(&self) -> usize {
+                self.captures_len()
+            }
         }
     };
 }
@@ -154,13 +282,18 @@ struct Fallback {
     /// Accepts everything `re` accepts (and more); `None` when no safe widening exists.
     prefilter: Option<regex::Regex>,
     trips: Arc<AtomicU32>,
+    /// How far past the end of a match a look-ahead or `$` may read (window margin).
+    look: usize,
+    /// Times the engine itself ran (what the allowance pays for); read by tests.
+    runs: AtomicU32,
 }
 
-/// The plain regex sits inline (no extra pointer to chase per match); a backtracking one is shared.
-#[derive(Debug, Clone)]
+/// The compiled forms. `Count(n)`: the pattern is exactly "any `n` or more characters".
+#[derive(Debug)]
 enum Engine<R> {
     Fast(R),
-    Fancy(Arc<Fallback>),
+    Fancy(Fallback),
+    Count(usize),
 }
 
 fn first_line(msg: &str) -> String {
@@ -181,33 +314,115 @@ fn neither(msg: &str) -> String {
 
 const TOO_BIG: &str =
     "Its regular expression is too large to compile safely (over 16 MiB); the rule is skipped.";
+const UNBOUNDED: &str = "Its regular expression has a look-around or back-reference of unbounded length; on a response body its cost cannot be limited, so the rule is skipped.";
 
-fn build_engine<R: Fast>(src: &str, f: &JsFlags) -> Result<Engine<R>, String> {
+/// What a pattern is, known without compiling it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Facts {
+    /// Fewest bytes any match has (0 when unknown).
+    pub min_len: usize,
+    /// A whole URL token (lowercase alphanumeric run of 3+ bytes, bounded inside a required
+    /// literal) every match contains, for index bucketing.
+    pub token: Option<Box<str>>,
+    /// The longest literal runs (4+ bytes, lowercase) every match contains. A lazy pattern is
+    /// only compiled for an input that has all of them.
+    pub runs: Vec<Box<[u8]>>,
+}
+
+/// The result of building one pattern.
+struct Built<R> {
+    engine: Engine<R>,
+    /// 1 plain, 2 size-retry, 3 backtracking.
+    tier: u8,
+    /// Smallest rung (bytes) the compiled form fits in; its cost in the lazy cache.
+    cost: usize,
+    facts: Facts,
+    caps: usize,
+}
+
+fn is_size_error(e: &regex::Error) -> bool {
+    matches!(e, regex::Error::CompiledTooBig(_))
+}
+
+fn build_engine<R: Fast>(
+    src: &str,
+    f: &JsFlags,
+    trips: &Arc<AtomicU32>,
+    count_ok: bool,
+    first_rung: usize,
+) -> Result<Built<R>, String> {
     let e = match R::build(src, f, f.size_limit, f.dfa_limit) {
-        Ok(r) => return Ok(Engine::Fast(r)),
+        Ok(r) => {
+            let caps = r.caps_len();
+            return Ok(Built {
+                engine: Engine::Fast(r),
+                tier: 1,
+                cost: 0,
+                facts: Facts::default(),
+                caps,
+            });
+        }
         Err(e) => e,
     };
-    match e {
-        regex::Error::CompiledTooBig(_) => {
-            let js = js_translate(src, f.dotall, false);
-            match R::build(&js, f, TIER2_SIZE, Some(f.dfa_limit.unwrap_or(TIER2_DFA))) {
-                Ok(r) => Ok(Engine::Fast(r)),
-                Err(regex::Error::CompiledTooBig(_)) => Err(TOO_BIG.into()),
-                Err(e) => Err(neither(&e.to_string())),
-            }
-        }
-        e => {
-            let msg = e.to_string();
-            if msg.contains("look-around") || msg.contains("backreferences") {
-                build_fancy(src, f).map(|fb| Engine::Fancy(Arc::new(fb)))
-            } else {
-                Err(msg)
-            }
-        }
+    if is_size_error(&e) {
+        return second_tier::<R>(src, f, count_ok, first_rung);
+    }
+    let msg = e.to_string();
+    if msg.contains("look-around") || msg.contains("backreferences") {
+        return build_fancy::<R>(src, f, trips, first_rung);
+    }
+    // A syntax error JS reads differently (`[\w-.]`, `\u00e9`, `[^]`): try JS's meaning.
+    match second_tier::<R>(src, f, count_ok, first_rung) {
+        Ok(b) => Ok(b),
+        Err(_) => Err(msg),
     }
 }
 
-fn build_fancy(src: &str, f: &JsFlags) -> Result<Fallback, String> {
+fn second_tier<R: Fast>(
+    src: &str,
+    f: &JsFlags,
+    count_ok: bool,
+    first_rung: usize,
+) -> Result<Built<R>, String> {
+    let js = js_translate(src, f.dotall, false);
+    let dfa = Some(f.dfa_limit.unwrap_or(TIER2_DFA));
+    let (facts, count) = facts_of(&js, f);
+    if let (Some(c), true) = (count, count_ok) {
+        // "Any `c` or more characters" is a length test: nothing is compiled (the automaton
+        // for 14,000 is 13.6 MB) and matching it costs nothing.
+        return Ok(Built {
+            engine: Engine::Count(c),
+            tier: 2,
+            cost: 0,
+            facts,
+            caps: 1,
+        });
+    }
+    for (n, &rung) in RUNGS.iter().enumerate().skip(first_rung.saturating_sub(1)) {
+        match R::build(&js, f, rung, dfa) {
+            Ok(r) => {
+                let caps = r.caps_len();
+                return Ok(Built {
+                    engine: Engine::Fast(r),
+                    tier: 2,
+                    cost: if n == 0 { 0 } else { rung },
+                    facts,
+                    caps,
+                });
+            }
+            Err(e) if is_size_error(&e) => continue,
+            Err(e) => return Err(neither(&e.to_string())),
+        }
+    }
+    Err(TOO_BIG.into())
+}
+
+fn build_fancy<R: Fast>(
+    src: &str,
+    f: &JsFlags,
+    trips: &Arc<AtomicU32>,
+    first_rung: usize,
+) -> Result<Built<R>, String> {
     let mut flags = String::new();
     for (on, c) in [(f.icase, 'i'), (f.dotall, 's'), (f.multiline, 'm')] {
         if on {
@@ -220,38 +435,309 @@ fn build_fancy(src: &str, f: &JsFlags) -> Result<Fallback, String> {
         format!("(?{flags})")
     };
     full.push_str(&js_translate(src, f.dotall, true));
-    let re = fancy_regex::RegexBuilder::new(&full)
-        .backtrack_limit(FALLBACK_STEPS)
-        .delegate_size_limit(TIER2_SIZE)
-        .delegate_dfa_size_limit(TIER2_DFA)
-        .build()
-        .map_err(|e| neither(&e.to_string()))?;
-    let prefilter = prefilter_of(&full);
-    let trips = Arc::new(AtomicU32::new(0));
-    COLLECT.with(|c| {
-        if let Some(v) = c.borrow_mut().as_mut() {
-            v.push(trips.clone());
-        }
+    let tree = Expr::parse_tree(&full).map_err(|e| neither(&e.to_string()))?;
+    let bounds = bounds_of(&tree.expr);
+    if f.body && (bounds.unbounded_look || bounds.unbounded_backref) {
+        return Err(UNBOUNDED.into());
+    }
+    let wide = widen(tree.expr);
+    let pre_src = wide.map(|w| {
+        let mut s = String::new();
+        w.to_str(&mut s, 0);
+        s
     });
-    Ok(Fallback {
-        re,
-        prefilter,
-        trips,
-    })
+    let mut last_err = None;
+    for (n, &rung) in RUNGS.iter().enumerate().skip(first_rung.saturating_sub(1)) {
+        let re = fancy_regex::RegexBuilder::new(&full)
+            .backtrack_limit(f.steps)
+            .delegate_size_limit(rung)
+            .delegate_dfa_size_limit(f.dfa_limit.unwrap_or(TIER2_DFA))
+            .build();
+        let re = match re {
+            Ok(r) => r,
+            Err(e) => {
+                let m = e.to_string();
+                if m.contains("size limit") {
+                    last_err = Some(TOO_BIG.to_string());
+                    continue;
+                }
+                return Err(neither(&m));
+            }
+        };
+        let prefilter = match &pre_src {
+            Some(s) => {
+                match regex::RegexBuilder::new(s)
+                    .size_limit(rung)
+                    .dfa_size_limit(TIER2_DFA)
+                    .build()
+                {
+                    Ok(p) => Some(p),
+                    Err(e) if is_size_error(&e) => {
+                        last_err = Some(TOO_BIG.to_string());
+                        continue;
+                    }
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+        let facts = match (&prefilter, &pre_src) {
+            (Some(_), Some(s)) => facts_of(s, &JsFlags::new(0)).0,
+            _ => Facts::default(),
+        };
+        let caps = re.captures_len();
+        COLLECT.with(|c| {
+            if let Some(v) = c.borrow_mut().as_mut() {
+                if !v.iter().any(|t| Arc::ptr_eq(t, trips)) {
+                    v.push(trips.clone());
+                }
+            }
+        });
+        return Ok(Built {
+            engine: Engine::Fancy(Fallback {
+                re,
+                prefilter,
+                trips: trips.clone(),
+                look: bounds.ahead.saturating_add(1),
+                runs: AtomicU32::new(0),
+            }),
+            tier: 3,
+            cost: if n == 0 { 0 } else { rung },
+            facts,
+            caps,
+        });
+    }
+    Err(last_err.unwrap_or_else(|| TOO_BIG.into()))
 }
 
-/// The pattern with look-arounds removed and back-references widened to "anything": it accepts
-/// a superset of what the real pattern accepts, so a failed prefilter proves the real one fails.
-fn prefilter_of(full: &str) -> Option<regex::Regex> {
-    let tree = Expr::parse_tree(full).ok()?;
-    let wide = widen(tree.expr)?;
-    let mut s = String::new();
-    wide.to_str(&mut s, 0);
-    regex::RegexBuilder::new(&s)
-        .size_limit(TIER2_SIZE)
-        .dfa_size_limit(TIER2_DFA)
+/// Maximum extents found in a backtracking pattern.
+#[derive(Debug, Default)]
+struct Bounds {
+    /// A look-around body with no maximum length.
+    unbounded_look: bool,
+    /// A back-reference to a group with no maximum length.
+    unbounded_backref: bool,
+    /// The longest look-ahead body (and 1 for an end anchor), in bytes.
+    ahead: usize,
+}
+
+fn bounds_of(e: &Expr) -> Bounds {
+    let mut b = Bounds::default();
+    let mut groups: Vec<Option<usize>> = Vec::new();
+    mlen(e, &mut groups, &mut b);
+    b
+}
+
+/// Longest match of `e` in bytes (`None`: unbounded), recording look-around extents.
+fn mlen(e: &Expr, groups: &mut Vec<Option<usize>>, b: &mut Bounds) -> Option<usize> {
+    use fancy_regex::{Assertion as A, LookAround as L};
+    let sum = |a: Option<usize>, c: Option<usize>| Some(a?.saturating_add(c?));
+    match e {
+        Expr::Empty | Expr::KeepOut | Expr::ContinueFromPreviousMatchEnd => Some(0),
+        Expr::BackrefExistsCondition(_) => Some(0),
+        Expr::Any { .. } => Some(4),
+        Expr::Assertion(a) => {
+            if matches!(a, A::EndText | A::EndLine { .. }) {
+                b.ahead = b.ahead.max(1);
+            }
+            Some(0)
+        }
+        Expr::Literal { val, .. } => Some(val.len()),
+        Expr::Concat(v) => {
+            // Every child is visited (look-arounds and groups are recorded on the way).
+            let mut acc = Some(0usize);
+            for x in v {
+                let l = mlen(x, groups, b);
+                acc = sum(acc, l);
+            }
+            acc
+        }
+        Expr::Alt(v) => {
+            let mut m = Some(0usize);
+            for x in v {
+                let l = mlen(x, groups, b);
+                m = match (m, l) {
+                    (Some(a), Some(c)) => Some(a.max(c)),
+                    _ => None,
+                };
+            }
+            m
+        }
+        Expr::Group(c) => {
+            let idx = groups.len();
+            groups.push(None);
+            let l = mlen(c, groups, b);
+            groups[idx] = l;
+            l
+        }
+        Expr::AtomicGroup(c) => mlen(c, groups, b),
+        Expr::LookAround(c, kind) => {
+            match mlen(c, groups, b) {
+                Some(l) => {
+                    if matches!(kind, L::LookAhead | L::LookAheadNeg) {
+                        b.ahead = b.ahead.max(l);
+                    }
+                }
+                None => b.unbounded_look = true,
+            }
+            Some(0)
+        }
+        Expr::Repeat { child, hi, .. } => {
+            let l = mlen(child, groups, b);
+            if *hi == usize::MAX {
+                if l == Some(0) {
+                    Some(0)
+                } else {
+                    None
+                }
+            } else {
+                l.map(|l| l.saturating_mul(*hi))
+            }
+        }
+        Expr::Delegate { inner, .. } => regex_syntax::Parser::new()
+            .parse(inner)
+            .ok()
+            .and_then(|h| h.properties().maximum_len()),
+        Expr::Backref(n) => {
+            let l = groups.get(n.wrapping_sub(1)).copied().flatten();
+            if l.is_none() {
+                b.unbounded_backref = true;
+            }
+            l
+        }
+        Expr::Conditional {
+            condition,
+            true_branch,
+            false_branch,
+        } => {
+            let _ = (
+                mlen(condition, groups, b),
+                mlen(true_branch, groups, b),
+                mlen(false_branch, groups, b),
+            );
+            None
+        }
+    }
+}
+
+/// What the regex tells without running: minimum length, a required whole token, and whether it
+/// is exactly "`n` or more of any character".
+fn facts_of(src: &str, f: &JsFlags) -> (Facts, Option<usize>) {
+    let Ok(hir) = regex_syntax::ParserBuilder::new()
+        .case_insensitive(f.icase)
+        .dot_matches_new_line(f.dotall)
+        .multi_line(f.multiline)
         .build()
-        .ok()
+        .parse(src)
+    else {
+        return (Facts::default(), None);
+    };
+    let min_len = hir.properties().minimum_len().unwrap_or(0);
+    let mut runs: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    collect_runs(&hir, &mut runs, &mut cur);
+    if !cur.is_empty() {
+        runs.push(cur);
+    }
+    let token = best_token(&runs);
+    let mut long: Vec<Vec<u8>> = runs.into_iter().filter(|r| r.len() >= 4).collect();
+    long.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    long.truncate(3);
+    (
+        Facts {
+            min_len,
+            token: token.map(|t| t.into_boxed_str()),
+            runs: long.into_iter().map(Vec::into_boxed_slice).collect(),
+        },
+        any_run(&hir),
+    )
+}
+
+/// Is `h` exactly `<any character>{n}` / `{n,}` / `{n,m}`? Returns the minimum count `n`.
+fn any_run(h: &Hir) -> Option<usize> {
+    let HirKind::Repetition(r) = h.kind() else {
+        return None;
+    };
+    let HirKind::Class(Class::Unicode(c)) = r.sub.kind() else {
+        return None;
+    };
+    let rs = c.ranges();
+    (rs.len() == 1 && rs[0].start() == '\0' && rs[0].end() == '\u{10FFFF}')
+        .then_some(r.min as usize)
+}
+
+/// Literal runs every match must contain, in order of appearance. Alternations and optional parts
+/// break a run; a one-character case pair counts as that (lowercase) letter.
+fn collect_runs(h: &Hir, runs: &mut Vec<Vec<u8>>, cur: &mut Vec<u8>) {
+    fn flush(runs: &mut Vec<Vec<u8>>, cur: &mut Vec<u8>) {
+        if !cur.is_empty() {
+            runs.push(std::mem::take(cur));
+        }
+    }
+    match h.kind() {
+        HirKind::Empty | HirKind::Look(_) => {}
+        HirKind::Literal(l) => cur.extend(l.0.iter().map(u8::to_ascii_lowercase)),
+        HirKind::Class(Class::Unicode(c)) => {
+            let rs = c.ranges();
+            let pair = rs.len() == 2
+                && rs[0].start() == rs[0].end()
+                && rs[1].start() == rs[1].end()
+                && rs[0].start().is_ascii_uppercase()
+                && rs[1].start() == rs[0].start().to_ascii_lowercase();
+            if pair {
+                cur.push(rs[1].start() as u8);
+            } else {
+                flush(runs, cur);
+            }
+        }
+        HirKind::Class(_) => flush(runs, cur),
+        HirKind::Capture(c) => collect_runs(&c.sub, runs, cur),
+        HirKind::Concat(v) => v.iter().for_each(|x| collect_runs(x, runs, cur)),
+        HirKind::Alternation(_) => flush(runs, cur),
+        HirKind::Repetition(r) => {
+            if r.min == 1 && r.max == Some(1) {
+                collect_runs(&r.sub, runs, cur);
+            } else {
+                flush(runs, cur);
+                if r.min >= 1 {
+                    collect_runs(&r.sub, runs, cur);
+                    flush(runs, cur);
+                }
+            }
+        }
+    }
+}
+
+/// Tokens too common in URLs to key a rule by.
+const UBIQUITOUS: [&str; 8] = ["http", "https", "www", "com", "net", "org", "html", "php"];
+
+/// The longest alphanumeric run (3+ bytes) inside a required literal that is bounded on both
+/// sides by non-alphanumeric characters of the same literal: it must appear as a whole URL token.
+fn best_token(runs: &[Vec<u8>]) -> Option<String> {
+    let mut best: Option<&[u8]> = None;
+    for l in runs {
+        let mut i = 0;
+        while i < l.len() {
+            if !l[i].is_ascii_alphanumeric() {
+                i += 1;
+                continue;
+            }
+            let s = i;
+            while i < l.len() && l[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let t = &l[s..i];
+            if s > 0
+                && i < l.len()
+                && t.len() >= 3
+                && !UBIQUITOUS.iter().any(|u| u.as_bytes() == t)
+                && best.is_none_or(|b| t.len() > b.len())
+            {
+                best = Some(t);
+            }
+        }
+    }
+    best.map(|b| String::from_utf8_lossy(b).into_owned())
 }
 
 fn widen(e: Expr) -> Option<Expr> {
@@ -298,23 +784,39 @@ fn widen(e: Expr) -> Option<Expr> {
     })
 }
 
-/// Rewrite JavaScript's meaning into the engines' syntax: `\d`, `\w`/`\W`, `\b`/`\B`, `.`,
-/// `[^]`, `\uXXXX`, `\cX`. `fancy` spells `\b` with look-arounds, because `fancy-regex` does not
-/// parse `(?-u:…)`.
+/// JavaScript's `\s`: tab, LF, VT, FF, CR, space, NBSP, U+1680, U+2000-200A, U+2028, U+2029,
+/// U+202F, U+205F, U+3000, U+FEFF. (Rust's differs: it has U+0085 and lacks U+FEFF.)
+const JS_SPACE: &str = "\\t\\n\\x0B\\x0C\\r \\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}";
+
+/// Rewrite JavaScript's meaning into the engines' syntax: `\d`, `\w`/`\W`, `\s`/`\S`, `\b`/`\B`,
+/// `.`, `[^]`, `\uXXXX`, `\cX`, and a hyphen right after (or before) a class escape in a class
+/// (`[\w-.]`: JS reads the hyphen as a literal). `fancy` spells `\b` with look-arounds, because
+/// `fancy-regex` does not parse `(?-u:…)`.
+///
+/// Known differences that stay (all need the `u`-less JS model of UTF-16 code units, which the
+/// engines do not have): `i` folds with Unicode simple case folding (so `ſ` and the Kelvin sign
+/// match `s` and `k`; JS without `u` does not); `{N}` and `.` count code points, JS counts UTF-16
+/// units, so a character outside the BMP is one here and two there. Both only show on non-ASCII
+/// input, and no pattern in the owner's lists depends on them. A pattern that is exactly "any
+/// character, `n` or more times" is the exception: it is counted in UTF-16 units like JS.
 pub(crate) fn js_translate(src: &str, dotall: bool, fancy: bool) -> String {
     const WB: &str = "(?:(?<=[0-9A-Za-z_])(?![0-9A-Za-z_])|(?<![0-9A-Za-z_])(?=[0-9A-Za-z_]))";
     const NWB: &str = "(?:(?<=[0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<![0-9A-Za-z_])(?![0-9A-Za-z_]))";
     let cs: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len() + 16);
     let (mut i, mut in_class) = (0, false);
+    // The last thing written into the current class was a class escape (`\w`, ...).
+    let mut after_escape = false;
     let hex4 = |s: &[char]| -> Option<u32> {
         (s.len() == 4 && s.iter().all(char::is_ascii_hexdigit))
             .then(|| u32::from_str_radix(&s.iter().collect::<String>(), 16).ok())
             .flatten()
     };
+    let is_class_escape = |s: &[char]| matches!(s, ['\\', 'd' | 'D' | 'w' | 'W' | 's' | 'S', ..]);
     while i < cs.len() {
         let c = cs[i];
         i += 1;
+        let was_escape = std::mem::take(&mut after_escape);
         match c {
             '\\' => {
                 let Some(&d) = cs.get(i) else {
@@ -323,12 +825,46 @@ pub(crate) fn js_translate(src: &str, dotall: bool, fancy: bool) -> String {
                 };
                 i += 1;
                 match d {
-                    'd' if in_class => out.push_str("0-9"),
+                    'd' if in_class => {
+                        out.push_str("0-9");
+                        after_escape = true;
+                    }
                     'd' => out.push_str("[0-9]"),
+                    'D' if in_class => {
+                        out.push_str("[^0-9]");
+                        after_escape = true;
+                    }
                     'D' => out.push_str("[^0-9]"),
-                    'w' if in_class => out.push_str("0-9A-Za-z_"),
+                    'w' if in_class => {
+                        out.push_str("0-9A-Za-z_");
+                        after_escape = true;
+                    }
                     'w' => out.push_str("[0-9A-Za-z_]"),
+                    'W' if in_class => {
+                        out.push_str("[^0-9A-Za-z_]");
+                        after_escape = true;
+                    }
                     'W' => out.push_str("[^0-9A-Za-z_]"),
+                    's' if in_class => {
+                        out.push_str(JS_SPACE);
+                        after_escape = true;
+                    }
+                    's' => {
+                        out.push('[');
+                        out.push_str(JS_SPACE);
+                        out.push(']');
+                    }
+                    'S' if in_class => {
+                        out.push_str("[^");
+                        out.push_str(JS_SPACE);
+                        out.push(']');
+                        after_escape = true;
+                    }
+                    'S' => {
+                        out.push_str("[^");
+                        out.push_str(JS_SPACE);
+                        out.push(']');
+                    }
                     'b' if in_class => out.push_str("\\x08"),
                     'b' if fancy => out.push_str(WB),
                     'b' => out.push_str("(?-u:\\b)"),
@@ -388,6 +924,8 @@ pub(crate) fn js_translate(src: &str, dotall: bool, fancy: bool) -> String {
                 in_class = false;
                 out.push(']');
             }
+            // Annex B: a hyphen next to a class escape is a literal, never a range.
+            '-' if in_class && (was_escape || is_class_escape(&cs[i..])) => out.push_str("\\-"),
             '.' if !in_class && !dotall => out.push_str("[^\\n\\r\\x{2028}\\x{2029}]"),
             c => out.push(c),
         }
@@ -399,59 +937,412 @@ fn tripped(t: &AtomicU32) {
     t.fetch_add(1, Ordering::Relaxed);
 }
 
+// ----- the lazily compiled cache ---------------------------------------------------------------
+
+struct Entry {
+    id: u64,
+    val: Arc<dyn Any + Send + Sync>,
+    bytes: usize,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct Lru {
+    entries: Vec<Entry>,
+    used: usize,
+    tick: u64,
+}
+
+static LRU: Mutex<Lru> = Mutex::new(Lru {
+    entries: Vec::new(),
+    used: 0,
+    tick: 0,
+});
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Lru {
+    fn get(&mut self, id: u64) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.tick += 1;
+        let t = self.tick;
+        self.entries.iter_mut().find(|e| e.id == id).map(|e| {
+            e.tick = t;
+            e.val.clone()
+        })
+    }
+    fn insert(&mut self, id: u64, val: Arc<dyn Any + Send + Sync>, bytes: usize, cap: usize) {
+        self.tick += 1;
+        self.remove(id);
+        // Least recently used first, until the new one fits (it always stays).
+        while self.used + bytes > cap && !self.entries.is_empty() {
+            let k = (0..self.entries.len())
+                .min_by_key(|&k| self.entries[k].tick)
+                .unwrap_or(0);
+            self.used -= self.entries.remove(k).bytes;
+        }
+        self.used += bytes;
+        self.entries.push(Entry {
+            id,
+            val,
+            bytes,
+            tick: self.tick,
+        });
+    }
+    fn remove(&mut self, id: u64) {
+        if let Some(k) = self.entries.iter().position(|e| e.id == id) {
+            self.used -= self.entries.remove(k).bytes;
+        }
+    }
+}
+
+/// A pattern kept as source until first use.
+#[derive(Debug)]
+struct LazyRe<R> {
+    id: u64,
+    src: String,
+    flags: JsFlags,
+    count_ok: bool,
+    /// Ladder position to start compiling at, and the bytes it is accounted for.
+    first_rung: usize,
+    cost: usize,
+    trips: Arc<AtomicU32>,
+    /// Held while this pattern compiles, so two threads compile it once; the cache lock is not.
+    gate: Mutex<()>,
+    compiles: AtomicU32,
+    _r: PhantomData<fn() -> R>,
+}
+
+impl<R> Drop for LazyRe<R> {
+    fn drop(&mut self) {
+        LRU.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.id);
+    }
+}
+
+impl<R: Fast> LazyRe<R> {
+    fn cached(&self) -> Option<Arc<Engine<R>>> {
+        let v = LRU
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(self.id)?;
+        v.downcast::<Engine<R>>().ok()
+    }
+
+    fn get(&self) -> Option<Arc<Engine<R>>> {
+        if let Some(e) = self.cached() {
+            return Some(e);
+        }
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = self.cached() {
+            return Some(e);
+        }
+        let built = build_engine::<R>(
+            &self.src,
+            &self.flags,
+            &self.trips,
+            self.count_ok,
+            self.first_rung,
+        )
+        .ok()?;
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+        let e = Arc::new(built.engine);
+        LRU.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            self.id,
+            e.clone(),
+            self.cost,
+            cache_cap(),
+        );
+        Some(e)
+    }
+}
+
+enum Slot<R> {
+    Ready(Engine<R>),
+    Lazy(Arc<LazyRe<R>>),
+}
+
+impl<R> std::fmt::Debug for Slot<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Slot::Ready(_) => f.write_str("Ready"),
+            Slot::Lazy(_) => f.write_str("Lazy"),
+        }
+    }
+}
+
+enum Got<'a, R> {
+    Ready(&'a Engine<R>),
+    Cached(Arc<Engine<R>>),
+}
+
+impl<R> Deref for Got<'_, R> {
+    type Target = Engine<R>;
+    fn deref(&self) -> &Engine<R> {
+        match self {
+            Got::Ready(e) => e,
+            Got::Cached(a) => a,
+        }
+    }
+}
+
+/// A pattern that needs more than the plain engine (size retry or backtracking), compiled or
+/// lazily compiled, and what is known of it.
+#[derive(Debug)]
+struct Re<R> {
+    slot: Slot<R>,
+    tier: u8,
+    min_len: usize,
+    facts: Facts,
+    caps: usize,
+    trips: Arc<AtomicU32>,
+}
+
+/// A plain pattern sits inline (no pointer to chase per match); a gated one is shared.
+#[derive(Debug, Clone)]
+enum Inner<R> {
+    Plain(R),
+    Gated(Arc<Re<R>>),
+}
+
+impl<R: Fast> Inner<R> {
+    fn new(src: &str, f: JsFlags, count_ok: bool) -> Result<Self, String> {
+        let trips = Arc::new(AtomicU32::new(0));
+        let b = build_engine::<R>(src, &f, &trips, count_ok, 0)?;
+        let slot = if b.cost > EAGER_BYTES {
+            // Validated; the compiled form is not kept.
+            Slot::Lazy(Arc::new(LazyRe {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                src: src.to_string(),
+                flags: f,
+                count_ok,
+                first_rung: RUNGS.iter().position(|&r| r == b.cost).map_or(0, |p| p + 1),
+                cost: b.cost,
+                trips: trips.clone(),
+                gate: Mutex::new(()),
+                compiles: AtomicU32::new(0),
+                _r: PhantomData,
+            }))
+        } else {
+            match b.engine {
+                Engine::Fast(r) if b.tier == 1 => return Ok(Self::Plain(r)),
+                e => Slot::Ready(e),
+            }
+        };
+        Ok(Self::Gated(Arc::new(Re {
+            slot,
+            tier: b.tier,
+            min_len: b.facts.min_len,
+            facts: b.facts,
+            caps: b.caps,
+            trips,
+        })))
+    }
+
+    fn gated(&self) -> Option<&Re<R>> {
+        match self {
+            Self::Gated(g) => Some(g),
+            Self::Plain(_) => None,
+        }
+    }
+
+    fn caps(&self) -> usize {
+        match self {
+            Self::Plain(r) => r.caps_len(),
+            Self::Gated(g) => g.caps,
+        }
+    }
+}
+
+impl<R: Fast> Re<R> {
+    fn engine(&self) -> Option<Got<'_, R>> {
+        match &self.slot {
+            Slot::Ready(e) => Some(Got::Ready(e)),
+            Slot::Lazy(l) => l.get().map(Got::Cached),
+        }
+    }
+
+    fn lazy(&self) -> bool {
+        matches!(self.slot, Slot::Lazy(_))
+    }
+}
+
+/// Does `s` contain every run (ASCII case-insensitively)? Necessary for a match.
+fn has_runs(s: &str, runs: &[Box<[u8]>]) -> bool {
+    let h = s.as_bytes();
+    runs.iter()
+        .all(|r| h.windows(r.len()).any(|w| w.eq_ignore_ascii_case(r)))
+}
+
+fn utf16_at_least(s: &str, n: usize) -> bool {
+    let mut k = 0usize;
+    for c in s.chars() {
+        k += c.len_utf16();
+        if k >= n {
+            return true;
+        }
+    }
+    n == 0
+}
+
 /// A regular expression over `&str`.
 #[derive(Debug, Clone)]
-pub struct JsRegex(Engine<regex::Regex>);
+pub struct JsRegex(Inner<regex::Regex>);
 
 impl JsRegex {
     /// Build with the tiers described in the module docs. A plain syntax error is returned as
     /// the `regex` crate reports it; the other failures are plain-words sentences.
     pub fn new(src: &str, f: JsFlags) -> Result<Self, String> {
-        build_engine(src, &f).map(Self)
+        Inner::new(src, f, true).map(Self)
     }
 
     /// Uses the backtracking engine?
     pub fn is_fallback(&self) -> bool {
-        matches!(self.0, Engine::Fancy(_))
+        self.0.gated().is_some_and(|g| g.tier == 3)
     }
 
-    /// Times a match was given up (backtrack limit); 0 for fast patterns.
-    #[cfg(test)]
+    /// Needs more than the plain engine (size retry or backtracking): the index keeps such a
+    /// rule out of its hot buckets and tests it last.
+    pub fn is_gated(&self) -> bool {
+        self.0.gated().is_some()
+    }
+
+    /// Compiled on first use (and evictable) instead of resident?
+    pub fn is_lazy(&self) -> bool {
+        self.0.gated().is_some_and(Re::lazy)
+    }
+
+    /// Fewest bytes a match has: a shorter input cannot match.
+    pub fn min_len(&self) -> usize {
+        self.0.gated().map_or(0, |g| g.min_len)
+    }
+
+    /// A lowercase URL token every match contains (for bucketing), if there is a rare one.
+    pub fn token(&self) -> Option<&str> {
+        self.0.gated()?.facts.token.as_deref()
+    }
+
+    /// Times a match was given up (backtrack limit or budget); 0 for fast patterns.
     pub fn trips(&self) -> u32 {
-        match &self.0 {
-            Engine::Fancy(fb) => fb.trips.load(Ordering::Relaxed),
-            Engine::Fast(_) => 0,
+        self.0
+            .gated()
+            .map_or(0, |g| g.trips.load(Ordering::Relaxed))
+    }
+
+    /// Times the backtracking engine ran (not the prefilter, not a refusal).
+    #[cfg(test)]
+    pub fn engine_runs(&self) -> u32 {
+        let Some(e) = self.0.gated().and_then(|g| g.engine()) else {
+            return 0;
+        };
+        match &*e {
+            Engine::Fancy(fb) => fb.runs.load(Ordering::Relaxed),
+            _ => 0,
+        }
+    }
+
+    /// How often the lazy form was compiled (0 when resident).
+    #[cfg(test)]
+    pub fn compiles(&self) -> u32 {
+        match self.0.gated().map(|g| &g.slot) {
+            Some(Slot::Lazy(l)) => l.compiles.load(Ordering::Relaxed),
+            _ => 0,
         }
     }
 
     /// Cheap necessary condition: false proves there is no match. Always true for plain
-    /// patterns and for backtracking ones without a prefilter.
+    /// patterns, for backtracking ones without a prefilter and for lazy ones (their prefilter is
+    /// compiled with them).
     pub fn may_match(&self, s: &str) -> bool {
-        match &self.0 {
-            Engine::Fast(_) => true,
-            Engine::Fancy(fb) => fb.prefilter.as_ref().is_none_or(|p| p.is_match(s)),
+        match self.0.gated() {
+            Some(g) => match &g.slot {
+                Slot::Ready(Engine::Fancy(fb)) => fb.prefilter.as_ref().is_none_or(|p| {
+                    stat!(0);
+                    stat_rule!(g);
+                    p.is_match(s)
+                }),
+                _ => true,
+            },
+            None => true,
         }
     }
 
-    pub fn is_match(&self, s: &str) -> bool {
-        match &self.0 {
-            Engine::Fast(r) => r.is_match(s),
+    /// Does the pattern match `s`? `None`: given up (step limit or `budget`); the caller treats
+    /// the rule as absent, whether or not its condition is negated.
+    pub fn try_match(&self, s: &str, budget: &mut Budget) -> Option<bool> {
+        self.run(s, budget, true)
+    }
+
+    /// [`Self::try_match`] when the caller already ran [`Self::may_match`] on `s`.
+    pub fn try_match_prefiltered(&self, s: &str, budget: &mut Budget) -> Option<bool> {
+        self.run(s, budget, false)
+    }
+
+    fn run(&self, s: &str, budget: &mut Budget, prefilter: bool) -> Option<bool> {
+        let g = match &self.0 {
+            Inner::Plain(r) => return Some(r.is_match(s)),
+            Inner::Gated(g) => g,
+        };
+        if s.len() < g.min_len {
+            return Some(false);
+        }
+        // Not compiled yet: the literals every match has must be there before it is worth it.
+        if g.lazy() && !has_runs(s, &g.facts.runs) {
+            return Some(false);
+        }
+        let e = g.engine()?;
+        match &*e {
+            Engine::Fast(r) => {
+                stat!(1);
+                Some(r.is_match(s))
+            }
+            Engine::Count(n) => Some(utf16_at_least(s, *n)),
             Engine::Fancy(fb) => {
-                if fb.prefilter.as_ref().is_some_and(|p| !p.is_match(s)) {
-                    return false;
+                if prefilter
+                    && fb.prefilter.as_ref().is_some_and(|p| {
+                        stat!(0);
+                        !p.is_match(s)
+                    })
+                {
+                    return Some(false);
                 }
-                fb.re.is_match(s).unwrap_or_else(|_| {
+                stat!(2);
+                if !budget.charge() {
                     tripped(&fb.trips);
-                    false
-                })
+                    return None;
+                }
+                fb.runs.fetch_add(1, Ordering::Relaxed);
+                match fb.re.is_match(s) {
+                    Ok(m) => Some(m),
+                    Err(_) => {
+                        tripped(&fb.trips);
+                        None
+                    }
+                }
             }
         }
     }
 
-    /// Text of capture group `n` of the first match.
-    pub fn group(&self, s: &str, n: usize) -> Option<String> {
+    /// [`Self::try_match`] with a fresh [`Budget`], a give-up read as "no match".
+    pub fn is_match(&self, s: &str) -> bool {
         match &self.0 {
+            Inner::Plain(r) => r.is_match(s),
+            Inner::Gated(_) => self.try_match(s, &mut Budget::new()).unwrap_or(false),
+        }
+    }
+
+    /// Text of capture group `n` of the first match; `None` for no match and for given up.
+    pub fn group(&self, s: &str, n: usize) -> Option<String> {
+        let g = match &self.0 {
+            Inner::Plain(r) => return Some(r.captures(s)?.get(n)?.as_str().to_string()),
+            Inner::Gated(g) => g,
+        };
+        if s.len() < g.min_len {
+            return None;
+        }
+        let e = g.engine()?;
+        match &*e {
             Engine::Fast(r) => Some(r.captures(s)?.get(n)?.as_str().to_string()),
+            Engine::Count(_) => None,
             Engine::Fancy(fb) => {
                 if fb.prefilter.as_ref().is_some_and(|p| !p.is_match(s)) {
                     return None;
@@ -466,23 +1357,20 @@ impl JsRegex {
             }
         }
     }
-
-    /// `replace_all` with a `regex`-style template (`${1}`, `${name}`, `$$`). A fallback pattern
-    /// spends `budget`; when it runs out or a match hits the backtrack limit, `s` is returned
-    /// untouched.
-    pub fn replace_all<'a>(&self, s: &'a str, tpl: &str, budget: &mut Budget) -> Cow<'a, str> {
-        match &self.0 {
-            Engine::Fast(r) => r.replace_all(s, tpl),
-            Engine::Fancy(fb) => fb
-                .replace_all(s, tpl, budget)
-                .map_or(Cow::Borrowed(s), Cow::Owned),
-        }
-    }
 }
 
 impl Fallback {
-    /// The whole replaced text, or `None` for "no match" and for "given up".
-    fn replace_all(&self, text: &str, tpl: &str, budget: &mut Budget) -> Option<String> {
+    /// The whole replaced text, or `None` for "no match" and for "given up". A body over
+    /// [`WINDOW`] is searched one window at a time (a failed search walks to the end of what it
+    /// is given), so a match longer than half a window is not found there; on smaller bodies
+    /// the whole text is one window.
+    fn replace_all(
+        &self,
+        text: &str,
+        tpl: &str,
+        budget: &mut Budget,
+        global: bool,
+    ) -> Option<String> {
         let (mut pos, mut last) = (0usize, 0usize);
         let mut out = String::new();
         let mut any = false;
@@ -498,22 +1386,39 @@ impl Fallback {
                 tripped(&self.trips);
                 return None;
             }
-            // One search from the candidate returns the leftmost real match at or after it, so
-            // a miss means there is none further on.
-            let caps = match self.re.captures_from_pos(text, start) {
-                Ok(Some(c)) => c,
-                Ok(None) => break,
+            let whole = text.len() - start <= WINDOW;
+            let end = if whole {
+                text.len()
+            } else {
+                floor_boundary(text, start + WINDOW)
+            };
+            // The window ends at `end`: look-behind still sees what precedes `start`, but
+            // `$` and look-ahead would see a false end of text there, so a match that gets
+            // that close to it is not trusted.
+            let caps = match self.re.captures_from_pos(&text[..end], start) {
+                Ok(c) => c,
                 Err(_) => {
                     tripped(&self.trips);
                     return None;
                 }
             };
-            let m = caps.get(0)?;
+            let m = match caps.as_ref().and_then(|c| c.get(0)) {
+                Some(m) if whole || m.end().saturating_add(self.look) <= end => m,
+                _ if whole => break,
+                _ => {
+                    pos = ceil_boundary(text, start + WINDOW / 2);
+                    continue;
+                }
+            };
+            let caps = caps?;
             any = true;
             out.push_str(&text[last..m.start()]);
             caps.expand(tpl, &mut out);
             last = m.end();
             pos = m.end();
+            if !global {
+                break;
+            }
             if m.start() == m.end() {
                 match text[pos..].chars().next() {
                     Some(c) => pos += c.len_utf8(),
@@ -529,37 +1434,68 @@ impl Fallback {
     }
 }
 
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_boundary(s: &str, mut i: usize) -> usize {
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i.min(s.len() + 1)
+}
+
 /// A regular expression over bytes (`$replace` bodies). The backtracking tier needs valid UTF-8
 /// and leaves other bodies untouched.
 #[derive(Debug, Clone)]
-pub struct JsBytesRegex(Engine<regex::bytes::Regex>);
+pub struct JsBytesRegex(Inner<regex::bytes::Regex>);
 
 impl JsBytesRegex {
     pub fn new(src: &str, f: JsFlags) -> Result<Self, String> {
-        build_engine(src, &f).map(Self)
+        Inner::new(src, f.body(), false).map(Self)
     }
 
     pub fn captures_len(&self) -> usize {
-        match &self.0 {
-            Engine::Fast(r) => r.captures_len(),
-            Engine::Fancy(fb) => fb.re.captures_len(),
-        }
+        self.0.caps()
     }
 
-    pub fn replace_all<'a>(
+    #[cfg(test)]
+    pub fn is_lazy(&self) -> bool {
+        self.0.gated().is_some_and(Re::lazy)
+    }
+
+    /// Replace the matches of `body` with `tpl`: every match when `global`, else the first.
+    /// A backtracking pattern spends `budget`; when it runs out or a match hits the step limit,
+    /// `body` is returned untouched.
+    pub fn replace<'a>(
         &self,
         body: &'a [u8],
         tpl: &[u8],
         budget: &mut Budget,
+        global: bool,
     ) -> Cow<'a, [u8]> {
-        match &self.0 {
-            Engine::Fast(r) => r.replace_all(body, tpl),
+        let g = match &self.0 {
+            Inner::Plain(r) if global => return r.replace_all(body, tpl),
+            Inner::Plain(r) => return r.replacen(body, 1, tpl),
+            Inner::Gated(g) => g,
+        };
+        let Some(e) = g.engine() else {
+            return Cow::Borrowed(body);
+        };
+        match &*e {
+            Engine::Fast(r) if global => r.replace_all(body, tpl),
+            Engine::Fast(r) => r.replacen(body, 1, tpl),
+            Engine::Count(_) => Cow::Borrowed(body),
             Engine::Fancy(fb) => {
                 let (Ok(text), Ok(tpl)) = (std::str::from_utf8(body), std::str::from_utf8(tpl))
                 else {
                     return Cow::Borrowed(body);
                 };
-                match fb.replace_all(text, tpl, budget) {
+                match fb.replace_all(text, tpl, budget, global) {
                     Some(s) => Cow::Owned(s.into_bytes()),
                     None => Cow::Borrowed(body),
                 }

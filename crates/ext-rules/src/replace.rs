@@ -5,10 +5,15 @@
 //! look-around or back-references runs on a backtracking engine instead (see [`crate::re`]); it
 //! shares one [`Budget`] per response and leaves the body untouched when the budget runs out.
 //!
-//! Semantics (AdGuard KB "$replace", uBO wiki "Static filter syntax: replace="): the rule matches
-//! the request, the response body (text content types only, bounded size) has *every* match of the
-//! regex substituted; flags `i`, `s`, `m` are honoured, `g` is implied. `$1`, `$&` references work
-//! as in JavaScript. An empty `$replace` in an exception (`@@...$replace`) disables all replace
+//! Semantics: the rule matches the request and the response body (text content types only,
+//! bounded size) has the matches of the regex substituted; flags `i`, `s`, `m` are honoured.
+//! The two filter dialects differ on `g`, and each is followed for its own lists:
+//! uBlock Origin (`parseReplaceByRegexValue` builds `new RegExp(pattern, flags)` and traffic.js
+//! calls `String.replace(re, replacement)`) uses the flags as written, so without `g` only the
+//! first match is replaced; AdGuard (tsurlfilter `parseRegexSubstitution`: "The `g` (global) flag
+//! is added automatically when not present") always replaces every match. An `ExtRule` from an
+//! AdGuard-origin list gets the second reading ([`ReplaceSpec::set_adguard`]). `$1`, `$&`
+//! references work as in JavaScript. An empty `$replace` in an exception (`@@...$replace`) disables all replace
 //! rules for the request; with a value it disables the rule with the identical value.
 
 use std::borrow::Cow;
@@ -25,6 +30,8 @@ pub struct ReplaceSpec {
     pub value: String,
     re: JsBytesRegex,
     replacement: Vec<u8>,
+    /// Replace every match (flag `g`, or AdGuard's implied one) rather than the first.
+    global: bool,
 }
 
 /// Split `/re/repl/flags` (escapes: `\/` is a slash, handled here; `\,` was handled earlier).
@@ -57,20 +64,18 @@ pub(crate) fn split_slash_value(v: &str) -> Result<(String, String, String), Str
 
 /// Convert a JS-style replacement (`$1`, `$<name>`, `$&`, `$$`) into the `regex` crate's syntax.
 /// `\$` is the rule-syntax escape for `$` (AdGuard: the `$` of a `$replace` value is written
-/// `\$`), so `\$1` is group 1.
+/// `\$`), so it is unescaped first, as tsurlfilter does (`replace(/\\\$/g, '$')`), and only then
+/// read as JS: `\$1` is group 1 and `\$\$1` is the text `$1`.
 fn convert_replacement(r: &str, groups: usize) -> String {
+    let r = r.replace("\\$", "$");
     let b: Vec<char> = r.chars().collect();
     let mut out = String::with_capacity(r.len() + 4);
     let mut i = 0;
     while i < b.len() {
         match b[i] {
             '\\' if i + 1 < b.len() => {
-                if b[i + 1] == '$' {
-                    i += 1;
-                } else {
-                    out.push(b[i + 1]);
-                    i += 2;
-                }
+                out.push(b[i + 1]);
+                i += 2;
             }
             '$' if i + 1 < b.len() => {
                 let n = b[i + 1];
@@ -124,18 +129,21 @@ fn convert_replacement(r: &str, groups: usize) -> String {
 }
 
 impl ReplaceSpec {
+    /// Parse in uBlock Origin's reading: `g` is honoured as written.
     pub fn parse(value: &str) -> Result<Self, String> {
         let (re_src, repl, flags) = split_slash_value(value)?;
         if re_src.is_empty() {
             return Err("empty regular expression".into());
         }
-        let mut fl = JsFlags::new(1 << 20).dfa(4 << 20);
+        let mut fl = JsFlags::new(1 << 20).dfa(4 << 20).body();
+        let mut global = false;
         for f in flags.chars() {
             match f {
                 'i' => fl = fl.icase(true),
                 's' => fl = fl.dotall(true),
                 'm' => fl = fl.multiline(true),
-                'g' | 'u' => {}
+                'g' => global = true,
+                'u' => {}
                 other => return Err(format!("unknown regex flag `{other}`")),
             }
         }
@@ -145,14 +153,32 @@ impl ReplaceSpec {
             value: value.to_string(),
             re,
             replacement,
+            global,
         })
     }
 
+    /// AdGuard's reading of the value: every match is replaced whatever the flags say.
+    pub fn set_adguard(&mut self) {
+        self.global = true;
+    }
+
+    /// Does it replace every match (rather than the first)?
+    pub fn is_global(&self) -> bool {
+        self.global
+    }
+
+    /// Compiled on first use rather than resident?
+    #[cfg(test)]
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.re.is_lazy()
+    }
+
     pub(crate) fn apply_str<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        match self.re.replace_all(
+        match self.re.replace(
             s.as_bytes(),
             self.replacement.as_slice(),
             &mut Budget::new(),
+            self.global,
         ) {
             Cow::Borrowed(_) => Cow::Borrowed(s),
             Cow::Owned(v) => String::from_utf8(v)
@@ -176,8 +202,9 @@ pub fn apply_replace_with<'a>(
     if body.len() > MAX_REPLACE_BYTES {
         return Cow::Borrowed(body);
     }
+    budget.allow_bytes(body.len());
     spec.re
-        .replace_all(body, spec.replacement.as_slice(), budget)
+        .replace(body, spec.replacement.as_slice(), budget, spec.global)
 }
 
 /// Whether `$replace` may touch a response with this `Content-Type` (AdGuard KB: text content
@@ -216,8 +243,8 @@ mod tests {
 
     #[test]
     fn substitutes() {
-        assert_eq!(run("/ad(s?)/X$1/", "ad ads"), "X Xs");
-        assert_eq!(run("/foo/BAR/i", "Foo foo"), "BAR BAR");
+        assert_eq!(run("/ad(s?)/X$1/g", "ad ads"), "X Xs");
+        assert_eq!(run("/foo/BAR/ig", "Foo foo"), "BAR BAR");
         assert_eq!(run(r"/a\/b/c\/d/", "a/b"), "c/d");
         // AdGuard KB: the `$` of a `$replace` value is written `\$`, so `\$1` is group 1.
         assert_eq!(run(r"/(x)/\$1y/", "x"), "xy");
@@ -230,6 +257,35 @@ mod tests {
         );
         assert_eq!(run("/zzz/", "azzzb"), "ab");
         assert_eq!(run("/b/[$&]/", "abc"), "a[b]c");
+    }
+
+    #[test]
+    fn g_flag_follows_the_dialect() {
+        // uBO (parseReplaceByRegexValue: `new RegExp(pattern, flags)`; traffic.js:
+        // `String.replace(re, replacement)`): flags as written, so no `g` = the first match.
+        assert_eq!(run("/a/X/", "aaa"), "Xaa");
+        assert_eq!(run("/a/X/g", "aaa"), "XXX");
+        assert_eq!(run("/a/X/i", "aAa"), "XAa");
+        // AdGuard (tsurlfilter parseRegexSubstitution: "The `g` flag is added automatically
+        // when not present"): every match.
+        let mut s = ReplaceSpec::parse("/a/X/").unwrap();
+        assert!(!s.is_global());
+        s.set_adguard();
+        assert!(s.is_global());
+        assert_eq!(apply_replace(b"aaa", &s).as_ref(), b"XXX");
+        // The same on the backtracking engine, and with an empty-match pattern.
+        assert_eq!(run("/a(?=a)/X/", "aaa"), "Xaa");
+        assert_eq!(run("/a(?=a)/X/g", "aaa"), "XXa");
+        assert_eq!(run("/(?=b)/-/", "abb"), "a-bb");
+    }
+
+    #[test]
+    fn escaped_dollars_are_unescaped_before_reading_the_template() {
+        // tsurlfilter: `replacement.replace(/\\\$/g, '$')`, then JS `String.replace`.
+        assert_eq!(run(r"/x/\$\$1/", "x"), "$1");
+        assert_eq!(run(r"/(x)/\$\$\$1/", "x"), "$x");
+        assert_eq!(run(r"/(x)/\$1\$1/", "x"), "xx");
+        assert_eq!(run(r"/x/\$$/", "x"), "$");
     }
 
     #[test]
@@ -260,9 +316,19 @@ mod tests {
 
     #[test]
     fn rejects() {
+        // An unbounded look-behind has no bounded cost on a body: refused, with the reason.
         assert!(ReplaceSpec::parse("/(?<=a+)b/x/")
             .unwrap_err()
-            .contains("neither regex engine"));
+            .contains("unbounded"));
+        assert!(ReplaceSpec::parse("/(?=a+)b/x/")
+            .unwrap_err()
+            .contains("unbounded"));
+        assert!(ReplaceSpec::parse(r"/(a+)\1/x/")
+            .unwrap_err()
+            .contains("unbounded"));
+        // Bounded ones are fine.
+        assert!(ReplaceSpec::parse(r"/(?=a{1,9})b/x/").is_ok());
+        assert!(ReplaceSpec::parse(r"/(a{1,9})\1/x/").is_ok());
         assert!(ReplaceSpec::parse("/a/b/q").is_err());
         assert!(ReplaceSpec::parse("nope").is_err());
         assert!(ReplaceSpec::parse("//x/").is_err());

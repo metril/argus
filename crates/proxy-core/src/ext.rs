@@ -494,16 +494,23 @@ impl TransformSource for ExtTransformSource {
                 cap: plan.body_limit(),
             }));
         }
+        // One allowance of backtracking-regex work for every element of this response.
+        let text_budget = Arc::new(std::sync::Mutex::new(ext_rules::Budget::new()));
         for r in &plan.html_removals {
             if plain_selector(r) {
                 t.remove_selectors.push(r.css.clone());
             } else {
                 let r2 = (*r).clone();
+                let budget = text_budget.clone();
                 t.element_filters.push(ElementFilter {
                     selector: r.css.clone(),
                     min_len: r.min_len,
                     max_len: r.max_len,
-                    accept: Arc::new(move |s: &str| r2.text_matches(s)),
+                    accept: Arc::new(move |s: &str| {
+                        let mut b = budget.lock().unwrap_or_else(|e| e.into_inner());
+                        b.allow_bytes(s.len());
+                        r2.text_matches_with(s, &mut b)
+                    }),
                 });
             }
         }

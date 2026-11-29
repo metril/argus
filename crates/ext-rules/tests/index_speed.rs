@@ -3,7 +3,9 @@
 //! Run (release, quiet machine): `ARGUS_LISTS_DIR=<dir of filter list files> cargo test --release
 //! -p ext-rules --test index_speed -- --ignored --nocapture`. `ARGUS_BENCH_ROUNDS` (default 3)
 //! sets the passes. Prints `RES <metric> <ns/request>` and `ALLOC <metric> <allocs> <bytes>` per
-//! request; compare two builds by alternating their binaries.
+//! request; compare two builds by alternating their binaries. With `--features regex-stats` it
+//! also prints `STAT <metric> per1000 ...`: how many times a gated regex's prefilter / plain /
+//! backtracking engine ran per 1,000 requests, and `STATRULES` per rule (by minimum length).
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -244,6 +246,7 @@ fn index_speed() {
         ("set-cookie", "_ga=GA1.2; Max-Age=63072000"),
         ("set-cookie", "theme=dark; Path=/"),
     ];
+    let only = std::env::var("ARGUS_BENCH_ONLY").ok();
     for round in 0..rounds {
         let mut sink = 0usize;
         for (name, set, hdrs) in [
@@ -253,6 +256,9 @@ fn index_speed() {
             ("req_c_cookie5", &c, &h5[..]),
             ("req_d_nocookie", &d, &[][..]),
         ] {
+            if only.as_deref().is_some_and(|o| o != name) {
+                continue;
+            }
             let reps = (20_000 / set.len().max(1)).max(2);
             let ns = time(reps, set.len(), || {
                 for r in set.iter() {
@@ -261,18 +267,53 @@ fn index_speed() {
             });
             println!("RES {name} {ns:.0} (round {round})");
             if round == 0 {
+                #[cfg(feature = "regex-stats")]
+                {
+                    ext_rules::reset_regex_stats();
+                    ext_rules::CAND
+                        .iter()
+                        .for_each(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
+                }
                 let (n, b) = alloc(set.len(), || {
                     for r in set.iter() {
                         sink += idx.request_decision(&info(r, hdrs)).header_edits.len();
                     }
                 });
                 println!("ALLOC {name} {n:.1} {b:.0}");
+                #[cfg(feature = "regex-stats")]
+                {
+                    let s = ext_rules::regex_stats();
+                    let per = |v: u64| v as f64 * 1000.0 / set.len() as f64;
+                    let by: Vec<String> = ext_rules::regex_stats_by_rule()
+                        .iter()
+                        .map(|(k, v)| format!("min_len {k}: {:.1}", per(*v)))
+                        .collect();
+                    println!("STATRULES {name} {}", by.join(", "));
+                    let c: Vec<f64> = ext_rules::CAND
+                        .iter()
+                        .map(|c| per(c.load(std::sync::atomic::Ordering::Relaxed)))
+                        .collect();
+                    println!(
+                        "STATCAND {name} per1000 visited {:.0} type_ok {:.0} gated_type_ok {:.0}",
+                        c[0], c[1], c[3]
+                    );
+                    println!(
+                        "STAT {name} per1000 prefilter {:.1} plain {:.1} backtracking {:.1} total {:.1}",
+                        per(s[0]),
+                        per(s[1]),
+                        per(s[2]),
+                        per(s[0] + s[1] + s[2])
+                    );
+                }
             }
         }
         for (name, set, hdrs) in [
             ("resp_doc_html", &d, &html[..]),
             ("resp_a_setcookie", &a, &sc[..]),
         ] {
+            if only.as_deref().is_some_and(|o| o != name) {
+                continue;
+            }
             let reps = (20_000 / set.len().max(1)).max(2);
             let run = |sink: &mut usize| {
                 for r in set.iter() {

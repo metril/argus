@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use crate::re::{JsFlags, JsRegex};
+use crate::re::{Budget, JsFlags, JsRegex};
 
 pub const MAX_HLS_BYTES: usize = 2 * 1024 * 1024;
 
@@ -33,7 +33,7 @@ impl HlsPrune {
             Some((s, f)) if !s.is_empty() => (s.replace("\\/", "/"), f),
             _ => (regex::escape(v), ""),
         };
-        let mut fl = JsFlags::new(1 << 20);
+        let mut fl = JsFlags::new(1 << 20).body();
         for f in flags.chars() {
             match f {
                 'i' => fl = fl.icase(true),
@@ -48,6 +48,13 @@ impl HlsPrune {
             value: value.to_string(),
             re,
         })
+    }
+}
+
+impl HlsPrune {
+    #[cfg(test)]
+    pub(crate) fn engine_runs(&self) -> u32 {
+        self.re.engine_runs()
     }
 }
 
@@ -69,6 +76,16 @@ fn is_playlist_tag(l: &str) -> bool {
 /// Remove matching segments. Non-playlists, oversized bodies and playlists with no match are
 /// returned untouched.
 pub fn apply_hls<'a>(body: &'a [u8], specs: &[&HlsPrune]) -> Cow<'a, [u8]> {
+    apply_hls_with(body, specs, &mut Budget::new())
+}
+
+/// [`apply_hls`] spending the response's `budget` over every segment group and rule; a group
+/// whose regex gave up is kept.
+pub fn apply_hls_with<'a>(
+    body: &'a [u8],
+    specs: &[&HlsPrune],
+    budget: &mut Budget,
+) -> Cow<'a, [u8]> {
     if body.len() > MAX_HLS_BYTES || specs.is_empty() {
         return Cow::Borrowed(body);
     }
@@ -82,13 +99,17 @@ pub fn apply_hls<'a>(body: &'a [u8], specs: &[&HlsPrune]) -> Cow<'a, [u8]> {
     {
         return Cow::Borrowed(body);
     }
+    budget.allow_bytes(body.len());
+    let budget = std::cell::RefCell::new(budget);
     let hit = |group: &[&str]| {
         let joined = group
             .iter()
             .map(|l| l.trim_end_matches(['\r', '\n']))
             .collect::<Vec<_>>()
             .join("\n");
-        specs.iter().any(|s| s.re.is_match(&joined))
+        specs
+            .iter()
+            .any(|s| s.re.try_match(&joined, &mut budget.borrow_mut()) == Some(true))
     };
     let mut out = String::with_capacity(text.len());
     let mut pending: Vec<&str> = Vec::new();

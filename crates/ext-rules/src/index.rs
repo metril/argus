@@ -6,7 +6,7 @@
 //! the exception is not. `$badfilter` removes the identical rule (any list) at build time.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
@@ -14,17 +14,38 @@ use filter_engine::formats::ExtRule;
 use serde::{Deserialize, Serialize};
 
 use crate::cookie::{
-    apply_set_cookie_traced, filter_request_cookie, removed_request_cookies, CookieName,
-    CookieSpec, SetCookie,
+    apply_set_cookie_traced_with, filter_request_cookie_with, removed_request_cookies_with,
+    CookieName, CookieSpec, SetCookie,
 };
 use crate::headers::HeaderEdit;
 use crate::parse::{parse_rule, target, Action, Injection, NetMatch, ParsedRule, Party, RuleError};
 use crate::pattern::{for_each_token, token_hash};
+use crate::re::Budget;
 use crate::replace::is_textual_content_type;
 use crate::types::{
     BodyTransform, RequestDecision, RequestInfo, ResourceType, ResponseInfo, ResponsePlan, RuleId,
 };
 use crate::util::{host_range, lower, suffixes, FxMap};
+
+/// Candidate counts for the benchmarks: `[visited, type_ok, matches_called, gated_visited]`.
+#[cfg(feature = "regex-stats")]
+pub static CAND: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[cfg(feature = "regex-stats")]
+macro_rules! cand {
+    ($i:expr) => {
+        CAND[$i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    };
+}
+#[cfg(not(feature = "regex-stats"))]
+macro_rules! cand {
+    ($i:expr) => {};
+}
 
 #[cfg(test)]
 mod difftest;
@@ -213,6 +234,12 @@ struct NetIdx {
     by_src: FxMap<Box<str>, Vec<u32>>,
     by_tok: FxMap<u64, Vec<u32>>,
     generic: Vec<u32>,
+    /// Gated regex rules (size retry or backtracking) with no rare token to key them by. They
+    /// stay out of the host / source / generic buckets, which most requests visit; a request is
+    /// offered them only when its URL is long enough for the shortest of them.
+    rx: Vec<u32>,
+    /// Smallest `min_url` among `rx`.
+    rx_min: usize,
     /// Exact-name `$cookie` rules that would otherwise sit in `generic` (no host, source or token
     /// key), by cookie name. They can only act on a cookie of that name, so they are looked up
     /// only for the names a request's `Cookie` (or a response's `Set-Cookie`) header carries.
@@ -234,6 +261,37 @@ fn exact_cookie_name(r: &ParsedRule) -> Option<&str> {
 impl NetIdx {
     fn add(&mut self, id: u32, r: &ParsedRule, n: &NetMatch) {
         self.len += 1;
+        if n.pat.is_gated() {
+            // Candidates are a superset of the matches, whichever key is used. A page-domain
+            // list is the most selective key; then a token every match contains; then a
+            // destination host that names a site (a bare `to=com` is every request, so it is
+            // no key at all).
+            if let Some(keys) = n.src.bucket_keys() {
+                for k in keys {
+                    self.by_src.entry(k.into()).or_default().push(id);
+                }
+            } else if let Some(t) = n.pat.regex_token() {
+                self.by_tok
+                    .entry(token_hash(t.as_bytes()))
+                    .or_default()
+                    .push(id);
+            } else if let Some(keys) =
+                n.to.bucket_keys()
+                    .filter(|ks| ks.iter().all(|k| k.contains('.')))
+            {
+                for k in keys {
+                    self.by_host.entry(k.into()).or_default().push(id);
+                }
+            } else {
+                self.rx_min = if self.rx.is_empty() {
+                    n.min_url as usize
+                } else {
+                    self.rx_min.min(n.min_url as usize)
+                };
+                self.rx.push(id);
+            }
+            return;
+        }
         if let Some(h) = n.pat.host_key() {
             self.by_host
                 .entry(h.to_ascii_lowercase().into())
@@ -288,6 +346,9 @@ impl NetIdx {
             });
         }
         self.generic.iter().for_each(|&i| f(i));
+        if ctx.url.len() >= self.rx_min && !self.rx.is_empty() {
+            self.rx.iter().for_each(|&i| f(i));
+        }
     }
 }
 
@@ -317,6 +378,9 @@ struct Ctx<'a> {
     cname: bool,
     /// Candidate test for `$ipaddress` rules: the address condition is assumed to hold.
     ip_any: bool,
+    /// Allowance of backtracking-regex work for this whole evaluation (every rule, every
+    /// parameter / cookie / header it looks at).
+    budget: RefCell<Budget>,
 }
 
 impl<'a> Ctx<'a> {
@@ -341,6 +405,7 @@ impl<'a> Ctx<'a> {
             ip: None,
             cname: false,
             ip_any: false,
+            budget: RefCell::new(Budget::new()),
         })
     }
 
@@ -362,6 +427,20 @@ impl<'a> Ctx<'a> {
         t
     }
 
+    /// What the party condition says without parsing either URL: `false` proves it fails. The
+    /// exact answer (which needs the registrable domains) comes later, only if everything else
+    /// has passed.
+    fn party_may_hold(&self, p: Party) -> bool {
+        match p {
+            Party::Any => true,
+            Party::StrictFirst => self.host == self.src_host,
+            Party::StrictThird => self.has_source && self.host != self.src_host,
+            // The same host is the same site.
+            Party::Third => self.third.get().unwrap_or(self.host != self.src_host),
+            Party::First => self.third.get().is_none_or(|t| !t),
+        }
+    }
+
     fn matches(&self, n: &NetMatch) -> bool {
         #[cfg(test)]
         difftest::MATCH_CALLS.with(|c| c.set(c.get() + 1));
@@ -373,8 +452,10 @@ impl<'a> Ctx<'a> {
             && (!n.popup || self.popup)
             && n.method_ok(self.method)
             && (n.pat_last || n.pat.matches(self.url, self.hr))
-            && (n.src.is_unrestricted() || n.src.matches(&self.src_host))
-            && ((n.to.is_unrestricted() && n.deny.is_empty()) || n.host_ok(&self.host))
+            && (!n.pat_last || (self.url.len() >= n.min_url as usize && self.party_may_hold(n.party)))
+            && (n.src.is_unrestricted() || n.src.matches_cell(&self.src_host, &self.budget))
+            && ((n.to.is_unrestricted() && n.deny.is_empty())
+                || n.host_ok_cell(&self.host, &self.budget))
             && (!n.pat_last || n.pat.may_match(self.url))
             && match n.party {
                 Party::Any => true,
@@ -385,7 +466,9 @@ impl<'a> Ctx<'a> {
             }
             // A backtracking regex runs only for requests every other condition (and its own
             // linear prefilter) accepted.
-            && (!n.pat_last || n.pat.matches(self.url, self.hr))
+            && (!n.pat_last
+                || n.pat
+                    .matches_with(self.url, self.hr, &mut self.budget.borrow_mut(), true))
     }
 }
 
@@ -762,10 +845,15 @@ impl ExtIndex {
             return out;
         }
         let mut test = |i: u32| {
+            cand!(0);
             if self.net_types[i as usize] & ctx.rt == 0 {
                 return;
             }
+            cand!(1);
             if let Some(n) = &self.rules[i as usize].net {
+                if n.pat_last {
+                    cand!(3);
+                }
                 if ctx.matches(n) {
                     if out.capacity() == 0 {
                         out.reserve_exact(16);
@@ -903,7 +991,9 @@ impl ExtIndex {
             .collect();
         if !rp.is_empty() {
             let specs: Vec<&crate::RemoveParam> = rp.iter().map(|(_, s)| *s).collect();
-            if let Some(n) = crate::removeparam::apply(&cur, &specs) {
+            if let Some(n) =
+                crate::removeparam::apply_with(&cur, &specs, &mut ctx.budget.borrow_mut())
+            {
                 d.cleaned_url = Some((n.clone(), rp[0].0));
                 d.rewrite_url = Some((n.clone(), rp[0].0));
                 d.matched.extend(rp.iter().map(|(i, _)| *i));
@@ -971,12 +1061,18 @@ impl ExtIndex {
                 .collect();
             if !joined.is_empty() {
                 let joined = joined.join("; ");
-                if let Some(new) = filter_request_cookie(&joined, &cookies) {
+                let filtered =
+                    filter_request_cookie_with(&joined, &cookies, &mut ctx.budget.borrow_mut());
+                if let Some(new) = filtered {
                     if req.want_cookie_drops {
-                        d.cookie_drops = removed_request_cookies(&joined, &cookies)
-                            .into_iter()
-                            .map(|(n, i)| (n, cookie_ids[i]))
-                            .collect();
+                        d.cookie_drops = removed_request_cookies_with(
+                            &joined,
+                            &cookies,
+                            &mut ctx.budget.borrow_mut(),
+                        )
+                        .into_iter()
+                        .map(|(n, i)| (n, cookie_ids[i]))
+                        .collect();
                     }
                     d.header_edits.push(if new.is_empty() {
                         HeaderEdit::Remove("cookie".into())
@@ -1193,7 +1289,7 @@ impl ExtIndex {
             let mut used = true;
             match &r.action {
                 Action::Header(h) => {
-                    if h.matches(resp.headers) {
+                    if h.matches_with(resp.headers, &mut ctx.budget.borrow_mut()) {
                         plan.block.get_or_insert(id);
                     } else {
                         used = false
@@ -1300,7 +1396,8 @@ impl ExtIndex {
             let mut changed = false;
             let mut new: Vec<String> = Vec::with_capacity(old.len());
             for (index, line) in old.into_iter().enumerate() {
-                let ap = apply_set_cookie_traced(line, &set_cookies);
+                let ap =
+                    apply_set_cookie_traced_with(line, &set_cookies, &mut ctx.budget.borrow_mut());
                 let id = |i: usize| set_cookie_ids[i];
                 let touch = |stripped| {
                     let max_age = ap.max_age.map(|(m, i)| (m, id(i)));

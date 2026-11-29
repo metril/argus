@@ -561,7 +561,7 @@ fn stats_and_errors() {
     assert_eq!(s.per_kind["method"].unsupported, 1);
     assert_eq!(s.per_kind["removeheader"].parse_errors, 1);
     assert_eq!(s.issues.len(), 4);
-    assert!(s.issues[0].reason.contains("neither regex engine"));
+    assert!(s.issues[0].reason.contains("unbounded"));
     let o = BuildOptions {
         max_issues: 1,
         ..Default::default()
@@ -1101,4 +1101,29 @@ fn each_changed_attribute_is_attributed_to_the_rule_whose_value_won() {
     assert_eq!(raw(m.1), "||site.example^$cookie=c;maxAge=60");
     assert_eq!(s.0, SameSite::Strict);
     assert_eq!(raw(s.1), "||site.example^$cookie=c;sameSite=strict");
+}
+
+#[test]
+fn replace_without_g_follows_the_dialect_of_the_list() {
+    // uBO: flags as written (no `g`: the first match). AdGuard: `g` is added.
+    let raw = "||s.example^$replace=/a/b/";
+    let mk = |adguard: bool| {
+        let mut r = rule(raw, true);
+        r.adguard = adguard;
+        ExtIndex::build(&[r])
+    };
+    let run = |i: &ExtIndex| {
+        let req = RequestInfo::new("https://s.example/x", "GET", ResourceType::Script);
+        let h = [("content-type", "application/javascript")];
+        let plan = i.response_plan(
+            &req,
+            &ResponseInfo {
+                status: 200,
+                headers: &h,
+            },
+        );
+        String::from_utf8(plan.apply_body(b"aaa").into_owned()).unwrap()
+    };
+    assert_eq!(run(&mk(false)), "baa", "uBO reading");
+    assert_eq!(run(&mk(true)), "bbb", "AdGuard reading");
 }

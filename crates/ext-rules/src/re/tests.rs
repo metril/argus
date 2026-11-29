@@ -153,11 +153,9 @@ fn pathological_trips_closed() {
     assert!(!re.is_match(&format!("{}cb", "a".repeat(30))));
     assert_eq!(re.trips(), 1);
     eprintln!("pathological: {:?}", t.elapsed());
-    assert!(
-        t.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        t.elapsed()
-    );
+    // The step limit (asserted above through the give-up count) is what bounds the work; this
+    // only catches a run that is not bounded at all (about 2^30 steps), on any loaded machine.
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     // The same pattern as a `$replace` over a 3 MB body leaves it untouched.
     let spec = ReplaceSpec::parse(r"/^(a|a)+\1b/b/g").unwrap();
     let mut body = vec![b'a'; 3 * 1024 * 1024 - 2];
@@ -166,11 +164,9 @@ fn pathological_trips_closed() {
     let out = crate::replace::apply_replace(&body, &spec);
     assert!(matches!(out, Cow::Borrowed(_)));
     eprintln!("pathological: {:?}", t.elapsed());
-    assert!(
-        t.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        t.elapsed()
-    );
+    // The step limit (asserted above through the give-up count) is what bounds the work; this
+    // only catches a run that is not bounded at all (about 2^30 steps), on any loaded machine.
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 }
 
 #[test]
@@ -245,4 +241,350 @@ fn budget_deadline_and_attempt_cap() {
         assert!(b.charge());
     }
     assert!(!b.charge(), "attempt cap");
+}
+
+// ---- fail-closed tri-state, body-site bounds, count special case, JS meaning, windows, cache ----
+
+fn hot() -> String {
+    format!("{}cb", "a".repeat(30))
+}
+
+#[test]
+fn try_match_is_tri_state() {
+    let re = rx(r"^(a|a)+\1b");
+    assert!(re.is_fallback() && re.is_gated());
+    let mut b = Budget::new();
+    assert_eq!(re.try_match("aaab", &mut b), Some(true));
+    assert_eq!(re.try_match("zzz", &mut b), Some(false));
+    assert_eq!(re.trips(), 0);
+    // The URL-site step limit is 100,000: exponential input gives up.
+    assert_eq!(re.try_match(&hot(), &mut b), None);
+    assert_eq!(re.trips(), 1);
+    // `is_match` reads a give-up as "no match", never as a match.
+    assert!(!re.is_match(&hot()));
+    // A plain pattern never gives up.
+    let p = rx("^a+$");
+    assert!(!p.is_gated());
+    assert_eq!(p.try_match("aaa", &mut Budget::new()), Some(true));
+}
+
+#[test]
+fn an_exhausted_budget_gives_up_without_running() {
+    let re = rx(r"^(a|a)+\1b");
+    let mut b = Budget::new();
+    b.start = Some(Instant::now() - FALLBACK_DEADLINE - Duration::from_millis(1));
+    assert_eq!(re.try_match("aaab", &mut b), None, "refused, not run");
+    assert!(b.exhausted());
+    assert_eq!(re.trips(), 1);
+    // Plain patterns do not spend the budget.
+    assert_eq!(rx("a").try_match("a", &mut b), Some(true));
+}
+
+#[test]
+fn body_sites_refuse_unbounded_look_around_and_back_references() {
+    let body = || JsFlags::new(1 << 20).body();
+    // Unbounded look-ahead / look-behind / back-referenced group: cost outside the step count.
+    for src in [r"(?=[\s\S]*X)a", r"(?!.*X)a", r"(a+)\1", r"(a*)b\1"] {
+        let e = JsRegex::new(src, body()).unwrap_err();
+        assert!(e.contains("unbounded"), "{src}: {e}");
+        // The same pattern is fine on a URL (a few KB, 100,000 steps).
+        assert!(JsRegex::new(src, flags()).is_ok(), "{src} on a URL site");
+    }
+    // A variable-length look-behind is refused everywhere (fancy-regex does not support it).
+    for src in [r"(?<=a+)b", r"(?<!a*)b"] {
+        assert!(JsRegex::new(src, body()).is_err() && JsRegex::new(src, flags()).is_err());
+    }
+    // Bounded ones are accepted, including the shapes of the real body rules.
+    for src in [
+        r"(?=a{1,9})b",
+        r"(?!a{0,5})b",
+        r"(a{1,9})\1",
+        r#"\{"id":\d{9,11}(?:(?!"ads":\{"id":"").)+?"ads":\{"id":"\d+".+?"__typename":"X"\},?"#,
+        r"x(?=\/\*! jQuery)",
+        r"(?=x)\bab\b",
+    ] {
+        assert!(JsRegex::new(src, body()).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn counted_any_character_is_a_length_test() {
+    // Forms recognised: the whole pattern is one of `[\w\W]` `[\W\w]` `[\d\D]` `[\D\d]`
+    // `[\s\S]` `[\S\s]` `[^]` (or `.` with the `s` flag), repeated `{n}`, `{n,}` or `{n,m}`.
+    for src in [
+        r"[\w\W]{14000}",
+        r"[\s\S]{14000}",
+        r"[^]{14000}",
+        r"[\w\W]{14000,}",
+        r"[\d\D]{14000,15000}",
+    ] {
+        let re = rx(src);
+        assert!(!re.is_lazy() && !re.is_fallback(), "{src}");
+        assert!(re.is_match(&"x".repeat(14000)), "{src}");
+        assert!(re.is_match(&format!("{}\n", "x".repeat(20000))), "{src}");
+        assert!(!re.is_match(&"x".repeat(13999)), "{src}");
+        assert_eq!(re.min_len(), 14000);
+    }
+    let dot = JsRegex::new(".{14000}", flags().dotall(true)).unwrap();
+    assert!(dot.is_match(&"\n".repeat(14000)) && !dot.is_match(&"\n".repeat(13999)));
+    // Counted in UTF-16 code units like JS (an astral character is two).
+    let re = rx(r"[\w\W]{14000}");
+    assert!(re.is_match(&"😀".repeat(7000)));
+    assert!(!re.is_match(&format!("{}x", "😀".repeat(6999))));
+    assert!(re.is_match(&format!("{}xx", "😀".repeat(6999))));
+    // Anything else is not a length test (it would run on the engine, which is slow on these).
+    for src in [
+        r"^[\w\W]{14000}$",
+        r"a[\w\W]{14000}",
+        r"([\w\W]){14000}",
+        r"[\w\W]{14000}x",
+        r"(?:[\w\W]{14000}|b)",
+        r"[a-z]{14000}",
+    ] {
+        let js = js_translate(src, false, false);
+        assert_eq!(facts_of(&js, &flags()).1, None, "{src}");
+    }
+    assert_eq!(
+        facts_of(&js_translate(r"[\w\W]{14000,}", false, false), &flags()).1,
+        Some(14000)
+    );
+    // The old behaviour was seconds per call (measured: 1.2 s on 14,000 characters).
+    let t = Instant::now();
+    assert!(re.is_match(&"x".repeat(200_000)));
+    assert!(
+        t.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn js_class_hyphen_and_space() {
+    // Annex B: a hyphen next to a class escape in a class is a literal.
+    for (src, yes, no) in [
+        (r"^[\w-.]+$", "a-b.c_9", "a!b"),
+        (r"^[\d-x]+$", "5-x", "a"),
+        (r"^[.-\w]+$", "a-b.c", "!"),
+        (r"^[\s-a]+$", " -a", "b"),
+    ] {
+        let re = rx(src);
+        assert!(re.is_match(yes) && !re.is_match(no), "{src}");
+    }
+    // A real range next to an escape-free class is unchanged.
+    assert!(rx(r"^[a-c-]+$").is_match("a-c") && !rx(r"^[a-c-]+$").is_match("d"));
+    // JS `\s` has U+FEFF and not U+0085 (second tier only; the first keeps Unicode `\s`).
+    let c = |p: &str| regex::Regex::new(&js_translate(p, false, false)).unwrap();
+    assert!(c(r"^\s$").is_match("\u{feff}") && !c(r"^\s$").is_match("\u{85}"));
+    assert!(!c(r"^\S$").is_match("\u{feff}") && c(r"^\S$").is_match("\u{85}"));
+    assert!(c(r"^[\s]+$").is_match(" \u{a0}\u{2028}\u{feff}\t"));
+    assert!(c(r"^[^\s]$").is_match("a") && !c(r"^[^\s]$").is_match("\u{feff}"));
+}
+
+fn tokopedia_body(organic: usize, ad_at: usize) -> (String, String) {
+    let organic_item =
+        r#"{"id":111111111,"name":"item","ads":{"id":""},"__typename":"ProductCarouselV2"},"#;
+    let ad = r#"{"id":222222222,"name":"ad","ads":{"id":"77"},"__typename":"ProductCarouselV2"},"#;
+    let mut before = String::from("[");
+    let mut after = String::from("[");
+    for n in 0..organic {
+        if n == ad_at {
+            before.push_str(ad);
+        }
+        before.push_str(organic_item);
+        after.push_str(organic_item);
+    }
+    before.push(']');
+    after.push(']');
+    (before, after)
+}
+
+#[test]
+fn a_big_body_with_one_real_match_is_still_cleaned() {
+    let spec = ReplaceSpec::parse(
+        r#"/\{"id":\d{9,11}(?:(?!"ads":\{"id":"").)+?"ads":\{"id":"\d+".+?"__typename":"ProductCarouselV2"\},?//g"#,
+    )
+    .unwrap();
+    // More than three windows of organic items, the ad at the start, in the middle, at the end,
+    // and straddling the first window boundary.
+    let items = 4 * WINDOW / 70;
+    let per = 85usize;
+    for ad_at in [0, items / 2, items - 1, WINDOW / per] {
+        let (before, after) = tokopedia_body(items, ad_at);
+        assert!(before.len() > 3 * WINDOW, "{}", before.len());
+        let t = Instant::now();
+        let out = crate::replace::apply_replace(before.as_bytes(), &spec);
+        assert_eq!(
+            out.as_ref(),
+            after.as_bytes(),
+            "ad at item {ad_at}: the ad is removed and nothing else"
+        );
+        eprintln!(
+            "window {ad_at}: {:?} for {} bytes",
+            t.elapsed(),
+            before.len()
+        );
+    }
+    // No ad: untouched, and not given up.
+    let (_, clean) = tokopedia_body(items, usize::MAX);
+    let out = crate::replace::apply_replace(clean.as_bytes(), &spec);
+    assert!(matches!(out, Cow::Borrowed(_)));
+}
+
+#[test]
+fn replace_without_g_replaces_the_first_match_only() {
+    let s = ReplaceSpec::parse("/(?<=a)b/X/").unwrap();
+    assert_eq!(
+        crate::replace::apply_replace(b"ab ab ab", &s).as_ref(),
+        b"aX ab ab"
+    );
+    let s = ReplaceSpec::parse("/(?<=a)b/X/g").unwrap();
+    assert_eq!(
+        crate::replace::apply_replace(b"ab ab ab", &s).as_ref(),
+        b"aX aX aX"
+    );
+}
+
+#[test]
+fn lru_evicts_the_least_recently_used_and_stays_under_the_cap() {
+    let v = |n: u32| -> Arc<dyn Any + Send + Sync> { Arc::new(n) };
+    let mut l = Lru::default();
+    l.insert(1, v(1), 40, 100);
+    l.insert(2, v(2), 40, 100);
+    assert!(l.get(1).is_some()); // 1 is now the most recent
+    l.insert(3, v(3), 40, 100); // 120 > 100: evicts 2
+    assert!(l.get(2).is_none() && l.get(1).is_some() && l.get(3).is_some());
+    assert_eq!(l.used, 80);
+    // An entry bigger than the cap still goes in (alone).
+    l.insert(4, v(4), 500, 100);
+    assert_eq!((l.entries.len(), l.used), (1, 500));
+    l.remove(4);
+    assert_eq!((l.entries.len(), l.used), (0, 0));
+}
+
+#[test]
+fn a_big_pattern_is_validated_then_compiled_on_first_use_once() {
+    let src = r"https:\/\/x\.example\/[a-z]{3}.{500,2000}end";
+    let re = rx(src);
+    assert!(re.is_gated() && !re.is_fallback() && re.is_lazy());
+    assert_eq!(re.compiles(), 0, "nothing compiled until it is asked");
+    let url = format!("https://x.example/abc{}end", "z".repeat(600));
+    // Cheap checks do not compile: too short, and the trait-level `may_match`.
+    assert!(!re.is_match("https://x.example/abcend"));
+    assert!(re.may_match(&url));
+    assert_eq!(re.compiles(), 0);
+    // Eight threads hit the cold pattern together: one compile.
+    let re = Arc::new(re);
+    let hs: Vec<_> = (0..8)
+        .map(|_| {
+            let (re, url) = (re.clone(), url.clone());
+            std::thread::spawn(move || re.is_match(&url))
+        })
+        .collect();
+    assert!(hs.into_iter().all(|h| h.join().unwrap()));
+    assert_eq!(re.compiles(), 1);
+    assert!(re.is_match(&url));
+    assert_eq!(re.compiles(), 1, "cached");
+    // Dropping the pattern frees its cache entry.
+    let before = cache_stats().1;
+    drop(re);
+    assert!(cache_stats().1 < before);
+}
+
+#[test]
+fn the_tail_of_a_lazy_cache_is_evicted_and_recompiled_on_demand() {
+    set_cache_cap(1);
+    let a = rx(r"https:\/\/a\.example\/[a-z]{3}.{500,2000}end");
+    let b = rx(r"https:\/\/b\.example\/[a-z]{3}.{500,2000}end");
+    let u = |h: &str| format!("https://{h}.example/abc{}end", "z".repeat(600));
+    assert!(a.is_match(&u("a")));
+    assert!(b.is_match(&u("b")));
+    assert_eq!(
+        cache_stats().0,
+        1,
+        "cap below one entry keeps only the newest"
+    );
+    assert!(a.is_match(&u("a")), "still correct after eviction");
+    assert_eq!((a.compiles(), b.compiles()), (2, 1));
+    set_cache_cap(24 << 20);
+}
+
+// ---- every loop spends the shared allowance: engine runs are bounded by it, not by the input ----
+
+#[test]
+fn url_sites_have_a_lower_step_limit_than_body_sites() {
+    // The smallest exponential input that gives up, for each limit: the body limit is 10x the
+    // URL one, so it holds out for longer inputs.
+    let first_trip = |f: JsFlags| {
+        let re = JsRegex::new(r"^(a|a)+\1b", f).unwrap();
+        (4..40)
+            .find(|n| {
+                let s = format!("{}cb", "a".repeat(*n));
+                re.try_match(&s, &mut Budget::new()).is_none()
+            })
+            .unwrap()
+    };
+    let (url, body) = (first_trip(flags()), first_trip(flags().body()));
+    assert!(url < body, "URL sites trip earlier: {url} vs {body}");
+    assert_eq!(flags().steps, SHORT_STEPS);
+    assert_eq!(flags().body().steps, FALLBACK_STEPS);
+}
+
+#[test]
+fn hls_segments_stop_spending_when_the_allowance_is_gone() {
+    let h = crate::hls::HlsPrune::parse(r"/^(a|a)+\1b/").unwrap();
+    let mut pl = String::from("#EXTM3U\n");
+    for _ in 0..200 {
+        pl.push_str(&format!("{}cb\n", "a".repeat(18)));
+    }
+    let mut b = Budget::limited(3);
+    let out = crate::hls::apply_hls_with(pl.as_bytes(), &[&h], &mut b);
+    assert!(matches!(out, Cow::Borrowed(_)), "nothing removed");
+    assert!(b.exhausted());
+    assert_eq!(h.engine_runs(), 3, "200 segments, 3 attempts");
+}
+
+#[test]
+fn html_text_checks_stop_spending_when_the_allowance_is_gone() {
+    let r = crate::parse::re_from(r"/^(a|a)+\1b/").unwrap();
+    let mut b = Budget::limited(2);
+    let hot = format!("{}cb", "a".repeat(18));
+    for _ in 0..100 {
+        assert!(!r.try_match(&hot, &mut b).unwrap_or(false));
+    }
+    assert_eq!(r.engine_runs(), 2);
+}
+
+#[test]
+fn removeparam_cookie_and_header_loops_share_the_allowance() {
+    // A benign input: every parameter would be a full engine run.
+    let rp = crate::removeparam::RemoveParam::parse(r"/^(a|a)+\1b/").unwrap();
+    let q: Vec<String> = (0..40).map(|_| "aaab".to_string()).collect();
+    let url = format!("https://x.test/p?{}", q.join("&"));
+    let mut b = Budget::limited(5);
+    assert_eq!(crate::removeparam::apply_with(&url, &[&rp], &mut b), None);
+    assert!(
+        b.exhausted(),
+        "gave up at the 6th parameter: the rule is absent"
+    );
+    // With room, the same rule removes every parameter.
+    let mut b = Budget::new();
+    assert_eq!(
+        crate::removeparam::apply_with(&url, &[&rp], &mut b).as_deref(),
+        Some("https://x.test/p")
+    );
+    // Cookies.
+    let c = crate::CookieSpec::parse(r"/^(a|a)+\1b/").unwrap();
+    let header: Vec<String> = (0..40).map(|_| "aaab=1".to_string()).collect();
+    let mut b = Budget::limited(4);
+    let _ = crate::filter_request_cookie_with(&header.join("; "), &[&c], &mut b);
+    assert!(b.exhausted());
+    // Headers: many values of one header.
+    let h = crate::HeaderMatch::parse(r"x-h:/^(a|a)+\1b/").unwrap();
+    let vals: Vec<(&str, &str)> = (0..40).map(|_| ("x-h", "aaab")).collect();
+    let mut b = Budget::limited(4);
+    assert!(
+        !h.matches_with(&vals, &mut b),
+        "gave up: the condition does not hold"
+    );
+    assert!(b.exhausted());
 }

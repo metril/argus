@@ -1,6 +1,6 @@
 //! Rule text -> typed rule.
 
-use crate::re::{JsFlags, JsRegex};
+use crate::re::{Budget, JsFlags, JsRegex};
 use filter_engine::formats::{split_cosmetic, split_options, ExtKind, ExtRule};
 
 use crate::cookie::CookieSpec;
@@ -153,6 +153,12 @@ impl HeaderMatch {
 
     /// Does any response header satisfy the condition?
     pub fn matches(&self, headers: &[(&str, &str)]) -> bool {
+        self.matches_with(headers, &mut Budget::new())
+    }
+
+    /// [`Self::matches`] spending the request's `budget`. A regex that gave up makes the whole
+    /// condition not hold, negated (`~name:/re/`) or not: the rule counts as absent.
+    pub fn matches_with(&self, headers: &[(&str, &str)], budget: &mut Budget) -> bool {
         let mut any = false;
         for (_, v) in headers
             .iter()
@@ -161,7 +167,10 @@ impl HeaderMatch {
             let m = match &self.cond {
                 HeaderCond::Present => true,
                 HeaderCond::Equals(e) => v.trim().eq_ignore_ascii_case(e),
-                HeaderCond::Regex(r) => r.is_match(v),
+                HeaderCond::Regex(r) => match r.try_match(v, budget) {
+                    Some(m) => m,
+                    None => return false,
+                },
             };
             any |= m;
         }
@@ -185,10 +194,11 @@ pub enum TextPred {
 }
 
 impl TextPred {
-    fn matches(&self, s: &str) -> bool {
+    /// `None`: the regex gave up.
+    fn matches_with(&self, s: &str, budget: &mut Budget) -> Option<bool> {
         match self {
-            Self::Contains(c) => s.contains(c.as_str()),
-            Self::Regex(r) => r.is_match(s),
+            Self::Contains(c) => Some(s.contains(c.as_str())),
+            Self::Regex(r) => r.try_match(s, budget),
         }
     }
 }
@@ -213,7 +223,15 @@ pub struct HtmlRemoval {
 impl HtmlRemoval {
     /// Do all text predicates match `content`?
     pub fn text_matches(&self, content: &str) -> bool {
-        self.text.iter().all(|p| p.matches(content))
+        self.text_matches_with(content, &mut Budget::new())
+    }
+
+    /// [`Self::text_matches`] spending the response's `budget` over all the elements the
+    /// rewriter tests. A predicate that gave up makes the element not match (it is kept).
+    pub fn text_matches_with(&self, content: &str, budget: &mut Budget) -> bool {
+        self.text
+            .iter()
+            .all(|p| p.matches_with(content, budget).unwrap_or(false))
     }
     /// Is an element of `len` bytes within the length bounds?
     pub fn length_ok(&self, len: usize) -> bool {
@@ -441,8 +459,11 @@ impl IpCond {
 #[derive(Debug, Clone)]
 pub(crate) struct NetMatch {
     pub pat: Pattern,
-    /// The pattern is on the backtracking engine: test it after the other conditions.
+    /// The pattern is a gated regex (size retry or backtracking): test it after the other
+    /// conditions.
     pub pat_last: bool,
+    /// Fewest bytes of URL the pattern can match in (0 unless gated).
+    pub min_url: u32,
     pub types: u16,
     pub party: Party,
     pub src: DomainSet,
@@ -462,8 +483,9 @@ impl NetMatch {
         (self.methods_in.is_empty() || self.methods_in.iter().any(|x| x.eq_ignore_ascii_case(m)))
             && !self.methods_out.iter().any(|x| x.eq_ignore_ascii_case(m))
     }
-    pub fn host_ok(&self, host: &str) -> bool {
-        self.to.matches(host) && !self.deny.iter().any(|d| host_is_or_under(host, d))
+    #[inline]
+    pub fn host_ok_cell(&self, host: &str, budget: &std::cell::RefCell<Budget>) -> bool {
+        self.to.matches_cell(host, budget) && !self.deny.iter().any(|d| host_is_or_under(host, d))
     }
 }
 
@@ -597,6 +619,11 @@ pub fn parse_rule(r: &ExtRule) -> Result<ParsedRule, RuleError> {
     } else {
         parse_network(raw)?
     };
+    if r.adguard {
+        if let Action::Replace(s) | Action::UrlTransform(s) = &mut rule.action {
+            s.set_adguard();
+        }
+    }
     rule.src_kind = r.kind;
     rule.list = r.list.clone();
     rule.trusted = r.trusted;
@@ -947,7 +974,8 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     };
     let pat = Pattern::parse(pat, match_case).map_err(unsupported_or_invalid)?;
     let net = NetMatch {
-        pat_last: pat.is_fallback(),
+        pat_last: pat.is_gated(),
+        min_url: u32::try_from(pat.min_len()).unwrap_or(u32::MAX),
         pat,
         types,
         party,
@@ -1017,7 +1045,8 @@ pub(crate) fn re_from(s: &str) -> Result<JsRegex, String> {
         src,
         JsFlags::new(1 << 20)
             .icase(fl.contains('i'))
-            .dotall(fl.contains('s')),
+            .dotall(fl.contains('s'))
+            .body(),
     )
     .map_err(|e| format!("unsupported regex: {e}"))
 }
@@ -1160,7 +1189,7 @@ fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
                         .join(".*")
                 );
                 out.text.push(TextPred::Regex(
-                    JsRegex::new(&re, JsFlags::new(10 << 20)).map_err(RuleError::Invalid)?,
+                    JsRegex::new(&re, JsFlags::new(10 << 20).body()).map_err(RuleError::Invalid)?,
                 ));
             }
             ("max-length", Some(v)) => {

@@ -100,6 +100,10 @@ pub struct ExtRule {
     /// the consumer; the build pipeline leaves it `false`.
     #[serde(default)]
     pub trusted: bool,
+    /// The source list is AdGuard's (an `adguard-` id or a forced AdGuard format): modifiers
+    /// whose two dialects differ are read the AdGuard way (`$replace` without `g` is global).
+    #[serde(default)]
+    pub adguard: bool,
 }
 
 impl ExtRule {
@@ -110,6 +114,7 @@ impl ExtRule {
             domains: abp::rule_domains(raw),
             list: String::new(),
             trusted: false,
+            adguard: false,
         }
     }
 }

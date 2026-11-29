@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::headers::{find, HeaderEdit};
-use crate::hls::{apply_hls, HlsPrune, MAX_HLS_BYTES};
+use crate::hls::{apply_hls_with, HlsPrune, MAX_HLS_BYTES};
 use crate::jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 use crate::parse::{HtmlRemoval, Injection};
 use crate::re::Budget;
@@ -181,7 +181,7 @@ impl BodyTransform<'_> {
             Self::Replace(s) => apply_replace_with(body, s, budget),
             Self::JsonPrune(s) => apply_jsonprune(body, s),
             Self::XmlPrune(s) => apply_xmlprune(body, s),
-            Self::Hls(s) => apply_hls(body, s),
+            Self::Hls(s) => apply_hls_with(body, s, budget),
         }
     }
 }

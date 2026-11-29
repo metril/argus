@@ -73,7 +73,11 @@ fn rule(raw: &str) -> ExtRule {
     r
 }
 
+/// Serialises the measurements: the counter is process-wide.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn held(raws: &[&str]) -> i64 {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let rules: Vec<ExtRule> = raws.iter().map(|r| rule(r)).collect();
     let before = LIVE.load(Relaxed);
     let idx = ExtIndex::build(&rules);
@@ -85,7 +89,7 @@ fn held(raws: &[&str]) -> i64 {
 
 #[test]
 #[ignore]
-fn compiled_size_of_the_real_rules() {
+fn resident_size_of_the_real_rules() {
     let base = held(&["||a.example^$script"]);
     println!("MEM baseline one plain rule {base} B");
     let mut size_total = 0;
@@ -104,6 +108,29 @@ fn compiled_size_of_the_real_rules() {
             fb_total += b
         }
     }
+    let t = std::time::Instant::now();
     let all = held(&REAL) - base;
-    println!("MEM tier2 (7) {size_total} B, tier3 (31) {fb_total} B, all 38 in one index {all} B");
+    println!(
+        "MEM build of all 38 rules (parse, validate, compile the small ones): {:?}",
+        t.elapsed()
+    );
+    println!(
+        "MEM tier2 (7) {size_total} B, tier3 (31) {fb_total} B, all 38 in one index {all} B (cache {:?})",
+        cache_stats()
+    );
+}
+
+#[test]
+fn the_38_rules_are_nearly_free_until_a_request_reaches_them() {
+    // Before the lazy cache these held 26.7 MB (13.6 MB for `[\w\W]{14000}` alone).
+    let base = held(&["||a.example^$script"]);
+    let all = held(&REAL) - base;
+    assert!(
+        all < 3 << 20,
+        "all 38 rules hold {all} B right after the build"
+    );
+    assert_eq!(cache_stats(), (0, 0));
+    // The five over-256-KiB ones hold (almost) nothing: the 2.8 MB `.{500,2000}` replace rule.
+    let one = held(&[REAL[25]]) - base;
+    assert!(one < 100 << 10, "rule 25 holds {one} B");
 }

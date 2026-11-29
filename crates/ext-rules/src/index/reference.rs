@@ -4,6 +4,7 @@
 #![allow(clippy::all, unused_variables)]
 
 use super::*;
+use crate::cookie::{apply_set_cookie_traced, filter_request_cookie, removed_request_cookies};
 
 /// The old index layout: every network rule in the host / source / token / generic buckets.
 #[derive(Default)]
