@@ -84,6 +84,13 @@ fn gen_rule(r: &mut StdRng) -> String {
         5 => "/banner\\d*\\.png/".to_string(),
         6 => "/^https?:\\/\\/[a-z]+\\.ads\\./".to_string(),
         7 => "track".to_string(),
+        // A tenth of the pattern-less slots: patterns on the backtracking engine (look-ahead,
+        // look-behind, back-reference).
+        _ if r.gen_bool(0.1) => match r.gen_range(0..3) {
+            0 => "/^https?:\\/\\/[a-z.]+\\/(?=ads|track)[a-z]+/".to_string(),
+            1 => "/\\/([a-z]+)\\/\\1/".to_string(),
+            _ => format!("/^https?:\\/\\/(?!{host})[a-z.]+\\.(?:com|net)\\//"),
+        },
         _ => String::new(),
     };
     let mut opts: Vec<String> = Vec::new();
@@ -273,6 +280,11 @@ fn synthetic_rules(
             "$cookie=theme,domain=site.*",
             "$cookie=fr,method=post",
             "$cookie=track,to=ads.net",
+            r"/^https?:\/\/[a-z]{3,}\.com\/(?=ads)[a-z]+\/[a-z.]+$/$to=com,third-party",
+            r"@@/^https?:\/\/(?!sub)[a-z.]+\.net\/ads\//$to=net",
+            r"/\/a\/(?:b\/)(?<=b\/)c\./$image",
+            r"/^https?:\/\/(?:[a-z]+\.)?([a-z]+)\.[a-z]+\/.*\1/$to=co|org",
+            r"/(?<!x)banner\.png$/$script,image,important",
             "$cookie=a,badfilter",
             "$cookie=a",
             "$cookie=b",
@@ -721,6 +733,8 @@ fn synthetic_rules_decide_like_the_reference() {
         run(&mut h, seed, 300, &strings(HOSTS), &strings(PATHS), &names);
         total += h.compared;
         nontrivial += h.nontrivial;
+        // rules on the backtracking engine take part (otherwise nothing is proved about them)
+        assert!(h.idx.fallbacks.len() >= 5, "{}", h.idx.fallbacks.len());
         // the map is used (otherwise the test proves nothing about it)
         assert!(!h.idx.req.cookie.is_empty() && !h.idx.resp.cookie.is_empty());
     }

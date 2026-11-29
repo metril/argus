@@ -2,7 +2,7 @@
 //! engine cannot express: regex, negated and bare. Untouched parameters keep their exact bytes
 //! and order; the fragment is preserved.
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{JsFlags, JsRegex};
 
 /// Compiled-regex size cap (bytes) so a list cannot allocate unbounded automata.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -14,7 +14,7 @@ enum Matcher {
     /// Plain parameter name (compared decoded, case-sensitive like uBO).
     Name(String),
     /// `/regex/[i]`, tested against `name=value`.
-    Regex(Regex),
+    Regex(JsRegex),
 }
 
 /// One parsed `$removeparam` modifier.
@@ -52,10 +52,7 @@ impl RemoveParam {
             if re.is_empty() {
                 return Err("empty regex".into());
             }
-            let re = RegexBuilder::new(re)
-                .size_limit(REGEX_SIZE_LIMIT)
-                .case_insensitive(icase)
-                .build()
+            let re = JsRegex::new(re, JsFlags::new(REGEX_SIZE_LIMIT).icase(icase))
                 .map_err(|e| format!("regex: {e}"))?;
             return Ok(Self {
                 matcher: Matcher::Regex(re),
@@ -225,7 +222,7 @@ mod tests {
     #[test]
     fn parse_errors() {
         assert!(RemoveParam::parse("~").is_err());
-        assert!(RemoveParam::parse("/(?=a)/").is_err());
+        assert!(RemoveParam::parse("/(?<=a+)b/").is_err());
         // Not `/.../[i]`: a plain name.
         assert!(matches!(
             RemoveParam::parse("/a/g").unwrap().matcher,

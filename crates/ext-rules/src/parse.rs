@@ -1,7 +1,7 @@
 //! Rule text -> typed rule.
 
+use crate::re::{JsFlags, JsRegex};
 use filter_engine::formats::{split_cosmetic, split_options, ExtKind, ExtRule};
-use regex::{Regex, RegexBuilder};
 
 use crate::cookie::CookieSpec;
 use crate::headers::is_removable_header;
@@ -109,7 +109,7 @@ pub struct HeaderMatch {
 enum HeaderCond {
     Present,
     Equals(String),
-    Regex(Regex),
+    Regex(JsRegex),
 }
 
 impl HeaderMatch {
@@ -137,10 +137,7 @@ impl HeaderMatch {
                 .and_then(|r| r.rfind('/').map(|i| (&r[..i], &r[i + 1..])))
             {
                 Some((re, fl)) => HeaderCond::Regex(
-                    RegexBuilder::new(re)
-                        .case_insensitive(fl.contains('i'))
-                        .size_limit(1 << 20)
-                        .build()
+                    JsRegex::new(re, JsFlags::new(1 << 20).icase(fl.contains('i')))
                         .map_err(|e| format!("unsupported regex: {e}"))?,
                 ),
                 None => HeaderCond::Equals(x.to_string()),
@@ -184,7 +181,7 @@ pub const DEFAULT_MAX_ELEMENT_LEN: usize = 8192;
 #[derive(Debug, Clone)]
 pub enum TextPred {
     Contains(String),
-    Regex(Regex),
+    Regex(JsRegex),
 }
 
 impl TextPred {
@@ -382,7 +379,7 @@ pub(crate) enum IpCond {
     Exact(IpAddr),
     /// `1.2.*`: textual prefix.
     Prefix(String),
-    Regex(regex::Regex),
+    Regex(JsRegex),
     /// `lan`: private / link-local / unique-local ranges.
     Lan,
     Loopback,
@@ -444,6 +441,8 @@ impl IpCond {
 #[derive(Debug, Clone)]
 pub(crate) struct NetMatch {
     pub pat: Pattern,
+    /// The pattern is on the backtracking engine: test it after the other conditions.
+    pub pat_last: bool,
     pub types: u16,
     pub party: Party,
     pub src: DomainSet,
@@ -948,6 +947,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     };
     let pat = Pattern::parse(pat, match_case).map_err(unsupported_or_invalid)?;
     let net = NetMatch {
+        pat_last: pat.is_fallback(),
         pat,
         types,
         party,
@@ -1005,7 +1005,7 @@ fn split_top(s: &str, sep: char) -> Vec<&str> {
     out
 }
 
-fn re_from(s: &str) -> Result<Regex, String> {
+pub(crate) fn re_from(s: &str) -> Result<JsRegex, String> {
     let (src, fl) = match s
         .strip_prefix('/')
         .and_then(|r| r.rfind('/').map(|i| (&r[..i], &r[i + 1..])))
@@ -1013,12 +1013,13 @@ fn re_from(s: &str) -> Result<Regex, String> {
         Some(x) => x,
         None => return Err("not a regex".into()),
     };
-    RegexBuilder::new(src)
-        .case_insensitive(fl.contains('i'))
-        .dot_matches_new_line(fl.contains('s'))
-        .size_limit(1 << 20)
-        .build()
-        .map_err(|e| format!("unsupported regex: {e}"))
+    JsRegex::new(
+        src,
+        JsFlags::new(1 << 20)
+            .icase(fl.contains('i'))
+            .dotall(fl.contains('s')),
+    )
+    .map_err(|e| format!("unsupported regex: {e}"))
 }
 
 /// uBO `script:has-text(...)`-style selector -> CSS + text predicates.
@@ -1159,7 +1160,7 @@ fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
                         .join(".*")
                 );
                 out.text.push(TextPred::Regex(
-                    Regex::new(&re).map_err(|e| RuleError::Invalid(e.to_string()))?,
+                    JsRegex::new(&re, JsFlags::new(10 << 20)).map_err(RuleError::Invalid)?,
                 ));
             }
             ("max-length", Some(v)) => {
@@ -1469,7 +1470,7 @@ mod tests {
             Err(RuleError::Unsupported(_))
         ));
         assert!(matches!(
-            p("||a^$replace=/(?=x)/y/"),
+            p("||a^$replace=/(?<=x+)y/z/"),
             Err(RuleError::Unsupported(_))
         ));
         assert!(matches!(

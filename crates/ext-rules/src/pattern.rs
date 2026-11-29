@@ -6,7 +6,7 @@
 //! end of the address; `||` anchors at a hostname label start; `|` anchors at either end; matching
 //! is case-insensitive unless `$match-case`.
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{JsFlags, JsRegex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Anchor {
@@ -25,7 +25,7 @@ enum Tok {
 pub(crate) enum Pattern {
     Any,
     Glob(Glob),
-    Regex(Regex),
+    Regex(JsRegex),
 }
 
 #[derive(Debug, Clone)]
@@ -43,12 +43,23 @@ fn is_sep(c: u8) -> bool {
 }
 
 impl Pattern {
+    /// Cheap necessary condition for a match (false proves there is none); only a backtracking
+    /// regex says no here.
+    pub fn may_match(&self, url: &str) -> bool {
+        match self {
+            Pattern::Regex(r) => r.may_match(url),
+            _ => true,
+        }
+    }
+
+    /// A regex on the backtracking engine: costly enough that cheaper conditions go first.
+    pub fn is_fallback(&self) -> bool {
+        matches!(self, Pattern::Regex(r) if r.is_fallback())
+    }
+
     pub fn parse(p: &str, match_case: bool) -> Result<Pattern, String> {
         if p.len() > 2 && p.starts_with('/') && p.ends_with('/') {
-            let re = RegexBuilder::new(&p[1..p.len() - 1])
-                .case_insensitive(!match_case)
-                .size_limit(1 << 20)
-                .build()
+            let re = JsRegex::new(&p[1..p.len() - 1], JsFlags::new(1 << 20).icase(!match_case))
                 .map_err(|e| format!("unsupported regex pattern: {e}"))?;
             return Ok(Pattern::Regex(re));
         }

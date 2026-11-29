@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{JsFlags, JsRegex};
 
 /// Fx-style hasher: fast for short strings and integer keys. Keys are rule-derived; request data
 /// is only ever probed, never inserted, so hash flooding is not a concern.
@@ -99,8 +99,8 @@ fn regex_end(b: &[u8], start: usize) -> Option<usize> {
 
 /// Compile a `/regex/flags` literal (flags: `i`, `s`). `force_ci` makes it case-insensitive
 /// (hostnames). Every failure message contains "unsupported" so callers report the rule as
-/// unsupported: the `regex` crate has no look-around or back-references.
-pub(crate) fn compile_slash_regex(lit: &str, force_ci: bool) -> Result<Regex, String> {
+/// unsupported.
+pub(crate) fn compile_slash_regex(lit: &str, force_ci: bool) -> Result<JsRegex, String> {
     let lit = lit.trim();
     let end = lit
         .starts_with('/')
@@ -115,23 +115,20 @@ pub(crate) fn compile_slash_regex(lit: &str, force_ci: bool) -> Result<Regex, St
     if !flags.bytes().all(|c| matches!(c, b'i' | b's')) {
         return Err(format!("unsupported regex flags `{flags}`"));
     }
-    RegexBuilder::new(src)
-        .case_insensitive(force_ci || flags.contains('i'))
-        .dot_matches_new_line(flags.contains('s'))
-        .size_limit(REGEX_SIZE_LIMIT)
-        .build()
-        .map_err(|e| {
-            let msg = e.to_string();
-            let first = msg.lines().last().unwrap_or("").trim().to_string();
-            let what = if msg.contains("look-around") || msg.contains("backreferences") {
-                "look-around and back-references are not supported"
-            } else if msg.contains("size limit") {
-                "pattern too large"
-            } else {
-                "pattern does not compile"
-            };
-            format!("unsupported regex ({what}): {first}")
-        })
+    JsRegex::new(
+        src,
+        JsFlags::new(REGEX_SIZE_LIMIT)
+            .icase(force_ci || flags.contains('i'))
+            .dotall(flags.contains('s')),
+    )
+    .map_err(|msg| {
+        let first = msg.lines().last().unwrap_or("").trim().to_string();
+        if msg.starts_with("Its regular expression") {
+            format!("unsupported regex: {first}")
+        } else {
+            format!("unsupported regex (pattern does not compile): {first}")
+        }
+    })
 }
 
 /// Split `list` on `sep`, keeping `/regex/flags` items (optionally `~`-prefixed) whole, so a
@@ -188,7 +185,7 @@ pub(crate) fn host_is_or_under(host: &str, d: &str) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct HostRe {
     src: Box<str>,
-    re: Regex,
+    re: JsRegex,
 }
 
 impl PartialEq for HostRe {
@@ -358,7 +355,7 @@ mod tests {
         assert!(d.bucket_keys().is_none());
         let d = DomainSet::parse(r"/^a\.(b|c)\.com$/|x.org", '|').unwrap();
         assert!(d.matches("a.c.com") && d.matches("x.org") && !d.matches("a.d.com"));
-        for bad in [r"/(?=x)/", r"/(a)\1/", "/(/", "/x"] {
+        for bad in [r"/(?<=x+)y/", r"/(a)\2/", "/(/", "/x"] {
             let e = DomainSet::parse(bad, ',').unwrap_err();
             assert!(e.contains("unsupported"), "{bad}: {e}");
         }

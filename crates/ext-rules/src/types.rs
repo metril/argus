@@ -6,7 +6,8 @@ use crate::headers::{find, HeaderEdit};
 use crate::hls::{apply_hls, HlsPrune, MAX_HLS_BYTES};
 use crate::jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 use crate::parse::{HtmlRemoval, Injection};
-use crate::replace::{apply_replace, ReplaceSpec, MAX_REPLACE_BYTES};
+use crate::re::Budget;
+use crate::replace::{apply_replace_with, ReplaceSpec, MAX_REPLACE_BYTES};
 use crate::xmlprune::{apply_xmlprune, XmlPrune, MAX_XML_BYTES};
 
 /// Index of an active rule inside an [`crate::ExtIndex`].
@@ -172,8 +173,12 @@ impl BodyTransform<'_> {
         }
     }
     pub fn apply<'b>(&self, body: &'b [u8]) -> Cow<'b, [u8]> {
+        self.apply_with(body, &mut Budget::new())
+    }
+    /// [`Self::apply`] sharing the response's backtracking budget between its rules.
+    pub fn apply_with<'b>(&self, body: &'b [u8], budget: &mut Budget) -> Cow<'b, [u8]> {
         match self {
-            Self::Replace(s) => apply_replace(body, s),
+            Self::Replace(s) => apply_replace_with(body, s, budget),
             Self::JsonPrune(s) => apply_jsonprune(body, s),
             Self::XmlPrune(s) => apply_xmlprune(body, s),
             Self::Hls(s) => apply_hls(body, s),
@@ -247,8 +252,9 @@ impl ResponsePlan<'_> {
     /// Apply all body transforms in order. Borrowed when nothing changed.
     pub fn apply_body<'b>(&self, body: &'b [u8]) -> Cow<'b, [u8]> {
         let mut cur = Cow::Borrowed(body);
+        let mut budget = Budget::new();
         for t in &self.body {
-            if let Cow::Owned(v) = t.apply(&cur) {
+            if let Cow::Owned(v) = t.apply_with(&cur, &mut budget) {
                 cur = Cow::Owned(v);
             }
         }

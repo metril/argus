@@ -7,7 +7,7 @@
 //! there), `-base64`, `-safebase64`, `-uricomponent`, `-blocked` (flag: also apply to requests
 //! that are blocked). An unsupported or failing step aborts: no redirection.
 
-use regex::Regex;
+use crate::re::JsRegex;
 
 use crate::util::{compile_slash_regex, host_range, split_items};
 
@@ -16,7 +16,7 @@ enum Step {
     Query(String),
     ParamName(usize),
     Hash,
-    Regex(Regex),
+    Regex(JsRegex),
     PrependHttps,
     Base64,
     SafeBase64,
@@ -139,7 +139,7 @@ impl UrlSkip {
                     .and_then(|(_, v)| pct_decode(v, true))?,
                 Step::ParamName(i) => pct_decode(query_pairs(&cur).get(i - 1)?.0, true)?,
                 Step::Hash => cur.split_once('#')?.1.to_string(),
-                Step::Regex(r) => r.captures(&cur)?.get(1)?.as_str().to_string(),
+                Step::Regex(r) => r.group(&cur, 1)?,
                 Step::PrependHttps => {
                     if cur.starts_with("http://") || cur.starts_with("https://") {
                         cur
@@ -245,7 +245,7 @@ mod tests {
         assert!(UrlSkip::parse("?url -nope")
             .unwrap_err()
             .contains("unsupported"));
-        assert!(UrlSkip::parse("/(?=x)/")
+        assert!(UrlSkip::parse("/(?<=x+)y/")
             .unwrap_err()
             .contains("unsupported"));
         assert!(UrlSkip::parse("").is_err());

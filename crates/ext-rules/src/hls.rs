@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{JsFlags, JsRegex};
 
 pub const MAX_HLS_BYTES: usize = 2 * 1024 * 1024;
 
@@ -17,7 +17,7 @@ pub const MAX_HLS_BYTES: usize = 2 * 1024 * 1024;
 pub struct HlsPrune {
     /// The option value as written.
     pub value: String,
-    re: Regex,
+    re: JsRegex,
 }
 
 impl HlsPrune {
@@ -33,18 +33,17 @@ impl HlsPrune {
             Some((s, f)) if !s.is_empty() => (s.replace("\\/", "/"), f),
             _ => (regex::escape(v), ""),
         };
-        let mut b = RegexBuilder::new(&src);
-        b.size_limit(1 << 20);
+        let mut fl = JsFlags::new(1 << 20);
         for f in flags.chars() {
             match f {
-                'i' => b.case_insensitive(true),
-                's' => b.dot_matches_new_line(true),
-                'm' => b.multi_line(true),
-                'g' => &mut b,
+                'i' => fl = fl.icase(true),
+                's' => fl = fl.dotall(true),
+                'm' => fl = fl.multiline(true),
+                'g' => {}
                 o => return Err(format!("unknown regex flag `{o}`")),
-            };
+            }
         }
-        let re = b.build().map_err(|e| format!("unsupported regex: {e}"))?;
+        let re = JsRegex::new(&src, fl).map_err(|e| format!("unsupported regex: {e}"))?;
         Ok(Self {
             value: value.to_string(),
             re,

@@ -400,11 +400,13 @@ impl crate::rewrite::BodyTransform for ExtBody {
         let idx = self.generation.aux::<ExtIndex>()?;
         let mut cur: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(body);
         let mut changed = false;
+        // One allowance of backtracking-regex work for the whole response, over all its rules.
+        let mut budget = ext_rules::Budget::new();
         for t in idx.body_transforms_for(&self.ids) {
             if cur.len() > t.limit() {
                 continue;
             }
-            if let std::borrow::Cow::Owned(v) = t.apply(&cur) {
+            if let std::borrow::Cow::Owned(v) = t.apply_with(&cur, &mut budget) {
                 cur = std::borrow::Cow::Owned(v);
                 changed = true;
             }

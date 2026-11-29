@@ -372,9 +372,10 @@ impl<'a> Ctx<'a> {
                 .is_none_or(|c| self.ip_any || self.ip.is_some_and(|ip| c.matches(ip)))
             && (!n.popup || self.popup)
             && n.method_ok(self.method)
-            && n.pat.matches(self.url, self.hr)
+            && (n.pat_last || n.pat.matches(self.url, self.hr))
             && (n.src.is_unrestricted() || n.src.matches(&self.src_host))
             && ((n.to.is_unrestricted() && n.deny.is_empty()) || n.host_ok(&self.host))
+            && (!n.pat_last || n.pat.may_match(self.url))
             && match n.party {
                 Party::Any => true,
                 Party::Third => self.third_party(),
@@ -382,6 +383,9 @@ impl<'a> Ctx<'a> {
                 Party::StrictFirst => self.host == self.src_host,
                 Party::StrictThird => self.has_source && self.host != self.src_host,
             }
+            // A backtracking regex runs only for requests every other condition (and its own
+            // linear prefilter) accepted.
+            && (!n.pat_last || n.pat.matches(self.url, self.hr))
     }
 }
 
@@ -415,6 +419,28 @@ pub struct ExtIndex {
     /// as not enforced while the origin address is unknown (see [`set_origin_ip_unknown`]).
     ip_ids: Vec<usize>,
     ip_blind: RuleState,
+    /// Rules with a pattern on the backtracking engine, in input order.
+    fallbacks: Vec<FbRule>,
+}
+
+/// A rule that runs on the backtracking regex engine, and how often its matches were given up.
+struct FbRule {
+    /// Input rule index (as handed to `build_with`).
+    ri: usize,
+    raw: String,
+    list: String,
+    trips: Vec<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    /// Trips already handed out by [`ExtIndex::drain_regex_trips`].
+    reported: std::sync::atomic::AtomicU32,
+}
+
+impl FbRule {
+    fn total(&self) -> u32 {
+        self.trips
+            .iter()
+            .map(|t| t.load(std::sync::atomic::Ordering::Relaxed))
+            .fold(0, u32::saturating_add)
+    }
 }
 
 impl std::fmt::Debug for ExtIndex {
@@ -438,12 +464,23 @@ impl ExtIndex {
         };
         let mut parsed: Vec<(usize, ParsedRule)> = Vec::with_capacity(rules.len());
         let mut states: Vec<RuleState> = vec![RuleState::Active; rules.len()];
+        let mut fallbacks: Vec<FbRule> = Vec::new();
         for (ri, r) in rules.iter().enumerate() {
             let k = stats
                 .per_kind
                 .entry(r.kind.as_str().to_string())
                 .or_default();
-            match parse_rule(r) {
+            let (parsed_rule, fb) = crate::re::collecting(|| parse_rule(r));
+            if !fb.is_empty() {
+                fallbacks.push(FbRule {
+                    ri,
+                    raw: r.raw.clone(),
+                    list: r.list.clone(),
+                    trips: fb,
+                    reported: Default::default(),
+                });
+            }
+            match parsed_rule {
                 Ok(mut p) => {
                     k.parsed += 1;
                     if opts.trusted_lists.contains(&p.list) {
@@ -503,6 +540,7 @@ impl ExtIndex {
             states: Vec::new(),
             ip_ids: Vec::new(),
             ip_blind: RuleState::NotEnforced(IP_BLIND_WHY.to_string()),
+            fallbacks,
         };
         for (ri, p) in parsed {
             let k = stats
@@ -677,6 +715,27 @@ impl ExtIndex {
                 && matches!(r.action, Action::Disable { .. })
         })
     }
+    /// For input rule `i`: `("backtracking", times a match was given up)` when one of its
+    /// regular expressions runs on the backtracking engine (look-around, back-references).
+    pub fn regex_info(&self, i: usize) -> Option<(&'static str, u32)> {
+        let k = self.fallbacks.binary_search_by_key(&i, |f| f.ri).ok()?;
+        Some(("backtracking", self.fallbacks[k].total()))
+    }
+
+    /// Rules whose backtracking regex gave up a match since the last call, as
+    /// `(rule text, list id, new trips)`. The hot path only counts; a caller logs on a timer.
+    pub fn drain_regex_trips(&self) -> Vec<(String, String, u32)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.fallbacks
+            .iter()
+            .filter_map(|f| {
+                let now = f.total();
+                let n = now.saturating_sub(f.reported.swap(now, Relaxed));
+                (n > 0).then(|| (f.raw.clone(), f.list.clone(), n))
+            })
+            .collect()
+    }
+
     pub fn stats(&self) -> &ExtStats {
         &self.stats
     }

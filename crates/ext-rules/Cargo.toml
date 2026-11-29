@@ -11,6 +11,7 @@ description = "Pure parser, index and evaluator for extended (uBO/AdGuard) filte
 filter-engine = { path = "../filter-engine", default-features = false }
 adblock = { workspace = true }
 regex = { workspace = true }
+fancy-regex = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]

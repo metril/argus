@@ -950,6 +950,14 @@ pub struct ExtRuleResponse {
     /// Why the rule is unsupported / invalid.
     #[serde(default)]
     pub reason: Option<String>,
+    /// `backtracking` when a pattern of the rule uses look-around or a back-reference and runs
+    /// on the step-limited engine; absent for ordinary rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex_engine: Option<String>,
+    /// How often a match of this rule was given up at the step limit since the build (that match
+    /// counted as "no match"). Present with `regex_engine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_trips: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------

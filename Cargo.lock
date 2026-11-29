@@ -1943,6 +1943,7 @@ version = "0.13.0"
 dependencies = [
  "adblock",
  "criterion",
+ "fancy-regex",
  "filter-engine",
  "rand 0.8.6",
  "regex",

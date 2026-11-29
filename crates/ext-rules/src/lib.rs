@@ -26,6 +26,7 @@ mod location;
 mod parse;
 mod pattern;
 mod permissions;
+mod re;
 /// Merge `Permissions-Policy` headers restrictively (never widening the site's own).
 pub use permissions::merge as merge_permissions_policy;
 mod removeparam;
@@ -53,8 +54,11 @@ pub use parse::{
     parse_rule, target, Action, HeaderMatch, HtmlRemoval, Injection, ParsedRule, RuleError,
     TextPred, DEFAULT_MAX_ELEMENT_LEN,
 };
+pub use re::Budget;
 pub use removeparam::{apply as apply_removeparam, restore_exempt, RemoveParam};
-pub use replace::{apply_replace, is_textual_content_type, ReplaceSpec, MAX_REPLACE_BYTES};
+pub use replace::{
+    apply_replace, apply_replace_with, is_textual_content_type, ReplaceSpec, MAX_REPLACE_BYTES,
+};
 pub use style::is_safe_style;
 pub use types::{
     BodyTransform, CookieTouch, RequestDecision, RequestInfo, ResourceType, ResponseInfo,

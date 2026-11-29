@@ -543,7 +543,7 @@ fn untrusted_code_rules_are_dropped_and_counted() {
 fn stats_and_errors() {
     let rules = vec![
         ExtRule::new(ExtKind::Replace, "||a^$replace=/x/y/"),
-        ExtRule::new(ExtKind::Replace, "||a^$replace=/(?=x)/y/"),
+        ExtRule::new(ExtKind::Replace, "||a^$replace=/(?<=x+)y/z/"),
         ExtRule::new(ExtKind::Replace, "||a^$replace"),
         ExtRule::new(ExtKind::Method, "||a^$method=get,app=x.exe"),
         ExtRule::new(ExtKind::RemoveHeader, "||a^$removeheader=content-length"),
@@ -561,7 +561,7 @@ fn stats_and_errors() {
     assert_eq!(s.per_kind["method"].unsupported, 1);
     assert_eq!(s.per_kind["removeheader"].parse_errors, 1);
     assert_eq!(s.issues.len(), 4);
-    assert!(s.issues[0].reason.contains("look-around"));
+    assert!(s.issues[0].reason.contains("neither regex engine"));
     let o = BuildOptions {
         max_issues: 1,
         ..Default::default()

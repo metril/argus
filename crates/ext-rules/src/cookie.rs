@@ -9,13 +9,13 @@
 //!   rules do not touch the request. From untrusted lists only tightening is applied.
 //! * `@@...$cookie[=value]` exceptions disable all cookie rules / the rule with the same value.
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{JsFlags, JsRegex};
 
 #[derive(Debug, Clone)]
 pub enum CookieName {
     Any,
     Exact(String),
-    Regex(Regex),
+    Regex(JsRegex),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +66,10 @@ impl CookieSpec {
             .strip_prefix('/')
             .and_then(|r| r.rfind('/').map(|i| (&r[..i], &r[i + 1..])))
         {
-            let mut b = RegexBuilder::new(r.0);
-            b.size_limit(1 << 20).case_insensitive(r.1.contains('i'));
-            CookieName::Regex(b.build().map_err(|e| format!("unsupported regex: {e}"))?)
+            CookieName::Regex(
+                JsRegex::new(r.0, JsFlags::new(1 << 20).icase(r.1.contains('i')))
+                    .map_err(|e| format!("unsupported regex: {e}"))?,
+            )
         } else {
             CookieName::Exact(head.to_string())
         };

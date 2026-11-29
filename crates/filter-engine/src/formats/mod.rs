@@ -31,7 +31,7 @@ pub use iplist::{IpRange, IpSet};
 /// Bumped whenever conversion output could change for the same input, or what a build stores per
 /// list changes (row counts, extended-rule states): it is part of the persisted engine's cache
 /// key, so a bump makes the first start after an upgrade rebuild instead of loading stale figures.
-pub const CONVERTER_VERSION: u32 = 8;
+pub const CONVERTER_VERSION: u32 = 9;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;
