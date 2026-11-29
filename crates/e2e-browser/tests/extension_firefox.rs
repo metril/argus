@@ -731,6 +731,7 @@ async fn popfix_firefox(group: popfix::Group) {
         popfix::Group::Switches => {
             popfix::noscript_content_revealed(&mut d, &argus, &origin).await;
             popfix::no_scripting_stops_every_script(&mut d, &argus, &origin).await;
+            popfix::no_scripting_survives_a_304(&mut d, &argus, &origin).await;
         }
     }
 

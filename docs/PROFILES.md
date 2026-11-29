@@ -111,14 +111,27 @@ An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `
   `application/reports+json`) are blocked. As in uBO the switch is looked up by the report's own
   host, not the page's.
 
-A switch is judged by the page of the tab: the top-level page when the proxy has seen it, else
-the request's own `Referer`, so a frame inside a frame follows the tab. A fully qualified name
+A switch is judged by the page of the tab. The proxy sees no tab, so it judges a request by its
+own source page (`Referer`, `Origin` or the stylesheet's page) and by the top-level pages it has
+recorded for that page's frames, and a switch is on when it is on for any of them: a recorded top
+page can impose a switch, never lift the source page's own. A frame document is recorded per
+device with the top page of the navigation that led to it; a frame never repoints a page a
+top-level navigation recorded, and the same embed open in two tabs (a video player) keeps both
+tops (up to four). When two tabs disagree, the switch is on for that embed in both. A device's
+frames cannot evict another device's. A fully qualified name
 (`example.com.`) is the same site as `example.com`. A document served under `no-scripting`,
 `no-remote-fonts` or `no-cosmetic-filtering` gets an entity tag that carries the set of those
 switches that apply, `Cache-Control: private, no-cache` (kept as `no-store` when the site says
 so) and no `Last-Modified` without a tag, and a conditional request made under another set is
 answered with the full page: a flip shows on the next load, and an unchanged page still costs
-only a `304`.
+only a `304`. The mark never leaves Argus: on every request type (fetch, XHR, prefetch, service
+worker) a marked tag is dropped from `If-None-Match` and `If-Range` (with `If-Modified-Since` and
+`Range`, so the origin sends a whole response) and restored in `If-Match`. A `304` for a document
+Argus shapes carries none of Argus's policy headers (the switch policy, `$csp`, the script
+policy's `Content-Security-Policy` and `Permissions-Policy`) and drops the origin's own
+`Content-Security-Policy`, `Content-Security-Policy-Report-Only` and, with a script policy,
+`Permissions-Policy` lines, because the browser merges a `304`'s headers into the stored response
+and the stored one already holds the right set.
 
 A site Argus is switched off for (the per-site "ad blocking off", or an `@@...$document`
 exception) is left alone by every switch. A flip is saved and live on the next request: the
@@ -128,9 +141,11 @@ switches costs one atomic read per request. Deleting a profile deletes its switc
 The API is `GET /my-rules/switches/site/{host}` and `PUT`/`DELETE
 /my-rules/switches/site/{host}/{switch}` (`PUT` body `{"on": true|false}`; `DELETE` puts the
 switch back to inheriting; hosts are lowercase, IDNs as punycode, no port or path). The
-extension's `rules:site` is enough for a real site (a full host name that is not a public
-suffix, or a full IPv4 address); `*`, a public suffix such as `com` or `co.uk` and an IPv4 prefix
-need `rules:write`. The audit entry names the site, the switch and its new state
+extension's `rules:site` is enough for a real site: a registrable domain or any subdomain of one,
+a full host name of at least two labels under a top-level name the public suffix list does not
+know (`router.lan`, `foo.internal`), `localhost`, or a full IPv4 address. `*`, a public suffix
+(`com`, `co.uk`, `github.io`), a bare label such as `lan`, `internal` or `intranet`, and an IPv4
+prefix need `rules:write`. The audit entry names the site, the switch and its new state
 (`example.com no-scripting=on`, `=off`, `=inherit`). Also `GET`/`PUT /my-rules/text` (uBO
 "My rules" text, import as merge or replace; dynamic filtering lines, URL rules and unsupported
 switches are reported as skipped; `behind-the-scene` lines are kept and never apply; at most

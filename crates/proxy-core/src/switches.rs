@@ -42,18 +42,20 @@ pub(crate) fn is_csp_report(method: &hyper::Method, headers: &HeaderMap) -> bool
 /// Switches that are on for a page, with the table they came from (for the log line).
 pub(crate) struct Hit {
     pub on: u8,
-    host: String,
+    /// The pages that contributed, each with the switches on for it.
+    hosts: Vec<(String, u8)>,
     table: Arc<SwitchTable>,
 }
 
 impl Hit {
     /// The rule text a block by `sw` is logged with: uBO's `no-scripting: example.com true`.
     pub fn rule(&self, sw: Switch) -> String {
-        format!(
-            "{}: {} true",
-            sw.name(),
-            self.table.scope_of(&self.host, sw)
-        )
+        let host = self
+            .hosts
+            .iter()
+            .find(|(_, on)| on & sw.bit() != 0)
+            .map_or("", |(h, _)| h.as_str());
+        format!("{}: {} true", sw.name(), self.table.scope_of(host, sw))
     }
 }
 
@@ -83,7 +85,43 @@ pub(crate) fn lookup(profile: &Profile, want: u8, eval_url: &str, trust_url: &st
     }
     Some(Hit {
         on,
-        host,
+        hosts: vec![(host, on)],
+        table: table.clone(),
+    })
+}
+
+/// Fail-closed evaluation over every page a request may belong to: its direct source page
+/// followed by the recorded top-level pages (see `PageTracker::tops_of`). A switch is on when it
+/// is on for any of them, and never off because of a recorded top: the proxy cannot tie a frame
+/// to one tab, so a lifted switch could be another site's doing. A page Argus is off for
+/// contributes nothing.
+pub(crate) fn lookup_pages(profile: &Profile, want: u8, pages: &[&str]) -> Option<Hit> {
+    let cell = profile.switches.as_ref()?;
+    let guard = cell.load();
+    let table = guard.as_ref()?;
+    if table.any_on() & want == 0 {
+        return None;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut hosts: Vec<(String, u8)> = Vec::new();
+    let mut on = 0u8;
+    for page in pages {
+        let raw = filter_engine::RequestMatcher::host_of(page);
+        let host = raw.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || seen.contains(&host) {
+            continue;
+        }
+        seen.push(host.clone());
+        cell.note_walk();
+        let here = table.eval(&host, want);
+        if here != 0 && !crate::filtering::urlskip_suppressed(profile, page) {
+            on |= here;
+            hosts.push((host, here));
+        }
+    }
+    (on != 0).then(|| Hit {
+        on,
+        hosts,
         table: table.clone(),
     })
 }
@@ -169,6 +207,41 @@ pub(crate) fn strip_conditionals(headers: &mut HeaderMap, mask: u8) {
             if mask != 0 {
                 headers.remove(IF_MODIFIED_SINCE);
             }
+        }
+    }
+}
+
+/// Keep the mark off the wire for every request, whatever its type: a `fetch`, XHR, prefetch or
+/// service-worker request for a document URL reuses the stored (marked) entry, and the mark
+/// would tell the origin that the user runs Argus and which switches are on. Marked tags in
+/// `If-Match` are restored to the origin's own tag. A marked tag in `If-None-Match` or `If-Range`
+/// cannot be answered by the origin (the stored body is Argus's, not the origin's), so the
+/// validators go with it (`If-None-Match` and `If-Modified-Since`; `If-Range` and `Range`) and
+/// the origin sends a whole, fresh response. Documents go through [`strip_conditionals`] first,
+/// which compares the mask.
+pub(crate) fn strip_marks(headers: &mut HeaderMap) {
+    use hyper::header::{HeaderValue, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE};
+    let marked = |v: &HeaderValue| {
+        v.to_str()
+            .map(|s| s.split(',').any(|t| unmark(t.trim()).1 != 0))
+            .unwrap_or(false)
+    };
+    if headers.get(IF_NONE_MATCH).is_some_and(marked) {
+        headers.remove(IF_NONE_MATCH);
+        headers.remove(IF_MODIFIED_SINCE);
+    }
+    if headers.get(IF_RANGE).is_some_and(marked) {
+        headers.remove(IF_RANGE);
+        headers.remove(RANGE);
+    }
+    let if_match = headers
+        .get(IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .filter(|l| l.contains(MARK))
+        .map(|l| l.split(',').map(|t| unmark(t.trim()).0).collect::<Vec<_>>());
+    if let Some(plain) = if_match {
+        if let Ok(v) = HeaderValue::from_str(&plain.join(", ")) {
+            headers.insert(IF_MATCH, v);
         }
     }
 }
@@ -396,5 +469,30 @@ mod tests {
         time("cell, no switch on (the usual profile)", &empty);
         time("switches on, none for this request type", &off);
         time("switches on, walk and hit", &on);
+    }
+
+    #[test]
+    fn marks_never_stay_on_conditional_headers() {
+        use hyper::header::HeaderValue as V;
+        let mut h = HeaderMap::new();
+        h.insert("if-none-match", V::from_static("W/\"a~argus3\", \"b\""));
+        h.insert(
+            "if-modified-since",
+            V::from_static("Sat, 01 Jan 2000 00:00:00 GMT"),
+        );
+        h.insert("if-match", V::from_static("W/\"a~argus3\", *"));
+        h.insert("if-range", V::from_static("W/\"a~argus3\""));
+        h.insert("range", V::from_static("bytes=0-1"));
+        strip_marks(&mut h);
+        assert!(h.get("if-none-match").is_none() && h.get("if-modified-since").is_none());
+        assert!(h.get("if-range").is_none() && h.get("range").is_none());
+        assert_eq!(h["if-match"], "W/\"a\", *");
+        // unmarked validators stay
+        let mut h = HeaderMap::new();
+        h.insert("if-none-match", V::from_static("\"b\""));
+        h.insert("range", V::from_static("bytes=0-1"));
+        strip_marks(&mut h);
+        assert_eq!(h["if-none-match"], "\"b\"");
+        assert!(h.get("range").is_some());
     }
 }

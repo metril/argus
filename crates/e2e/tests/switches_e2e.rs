@@ -802,3 +802,239 @@ e2e_test!(
         assert_eq!(csp(&r), vec!["script-src 'none'".to_string()]);
     }
 );
+
+/// A document that revalidates by entity tag and sends its own policies.
+fn policy_doc(env: &TestEnv) {
+    env.origin.route_fn("/d", |req| {
+        let inm = req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"));
+        if inm {
+            // the origin repeats its own (unadapted) policies on the 304
+            MockResponse::new(304, "")
+                .header("etag", "\"d1\"")
+                .header(
+                    "content-security-policy",
+                    "default-src *; frame-ancestors *",
+                )
+                .header("content-security-policy-report-only", "default-src 'none'")
+                .header("permissions-policy", "camera=*")
+        } else {
+            MockResponse::html(PAGE)
+                .header("etag", "\"d1\"")
+                .header("content-security-policy", "frame-ancestors 'self'")
+        }
+    });
+}
+
+e2e_test!(
+    a_304_for_a_document_changes_no_stored_policy,
+    rules = ["rw.test##.ad:has-text(zzz)"],
+    |env| {
+        let api = env.proxy.api().await;
+        policy_doc(&env);
+        flip(&api, H, "no-scripting", true).await;
+        let r = doc(&env, H, "/d").await;
+        let first = csp(&r);
+        let marked = header(&r, "etag");
+        assert!(marked.contains("~argus"), "{marked}");
+        assert!(
+            first.contains(&"frame-ancestors 'self'".to_string()),
+            "{first:?}"
+        );
+        // the browser revalidates: the origin answers 304 with its own policy lines
+        let r = env
+            .client()
+            .request(reqwest::Method::GET, &env.origin.https_url(H, "/d"))
+            .header("sec-fetch-dest", "document")
+            .header("accept", "text/html")
+            .header("if-none-match", &marked)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 304);
+        // nothing of ours, nothing of the origin's: the stored response keeps its own set
+        assert!(csp(&r).is_empty(), "{:?}", csp(&r));
+        assert!(r
+            .headers()
+            .get("content-security-policy-report-only")
+            .is_none());
+        // Argus does not touch Permissions-Policy unless the script policy merges into it
+        assert_eq!(header(&r, "permissions-policy"), "camera=*");
+        assert_eq!(header(&r, "etag"), marked);
+        // a frame request is treated the same
+        let r = env
+            .client()
+            .request(reqwest::Method::GET, &env.origin.https_url(H, "/d"))
+            .header("sec-fetch-dest", "iframe")
+            .header("referer", env.origin.https_url(H, "/p"))
+            .header("if-none-match", &marked)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 304);
+        assert!(csp(&r).is_empty(), "{:?}", csp(&r));
+        // a 304 for something that is not a document passes the origin's headers as before
+        let r = env
+            .client()
+            .request(reqwest::Method::GET, &env.origin.https_url(H, "/d"))
+            .header("sec-fetch-dest", "empty")
+            .header("if-none-match", "\"d1\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 304);
+        assert_eq!(csp(&r).len(), 1, "{:?}", csp(&r));
+    }
+);
+
+e2e_test!(
+    a_304_for_a_document_carries_no_csp_rule_header,
+    rules = ["||rw.test^$csp=img-src *"],
+    |env| {
+        policy_doc(&env);
+        let r = doc(&env, H, "/d").await;
+        assert!(csp(&r).contains(&"img-src *".to_string()), "{:?}", csp(&r));
+        let r = env
+            .client()
+            .request(reqwest::Method::GET, &env.origin.https_url(H, "/d"))
+            .header("sec-fetch-dest", "document")
+            .header("accept", "text/html")
+            .header("if-none-match", "W/\"d1\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 304);
+        assert!(csp(&r).is_empty(), "{:?}", csp(&r));
+    }
+);
+
+e2e_test!(the_etag_mark_never_reaches_the_origin, rules = [], |env| {
+    let api = env.proxy.api().await;
+    validated(&env);
+    flip(&api, H, "no-scripting", true).await;
+    let marked = header(&doc(&env, H, "/v").await, "etag");
+    assert!(marked.contains("~argus"));
+    // every request type, every conditional header
+    for dest in ["empty", "script", "style", "iframe", "document", "image"] {
+        let r = env
+            .client()
+            .request(reqwest::Method::GET, &env.origin.https_url(H, "/v"))
+            .header("sec-fetch-dest", dest)
+            .header("referer", env.origin.https_url(H, "/p"))
+            .header("if-none-match", format!("{marked}, \"other\""))
+            .header("if-match", &marked)
+            .header("if-range", &marked)
+            .header("range", "bytes=0-9")
+            .send()
+            .await;
+        drop(r);
+    }
+    let seen = env.origin.requests();
+    let to_v: Vec<_> = seen.iter().filter(|r| r.path() == "/v").collect();
+    assert!(to_v.len() >= 6, "{}", to_v.len());
+    for r in to_v {
+        for (k, v) in &r.headers {
+            assert!(!v.contains("~argus"), "{k}: {v}");
+        }
+    }
+    // a non-document request is never answered 304 from the marked tag: it gets a whole
+    // response
+    let r = env
+        .client()
+        .request(reqwest::Method::GET, &env.origin.https_url(H, "/v"))
+        .header("sec-fetch-dest", "empty")
+        .header("if-none-match", &marked)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+});
+
+e2e_test!(
+    a_frame_cannot_lift_another_sites_switch,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        for p in ["/p", "/f"] {
+            env.origin.route(p, MockResponse::html(PAGE));
+        }
+        env.origin.route("/app.js", js("1"));
+        flip(&api, "bank.test", "no-scripting", true).await;
+        let bank = env.origin.https_url("bank.test", "/p");
+        let evil = env.origin.https_url("evil.test", "/p");
+        let bank_origin = env.origin.https_url("bank.test", "/");
+        // the bank is open in one tab, the attacker in another and frames the bank
+        doc(&env, "bank.test", "/p").await;
+        doc(&env, "evil.test", "/p").await;
+        sub_ref(&env, "bank.test", "/p", "iframe", &evil)
+            .await
+            .unwrap();
+        sub_ref(&env, "bank.test", "/f", "iframe", &evil)
+            .await
+            .unwrap();
+        // the bank's cross-origin subresources and child frames are still judged by the bank
+        let w = sub_ref(&env, "widget.test", "/f", "iframe", &bank_origin)
+            .await
+            .unwrap();
+        assert!(nonce_only(&csp(&w)), "{:?}", csp(&w));
+        assert!(was_blocked(
+            &sub_ref(&env, "widget.test", "/app.js", "script", &bank_origin).await
+        ));
+        assert!(was_blocked(
+            &sub_ref(&env, "bank.test", "/app.js", "script", &bank).await
+        ));
+        // the attacker's own page is untouched
+        assert!(!was_blocked(
+            &sub_ref(&env, "evil.test", "/app.js", "script", &evil).await
+        ));
+        // and the other order: the attacker frames the bank before the bank is opened
+        let env2_frames = sub_ref(&env, "bank.test", "/f", "iframe", &evil).await;
+        env2_frames.unwrap();
+        assert!(was_blocked(
+            &sub_ref(&env, "widget.test", "/app.js", "script", &bank_origin).await
+        ));
+    }
+);
+
+e2e_test!(
+    an_embed_in_two_tabs_follows_each_top_and_fails_closed,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        for p in ["/p", "/f"] {
+            env.origin.route(p, MockResponse::html(PAGE));
+        }
+        env.origin.route("/app.js", js("1"));
+        flip(&api, "a.test", "no-scripting", true).await;
+        let (a, b) = (
+            env.origin.https_url("a.test", "/p"),
+            env.origin.https_url("b.test", "/p"),
+        );
+        doc(&env, "a.test", "/p").await;
+        doc(&env, "b.test", "/p").await;
+        // each tab's own embed follows its own top
+        sub_ref(&env, "e1.test", "/f", "iframe", &a).await.unwrap();
+        sub_ref(&env, "e2.test", "/f", "iframe", &b).await.unwrap();
+        let e = |h: &str| env.origin.https_url(h, "/");
+        assert!(was_blocked(
+            &sub_ref(&env, "e1.test", "/app.js", "script", &e("e1.test")).await
+        ));
+        assert!(!was_blocked(
+            &sub_ref(&env, "e2.test", "/app.js", "script", &e("e2.test")).await
+        ));
+        // the same embed in both tabs while only one has the switch: it is on for the embed in
+        // both (the proxy cannot tell the tabs apart), never off for the tab that has it
+        sub_ref(&env, "yt.test", "/f", "iframe", &a).await.unwrap();
+        sub_ref(&env, "yt.test", "/f", "iframe", &b).await.unwrap();
+        assert!(was_blocked(
+            &sub_ref(&env, "yt.test", "/app.js", "script", &e("yt.test")).await
+        ));
+        // when neither tab has it, the embed is free
+        unflip(&api, "a.test", "no-scripting").await;
+        assert!(!was_blocked(
+            &sub_ref(&env, "yt.test", "/app.js", "script", &e("yt.test")).await
+        ));
+    }
+);

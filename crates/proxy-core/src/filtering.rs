@@ -1702,8 +1702,9 @@ impl ProxyContext {
                 let dev = device_key(rctx);
                 let hint = self.internal.pages.hint(&dev, h, &u, rt);
                 let source = source_url_hinted(h, &u, rt, hint.as_deref());
-                let page = self.switch_page(&dev, source);
-                crate::switches::lookup(&prof, common::switches::bits::SCRIPTING, &page, &page)
+                let pages = self.switch_pages(&dev, source);
+                let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+                crate::switches::lookup_pages(&prof, common::switches::bits::SCRIPTING, &pages)
                     .is_some()
             };
             if prof.engine.is_enabled()
@@ -1880,21 +1881,21 @@ impl ProxyContext {
                     let want = crate::switches::relevant(rtype, csp_report);
                     if want != 0 {
                         // uBO judges a CSP report by the report's own host, everything else by
-                        // the tab's: the top-level page when the proxy knows it.
-                        let page = self.switch_page(&dev, source);
-                        let (eval, trust) = if csp_report {
-                            (
-                                url.as_str(),
-                                if source.is_empty() {
-                                    url.as_str()
-                                } else {
-                                    &*page
-                                },
-                            )
+                        // the tab's: the source page, and the top-level pages the proxy has
+                        // recorded for it (fail closed: on for any of them).
+                        let hit = if csp_report {
+                            let trust = if source.is_empty() {
+                                url.as_str()
+                            } else {
+                                source
+                            };
+                            crate::switches::lookup(&profile, want, url.as_str(), trust)
                         } else {
-                            (&*page, &*page)
+                            let pages = self.switch_pages(&dev, source);
+                            let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+                            crate::switches::lookup_pages(&profile, want, &pages)
                         };
-                        if let Some(hit) = crate::switches::lookup(&profile, want, eval, trust) {
+                        if let Some(hit) = hit {
                             let (bit, sw) = match rtype {
                                 RequestType::Script => (bits::SCRIPTING, Switch::Scripting),
                                 RequestType::Font => (bits::REMOTE_FONTS, Switch::RemoteFonts),
@@ -2318,6 +2319,8 @@ impl ProxyContext {
         if rtype.is_frame() {
             crate::switches::strip_conditionals(&mut headers, sw_mask);
         }
+        // The mark never reaches the origin, on any request type (documents were compared above).
+        crate::switches::strip_marks(&mut headers);
         if let (Some(sid), false) = (rctx.ext, cookie_drops.is_empty()) {
             let page = if rtype == RequestType::Document {
                 host.as_str()
@@ -3233,6 +3236,28 @@ impl ProxyContext {
         }
 
         let listed_resp = connection_listed(&resp_headers);
+        // A `304` for a document Argus shapes: the browser merges its headers into the stored
+        // response, so any policy header it carries replaces the stored (adapted) one. The stored
+        // copy already holds the right policies for this mask (a copy under another mask is never
+        // revalidated: `strip_conditionals`), so the `304` carries none of ours, and none of the
+        // origin's policy headers either (they are the unadapted ones Argus rewrote or merged
+        // into on the `200`).
+        // (A `304` has no body kind, so `spol` is empty for it: the script policy is asked again.)
+        let doc_policy: Option<Arc<crate::scriptctl::DocEntry>> =
+            if status == StatusCode::NOT_MODIFIED && rtype.is_frame() && !bypass_full {
+                rctx.profile.load().script_control.as_ref().and_then(|sc| {
+                    sc.document(
+                        if scheme == "http" { "http" } else { "https" },
+                        &url_host,
+                        port,
+                    )
+                })
+            } else {
+                None
+            };
+        let revalidated_doc = status == StatusCode::NOT_MODIFIED
+            && rtype.is_frame()
+            && (enabled || doc_policy.is_some() || sw_mask != 0 || csp.is_some());
         let mut builder = Response::builder().status(status);
         let mut csp_idx = 0usize;
         let mut csp_ro_idx = 0usize;
@@ -3244,6 +3269,16 @@ impl ProxyContext {
             // Never advertise HTTP/3 (QUIC bypasses the proxy): clients keep using TCP.
             if name == hyper::header::ALT_SVC {
                 continue;
+            }
+            if revalidated_doc {
+                let n = name.as_str();
+                if n == "content-security-policy"
+                    || n == "content-security-policy-report-only"
+                    || (n == "permissions-policy"
+                        && doc_policy.as_ref().is_some_and(|e| e.permissions.is_some()))
+                {
+                    continue;
+                }
             }
             if changed {
                 // The body is new: framing, encoding, validators and digests no longer describe it.
@@ -3331,7 +3366,7 @@ impl ProxyContext {
         }
         // `$csp`: an additional policy header; the browser enforces the intersection with any
         // policy the origin sent.
-        if let Some(csp) = csp {
+        if let Some(csp) = csp.filter(|_| !revalidated_doc) {
             if let Ok(v) = HeaderValue::from_str(&csp) {
                 builder = builder.header("content-security-policy", v);
             }
@@ -3339,6 +3374,7 @@ impl ProxyContext {
         // Per-site switches (`no-scripting`, `no-remote-fonts`): one more policy header; the
         // browser enforces the intersection with every other policy.
         if let Some(v) = crate::switches::document_csp(sw_on, injected_nonce.as_deref())
+            .filter(|_| !revalidated_doc)
             .and_then(|c| HeaderValue::from_str(&c).ok())
         {
             builder = builder.header("content-security-policy", v);
@@ -3407,7 +3443,7 @@ impl ProxyContext {
                 }
             }
         }
-        if let Some(e) = &spol {
+        if let Some(e) = spol.as_ref().filter(|_| !revalidated_doc) {
             self.add_policy_headers(
                 &mut response,
                 e,
@@ -3418,14 +3454,15 @@ impl ProxyContext {
         Ok(response)
     }
 
-    /// The page a per-site switch judges a request by: the top-level page of the tab when the
-    /// proxy knows it (uBO evaluates switches on the tab's hostname), else the request's own
-    /// source (Referer, Origin or the stylesheet's page).
-    fn switch_page<'a>(&self, dev: &str, source: &'a str) -> std::borrow::Cow<'a, str> {
-        match self.internal.pages.top_of(dev, source) {
-            Some(t) => std::borrow::Cow::Owned(t),
-            None => std::borrow::Cow::Borrowed(source),
-        }
+    /// The pages a per-site switch judges a request by: the request's own source (Referer,
+    /// Origin or the stylesheet's page) first, then the top-level pages the proxy has recorded
+    /// for it (uBO evaluates switches on the tab's hostname). A switch applies when it is on for
+    /// any of them (`switches::lookup_pages`), so a recorded top can impose a switch but never
+    /// lift the source page's own.
+    fn switch_pages(&self, dev: &str, source: &str) -> Vec<String> {
+        let mut pages = vec![source.to_string()];
+        pages.extend(self.internal.pages.tops_of(dev, source));
+        pages
     }
 
     /// Add the generated policy as separate headers (never merged into the site's own: browsers

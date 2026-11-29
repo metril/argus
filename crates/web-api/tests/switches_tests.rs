@@ -441,6 +441,10 @@ async fn rules_site_may_only_change_a_real_site() {
         "1",
         "192.168",
         "10.1.2",
+        "lan",
+        "intranet",
+        "internal",
+        "github.io",
     ] {
         let r = put(wide, &site).await;
         assert_eq!(
@@ -462,6 +466,9 @@ async fn rules_site_may_only_change_a_real_site() {
         "localhost",
         "foo.herokuapp.com",
         "192.168.1.5",
+        "router.lan",
+        "foo.internal",
+        "user.github.io",
     ] {
         let r = put(ok, &site).await;
         assert_eq!(r.status_code(), StatusCode::OK, "PUT {ok}: {}", r.text());

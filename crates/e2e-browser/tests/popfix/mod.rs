@@ -159,6 +159,48 @@ document.getElementById('go').onclick = () => {
             r#"<!doctype html><title>frame</title><body><script>new Image().src = '{b}?c={c}&k=frame';</script></body>"#
         ))
     });
+    // `no-scripting` and a document the origin revalidates: a 200 with `frame-ancestors`, a 304
+    // with other policy lines. Page script reports `k=inline`, a framing violation `k=fa`.
+    let b = origin.https_url("beacon.test", "/beacon");
+    origin.route_fn("/rv", move |req| {
+        let c = req
+            .path_and_query
+            .split("c=")
+            .nth(1)
+            .and_then(|v| v.split('&').next())
+            .unwrap_or("")
+            .to_string();
+        if req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+        {
+            MockResponse::new(304, "")
+                .header("etag", "\"rv1\"")
+                .header("content-security-policy", "default-src *")
+        } else {
+            MockResponse::html(format!(
+                r#"<!doctype html><title>plain</title><body><div class="ad" id="padmark">ADMARK</div><script>new Image().src = '{b}?c={c}&k=inline';</script></body>"#
+            ))
+            .header("etag", "\"rv1\"")
+            .header(
+                "content-security-policy",
+                &format!("frame-ancestors 'self'; report-uri {b}?c={c}&k=fa"),
+            )
+        }
+    });
+    let o = origin.https_url("site-a.test", "/rv");
+    origin.route_fn("/rvf", move |req| {
+        let c = req
+            .path_and_query
+            .split("c=")
+            .nth(1)
+            .and_then(|v| v.split('&').next())
+            .unwrap_or("");
+        MockResponse::html(format!(
+            r#"<!doctype html><title>framer</title><iframe src="{o}?c={c}"></iframe>"#
+        ))
+    });
     for p in ["/content", "/ad", "/next"] {
         origin.route(
             p,
@@ -1007,6 +1049,102 @@ pub async fn no_scripting_stops_every_script<D: Drv>(
             .skip(before)
             .map(|r| r.path_and_query.clone())
             .collect::<Vec<_>>()
+    );
+    argus
+        .admin(
+            "DELETE",
+            "/api/v1/my-rules/switches/site/site-a.test/no-scripting",
+            None,
+        )
+        .await;
+    argus.set_custom_rules("").await;
+    cleanup(d, tag).await;
+    eprintln!("CASE {tag} took {:?}", t0.elapsed());
+}
+
+/// Reports at `/beacon` of one case with `k`.
+fn beacons(origin: &TestOrigin, tag: &str, k: &str) -> usize {
+    origin
+        .requests_for("/beacon")
+        .iter()
+        .filter(|r| {
+            r.path_and_query.contains(&format!("c={tag}"))
+                && r.path_and_query.contains(&format!("k={k}"))
+        })
+        .count()
+}
+
+/// A document the origin revalidates with a 304 keeps what the browser stored with it under
+/// `no-scripting`: Argus's own script still runs on the reload, the page's does not, and the
+/// stored `frame-ancestors` still refuses a cross-site frame.
+pub async fn no_scripting_survives_a_304<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin) {
+    let tag = "no_scripting_survives_a_304";
+    eprintln!("CASE {tag}");
+    let t0 = std::time::Instant::now();
+    let url = origin.https_url("site-a.test", &format!("/rv?c={tag}"));
+    let beacon = origin.https_url("beacon.test", "/beacon");
+    argus
+        .set_custom_rules(&format!(
+            "site-a.test##.ad\nsite-a.test#%#new Image().src = '{beacon}?c={tag}&k=sl';"
+        ))
+        .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await; // the profile rebuilds in the background
+    argus
+        .admin(
+            "PUT",
+            "/api/v1/my-rules/switches/site/site-a.test/no-scripting",
+            Some(json!({"on": true})),
+        )
+        .await;
+    d.open(&url).await;
+    until("Argus's script to run on the first load", async || {
+        beacons(origin, tag, "sl") == 1
+    })
+    .await;
+    cleanup(d, tag).await;
+    // the reload: the browser revalidates and the origin answers 304
+    d.open(&url).await;
+    until("Argus's script to run again after the 304", async || {
+        beacons(origin, tag, "sl") == 2
+    })
+    .await;
+    let asked = origin
+        .requests_for("/rv")
+        .iter()
+        .filter(|r| {
+            r.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+        })
+        .count();
+    assert!(
+        asked >= 1,
+        "{tag}: the reload must have been conditional: {:?}",
+        origin
+            .requests_for("/rv")
+            .iter()
+            .map(|r| r.headers.clone())
+            .collect::<Vec<_>>()
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        beacons(origin, tag, "inline"),
+        0,
+        "{tag}: the page's own script ran"
+    );
+    cleanup(d, tag).await;
+    // the stored policy still keeps the page out of a foreign frame
+    d.open(&origin.https_url("site-b.test", &format!("/rvf?c={tag}")))
+        .await;
+    until("the framing to be reported", async || {
+        beacons(origin, tag, "fa") >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        beacons(origin, tag, "sl"),
+        2,
+        "{tag}: the framed page must not have loaded"
     );
     argus
         .admin(

@@ -486,6 +486,16 @@ impl Session {
             .unwrap_or_else(|e| panic!("goto {url}: {e}\n{}", self.dump()));
     }
 
+    /// Let the browser use its HTTP cache (the automation default turns it off), for scenarios
+    /// about revalidation.
+    pub async fn enable_cache(&self) {
+        use chromiumoxide::cdp::browser_protocol::network::SetCacheDisabledParams;
+        self.page
+            .execute(SetCacheDisabledParams::new(false))
+            .await
+            .expect("enable the HTTP cache");
+    }
+
     /// Evaluate a JS expression (promises are awaited) and return its JSON value.
     pub async fn eval(&self, js: &str) -> serde_json::Value {
         let params = EvaluateParams::builder()

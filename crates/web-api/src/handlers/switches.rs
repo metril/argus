@@ -170,7 +170,11 @@ pub async fn delete_site_switch(
 }
 
 /// A principal without `rules:write` may change a real site only: `*` would switch every site
-/// of the profile, a public suffix or an IPv4 prefix a whole registry or network.
+/// of the profile, a public suffix, a bare label (an unknown TLD such as `lan`, `internal`,
+/// `corp`) or an IPv4 prefix a whole registry or network. What is allowed: a registrable domain
+/// or any subdomain of one, a full host name of at least two labels under a TLD the public
+/// suffix list does not know (`router.lan`, `foo.internal`: a private site), `localhost`, and a
+/// full IPv4 address.
 fn require_real_site(p: &Principal, host: &str) -> ApiResult<()> {
     if p.has(Scope::RulesWrite) {
         return Ok(());
@@ -182,6 +186,8 @@ fn require_real_site(p: &Principal, host: &str) -> ApiResult<()> {
         "an address prefix"
     } else if !numeric && list_service::site_exceptions::is_public_suffix(host) {
         "a public suffix"
+    } else if !numeric && host != "localhost" && !host.contains('.') {
+        "a whole top-level name"
     } else {
         return Ok(());
     };
