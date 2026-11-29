@@ -33,7 +33,7 @@ use fancy_regex::Expr;
 use regex_syntax::hir::{Class, Hir, HirKind};
 
 #[cfg(test)]
-mod real;
+pub(crate) mod real;
 #[cfg(test)]
 mod tests;
 
@@ -43,13 +43,31 @@ pub(crate) const FALLBACK_STEPS: usize = 1_000_000;
 pub(crate) const SHORT_STEPS: usize = 100_000;
 /// Fallback match attempts one response (or one request evaluation) may spend.
 pub(crate) const MAX_FALLBACK_ATTEMPTS: u32 = 20_000;
-/// Wall-clock time one response or request evaluation may spend in fallback matching (checked
-/// between attempts), plus [`FALLBACK_PER_MIB`] for every MiB of body it is asked to scan.
-#[cfg(not(test))]
+/// Wall-clock time one response or request evaluation may spend in fallback matching and in
+/// compiling a lazy pattern (checked between attempts), plus [`FALLBACK_PER_MIB`] for every MiB
+/// of body it is asked to scan.
 pub(crate) const FALLBACK_DEADLINE: Duration = Duration::from_millis(50);
-/// Unoptimised test builds are far slower; the deadline itself is tested on its own.
-#[cfg(test)]
-pub(crate) const FALLBACK_DEADLINE: Duration = Duration::from_secs(30);
+/// The bound in force, in microseconds (see [`set_time_bound`]). Unoptimised unit-test builds are
+/// far slower; the deadline itself is tested on its own.
+static TIME_BOUND_US: AtomicU64 = AtomicU64::new(if cfg!(test) {
+    30_000_000
+} else {
+    FALLBACK_DEADLINE.as_micros() as u64
+});
+
+/// The per-request time bound ([`FALLBACK_DEADLINE`] unless changed).
+pub fn time_bound() -> Duration {
+    Duration::from_micros(TIME_BOUND_US.load(Ordering::Relaxed))
+}
+
+/// Change the bound (tests that compile big patterns in an unoptimised build, which takes
+/// longer than the default allows).
+pub fn set_time_bound(d: Duration) {
+    TIME_BOUND_US.store(
+        d.as_micros().min(u64::MAX as u128) as u64,
+        Ordering::Relaxed,
+    );
+}
 #[cfg(not(test))]
 const FALLBACK_PER_MIB: Duration = Duration::from_millis(50);
 #[cfg(test)]
@@ -64,10 +82,11 @@ const TIER2_DFA: usize = 256 << 10;
 const WINDOW: usize = 256 << 10;
 
 /// Executions of a gated regex since the last reset: `[regex-crate prefilter, plain engine,
-/// backtracking, start gate]`. The start gate is a table-driven automaton that rejects a URL
+/// backtracking, start gate, backtracking of a lazily compiled pattern]`. The start gate is a table-driven automaton that rejects a URL
 /// within its first few bytes, without any regex machinery.
 #[cfg(feature = "regex-stats")]
-static STATS: [AtomicU64; 4] = [
+static STATS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -75,8 +94,8 @@ static STATS: [AtomicU64; 4] = [
 ];
 
 #[cfg(feature = "regex-stats")]
-pub fn regex_stats() -> [u64; 4] {
-    [0, 1, 2, 3].map(|i| STATS[i].load(Ordering::Relaxed))
+pub fn regex_stats() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| STATS[i].load(Ordering::Relaxed))
 }
 
 #[cfg(feature = "regex-stats")]
@@ -197,11 +216,22 @@ pub struct Budget {
     attempts: u32,
     tripped: bool,
     extra: Duration,
+    /// Bytes of body this allowance was asked to cover; every whole MiB of them adds
+    /// [`MAX_FALLBACK_ATTEMPTS`] attempts (see [`Self::allow_bytes`]).
+    scanned: u64,
 }
 
 impl Budget {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// An allowance with `left` of the time bound remaining (tests).
+    #[cfg(test)]
+    pub(crate) fn with_left(left: Duration) -> Self {
+        Self {
+            start: Instant::now().checked_sub(time_bound().saturating_sub(left)),
+            ..Self::default()
+        }
     }
     /// An allowance of `n` attempts (tests: the deadline is far away).
     #[cfg(test)]
@@ -218,16 +248,31 @@ impl Budget {
         }
         let start = *self.start.get_or_insert_with(Instant::now);
         self.attempts += 1;
-        if self.attempts > MAX_FALLBACK_ATTEMPTS || start.elapsed() > FALLBACK_DEADLINE + self.extra
-        {
+        let cap =
+            MAX_FALLBACK_ATTEMPTS.saturating_mul(1 + (self.scanned >> 20).min(1 << 10) as u32);
+        if self.attempts > cap || start.elapsed() > time_bound() + self.extra {
             self.tripped = true;
         }
         !self.tripped
     }
+    /// `d` of wall-clock time went into work the allowance pays for (a lazy compile, or waiting
+    /// for another thread's): counted whether or not the clock was already running.
+    fn spend(&mut self, d: Duration) {
+        let now = Instant::now();
+        let start = *self
+            .start
+            .get_or_insert_with(|| now.checked_sub(d).unwrap_or(now));
+        if start.elapsed() > time_bound() + self.extra {
+            self.tripped = true;
+        }
+    }
     /// A body of `n` bytes is about to be scanned: the time allowance grows with it
-    /// ([`FALLBACK_PER_MIB`] per MiB), so a big body is not given up for being big.
+    /// ([`FALLBACK_PER_MIB`] per MiB) and so does the attempt allowance (every whole MiB, counted
+    /// over all the elements asked about, adds [`MAX_FALLBACK_ATTEMPTS`]), so a big body is not
+    /// given up for being big.
     pub fn allow_bytes(&mut self, n: usize) {
         self.extra += FALLBACK_PER_MIB.mul_f64(n as f64 / (1 << 20) as f64);
+        self.scanned = self.scanned.saturating_add(n as u64);
     }
     /// Has the allowance run out?
     pub fn exhausted(&self) -> bool {
@@ -235,13 +280,32 @@ impl Budget {
     }
 }
 
-thread_local! {
-    static COLLECT: RefCell<Option<Vec<Arc<AtomicU32>>>> = const { RefCell::new(None) };
+/// What the patterns built on this thread under [`collecting`] reported.
+#[derive(Default)]
+pub(crate) struct Collected {
+    /// Trip counters of the backtracking regexes.
+    pub trips: Vec<Arc<AtomicU32>>,
+    /// Compile rungs (bytes) of the lazy patterns whose rung is over half the cache cap: two of
+    /// them cannot both stay resident, so a page that reaches both recompiles on every hit.
+    pub heavy: Vec<usize>,
 }
 
-/// Run `f` and return the trip counters of every backtracking regex built on this thread meanwhile.
-pub(crate) fn collecting<T>(f: impl FnOnce() -> T) -> (T, Vec<Arc<AtomicU32>>) {
-    COLLECT.with(|c| *c.borrow_mut() = Some(Vec::new()));
+/// One [`Budget`] shared by several evaluations of the same request (or the same response): hand
+/// it to every call through [`crate::RequestInfo::budget`].
+pub type SharedBudget = Mutex<Budget>;
+
+/// Lock `b` (a poisoned allowance is still an allowance).
+pub(crate) fn lock(b: &SharedBudget) -> std::sync::MutexGuard<'_, Budget> {
+    b.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+thread_local! {
+    static COLLECT: RefCell<Option<Collected>> = const { RefCell::new(None) };
+}
+
+/// Run `f` and return what every regex built on this thread meanwhile reported.
+pub(crate) fn collecting<T>(f: impl FnOnce() -> T) -> (T, Collected) {
+    COLLECT.with(|c| *c.borrow_mut() = Some(Collected::default()));
     let out = f();
     let got = COLLECT.with(|c| c.borrow_mut().take()).unwrap_or_default();
     (out, got)
@@ -291,7 +355,7 @@ struct Fallback {
     /// The same language as `prefilter` for a pattern anchored at the start, as a dense DFA run
     /// from offset 0: a URL that cannot match dies within its first bytes. When present it
     /// replaces `prefilter`.
-    gate: Option<Box<Gate>>,
+    gate: Option<Arc<Gate>>,
     /// The widened pattern both are built from (tests compare them).
     #[cfg(test)]
     pre_src: Option<String>,
@@ -370,6 +434,107 @@ impl Gate {
     }
 }
 
+/// Repeat bounds above this are widened to "this many or more" in a [`Front`], so a pattern
+/// like `[a-z]{35,2000}` costs 35 states, not 2,000.
+const FRONT_REPEAT: u32 = 64;
+
+/// The cheap necessary condition of a lazily compiled backtracking pattern, built without
+/// compiling the pattern: a start gate (URL sites) or a small linear prefilter, from the widened
+/// pattern with its big repeat bounds opened up. It stays resident (a few tens of KB at most,
+/// like an eager pattern) and is consulted before the pattern compiles and after.
+#[derive(Debug, Clone)]
+struct Front {
+    gate: Option<Arc<Gate>>,
+    prefilter: Option<regex::Regex>,
+    /// What both were built from (tests compare them).
+    #[cfg(test)]
+    src: String,
+}
+
+impl Front {
+    /// `None` when neither a gate nor a prefilter within [`EAGER_BYTES`] exists (then the pattern
+    /// has to compile before anything can be said about an input).
+    fn build(pre_src: &str, f: &JsFlags) -> Option<Self> {
+        let src = cap_repeats(pre_src).unwrap_or_else(|| pre_src.to_string());
+        let gate = if f.body {
+            None
+        } else {
+            Gate::build(&src).map(Arc::new)
+        };
+        let prefilter = if gate.is_some() {
+            None
+        } else {
+            regex::RegexBuilder::new(&src)
+                .size_limit(EAGER_BYTES)
+                .dfa_size_limit(TIER2_DFA)
+                .build()
+                .ok()
+        };
+        (gate.is_some() || prefilter.is_some()).then_some(Self {
+            gate,
+            prefilter,
+            #[cfg(test)]
+            src,
+        })
+    }
+
+    /// False proves the pattern cannot match `s`.
+    #[inline]
+    fn may_match(&self, s: &str) -> bool {
+        if let Some(g) = &self.gate {
+            stat!(3);
+            return g.accepts(s);
+        }
+        self.prefilter.as_ref().is_none_or(|p| {
+            stat!(0);
+            p.is_match(s)
+        })
+    }
+}
+
+/// `src` with every repeat bound over [`FRONT_REPEAT`] opened to "that many or more" (a
+/// superset), or `None` when nothing needed it.
+fn cap_repeats(src: &str) -> Option<String> {
+    let hir = regex_syntax::Parser::new().parse(src).ok()?;
+    let mut changed = false;
+    let out = cap_hir(hir, &mut changed);
+    changed.then(|| out.to_string())
+}
+
+fn cap_hir(h: Hir, changed: &mut bool) -> Hir {
+    use regex_syntax::hir::{Capture, Repetition};
+    match h.into_kind() {
+        HirKind::Repetition(r) => {
+            let sub = cap_hir(*r.sub, changed);
+            let (min, max) = if r.min > FRONT_REPEAT || r.max.is_some_and(|m| m > FRONT_REPEAT) {
+                *changed = true;
+                (r.min.min(FRONT_REPEAT), None)
+            } else {
+                (r.min, r.max)
+            };
+            Hir::repetition(Repetition {
+                min,
+                max,
+                greedy: r.greedy,
+                sub: Box::new(sub),
+            })
+        }
+        HirKind::Capture(c) => Hir::capture(Capture {
+            index: c.index,
+            name: c.name,
+            sub: Box::new(cap_hir(*c.sub, changed)),
+        }),
+        HirKind::Concat(v) => Hir::concat(v.into_iter().map(|x| cap_hir(x, changed)).collect()),
+        HirKind::Alternation(v) => {
+            Hir::alternation(v.into_iter().map(|x| cap_hir(x, changed)).collect())
+        }
+        HirKind::Empty => Hir::empty(),
+        HirKind::Literal(l) => Hir::literal(l.0),
+        HirKind::Class(c) => Hir::class(c),
+        HirKind::Look(l) => Hir::look(l),
+    }
+}
+
 impl Fallback {
     /// False proves the pattern cannot match `s`: the start gate if there is one, else the
     /// linear prefilter, else no opinion.
@@ -438,6 +603,10 @@ struct Built<R> {
     cost: usize,
     facts: Facts,
     caps: usize,
+    /// Regexes a thread keeps a lazy-DFA cache for while it runs this pattern.
+    regexes: usize,
+    /// The widened pattern of a backtracking one (its [`Front`] is built from it).
+    pre: Option<String>,
 }
 
 fn is_size_error(e: &regex::Error) -> bool {
@@ -450,6 +619,7 @@ fn build_engine<R: Fast>(
     trips: &Arc<AtomicU32>,
     count_ok: bool,
     first_rung: usize,
+    front: Option<&Front>,
 ) -> Result<Built<R>, String> {
     let e = match R::build(src, f, f.size_limit, f.dfa_limit) {
         Ok(r) => {
@@ -460,6 +630,8 @@ fn build_engine<R: Fast>(
                 cost: 0,
                 facts: Facts::default(),
                 caps,
+                regexes: 1,
+                pre: None,
             });
         }
         Err(e) => e,
@@ -469,7 +641,7 @@ fn build_engine<R: Fast>(
     }
     let msg = e.to_string();
     if msg.contains("look-around") || msg.contains("backreferences") {
-        return build_fancy::<R>(src, f, trips, first_rung);
+        return build_fancy::<R>(src, f, trips, first_rung, front);
     }
     // A syntax error JS reads differently (`[\w-.]`, `\u00e9`, `[^]`): try JS's meaning.
     match second_tier::<R>(src, f, count_ok, first_rung) {
@@ -496,6 +668,8 @@ fn second_tier<R: Fast>(
             cost: 0,
             facts,
             caps: 1,
+            regexes: 0,
+            pre: None,
         });
     }
     for (n, &rung) in RUNGS.iter().enumerate().skip(first_rung.saturating_sub(1)) {
@@ -508,6 +682,8 @@ fn second_tier<R: Fast>(
                     cost: if n == 0 { 0 } else { rung },
                     facts,
                     caps,
+                    regexes: 1,
+                    pre: None,
                 });
             }
             Err(e) if is_size_error(&e) => continue,
@@ -522,6 +698,7 @@ fn build_fancy<R: Fast>(
     f: &JsFlags,
     trips: &Arc<AtomicU32>,
     first_rung: usize,
+    front: Option<&Front>,
 ) -> Result<Built<R>, String> {
     let mut flags = String::new();
     for (on, c) in [(f.icase, 'i'), (f.dotall, 's'), (f.multiline, 'm')] {
@@ -540,6 +717,7 @@ fn build_fancy<R: Fast>(
     if f.body && (bounds.unbounded_look || bounds.unbounded_backref) {
         return Err(UNBOUNDED.into());
     }
+    let delegates = count_delegates(&tree.expr);
     let wide = widen(tree.expr);
     let pre_src = wide.map(|w| {
         let mut s = String::new();
@@ -548,10 +726,11 @@ fn build_fancy<R: Fast>(
     });
     // A URL-site pattern anchored at the start gets the table-driven gate, which then stands in
     // for the linear prefilter (same language, a fraction of the memory and time).
-    let mut gate = if f.body {
-        None
-    } else {
-        pre_src.as_deref().and_then(Gate::build).map(Box::new)
+    // A lazy pattern brings the front it was validated with (built without compiling this).
+    let mut gate = match front {
+        Some(fr) => fr.gate.clone(),
+        None if f.body => None,
+        None => pre_src.as_deref().and_then(Gate::build).map(Arc::new),
     };
     let mut last_err = None;
     for (n, &rung) in RUNGS.iter().enumerate().skip(first_rung.saturating_sub(1)) {
@@ -572,6 +751,7 @@ fn build_fancy<R: Fast>(
             }
         };
         let prefilter = match &pre_src {
+            _ if front.is_some() => front.and_then(|fr| fr.prefilter.clone()),
             Some(_) if gate.is_some() => None,
             Some(s) => {
                 match regex::RegexBuilder::new(s)
@@ -596,8 +776,8 @@ fn build_fancy<R: Fast>(
         let caps = re.captures_len();
         COLLECT.with(|c| {
             if let Some(v) = c.borrow_mut().as_mut() {
-                if !v.iter().any(|t| Arc::ptr_eq(t, trips)) {
-                    v.push(trips.clone());
+                if !v.trips.iter().any(|t| Arc::ptr_eq(t, trips)) {
+                    v.trips.push(trips.clone());
                 }
             }
         });
@@ -607,7 +787,7 @@ fn build_fancy<R: Fast>(
                 prefilter,
                 gate: gate.take(),
                 #[cfg(test)]
-                pre_src: pre_src.clone(),
+                pre_src: front.map(|fr| fr.src.clone()).or_else(|| pre_src.clone()),
                 trips: trips.clone(),
                 look: bounds.ahead.saturating_add(1),
                 runs: AtomicU32::new(0),
@@ -616,6 +796,8 @@ fn build_fancy<R: Fast>(
             cost: if n == 0 { 0 } else { rung },
             facts,
             caps,
+            regexes: 1 + delegates,
+            pre: pre_src,
         });
     }
     Err(last_err.unwrap_or_else(|| TOO_BIG.into()))
@@ -630,6 +812,27 @@ struct Bounds {
     unbounded_backref: bool,
     /// The longest look-ahead body (and 1 for an end anchor), in bytes.
     ahead: usize,
+}
+
+/// Plain sub-patterns `fancy-regex` hands to the `regex` crate: each keeps a lazy-DFA cache per
+/// thread that runs the pattern.
+fn count_delegates(e: &Expr) -> usize {
+    match e {
+        Expr::Delegate { .. } => 1,
+        Expr::Concat(v) | Expr::Alt(v) => v.iter().map(count_delegates).sum(),
+        Expr::Group(c) | Expr::AtomicGroup(c) | Expr::LookAround(c, _) => count_delegates(c),
+        Expr::Repeat { child, .. } => count_delegates(child),
+        Expr::Conditional {
+            condition,
+            true_branch,
+            false_branch,
+        } => {
+            count_delegates(condition)
+                + count_delegates(true_branch)
+                + count_delegates(false_branch)
+        }
+        _ => 0,
+    }
 }
 
 fn bounds_of(e: &Expr) -> Bounds {
@@ -1112,9 +1315,13 @@ struct LazyRe<R> {
     src: String,
     flags: JsFlags,
     count_ok: bool,
-    /// Ladder position to start compiling at, and the bytes it is accounted for.
+    /// Ladder position to start compiling at, and the bytes it is accounted for: the compiled
+    /// form (`cost`) plus the lazy-DFA caches the threads running it can grow (`caches`).
     first_rung: usize,
     cost: usize,
+    caches: usize,
+    /// What is known of an input without compiling (see [`Front`]); also handed to the compile.
+    front: Option<Front>,
     trips: Arc<AtomicU32>,
     /// Held while this pattern compiles, so two threads compile it once; the cache lock is not.
     gate: Mutex<()>,
@@ -1139,10 +1346,27 @@ impl<R: Fast> LazyRe<R> {
         v.downcast::<Engine<R>>().ok()
     }
 
-    fn get(&self) -> Option<Arc<Engine<R>>> {
+    /// The compiled pattern. A request with no allowance left compiles nothing; one whose
+    /// compile (or wait for another thread's) uses up the allowance still leaves the pattern
+    /// cached for the next request, but gets `None`: the rule is absent for it.
+    fn get(&self, budget: &mut Budget) -> Option<Arc<Engine<R>>> {
         if let Some(e) = self.cached() {
             return Some(e);
         }
+        if budget.exhausted() {
+            return None;
+        }
+        let t = Instant::now();
+        let e = self.compile();
+        budget.spend(t.elapsed());
+        if budget.exhausted() {
+            tripped(&self.trips);
+            return None;
+        }
+        e
+    }
+
+    fn compile(&self) -> Option<Arc<Engine<R>>> {
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(e) = self.cached() {
             return Some(e);
@@ -1153,6 +1377,7 @@ impl<R: Fast> LazyRe<R> {
             &self.trips,
             self.count_ok,
             self.first_rung,
+            self.front.as_ref(),
         )
         .ok()?;
         self.compiles.fetch_add(1, Ordering::Relaxed);
@@ -1160,7 +1385,7 @@ impl<R: Fast> LazyRe<R> {
         LRU.lock().unwrap_or_else(PoisonError::into_inner).insert(
             self.id,
             e.clone(),
-            self.cost,
+            self.cost + self.caches,
             cache_cap(),
         );
         Some(e)
@@ -1220,9 +1445,18 @@ enum Inner<R> {
 impl<R: Fast> Inner<R> {
     fn new(src: &str, f: JsFlags, count_ok: bool) -> Result<Self, String> {
         let trips = Arc::new(AtomicU32::new(0));
-        let b = build_engine::<R>(src, &f, &trips, count_ok, 0)?;
+        let b = build_engine::<R>(src, &f, &trips, count_ok, 0, None)?;
         let slot = if b.cost > EAGER_BYTES {
-            // Validated; the compiled form is not kept.
+            // Validated; the compiled form is not kept, but what can be said about an input
+            // without it is (a few KB: it is what keeps a heavy pattern off the compiler).
+            let front = b.pre.as_deref().and_then(|p| Front::build(p, &f));
+            if b.cost > cache_cap() / 2 {
+                COLLECT.with(|c| {
+                    if let Some(v) = c.borrow_mut().as_mut() {
+                        v.heavy.push(b.cost);
+                    }
+                });
+            }
             Slot::Lazy(Arc::new(LazyRe {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 src: src.to_string(),
@@ -1230,6 +1464,8 @@ impl<R: Fast> Inner<R> {
                 count_ok,
                 first_rung: RUNGS.iter().position(|&r| r == b.cost).map_or(0, |p| p + 1),
                 cost: b.cost,
+                caches: dfa_caches(b.regexes, f.dfa_limit.unwrap_or(TIER2_DFA)),
+                front,
                 trips: trips.clone(),
                 gate: Mutex::new(()),
                 compiles: AtomicU32::new(0),
@@ -1267,17 +1503,48 @@ impl<R: Fast> Inner<R> {
 }
 
 impl<R: Fast> Re<R> {
-    fn engine(&self) -> Option<Got<'_, R>> {
+    /// The engine; a lazy pattern is compiled for it, on `budget`'s account.
+    fn engine(&self, budget: &mut Budget) -> Option<Got<'_, R>> {
         match &self.slot {
             Slot::Ready(e) => Some(Got::Ready(e)),
-            Slot::Lazy(l) => l.get().map(Got::Cached),
+            Slot::Lazy(l) => l.get(budget).map(Got::Cached),
         }
     }
 
     fn lazy(&self) -> bool {
         matches!(self.slot, Slot::Lazy(_))
     }
+
+    /// The engine if it is resident now; a lazy pattern is not compiled for it (tests).
+    #[cfg(test)]
+    fn resident(&self) -> Option<Got<'_, R>> {
+        match &self.slot {
+            Slot::Ready(e) => Some(Got::Ready(e)),
+            Slot::Lazy(l) => l.cached().map(Got::Cached),
+        }
+    }
+
+    /// What a lazy pattern says of `s` without being compiled.
+    fn front(&self) -> Option<&Front> {
+        match &self.slot {
+            Slot::Lazy(l) => l.front.as_ref(),
+            Slot::Ready(_) => None,
+        }
+    }
 }
+
+/// Upper bound of the lazy-DFA caches the worker threads grow while running a pattern of
+/// `regexes` regexes (each thread keeps one cache of up to `dfa` bytes per regex).
+fn dfa_caches(regexes: usize, dfa: usize) -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let t = *THREADS.get_or_init(|| {
+        std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_CACHE_THREADS))
+    });
+    regexes.saturating_mul(dfa).saturating_mul(t)
+}
+
+/// Threads counted for the lazy-DFA caches of one cached pattern.
+const MAX_CACHE_THREADS: usize = 8;
 
 /// Does `s` contain every run (ASCII case-insensitively)? Necessary for a match.
 fn has_runs(s: &str, runs: &[Box<[u8]>]) -> bool {
@@ -1344,7 +1611,7 @@ impl JsRegex {
     /// Bytes of the start gate's table (0: none).
     #[cfg(test)]
     pub fn gate_bytes(&self) -> usize {
-        let Some(e) = self.0.gated().and_then(|g| g.engine()) else {
+        let Some(e) = self.0.gated().and_then(Re::resident) else {
             return 0;
         };
         match &*e {
@@ -1356,7 +1623,7 @@ impl JsRegex {
     /// Times the backtracking engine ran (not the prefilter, not a refusal).
     #[cfg(test)]
     pub fn engine_runs(&self) -> u32 {
-        let Some(e) = self.0.gated().and_then(|g| g.engine()) else {
+        let Some(e) = self.0.gated().and_then(Re::resident) else {
             return 0;
         };
         match &*e {
@@ -1375,8 +1642,8 @@ impl JsRegex {
     }
 
     /// Cheap necessary condition: false proves there is no match. Always true for plain
-    /// patterns, for backtracking ones without a prefilter and for lazy ones (their prefilter is
-    /// compiled with them).
+    /// patterns and for backtracking ones without a gate or prefilter. A lazy pattern answers
+    /// from its resident front, without compiling.
     pub fn may_match(&self, s: &str) -> bool {
         match self.0.gated() {
             Some(g) => match &g.slot {
@@ -1386,6 +1653,10 @@ impl JsRegex {
                     }
                     fb.may_match(s)
                 }
+                Slot::Lazy(l) => l.front.as_ref().is_none_or(|f| {
+                    stat_rule!(g);
+                    f.may_match(s)
+                }),
                 _ => true,
             },
             None => true,
@@ -1416,11 +1687,18 @@ impl JsRegex {
         if s.len() < g.min_len {
             return Some(false);
         }
-        // Not compiled yet: the literals every match has must be there before it is worth it.
-        if g.lazy() && !has_runs(s, &g.facts.runs) {
-            return Some(false);
+        // Not compiled yet (or evicted): what the resident front and the literals every match
+        // has say must pass before it is worth compiling, and again every time after (a
+        // caller that ran `may_match` made the front walk twice, on an accepted URL only).
+        if g.lazy() {
+            if g.front().is_some_and(|f| !f.may_match(s)) {
+                return Some(false);
+            }
+            if !has_runs(s, &g.facts.runs) {
+                return Some(false);
+            }
         }
-        let e = g.engine()?;
+        let e = g.engine(budget)?;
         match &*e {
             Engine::Fast(r) => {
                 stat!(1);
@@ -1428,10 +1706,20 @@ impl JsRegex {
             }
             Engine::Count(n) => Some(utf16_at_least(s, *n)),
             Engine::Fancy(fb) => {
-                if prefilter && !fb.may_match(s) {
+                // The caller's `may_match` (or the front above) covered a lazy pattern that has a
+                // front; one without a front is tested by its own gate or prefilter.
+                let need = if g.lazy() {
+                    g.front().is_none()
+                } else {
+                    prefilter
+                };
+                if need && !fb.may_match(s) {
                     return Some(false);
                 }
                 stat!(2);
+                if g.lazy() {
+                    stat!(4);
+                }
                 if !budget.charge() {
                     tripped(&fb.trips);
                     return None;
@@ -1463,10 +1751,10 @@ impl JsRegex {
             Inner::Plain(r) => return Some(r.captures(s)?.get(n)?.as_str().to_string()),
             Inner::Gated(g) => g,
         };
-        if s.len() < g.min_len {
+        if s.len() < g.min_len || g.front().is_some_and(|f| !f.may_match(s)) {
             return None;
         }
-        let e = g.engine()?;
+        let e = g.engine(&mut Budget::new())?;
         match &*e {
             Engine::Fast(r) => Some(r.captures(s)?.get(n)?.as_str().to_string()),
             Engine::Count(_) => None,
@@ -1610,7 +1898,13 @@ impl JsBytesRegex {
             Inner::Plain(r) => return r.replacen(body, 1, tpl),
             Inner::Gated(g) => g,
         };
-        let Some(e) = g.engine() else {
+        // A lazy pattern is not compiled for a body its front rules out.
+        if let (Some(f), Ok(text)) = (g.front(), std::str::from_utf8(body)) {
+            if !f.may_match(text) {
+                return Cow::Borrowed(body);
+            }
+        }
+        let Some(e) = g.engine(budget) else {
             return Cow::Borrowed(body);
         };
         match &*e {

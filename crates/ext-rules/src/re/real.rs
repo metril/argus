@@ -6,6 +6,142 @@ use super::*;
 use crate::pattern::Pattern;
 use crate::replace::ReplaceSpec;
 use crate::util::host_range;
+use regex_syntax::hir::{Class, Hir, HirKind};
+
+/// Is `u` (as the index sees it) one the rule's claims must hold for? `Ok(true)` when the real
+/// regex matches `u` and the gate (or front, or prefilter), the minimum length, the required
+/// literals and the index token all accept it; `Ok(false)` when it does not match; `Err` naming
+/// the claim when a real match is turned away.
+pub(crate) fn gate_claims(re: &JsRegex, u: &str) -> Result<bool, String> {
+    use crate::pattern::{for_each_token, token_hash};
+    let Some(g) = re.0.gated() else {
+        return Ok(false);
+    };
+    let Some(e) = g.engine(&mut Budget::new()) else {
+        return Ok(false);
+    };
+    let Engine::Fancy(fb) = &*e else {
+        return Ok(false);
+    };
+    if !fb.re.is_match(u).unwrap_or(false) {
+        return Ok(false);
+    }
+    if !re.may_match(u) {
+        return Err(format!("the rule's gate rejects a real match: {u:?}"));
+    }
+    if !fb.may_match(u) {
+        return Err(format!("the compiled gate rejects a real match: {u:?}"));
+    }
+    if u.len() < re.min_len() {
+        return Err(format!("min_len {} > {}: {u:?}", re.min_len(), u.len()));
+    }
+    if !has_runs(u, &g.facts.runs) {
+        return Err(format!(
+            "a required literal is missing from a real match: {u:?}"
+        ));
+    }
+    if let Some(t) = re.token() {
+        let want = token_hash(t.as_bytes());
+        let mut found = false;
+        for_each_token(u, |h| {
+            found = h == want;
+            found
+        });
+        if !found {
+            return Err(format!(
+                "token {t:?} is not a whole token of a real match: {u:?}"
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// A string from the language of `h` (look-arounds and anchors read as empty); repeats stay short.
+fn sample(h: &Hir, rng: &mut impl rand::Rng, out: &mut String) {
+    match h.kind() {
+        HirKind::Literal(l) => out.push_str(&String::from_utf8_lossy(&l.0)),
+        HirKind::Class(Class::Unicode(c)) if !c.ranges().is_empty() => {
+            let rs = c.ranges();
+            let r = rs[rng.gen_range(0..rs.len())];
+            // Prefer the printable ASCII inside the range: that is what URLs are made of.
+            let (lo, hi) = (r.start().max('!'), r.end().min('~'));
+            let ch = if lo <= hi {
+                char::from_u32(rng.gen_range(lo as u32..=hi as u32))
+            } else {
+                Some(r.start())
+            };
+            out.push(ch.unwrap_or(r.start()));
+        }
+        HirKind::Class(_) | HirKind::Empty | HirKind::Look(_) => {}
+        HirKind::Capture(c) => sample(&c.sub, rng, out),
+        HirKind::Concat(v) => v.iter().for_each(|x| sample(x, rng, out)),
+        HirKind::Alternation(v) => sample(&v[rng.gen_range(0..v.len())], rng, out),
+        HirKind::Repetition(r) => {
+            let hi = r.max.unwrap_or(r.min + 8).min(r.min + 12);
+            for _ in 0..rng.gen_range(r.min..=hi) {
+                sample(&r.sub, rng, out);
+            }
+        }
+    }
+}
+
+/// Variants of a URL the gates must treat alike: another case, a percent-encoded character, a
+/// non-ASCII character, a character removed.
+fn variants(u: &str, rng: &mut impl rand::Rng) -> Vec<String> {
+    let cs: Vec<char> = u.chars().collect();
+    let mut out = vec![u.to_ascii_uppercase(), u.to_ascii_lowercase()];
+    for _ in 0..4 {
+        let i = rng.gen_range(0..cs.len().max(1));
+        let mut v = cs.clone();
+        match rng.gen_range(0..4) {
+            0 => v.splice(i..i, "%41".chars()).for_each(drop),
+            1 => v.insert(i, 'é'),
+            2 => v.insert(i, '\u{1F600}'),
+            _ => {
+                if i < v.len() {
+                    v.remove(i);
+                }
+            }
+        }
+        out.push(v.into_iter().collect());
+    }
+    out
+}
+
+/// Every fallback pattern in `res` against every URL in `urls` plus, per pattern, URLs sampled from
+/// its own language (and variants of those): where the real regex matches, the gate must accept,
+/// the length and literals and token must hold. Returns how many real matches were checked.
+pub(crate) fn check_gate_soundness(res: &[&JsRegex], urls: &[String], seed: u64) -> usize {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut real = 0;
+    for re in res.iter().filter(|r| r.is_fallback()) {
+        let Some(e) = re.0.gated().and_then(|g| g.engine(&mut Budget::new())) else {
+            continue;
+        };
+        let Engine::Fancy(fb) = &*e else { continue };
+        let pre = fb.pre_src.clone().unwrap_or_default();
+        let hir = regex_syntax::Parser::new().parse(&pre).ok();
+        let mut own: Vec<String> = Vec::new();
+        if let Some(hir) = hir {
+            for _ in 0..200 {
+                let mut s = String::new();
+                sample(&hir, &mut rng, &mut s);
+                if s.len() < 4000 {
+                    own.extend(variants(&s, &mut rng));
+                    own.push(s);
+                }
+            }
+        }
+        for u in urls.iter().chain(own.iter()) {
+            match gate_claims(re, u) {
+                Ok(m) => real += m as usize,
+                Err(e) => panic!("{e}\n  pattern: {pre}"),
+            }
+        }
+    }
+    real
+}
 
 fn m(p: &Pattern, url: &str) -> bool {
     p.matches(url, host_range(url).unwrap())
@@ -75,7 +211,7 @@ fn prefilter_is_superset() {
         let Ok(re) = JsRegex::new(src, JsFlags::new(1 << 20).icase(!mc)) else {
             continue;
         };
-        let Some(e) = re.0.gated().and_then(|g| g.engine()) else {
+        let Some(e) = re.0.gated().and_then(|g| g.engine(&mut Budget::new())) else {
             continue;
         };
         let Engine::Fancy(fb) = &*e else { continue };
@@ -91,7 +227,25 @@ fn prefilter_is_superset() {
             .chain(neg.chars())
             .chain("aA0-_/.%".chars())
             .collect();
+        // Non-ASCII, percent-encoded and mixed-case forms of the hand-written pair.
         let mut inputs = vec![pos.clone(), neg.clone()];
+        for u in [&pos, &neg] {
+            inputs.extend(variants(u, &mut rng));
+            inputs.push(
+                u.chars()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        if i % 2 == 1 {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c
+                        }
+                    })
+                    .collect(),
+            );
+            inputs.push(u.replace('/', "%2F").replace("://", "://\u{e9}"));
+            inputs.push(format!("{u}%C3%A9\u{e9}"));
+        }
         for _ in 0..2000 {
             let mut s: Vec<char> = if rng.gen_bool(0.5) {
                 pos.chars().collect()
@@ -124,20 +278,9 @@ fn prefilter_is_superset() {
                     pre.is_match(s),
                     "rule {n}: prefilter rejects a real match: {s}"
                 );
-                // What the index relies on: no match is shorter than `min_len`, and every match
-                // contains the rule's token.
-                assert!(
-                    s.len() >= re.min_len(),
-                    "rule {n}: min_len {} > {}",
-                    re.min_len(),
-                    s.len()
-                );
-                if let Some(t) = re.token() {
-                    assert!(
-                        s.to_ascii_lowercase().contains(t),
-                        "rule {n}: token {t} missing from a real match: {s}"
-                    );
-                }
+                // What the index relies on: the gate accepts, no match is shorter than `min_len`,
+                // and every match has the rule's literals and whole token.
+                assert_eq!(gate_claims(&re, s), Ok(true), "rule {n}");
             }
         }
     }

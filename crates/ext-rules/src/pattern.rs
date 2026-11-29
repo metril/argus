@@ -52,6 +52,20 @@ impl Pattern {
         }
     }
 
+    /// A regex on the backtracking engine?
+    pub fn is_fallback(&self) -> bool {
+        matches!(self, Pattern::Regex(r) if r.is_fallback())
+    }
+
+    /// The regular expression, if this is one (tests).
+    #[cfg(test)]
+    pub(crate) fn regex(&self) -> Option<&JsRegex> {
+        match self {
+            Pattern::Regex(r) => Some(r),
+            _ => None,
+        }
+    }
+
     /// A regex that needs more than the plain engine (size retry or backtracking): costly
     /// enough that cheaper conditions go first, and kept out of the hot index buckets.
     pub fn is_gated(&self) -> bool {

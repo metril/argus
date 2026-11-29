@@ -930,6 +930,33 @@ fn real_lists_decide_like_the_reference() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(6000);
         run(&mut h, 99, n, &hosts, &paths, &names);
+        // The gates are not covered by the comparison above (the reference calls the same
+        // gate): every backtracking URL regex of the lists against every URL the generator can
+        // make, and URLs sampled from each pattern's own language, must have a real match
+        // accepted by its gate, its minimum length, its literals and its whole token.
+        let res: Vec<&crate::re::JsRegex> = h
+            .idx
+            .rules
+            .iter()
+            .filter_map(|r| r.net.as_ref())
+            .filter_map(|n| n.pat.regex())
+            .filter(|r| r.is_fallback())
+            .collect();
+        let urls: Vec<String> = hosts
+            .iter()
+            .take(1500)
+            .flat_map(|ho| paths.iter().map(move |p| format!("https://{ho}{p}")))
+            .collect();
+        let real = crate::re::real::check_gate_soundness(&res, &urls, 5);
+        eprintln!(
+            "gate soundness: {} fallback URL rules x {} URLs (+ sampled), {real} real matches checked",
+            res.len(),
+            urls.len()
+        );
+        assert!(
+            res.is_empty() || real > 0,
+            "no real match was ever produced: the check is vacuous"
+        );
         eprintln!(
         "real (half untrusted: {half_untrusted}): {} decisions compared over {n} requests + responses, {} non-trivial",
         h.compared, h.nontrivial

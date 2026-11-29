@@ -51,15 +51,18 @@ pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};
 #[cfg(feature = "regex-stats")]
 pub use index::CAND;
 pub use index::{
-    set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats, KindStats, RuleIssue,
-    RuleState, IP_BLIND_WHY,
+    set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats, HeavyRegex, KindStats,
+    RuleIssue, RuleState, IP_BLIND_WHY,
 };
 pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 pub use parse::{
     parse_rule, target, Action, HeaderMatch, HtmlRemoval, Injection, ParsedRule, RuleError,
     TextPred, DEFAULT_MAX_ELEMENT_LEN,
 };
-pub use re::{cache_cap, cache_stats, set_cache_cap, Budget, EAGER_BYTES};
+pub use re::{
+    cache_cap, cache_stats, set_cache_cap, set_time_bound, time_bound, Budget, SharedBudget,
+    EAGER_BYTES,
+};
 #[cfg(feature = "regex-stats")]
 pub use re::{regex_stats, regex_stats_by_rule, reset_regex_stats};
 pub use removeparam::{apply as apply_removeparam, restore_exempt, RemoveParam};

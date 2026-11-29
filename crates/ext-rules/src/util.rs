@@ -398,14 +398,14 @@ impl DomainSet {
     /// match", for an included regex and for an excluded one alike, because the rule that carries
     /// the set then counts as absent); sets without a regex entry never touch it.
     #[inline]
-    pub fn matches_cell(&self, host: &str, budget: &std::cell::RefCell<Budget>) -> bool {
+    pub fn matches_cell(&self, host: &str, budget: &crate::re::SharedBudget) -> bool {
         if !self.can_give_up {
             return match &self.quick {
                 Some(q) => q.matches(host),
                 None => self.matches_plain_set(host),
             };
         }
-        self.matches_regex(host, &mut budget.borrow_mut())
+        self.matches_regex(host, &mut crate::re::lock(budget))
             .unwrap_or(false)
     }
 
@@ -483,7 +483,7 @@ mod tests {
         list.extend(["mixdrop.*".into(), "a.b.*".into(), "x.co.uk".into()]);
         let d = DomainSet::parse(&list.join("|"), '|').unwrap();
         assert!(d.quick.is_some());
-        let budget = std::cell::RefCell::new(Budget::new());
+        let budget = std::sync::Mutex::new(Budget::new());
         for h in [
             "site3.example",
             "www.site19.example",

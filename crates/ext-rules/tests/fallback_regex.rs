@@ -137,6 +137,7 @@ fn url_rules_block_the_matching_url_only() {
 
 #[test]
 fn header_rule_with_size_limit_pattern() {
+    lax_time_bound();
     let i = build(&[REAL[1]]);
     let h = [
         ("Content-Type", "text/javascript"),
@@ -253,6 +254,7 @@ fn tokopedia_ad_removed_organic_kept() {
 
 #[test]
 fn yjsnpi_escaped_dollar_is_group_one() {
+    lax_time_bound();
     let pad = "x".repeat(600);
     let one = [";}}function abc(d){const e=A,f=B", &pad, "]();}}"].concat();
     let two = [");}}function abc(d){const e=A,f=B", &pad, "]()));}"].concat();
@@ -327,4 +329,9 @@ fn step_limit_trips_are_counted_drained_and_fail_closed() {
         ResourceType::Script,
     ));
     assert!(i.drain_regex_trips().is_empty());
+}
+
+/// A first compile of a big pattern in an unoptimised build outlasts the 50 ms a request gets.
+fn lax_time_bound() {
+    ext_rules::set_time_bound(std::time::Duration::from_secs(60));
 }

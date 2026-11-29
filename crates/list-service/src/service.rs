@@ -152,13 +152,23 @@ pub(crate) fn build_ext_index(
     ext: &[filter_engine::ExtRule],
     trusted: &std::collections::HashSet<String>,
 ) -> Arc<ext_rules::ExtIndex> {
-    Arc::new(ext_rules::ExtIndex::build_with(
+    let idx = ext_rules::ExtIndex::build_with(
         ext,
         &ext_rules::BuildOptions {
             trusted_lists: trusted.clone(),
             ..Default::default()
         },
-    ))
+    );
+    for h in idx.heavy_regexes() {
+        tracing::warn!(
+            list = h.list,
+            rule = h.rule,
+            compiled_bytes = h.bytes,
+            cache_cap = ext_rules::cache_cap(),
+            "regex compiles to over half the regex cache; two such rules cannot stay resident together"
+        );
+    }
+    Arc::new(idx)
 }
 
 /// Nice the calling thread (Linux only; a no-op elsewhere or on failure).

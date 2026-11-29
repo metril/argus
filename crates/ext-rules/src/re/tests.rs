@@ -233,7 +233,7 @@ fn group_of_first_match() {
 fn budget_deadline_and_attempt_cap() {
     let mut b = Budget::new();
     assert!(b.charge());
-    b.start = Some(Instant::now() - FALLBACK_DEADLINE - Duration::from_millis(1));
+    b.start = Some(Instant::now() - time_bound() - Duration::from_millis(1));
     assert!(!b.charge(), "past the deadline");
     assert!(!b.charge(), "and it stays gone");
     let mut b = Budget::new();
@@ -272,7 +272,7 @@ fn try_match_is_tri_state() {
 fn an_exhausted_budget_gives_up_without_running() {
     let re = rx(r"^(a|a)+\1b");
     let mut b = Budget::new();
-    b.start = Some(Instant::now() - FALLBACK_DEADLINE - Duration::from_millis(1));
+    b.start = Some(Instant::now() - time_bound() - Duration::from_millis(1));
     assert_eq!(re.try_match("aaab", &mut b), None, "refused, not run");
     assert!(b.exhausted());
     assert_eq!(re.trips(), 1);
@@ -587,4 +587,175 @@ fn removeparam_cookie_and_header_loops_share_the_allowance() {
         "gave up: the condition does not hold"
     );
     assert!(b.exhausted());
+}
+
+// ---- lazy backtracking patterns use their front before and after they compile ----
+
+/// `{35,2000}` on a one-segment URL with a look-ahead: tier 3, compiles to the 1 MiB rung (lazy),
+/// and its start gate (a 2,000-state automaton) only exists because the front opens the bound.
+const BIG_URL: &str = r"^https:\/\/[a-z-]{5,13}\.[a-z]{2,7}\/[a-z0-9]{1,20}\?[A-Za-z0-9]{15,26}=(?=.*[A-Z])[A-Za-z0-9%]{35,2000}$";
+
+fn big_url() -> JsRegex {
+    let re = JsRegex::new(BIG_URL, JsFlags::new(1 << 20).icase(false)).unwrap();
+    assert!(re.is_lazy() && re.is_fallback(), "fixture is lazy tier 3");
+    re
+}
+
+const BIG_HIT: &str =
+    "https://abcdef.com/abc?abcdefghijklmnop=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaB";
+/// Long enough and `https` (so it passes the length and literal checks), but a host with a
+/// digit and two path segments: the start gate dies at byte 13.
+fn big_miss() -> String {
+    format!(
+        "https://beacon3.example.net/v2/collect?id1={}&t=1",
+        "aB3xY9".repeat(14)
+    )
+}
+
+#[test]
+fn a_lazy_pattern_is_ruled_out_by_its_front_without_compiling() {
+    let re = big_url();
+    let miss = big_miss();
+    assert!(re
+        .0
+        .gated()
+        .unwrap()
+        .front()
+        .is_some_and(|f| f.gate.is_some()));
+    assert!(!re.may_match(&miss), "the resident gate answers");
+    assert!(!re.is_match(&miss));
+    assert_eq!(re.try_match(&miss, &mut Budget::new()), Some(false));
+    assert_eq!(
+        re.try_match_prefiltered(&miss, &mut Budget::new()),
+        Some(false)
+    );
+    assert_eq!(re.compiles(), 0, "ruled out without a compile");
+    assert_eq!(cache_stats().0, 0);
+    // A URL the gate accepts compiles and matches.
+    assert!(re.may_match(BIG_HIT));
+    assert_eq!(re.try_match(BIG_HIT, &mut Budget::new()), Some(true));
+    assert_eq!(re.compiles(), 1);
+}
+
+#[test]
+fn a_compiled_lazy_pattern_still_skips_the_backtracker_on_what_its_front_rules_out() {
+    let re = big_url();
+    assert_eq!(re.try_match(BIG_HIT, &mut Budget::new()), Some(true));
+    assert_eq!(re.engine_runs(), 1);
+    // The index asks `may_match`, then `try_match_prefiltered`: neither reaches the engine.
+    let miss = big_miss();
+    assert!(!re.may_match(&miss));
+    assert_eq!(
+        re.try_match_prefiltered(&miss, &mut Budget::new()),
+        Some(false)
+    );
+    assert_eq!(re.try_match(&miss, &mut Budget::new()), Some(false));
+    assert_eq!(
+        re.engine_runs(),
+        1,
+        "the backtracker did not run for a gated-out URL"
+    );
+    // Even a caller that skipped `may_match` hits the front, not the engine.
+    assert_eq!(
+        re.try_match_prefiltered(&miss, &mut Budget::new()),
+        Some(false)
+    );
+    assert_eq!(re.engine_runs(), 1);
+}
+
+#[test]
+fn a_front_is_a_superset_that_keeps_a_big_repeat_small() {
+    assert_eq!(
+        cap_repeats("^a{2,5}[a-z]{64}$"),
+        None,
+        "small bounds untouched"
+    );
+    let c = cap_repeats("^a[b-d]{35,2000}$").unwrap();
+    let wide = regex::Regex::new(&c).unwrap();
+    for n in [35usize, 36, 2000, 5000] {
+        assert!(wide.is_match(&format!("a{}", "c".repeat(n))), "{n}");
+    }
+    assert!(!wide.is_match(&format!("a{}", "c".repeat(34))));
+    assert!(!wide.is_match("ax"));
+    // `{lo,}` is "lo or more": the front accepts 5,000 where the pattern stops at 2,000.
+    let g = Gate::build(&c).unwrap();
+    assert!(
+        g.dfa.memory_usage() < GATE_BYTES,
+        "{}",
+        g.dfa.memory_usage()
+    );
+    assert!(
+        Gate::build("^a[b-d]{35,2000}$").is_none(),
+        "uncapped it is too big for a gate"
+    );
+}
+
+#[test]
+fn a_compile_that_uses_up_the_allowance_leaves_the_rule_absent_for_that_request_only() {
+    let re = big_url();
+    // Nothing left: not even a compile.
+    let mut spent = Budget::default();
+    while spent.charge() {}
+    assert_eq!(re.try_match(BIG_HIT, &mut spent), None);
+    assert_eq!(re.compiles(), 0, "no allowance, no compile");
+    // A sliver left: the compile (many times longer) uses it up. This request gets "given up"...
+    let mut b = Budget::with_left(Duration::from_micros(1));
+    assert_eq!(re.try_match(BIG_HIT, &mut b), None);
+    assert!(b.exhausted());
+    assert_eq!(re.compiles(), 1);
+    // ... and the pattern stays cached for the next one, which pays nothing.
+    assert_eq!(cache_stats().0, 1);
+    assert_eq!(re.try_match(BIG_HIT, &mut Budget::new()), Some(true));
+    assert_eq!(re.compiles(), 1, "not compiled again");
+}
+
+#[test]
+fn a_cached_lazy_pattern_needs_no_allowance() {
+    let re = big_url();
+    assert_eq!(re.try_match(BIG_HIT, &mut Budget::new()), Some(true));
+    let mut spent = Budget::default();
+    while spent.charge() {}
+    // The engine is resident: the front says yes, then the (refused) engine run is the only thing
+    // an empty budget stops.
+    assert_eq!(re.try_match(&big_miss(), &mut spent), Some(false));
+}
+
+#[test]
+fn the_cache_accounts_the_lazy_dfa_caches_of_the_threads() {
+    let re = big_url();
+    assert_eq!(re.try_match(BIG_HIT, &mut Budget::new()), Some(true));
+    let (n, used) = cache_stats();
+    assert_eq!(n, 1);
+    let rung = 1 << 20;
+    let l = match &re.0.gated().unwrap().slot {
+        Slot::Lazy(l) => l.clone(),
+        Slot::Ready(_) => unreachable!(),
+    };
+    assert!(
+        l.caches >= TIER2_DFA,
+        "at least one thread's cache: {}",
+        l.caches
+    );
+    assert_eq!(used, l.cost + l.caches);
+    assert!(used > rung, "{used}");
+}
+
+#[test]
+fn a_big_body_raises_the_attempt_allowance_like_the_time_allowance() {
+    // Many small elements add up: 1 MiB of them buys one more allowance, not unlimited.
+    let mut b = Budget::new();
+    for _ in 0..1024 {
+        b.allow_bytes(1024);
+    }
+    for k in 0..2 * MAX_FALLBACK_ATTEMPTS {
+        assert!(b.charge(), "attempt {k}");
+    }
+    assert!(!b.charge());
+    // Without a body the plain cap holds, and so it does under a MiB.
+    let mut b = Budget::new();
+    b.allow_bytes(1000);
+    for _ in 0..MAX_FALLBACK_ATTEMPTS {
+        assert!(b.charge());
+    }
+    assert!(!b.charge());
 }

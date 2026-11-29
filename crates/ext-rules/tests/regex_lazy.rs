@@ -36,6 +36,7 @@ fn blocked(i: &ExtIndex, u: &str) -> bool {
 
 #[test]
 fn a_lazy_rule_holds_nothing_until_a_request_reaches_it() {
+    lax_time_bound();
     let i = build(&[big(0), big(1)]);
     assert_eq!(cache_stats(), (0, 0), "nothing resident after the build");
     // Too short for the pattern's minimum length (500+): no compile.
@@ -61,6 +62,7 @@ fn a_lazy_rule_holds_nothing_until_a_request_reaches_it() {
 
 #[test]
 fn the_cache_is_capped_and_evicts_the_least_recently_used() {
+    lax_time_bound();
     set_cache_cap(10 << 20);
     let raws: Vec<String> = (0..4).map(big).collect();
     let i = build(&raws);
@@ -83,6 +85,7 @@ fn the_cache_is_capped_and_evicts_the_least_recently_used() {
 
 #[test]
 fn concurrent_first_requests_agree_and_stay_under_the_cap() {
+    lax_time_bound();
     set_cache_cap(10 << 20);
     let raws: Vec<String> = (0..4).map(big).collect();
     let i = std::sync::Arc::new(build(&raws));
@@ -100,4 +103,21 @@ fn concurrent_first_requests_agree_and_stay_under_the_cap() {
         .collect();
     hs.into_iter().for_each(|h| h.join().unwrap());
     assert!(cache_stats().1 <= 10 << 20);
+}
+
+/// A first compile of a big pattern in an unoptimised build outlasts the 50 ms a request gets.
+fn lax_time_bound() {
+    ext_rules::set_time_bound(std::time::Duration::from_secs(60));
+}
+
+#[test]
+fn a_rule_over_half_the_cache_is_reported_when_the_index_is_built() {
+    // `big` compiles to the 4 MiB rung (2.8 MB): fine under the default 24 MiB cap.
+    assert!(build(&[big(0)]).heavy_regexes().is_empty());
+    set_cache_cap(6 << 20);
+    let small = r"/^https:\/\/s\.example\/[a-z]{3}.{20,300}end$/$script,match-case".to_string();
+    let i = build(&[big(0), small]);
+    let h = i.heavy_regexes();
+    assert_eq!(h.len(), 1, "{h:?}");
+    assert!(h[0].rule.contains("h0") && h[0].bytes > 3 << 20, "{h:?}");
 }

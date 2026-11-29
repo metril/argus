@@ -469,6 +469,8 @@ pub(crate) struct NetMatch {
     /// `from=` / `to=`): [`Ctx::matches`] takes the budgeted path for it; every other rule takes
     /// the plain one.
     pub special: bool,
+    /// The pattern runs on the backtracking engine: judged after every other rule of a request.
+    pub backtracks: bool,
     /// Fewest bytes of URL the pattern can match in (0 unless gated).
     pub min_url: u32,
     pub types: u16,
@@ -497,7 +499,7 @@ impl NetMatch {
         self.to.matches_plain_set(host) && !self.deny.iter().any(|d| host_is_or_under(host, d))
     }
     #[inline]
-    pub fn host_ok_cell(&self, host: &str, budget: &std::cell::RefCell<Budget>) -> bool {
+    pub fn host_ok_cell(&self, host: &str, budget: &crate::re::SharedBudget) -> bool {
         self.to.matches_cell(host, budget) && !self.deny.iter().any(|d| host_is_or_under(host, d))
     }
 }
@@ -1024,6 +1026,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     let net = NetMatch {
         pat_last: pat.is_gated(),
         special: pat.is_gated() || src.can_give_up() || to.can_give_up(),
+        backtracks: pat.is_fallback(),
         min_url: u32::try_from(pat.min_len()).unwrap_or(u32::MAX),
         pat,
         types,

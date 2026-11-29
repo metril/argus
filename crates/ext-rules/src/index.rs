@@ -6,7 +6,7 @@
 //! the exception is not. `$badfilter` removes the identical rule (any list) at build time.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
@@ -47,6 +47,8 @@ macro_rules! cand {
     ($i:expr) => {};
 }
 
+#[cfg(test)]
+mod budget_tests;
 #[cfg(test)]
 mod difftest;
 #[cfg(test)]
@@ -388,8 +390,10 @@ struct Ctx<'a> {
     /// Candidate test for `$ipaddress` rules: the address condition is assumed to hold.
     ip_any: bool,
     /// Allowance of backtracking-regex work for this whole evaluation (every rule, every
-    /// parameter / cookie / header it looks at).
-    budget: RefCell<Budget>,
+    /// parameter / cookie / header it looks at), used when the caller shares none.
+    own_budget: std::sync::Mutex<Budget>,
+    /// The caller's allowance, shared with its other evaluations of the same request or response.
+    shared_budget: Option<&'a crate::re::SharedBudget>,
 }
 
 impl<'a> Ctx<'a> {
@@ -416,8 +420,15 @@ impl<'a> Ctx<'a> {
             ip: None,
             cname: false,
             ip_any: false,
-            budget: RefCell::new(Budget::new()),
+            own_budget: std::sync::Mutex::new(Budget::new()),
+            shared_budget: r.budget,
         })
+    }
+
+    /// The allowance this evaluation spends (only rules that can give up ever reach it).
+    #[inline]
+    fn budget(&self) -> &crate::re::SharedBudget {
+        self.shared_budget.unwrap_or(&self.own_budget)
     }
 
     fn third_party(&self) -> bool {
@@ -499,9 +510,9 @@ impl<'a> Ctx<'a> {
             && (n.pat_last || n.pat.matches(self.url, self.hr))
             && (!n.pat_last
                 || (self.url.len() >= n.min_url as usize && self.party_may_hold(n.party)))
-            && (n.src.is_unrestricted() || n.src.matches_cell(&self.src_host, &self.budget))
+            && (n.src.is_unrestricted() || n.src.matches_cell(&self.src_host, self.budget()))
             && ((n.to.is_unrestricted() && n.deny.is_empty())
-                || n.host_ok_cell(&self.host, &self.budget))
+                || n.host_ok_cell(&self.host, self.budget()))
             && (!n.pat_last || n.pat.may_match(self.url))
             && match n.party {
                 Party::Any => true,
@@ -514,7 +525,7 @@ impl<'a> Ctx<'a> {
             // linear prefilter) accepted.
             && (!n.pat_last
                 || n.pat
-                    .matches_with(self.url, self.hr, &mut self.budget.borrow_mut(), true))
+                    .matches_with(self.url, self.hr, &mut crate::re::lock(self.budget()), true))
     }
 }
 
@@ -550,6 +561,18 @@ pub struct ExtIndex {
     ip_blind: RuleState,
     /// Rules with a pattern on the backtracking engine, in input order.
     fallbacks: Vec<FbRule>,
+    /// Rules with a lazily compiled regex whose compile size is over half the cache cap.
+    heavy: Vec<HeavyRegex>,
+}
+
+/// A rule whose regular expression compiles to more than half of [`crate::cache_cap`]: two such
+/// patterns cannot both stay resident, so a page that reaches both recompiles them on every hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeavyRegex {
+    pub rule: String,
+    pub list: String,
+    /// Compile size, in bytes.
+    pub bytes: usize,
 }
 
 /// A rule that runs on the backtracking regex engine, and how often its matches were given up.
@@ -594,19 +617,27 @@ impl ExtIndex {
         let mut parsed: Vec<(usize, ParsedRule)> = Vec::with_capacity(rules.len());
         let mut states: Vec<RuleState> = vec![RuleState::Active; rules.len()];
         let mut fallbacks: Vec<FbRule> = Vec::new();
+        let mut heavy: Vec<HeavyRegex> = Vec::new();
         for (ri, r) in rules.iter().enumerate() {
             let k = stats
                 .per_kind
                 .entry(r.kind.as_str().to_string())
                 .or_default();
-            let (parsed_rule, fb) = crate::re::collecting(|| parse_rule(r));
-            if !fb.is_empty() {
+            let (parsed_rule, got) = crate::re::collecting(|| parse_rule(r));
+            if !got.trips.is_empty() {
                 fallbacks.push(FbRule {
                     ri,
                     raw: r.raw.clone(),
                     list: r.list.clone(),
-                    trips: fb,
+                    trips: got.trips,
                     reported: Default::default(),
+                });
+            }
+            if let Some(&bytes) = got.heavy.iter().max() {
+                heavy.push(HeavyRegex {
+                    rule: r.raw.clone(),
+                    list: r.list.clone(),
+                    bytes,
                 });
             }
             match parsed_rule {
@@ -670,6 +701,7 @@ impl ExtIndex {
             ip_ids: Vec::new(),
             ip_blind: RuleState::NotEnforced(IP_BLIND_WHY.to_string()),
             fallbacks,
+            heavy,
         };
         for (ri, p) in parsed {
             let k = stats
@@ -713,7 +745,39 @@ impl ExtIndex {
         }
         idx.stats = stats;
         idx.states = states;
+        idx.order_buckets();
         idx
+    }
+
+    /// Within every bucket, rules that cannot run a backtracker go before the ones that can, so
+    /// an earlier, costlier rule cannot starve a later, cheaper one of the request's allowance
+    /// (a lazy compile, a `domain=` regex). Done once here: the lookup does nothing for it. The
+    /// answer is the union of the matches in any order; only an exhausted allowance reads
+    /// differently. Across buckets the order is the lookup's own (host, page, token, generic,
+    /// then the unkeyed gated regexes).
+    fn order_buckets(&mut self) {
+        let rules = &self.rules;
+        let late = |i: &u32| {
+            rules[*i as usize]
+                .net
+                .as_ref()
+                .is_some_and(|n| n.backtracks)
+        };
+        for nx in [&mut self.req, &mut self.resp] {
+            let NetIdx {
+                by_host,
+                by_src,
+                by_tok,
+                generic,
+                rx,
+                ..
+            } = nx;
+            by_host.values_mut().for_each(|v| v.sort_by_key(late));
+            by_src.values_mut().for_each(|v| v.sort_by_key(late));
+            by_tok.values_mut().for_each(|v| v.sort_by_key(late));
+            generic.sort_by_key(late);
+            rx.sort_by_key(|&(_, i)| late(&i));
+        }
     }
 
     fn insert(&mut self, p: ParsedRule) {
@@ -849,6 +913,11 @@ impl ExtIndex {
     pub fn regex_info(&self, i: usize) -> Option<(&'static str, u32)> {
         let k = self.fallbacks.binary_search_by_key(&i, |f| f.ri).ok()?;
         Some(("backtracking", self.fallbacks[k].total()))
+    }
+
+    /// Rules whose regex compiles to over half the cache cap (checked when the index was built).
+    pub fn heavy_regexes(&self) -> &[HeavyRegex] {
+        &self.heavy
     }
 
     /// Rules whose backtracking regex gave up a match since the last call, as
@@ -1057,7 +1126,7 @@ impl ExtIndex {
         if !rp.is_empty() {
             let specs: Vec<&crate::RemoveParam> = rp.iter().map(|(_, s)| *s).collect();
             if let Some(n) =
-                crate::removeparam::apply_with(&cur, &specs, &mut ctx.budget.borrow_mut())
+                crate::removeparam::apply_with(&cur, &specs, &mut crate::re::lock(ctx.budget()))
             {
                 d.cleaned_url = Some((n.clone(), rp[0].0));
                 d.rewrite_url = Some((n.clone(), rp[0].0));
@@ -1126,14 +1195,17 @@ impl ExtIndex {
                 .collect();
             if !joined.is_empty() {
                 let joined = joined.join("; ");
-                let filtered =
-                    filter_request_cookie_with(&joined, &cookies, &mut ctx.budget.borrow_mut());
+                let filtered = filter_request_cookie_with(
+                    &joined,
+                    &cookies,
+                    &mut crate::re::lock(ctx.budget()),
+                );
                 if let Some(new) = filtered {
                     if req.want_cookie_drops {
                         d.cookie_drops = removed_request_cookies_with(
                             &joined,
                             &cookies,
-                            &mut ctx.budget.borrow_mut(),
+                            &mut crate::re::lock(ctx.budget()),
                         )
                         .into_iter()
                         .map(|(n, i)| (n, cookie_ids[i]))
@@ -1354,7 +1426,7 @@ impl ExtIndex {
             let mut used = true;
             match &r.action {
                 Action::Header(h) => {
-                    if h.matches_with(resp.headers, &mut ctx.budget.borrow_mut()) {
+                    if h.matches_with(resp.headers, &mut crate::re::lock(ctx.budget())) {
                         plan.block.get_or_insert(id);
                     } else {
                         used = false
@@ -1467,8 +1539,11 @@ impl ExtIndex {
             let mut changed = false;
             let mut new: Vec<String> = Vec::with_capacity(old.len());
             for (index, line) in old.into_iter().enumerate() {
-                let ap =
-                    apply_set_cookie_traced_with(line, &set_cookies, &mut ctx.budget.borrow_mut());
+                let ap = apply_set_cookie_traced_with(
+                    line,
+                    &set_cookies,
+                    &mut crate::re::lock(ctx.budget()),
+                );
                 let id = |i: usize| set_cookie_ids[i];
                 let touch = |stripped| {
                     let max_age = ap.max_age.map(|(m, i)| (m, id(i)));
