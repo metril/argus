@@ -240,6 +240,33 @@ fn generic_hides(
     c.hide_selectors
 }
 
+/// Selectors one of the profile's engines gives the page through a rule of its own host that the
+/// other engine has as a generic rule (a user's `site##div[x]` over a list's `##div[x]`, or the
+/// reverse): the page's own, though neither engine's overlap table (built against its own generic
+/// rules) can tell.
+fn cross_overlap(
+    base: &filter_engine::SharedEngine,
+    overlay: &filter_engine::SharedEngine,
+    url: &str,
+) -> Vec<String> {
+    let own = |e: &filter_engine::SharedEngine, other: &filter_engine::SharedEngine| {
+        let other_g = other.generic_cosmetics();
+        if other_g.is_empty() {
+            return Vec::new();
+        }
+        let g = e.generic_cosmetics();
+        let c = e.cosmetic_for(url);
+        c.hide_selectors
+            .into_iter()
+            .chain(c.procedural_actions)
+            .filter(|s| !g.contains(s) && other_g.contains(s))
+            .collect::<Vec<_>>()
+    };
+    let mut out = own(overlay, base);
+    out.extend(own(base, overlay));
+    out
+}
+
 /// What the engines decided about a request that goes on to a connection of its own.
 #[derive(Default)]
 pub struct UpgradeVerdict {
@@ -3016,6 +3043,10 @@ impl ProxyContext {
                     cos.injected_script = format!("{js}\n{}", cos.injected_script);
                 }
                 // Extended CSS the engine rejected goes to the in-page procedural evaluator.
+                // Rules without a host of their own are generic (no shadow roots, no hook); one that
+                // a site's own rule also gives is that site's.
+                let mut ext_generic: std::collections::HashSet<String> = Default::default();
+                let mut specific: std::collections::HashSet<String> = Default::default();
                 for (selector, style, media) in &transforms.procedural {
                     let action = match style {
                         Some(s) if is_remove_style(s) => serde_json::json!({"type": "remove"}),
@@ -3026,7 +3057,26 @@ impl ProxyContext {
                     if let Some(m) = media {
                         item["media"] = serde_json::Value::String(m.clone());
                     }
-                    cos.procedural_actions.push(item.to_string());
+                    let item = item.to_string();
+                    if transforms
+                        .procedural_site
+                        .iter()
+                        .any(|(s, st, m)| s == selector && st == style && m == media)
+                    {
+                        specific.insert(item.clone());
+                    } else {
+                        ext_generic.insert(item.clone());
+                    }
+                    cos.procedural_actions.push(item);
+                }
+                {
+                    // Plain-engine rules a site shares with a generic rule (same selector text).
+                    let prof = rctx.profile.load();
+                    specific.extend(prof.engine.site_overlap(&url));
+                    if let Some(ov) = prof.overlay.as_ref().filter(|o| o.is_enabled()) {
+                        specific.extend(ov.site_overlap(&url));
+                        specific.extend(cross_overlap(&prof.engine, ov, &url));
+                    }
                 }
                 // Scriptlet calls from extended rules (generic `##+js()`, AdGuard-only ones): the
                 // resource library's code when it has the scriptlet, else the page runtime's own.
@@ -3111,8 +3161,22 @@ impl ProxyContext {
                                 .blocks_service_workers_in(&ix.load(), &host)
                         }))
                         || sw_guard);
+                let generic: Vec<_> = {
+                    let prof = rctx.profile.load();
+                    std::iter::once(Arc::new(ext_generic))
+                        .chain(std::iter::once(prof.engine.generic_cosmetics()))
+                        .chain(
+                            prof.overlay
+                                .as_ref()
+                                .filter(|o| o.is_enabled())
+                                .map(|o| o.generic_cosmetics()),
+                        )
+                        .collect()
+                };
                 let head = if enabled || stealth_js.is_some() {
                     build_head(&PageSpec {
+                        generic: &generic,
+                        specific: &specific,
                         unregister_sw,
                         sw_guard: sw_guard && !blocks_scripts,
                         userscripts: us_srcs,
@@ -3878,6 +3942,23 @@ mod cosmetic_merge_tests {
         let mut other = base.cosmetic_for("https://other.test/");
         merge_cosmetics(&mut other, ov.cosmetic_for("https://other.test/"));
         assert!(other.hide_selectors.is_empty());
+    }
+
+    #[test]
+    fn a_user_site_rule_over_a_list_generic_rule_is_the_sites_own() {
+        use super::cross_overlap;
+        let base = engine("##div[x]\nother.test##div[y]\n");
+        let ov = overlay_from_rules("site.test##div[x]\n##div[y]\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cross_overlap(&base, &ov, "https://site.test/"),
+            ["div[x]"],
+            "the user's site rule matches the list's generic one"
+        );
+        // The other way: a list's site rule matches the user's generic rule.
+        assert_eq!(cross_overlap(&base, &ov, "https://other.test/"), ["div[y]"]);
+        assert!(cross_overlap(&base, &ov, "https://plain.test/").is_empty());
     }
 
     #[test]

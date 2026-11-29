@@ -78,6 +78,7 @@ mod redirects {
                 source_url: None,
             }],
             None,
+            None,
         )
         .install_into(&e);
         e
@@ -287,11 +288,43 @@ mod redirects {
                 source_url: None,
             }],
             Some(&known),
+            None,
         );
         assert_eq!(built.reports[0].redirect_missing, 2);
         assert_eq!(
             built.reports[0].redirect_missing_names,
             ["no-such-resource.js", "nope"]
+        );
+    }
+
+    /// The converter routes by cargo feature, the library is whatever is loaded: a scriptlet rule
+    /// naming something the library lacks is counted (unsupported), not silently dead.
+    #[test]
+    fn scriptlet_missing_from_the_library_is_counted() {
+        let e = SharedEngine::new();
+        let js = base64::engine::general_purpose::STANDARD.encode("function f() {}");
+        let lib = serde_json::json!([{ "name": "set-constant.js", "aliases": ["set-constant"],
+            "kind": {"mime": "application/javascript"}, "content": js }])
+        .to_string();
+        e.set_resources_from_json(&lib).unwrap();
+        let known = filter_engine::known_scriptlet_names(&e.resources());
+        let built = build_set_checked(
+            &[ListInput {
+                id: "l".into(),
+                content: "a.test##+js(set-constant, x, 1)\nb.test##+js(ag:prevent-popads-net)\nc.test##+js(ubo-nope.js, a)\nd.test#@#+js(gone)\n##.ad\n".into(),
+                format: ListFormat::Abp,
+                allowlist: false,
+                trusted: false,
+                includes: Default::default(),
+                source_url: None,
+            }],
+            None,
+            Some(&known),
+        );
+        assert_eq!(built.reports[0].scriptlet_missing, 2);
+        assert_eq!(
+            built.reports[0].scriptlet_missing_names,
+            ["ag:prevent-popads-net", "ubo-nope.js"]
         );
     }
 }

@@ -6,7 +6,7 @@
 //! injector calls it as `X(source, args)` with `source = {name, args, engine, version, verbose,
 //! uniqueId}` (`src/helpers/injector.ts`: `addCall` / `passSourceAndProps`); the function guards
 //! itself against running twice for one `uniqueId + name + args` per window (it skips the guard
-//! when `uniqueId` is empty, see [`UID_PLACEHOLDER`]).
+//! when `uniqueId` is empty, see [`GUARD_BINDING`]).
 //!
 //! Entries whose canonical name Argus already aliases to a uBO scriptlet (the endorsed table in
 //! `formats::ext`) keep using the uBO code, unless the rule passes something uBO's scriptlet does
@@ -19,7 +19,7 @@
 //!     const args = Array.prototype.slice.call(arguments);
 //!     function X(source, args) { /* AdGuard's code, unchanged */ }
 //!     X({ name: "name", args, engine: "corelibs", version: "2.6.0", verbose: false,
-//!         uniqueId: "<random per process>" }, args);
+//!         uniqueId: argusGuardId }, args);
 //! }
 //! ```
 //!
@@ -35,14 +35,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::scriptlet_resources::{validate_resources, DroppedResource, TRUSTED_PERMISSION};
 
-/// What the snapshot holds as the guard id (`source.uniqueId`). The bundled snapshot is loaded with
-/// a random per-process id in its place ([`bundled_adguard_snapshot`]): AdGuard's guard writes
-/// `Window.prototype.toString[uniqueId + name + "_" + args]` (non-enumerable, visible to
-/// `Object.getOwnPropertyNames`), so a fixed id would let a page name the product or pre-set the
-/// key to disable a scriptlet. An empty id would skip the guard (`if (source.uniqueId)`), but
-/// adblock-rust only de-duplicates identical calls within one injected bundle, not a bundle
-/// injected twice into a document, which the guard still has to stop.
-pub const UID_PLACEHOLDER: &str = "__ARGUS_AG_UID__";
+/// The identifier the wrappers pass as the guard id (`source.uniqueId`). It is a binding of the
+/// scope the scriptlet bundle runs in (proxy-core `wrap_scriptlets` defines it per run), not text:
+/// AdGuard's guard writes `Window.prototype.toString[uniqueId + name + "_" + args]` (non-enumerable,
+/// listed by `Object.getOwnPropertyNames`), so a fixed id would let a page name the product,
+/// recognise one document or site from the next, or pre-set the key to disable a scriptlet. The
+/// bundle supplies the id of the document (or frame window) it runs in, the same for every run in
+/// that window, which is what makes the guard once-per-window. An empty id skips the guard
+/// (`if (source.uniqueId)`); adblock-rust only de-duplicates identical calls within one bundle.
+pub const GUARD_BINDING: &str = "argusGuardId";
 
 /// Prefix of the resource names (`ag:<name>.js`) and of the `+js()` name a rule is rewritten to.
 pub const AG_PREFIX: &str = "ag:";
@@ -106,9 +107,9 @@ fn wrap(canonical: &str, version: &str, func: &str, fname: &str) -> String {
          const args = Array.prototype.slice.call(arguments);\n\
          {func}\n\
          {fname}({{ name: {name}, args: args, engine: \"corelibs\", version: {ver}, verbose: false, \
-         uniqueId: \"{uid}\" }}, args);\n}}",
+         uniqueId: {guard} }}, args);\n}}",
         id = wrapper_ident(canonical),
-        uid = UID_PLACEHOLDER,
+        guard = GUARD_BINDING,
         name = q(canonical),
         ver = q(version),
     )
@@ -182,38 +183,7 @@ pub fn adguard_snapshot_to_json(s: &AdguardSnapshot) -> Result<String, serde_jso
     serde_json::to_string(s)
 }
 
-/// A random id for this process (see [`UID_PLACEHOLDER`]); `RandomState` is seeded by the OS.
-fn process_unique_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let word = || {
-        std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish()
-    };
-    format!("{:016x}{:016x}", word(), word())
-}
-
-impl AdguardSnapshot {
-    /// The snapshot with this process's random guard id in place of [`UID_PLACEHOLDER`], the form
-    /// every consumer of the resources must load (the bundled copy is already in it).
-    pub fn with_process_guard_id(mut self) -> Self {
-        let uid = process_unique_id();
-        let b64 = base64::engine::general_purpose::STANDARD;
-        for r in &mut self.resources {
-            if let Some(text) = b64
-                .decode(&r.content)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-            {
-                r.content = b64.encode(text.replace(UID_PLACEHOLDER, &uid));
-            }
-        }
-        self
-    }
-}
-
-/// The bundled snapshot (empty when the `bundled-ubo-resources` feature is off), with this
-/// process's random guard id.
+/// The bundled snapshot (empty when the `bundled-ubo-resources` feature is off).
 pub fn bundled_adguard_snapshot() -> &'static AdguardSnapshot {
     static S: OnceLock<AdguardSnapshot> = OnceLock::new();
     S.get_or_init(|| {
@@ -223,7 +193,6 @@ pub fn bundled_adguard_snapshot() -> &'static AdguardSnapshot {
         }
         serde_json::from_str::<AdguardSnapshot>(json)
             .expect("bundled adguard-scriptlets.json is valid")
-            .with_process_guard_id()
     })
 }
 

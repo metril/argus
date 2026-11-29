@@ -1235,6 +1235,12 @@ impl ExtIndex {
                 }
                 Action::HtmlRemove(h) => plan.html_removals.push(h),
                 Action::Inject(i) => {
+                    if matches!(i, Injection::ProceduralCss { .. })
+                        && !r.is_generic_cosmetic()
+                        && !plan.site_procedural.contains(&i)
+                    {
+                        plan.site_procedural.push(i);
+                    }
                     if !plan.injections.contains(&i) {
                         plan.injections.push(i)
                     }

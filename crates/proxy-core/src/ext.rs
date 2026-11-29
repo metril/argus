@@ -573,8 +573,11 @@ impl TransformSource for ExtTransformSource {
                     style,
                     media,
                 } => {
-                    t.procedural
-                        .push((selector.clone(), style.clone(), media.clone()));
+                    let item = (selector.clone(), style.clone(), media.clone());
+                    if plan.site_procedural.contains(inj) {
+                        t.procedural_site.push(item.clone());
+                    }
+                    t.procedural.push(item);
                 }
                 ext_rules::Injection::Scriptlet {
                     name,

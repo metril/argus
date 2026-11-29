@@ -72,7 +72,8 @@ function (W) {
     invoke: function (s, id) { var i = find(s, id); if (i < 0) { return false; } menu[i].run(); return true; },
     subscribe: function (f) { if (typeof f === "function") { subs[subs.length] = f; subs.length = subs.length + 1; } }
   };
-  var c = W.document && W.document.currentScript, mode = "off", nonce = "";
+  var csd = W.Document && Object.getOwnPropertyDescriptor(W.Document.prototype, "currentScript"),
+      c = csd && csd.get ? csd.get.call(W.document) : (W.document && W.document.currentScript), mode = "off", nonce = "";
   try { if (c) { mode = c.getAttribute("data-m") || "off"; nonce = c.nonce || c.getAttribute("nonce") || ""; } } catch (e) { /* ignore */ }
   var mounted = false;
   function mount() {
