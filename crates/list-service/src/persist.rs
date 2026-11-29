@@ -14,7 +14,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use filter_engine::{DomainSet, ExtRule, IpFilter, IpRange, ListFormat};
+use filter_engine::{DomainSet, ExtRule, IpFilter, IpRange, ListFormat, Origin};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -32,6 +32,8 @@ pub(crate) struct KeyEntry<'a> {
     pub allowlist: bool,
     /// Trust changes what the extended rules may do, so it is part of the key.
     pub trusted: bool,
+    /// The preprocessor origin (from the list's URL) changes the build output too.
+    pub origin: Origin,
     pub digest: &'a str,
 }
 
@@ -66,7 +68,7 @@ pub(crate) fn engine_key(entries: &mut [KeyEntry<'_>], custom_digest: &str) -> K
         h.update(e.id.as_bytes());
         h.update([0]);
         h.update(e.format.as_str().as_bytes());
-        h.update([e.allowlist as u8, e.trusted as u8, 0]);
+        h.update([e.allowlist as u8, e.trusted as u8, e.origin as u8, 0]);
         h.update(e.digest.as_bytes());
     }
     h.update(b"\0custom\0");
@@ -361,6 +363,7 @@ mod tests {
                     format: fmt,
                     allowlist: allow,
                     trusted: false,
+                    origin: Origin::Ubo,
                     digest: d,
                 }],
                 custom,
@@ -378,10 +381,23 @@ mod tests {
                 format: ListFormat::Auto,
                 allowlist: false,
                 trusted: true,
+                origin: Origin::Ubo,
                 digest: "d1",
             }],
             "",
         );
         assert_ne!(k, trusted);
+        let origin = engine_key(
+            &mut [KeyEntry {
+                id: "a",
+                format: ListFormat::Auto,
+                allowlist: false,
+                trusted: false,
+                origin: Origin::AdguardRaw,
+                digest: "d1",
+            }],
+            "",
+        );
+        assert_ne!(k, origin);
     }
 }

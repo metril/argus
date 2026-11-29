@@ -5,9 +5,11 @@
 //! uBO-origin lists (the default) see uBO's own flavour: `ext_ublock`, `cap_ipaddress`,
 //! `env_chromium` and, as uBO maps them, `adguard_ext_chromium` / `adguard_ext_opera` are true;
 //! `cap_html_filtering` is true for trusted lists only (they run HTML filtering and `$replace`; an
-//! untrusted list keeps its `!#else` branch); every other token is false. Raw AdGuard lists see
-//! AdGuard for Linux: `adguard`, `adguard_app_cli` and `cap_html_filtering` are true and
-//! `!+ PLATFORM(..)` / `!+ NOT_PLATFORM(..)` hints are evaluated for platform `cli`.
+//! untrusted list keeps its `!#else` branch); every other token is false. As in uBO, an `!#if`
+//! with a token uBO does not know (or an expression it cannot read) keeps both branches. Raw
+//! AdGuard lists see AdGuard for Linux: `adguard` and `adguard_app_cli` are true, `cap_html_filtering`
+//! follows trust the same way, unknown tokens are false, and `!+ PLATFORM(..)` / `!+ NOT_PLATFORM(..)`
+//! hints (on the line right before a rule) are evaluated for platform `cli`.
 
 use std::collections::HashMap;
 
@@ -597,7 +599,7 @@ pub(crate) fn scan_meta(content: &str) -> ListMeta {
 // ---- preprocessor ------------------------------------------------------------------------------
 
 /// Where a list comes from, which decides the preprocessor tokens (see the module docs).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Origin {
     /// uBO flavour (every list that is not a raw AdGuard source, compiled AdGuard builds
     /// included: AdGuard's compiler already resolved their conditions and hints).
@@ -609,24 +611,28 @@ pub enum Origin {
 
 impl Origin {
     /// The origin of a list fetched from `url`. Raw AdGuard sources are the AdguardTeam
-    /// repositories on GitHub, `adguardteam` Pages and `adguard.com` / `adguard.org` hosts;
-    /// everything else, notably the per-product builds on `filters.adtidy.org`, is [`Origin::Ubo`].
+    /// repositories (`raw.githubusercontent.com`, `github.com` and `cdn.jsdelivr.net/gh/`),
+    /// `adguardteam.github.io` and `adguard.com` / `adguard.org` hosts; everything else, notably
+    /// the per-product builds on `filters.adtidy.org`, is [`Origin::Ubo`]. The host comes from
+    /// the WHATWG URL parser, so userinfo, backslash and query tricks cannot pose as AdGuard.
     pub fn of_url(url: &str) -> Origin {
-        let rest = url.trim();
-        let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
-        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let host = host.rsplit('@').next().unwrap_or(host);
-        let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-        let team = path
-            .split('/')
-            .next()
-            .is_some_and(|o| o.eq_ignore_ascii_case("adguardteam"));
-        let domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
-        let raw = match host.as_str() {
-            "raw.githubusercontent.com" | "github.com" => team,
-            "adguardteam.github.io" => true,
-            _ => domain("adguard.com") || domain("adguard.org"),
+        let Ok(u) = url::Url::parse(url.trim()) else {
+            return Origin::Ubo;
         };
+        let Some(host) = u.host_str() else {
+            return Origin::Ubo;
+        };
+        let host = host.trim_end_matches('.');
+        let mut seg = u.path_segments().into_iter().flatten();
+        let team = |s: Option<&str>| s.is_some_and(|o| o.eq_ignore_ascii_case("adguardteam"));
+        let domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+        let raw = matches!(u.scheme(), "http" | "https")
+            && match host {
+                "raw.githubusercontent.com" | "github.com" => team(seg.next()),
+                "cdn.jsdelivr.net" => seg.next() == Some("gh") && team(seg.next()),
+                "adguardteam.github.io" => true,
+                _ => domain("adguard.com") || domain("adguard.org"),
+            };
         if raw {
             Origin::AdguardRaw
         } else {
@@ -648,20 +654,49 @@ impl PreTokens {
         PreTokens { origin, trusted }
     }
 
-    fn value(&self, name: &[u8]) -> bool {
-        match self.origin {
-            // uBO's preparser (static-filtering-parser.js `preparserTokens`) against the
-            // flavour soup of vapi-common.js: `ublock` and `ipaddress` always, `chromium` here.
-            Origin::Ubo => match name {
-                b"ext_ublock" | b"cap_ipaddress" | b"env_chromium" => true,
-                b"adguard_ext_chromium" | b"adguard_ext_opera" => true,
-                b"cap_html_filtering" => self.trusted,
-                _ => false,
-            },
-            Origin::AdguardRaw => matches!(
-                name,
-                b"adguard" | b"adguard_app_cli" | b"cap_html_filtering"
-            ),
+    /// uBO's preparser environment (`preparserTokens` in static-filtering-parser.js against the
+    /// flavour soup of vapi-common.js: `ublock` and `ipaddress` always, `chromium` here): the
+    /// value of one token, `None` for a token uBO does not know (a `cap_*` token it does not
+    /// know is known-false).
+    fn ubo_token(&self, name: &str) -> Option<bool> {
+        Some(match name {
+            "ext_ublock" | "cap_ipaddress" | "env_chromium" => true,
+            "adguard_ext_chromium" | "adguard_ext_opera" => true,
+            "cap_html_filtering" => self.trusted,
+            "ext_ubol"
+            | "ext_devbuild"
+            | "env_brave"
+            | "env_edge"
+            | "env_firefox"
+            | "env_legacy"
+            | "env_mobile"
+            | "env_mv3"
+            | "env_safari"
+            | "false"
+            | "ext_abp"
+            | "adguard"
+            | "adguard_app_android"
+            | "adguard_app_cli"
+            | "adguard_app_ios"
+            | "adguard_app_mac"
+            | "adguard_app_windows"
+            | "adguard_ext_android_cb"
+            | "adguard_ext_chromium_mv3"
+            | "adguard_ext_edge"
+            | "adguard_ext_firefox"
+            | "adguard_ext_safari" => false,
+            n if n.starts_with("cap_") => false,
+            _ => return None,
+        })
+    }
+
+    /// AdGuard for Linux's constants; any other token is false (FiltersDownloader
+    /// `resolveConditionConstant`).
+    fn ag_value(&self, name: &[u8]) -> bool {
+        match name {
+            b"adguard" | b"adguard_app_cli" => true,
+            b"cap_html_filtering" => self.trusted,
+            _ => false,
         }
     }
 
@@ -674,7 +709,7 @@ impl PreTokens {
 /// Platform AdGuard calls this product (AdGuard for Linux, the CoreLibs CLI).
 const HINT_PLATFORM: &str = "cli";
 
-/// Whether the rule after the `!+` hint line `t` is kept: every `PLATFORM(..)` must list the
+/// Whether the line right after the `!+` hint line `t` is kept (FiltersCompiler `isPlatformSupported`): every `PLATFORM(..)` must list the
 /// platform and every `NOT_PLATFORM(..)` must not (`corelibs` stands for windows, mac, cli, android).
 fn hint_keeps_rule(t: &str) -> bool {
     let list_has = |args: &str| {
@@ -682,16 +717,21 @@ fn hint_keeps_rule(t: &str) -> bool {
             .map(str::trim)
             .any(|p| p.eq_ignore_ascii_case(HINT_PLATFORM) || p.eq_ignore_ascii_case("corelibs"))
     };
-    let mut keep = true;
+    let (mut listed, mut any_listed, mut excluded) = (false, false, false);
     let mut rest = t.trim_start_matches("!+");
     while let Some(at) = rest.find("PLATFORM(") {
         let negated = rest[..at].ends_with("NOT_");
         let args = &rest[at + "PLATFORM(".len()..];
         let (list, after) = args.split_once(')').unwrap_or((args, ""));
-        keep &= list_has(list) != negated;
+        if negated {
+            excluded |= list_has(list);
+        } else {
+            any_listed = true;
+            listed |= list_has(list);
+        }
         rest = after;
     }
-    keep
+    (!any_listed || listed) && !excluded
 }
 
 struct Cond<'a> {
@@ -757,17 +797,66 @@ impl Cond<'_> {
             self.i = (self.i + 1).min(self.s.len()); // garbage: consume to guarantee progress
             return false;
         }
-        self.tokens.value(&self.s[st..self.i])
+        self.tokens.ag_value(&self.s[st..self.i])
     }
 }
 
-fn eval_cond(expr: &str, tokens: PreTokens) -> bool {
-    Cond {
-        s: expr.as_bytes(),
-        i: 0,
-        tokens,
+/// uBO's `preparser.evaluateExpr`: `token (&& token | || token)*`, one optional pair of outer
+/// parentheses, evaluated left to right. `None` is "unknown" (a token uBO does not know, or an
+/// expression it cannot read): uBO then keeps both branches of the block.
+fn ubo_eval(expr: &str, tokens: PreTokens) -> Option<bool> {
+    let token = |t: &str| -> Option<bool> {
+        let (not, name) = t.strip_prefix('!').map_or((false, t), |r| (true, r));
+        tokens.ubo_token(name).map(|v| v != not)
+    };
+    let mut expr = expr.trim();
+    if expr.starts_with('(') && expr.ends_with(')') {
+        expr = &expr[1..expr.len() - 1];
     }
-    .or()
+    // Split like /(?:(?:&&|\|\|)\s+)?\S+/g.
+    let mut parts: Vec<(Option<&str>, &str)> = Vec::new();
+    let mut rest = expr.trim_start();
+    while !rest.is_empty() {
+        let op = ["&&", "||"].into_iter().find(|o| {
+            rest.strip_prefix(o)
+                .is_some_and(|r| r.starts_with(char::is_whitespace) && !r.trim_start().is_empty())
+        });
+        let (op, body) = match op {
+            Some(o) => (Some(o), rest[o.len()..].trim_start()),
+            None => (None, rest),
+        };
+        let end = body.find(char::is_whitespace).unwrap_or(body.len());
+        parts.push((op, &body[..end]));
+        rest = body[end..].trim_start();
+    }
+    let (first_op, first) = *parts.first()?;
+    if first_op.is_some() || first.starts_with(['|', '&']) {
+        return None;
+    }
+    let mut result = token(first);
+    for &(op, t) in &parts[1..] {
+        let state = token(t)?;
+        result = match op? {
+            "||" => Some(result == Some(true) || state),
+            _ => result.map(|r| r && state),
+        };
+    }
+    result
+}
+
+/// `Some(value)` of an `!#if` expression; `None` when the list's origin leaves it unknown.
+fn eval_cond(expr: &str, tokens: PreTokens) -> Option<bool> {
+    match tokens.origin {
+        Origin::Ubo => ubo_eval(expr, tokens),
+        Origin::AdguardRaw => Some(
+            Cond {
+                s: expr.as_bytes(),
+                i: 0,
+                tokens,
+            }
+            .or(),
+        ),
+    }
 }
 
 /// Names of `!#include` targets in `content`.
@@ -799,14 +888,14 @@ fn preprocess_into<'a>(
     budget: &mut usize,
     base_line: Option<usize>,
     tokens: PreTokens,
+    keep_next: &mut bool,
     out: &mut Vec<(usize, &'a str)>,
     mut trace: Option<&mut Vec<(usize, &'a str, Pre)>>,
 ) {
-    // Stack of (this branch active, any branch taken, parent active).
-    let mut stack: Vec<(bool, bool, bool)> = Vec::new();
-    let active = |s: &Vec<(bool, bool, bool)>| s.last().is_none_or(|t| t.0);
-    // Whether the rule after the last `!+` hint lines is kept (raw AdGuard lists only).
-    let mut keep_next = true;
+    // Stack of (this branch active, any branch taken, parent active, condition known). An
+    // unknown condition (uBO origin) keeps both branches, like uBO's `splitter`.
+    let mut stack: Vec<(bool, bool, bool, bool)> = Vec::new();
+    let active = |s: &Vec<(bool, bool, bool, bool)>| s.last().is_none_or(|t| t.0);
     for (n, line) in content.lines().enumerate() {
         let t = line.trim();
         if base_line.is_none() {
@@ -825,12 +914,16 @@ fn preprocess_into<'a>(
         }
         if let Some(rest) = t.strip_prefix("!#if") {
             let parent = active(&stack);
-            let v = parent && eval_cond(rest, tokens);
-            stack.push((v, v, parent));
+            match eval_cond(rest, tokens) {
+                Some(v) => stack.push((parent && v, parent && v, parent, true)),
+                None => stack.push((parent, parent, parent, false)),
+            }
         } else if t.starts_with("!#else") {
             if let Some(top) = stack.last_mut() {
-                let v = top.2 && !top.1;
-                *top = (v, top.1 || v, top.2);
+                if top.3 {
+                    let v = top.2 && !top.1;
+                    *top = (v, top.1 || v, top.2, true);
+                }
             }
         } else if t.starts_with("!#endif") {
             stack.pop();
@@ -845,16 +938,20 @@ fn preprocess_into<'a>(
                         budget,
                         Some(base_line.unwrap_or(n + 1)),
                         tokens,
+                        keep_next,
                         out,
                         trace.as_deref_mut(),
                     );
                 }
             }
         } else if active(&stack) && tokens.hints() && t.starts_with("!+") {
-            keep_next &= hint_keeps_rule(t);
+            // FiltersCompiler reads the hint of the line right before a rule, after conditions
+            // and includes are resolved: only the last of stacked hints counts, and a comment or
+            // blank line in between cancels it. Directives and inactive lines are transparent.
+            *keep_next = hint_keeps_rule(t);
         } else if active(&stack) {
-            // A hint applies to the next rule line only.
-            if !t.is_empty() && !t.starts_with('!') && !std::mem::replace(&mut keep_next, true) {
+            let keep = std::mem::replace(keep_next, true);
+            if !keep && !t.is_empty() && !t.starts_with('!') {
                 if base_line.is_none() {
                     if let Some(tr) = trace.as_deref_mut() {
                         tr.push((n + 1, line, Pre::Inactive));
@@ -888,6 +985,7 @@ pub(crate) fn preprocess_trace<'a>(
         &mut { MAX_INCLUDES },
         None,
         tokens,
+        &mut true,
         &mut out,
         Some(&mut trace),
     );
@@ -919,6 +1017,7 @@ pub fn preprocess_and_meta_for(
         &mut { MAX_INCLUDES },
         None,
         PreTokens::new(origin, trusted),
+        &mut true,
         &mut lines,
         None,
     );
@@ -1253,6 +1352,7 @@ pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
         &mut { MAX_INCLUDES },
         None,
         PreTokens::new(opts.origin, opts.trusted),
+        &mut true,
         &mut lines,
         None,
     );
@@ -1901,9 +2001,10 @@ mod tests {
                     !#if adguard && !adguard_ext_chromium\nnot_ext\n!#endif\n\
                     !#if cap_html_filtering\nhtml\n!#endif\n!#if env_chromium\nchrome\n!#endif\n";
         assert_eq!(
-            active(list, Origin::AdguardRaw, false),
+            active(list, Origin::AdguardRaw, true),
             ["cli", "ag", "not_ext", "html"]
         );
+        assert!(!active(list, Origin::AdguardRaw, false).contains(&"html".to_string()));
     }
 
     #[test]
@@ -1942,6 +2043,128 @@ mod tests {
         assert_eq!(rules(Origin::AdguardRaw, false), 2);
     }
 
+    const HTML_BLOCK: &str = "!#if cap_html_filtering\n\
+        farmersjournal.ie##^script:has-text(/detect|FingerprintJS/)\n\
+        !#else\n\
+        farmersjournal.ie##+js(rmnt, script, /detect|FingerprintJS/)\n\
+        !#endif\n";
+
+    #[test]
+    fn raw_ag_cap_html_follows_trust() {
+        for origin in [Origin::Ubo, Origin::AdguardRaw] {
+            let trusted = active(HTML_BLOCK, origin, true);
+            assert!(trusted[0].contains("##^script"), "{origin:?} {trusted:?}");
+            assert_eq!(trusted.len(), 1);
+            let untrusted = active(HTML_BLOCK, origin, false);
+            assert!(
+                untrusted[0].contains("+js(rmnt"),
+                "{origin:?} {untrusted:?}"
+            );
+            assert_eq!(untrusted.len(), 1);
+        }
+    }
+
+    fn rules_of(lines: Vec<String>) -> Vec<String> {
+        lines
+            .into_iter()
+            .filter(|l| !l.is_empty() && !l.starts_with('!'))
+            .collect()
+    }
+
+    #[test]
+    fn hint_applies_to_the_line_right_after_it_only() {
+        let ag = |t: &str| rules_of(active(t, Origin::AdguardRaw, false));
+        // A comment or blank line between hint and rule cancels it (FiltersCompiler reads
+        // `rules[i - 1]`), and a hint covers one line.
+        assert_eq!(ag("!+ NOT_PLATFORM(cli)\n! note\na\n"), ["a"]);
+        assert_eq!(ag("!+ NOT_PLATFORM(cli)\n\na\n"), ["a"]);
+        assert_eq!(ag("!+ NOT_PLATFORM(cli)\na\nb\n"), ["b"]);
+        // Only the last of stacked hints counts.
+        assert_eq!(ag("!+ NOT_PLATFORM(cli)\n!+ PLATFORM(cli)\na\n"), ["a"]);
+        assert!(ag("!+ PLATFORM(cli)\n!+ NOT_PLATFORM(cli)\na\n").is_empty());
+        // Several PLATFORM lists on one hint are a union.
+        assert_eq!(ag("!+ PLATFORM(ios) PLATFORM(cli)\na\n"), ["a"]);
+    }
+
+    #[test]
+    fn hint_skips_directives_and_inactive_lines_like_the_compiler() {
+        let ag = |t: &str| rules_of(active(t, Origin::AdguardRaw, false));
+        // Conditions are resolved first: a hint before a resolved `!#if` meets the rule inside.
+        assert!(ag("!+ NOT_PLATFORM(cli)\n!#if adguard\na\n!#endif\nb\n") == ["b"]);
+        // The inactive rule is gone, so the hint reaches the next active one.
+        assert_eq!(
+            ag("!+ NOT_PLATFORM(cli)\n!#if ext_ublock\nx\n!#endif\na\nb\n"),
+            ["b"]
+        );
+        // A hint inside an inactive branch is discarded with it and never leaks past `!#endif`.
+        assert_eq!(
+            ag("!#if ext_ublock\n!+ NOT_PLATFORM(cli)\nx\n!#endif\na\n"),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn hint_before_include_reaches_the_included_first_rule() {
+        let inc = HashMap::from([("inc.txt".to_string(), "i1\ni2\n".to_string())]);
+        let run = |t: &str| {
+            let (text, _) = preprocess_and_meta_for(t, &inc, false, Origin::AdguardRaw);
+            text.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        // The compiler splices the include first, so the hint sits right before `i1`.
+        assert_eq!(
+            rules_of(run("!+ NOT_PLATFORM(cli)\n!#include inc.txt\nafter\n")),
+            ["i2", "after"]
+        );
+    }
+
+    #[test]
+    fn ubo_unknown_token_keeps_both_branches() {
+        // uBO `splitter`: an unknown expression is neither discarded nor taken.
+        let both = "!#if env_newthing\nyes\n!#else\nelse\n!#endif\nafter\n";
+        assert_eq!(active(both, Origin::Ubo, false), ["yes", "else", "after"]);
+        // Also nested in a branch that is itself inactive.
+        let nested = "!#if env_firefox\n!#if env_newthing\nn\n!#endif\n!#endif\n";
+        assert!(active(nested, Origin::Ubo, false).is_empty());
+        // Unknown `cap_*` is known-false; `!` of an unknown stays unknown.
+        assert_eq!(
+            active(
+                "!#if cap_future\na\n!#else\nb\n!#endif\n",
+                Origin::Ubo,
+                false
+            ),
+            ["b"]
+        );
+        assert_eq!(
+            active(
+                "!#if !env_newthing\na\n!#else\nb\n!#endif\n",
+                Origin::Ubo,
+                false
+            ),
+            ["a", "b"]
+        );
+        // uBO evaluates left to right and only an unknown first token can be absorbed.
+        let case = |e: &str| {
+            active(
+                &format!("!#if {e}\na\n!#else\nb\n!#endif\n"),
+                Origin::Ubo,
+                false,
+            )
+        };
+        assert_eq!(case("env_newthing || ext_ublock"), ["a"]);
+        assert_eq!(case("env_newthing || env_firefox"), ["b"]);
+        assert_eq!(case("ext_ublock || env_newthing"), ["a", "b"]);
+        assert_eq!(case("(ext_ublock && env_chromium)"), ["a"]);
+        assert_eq!(case("ext_ublock && !env_chromium"), ["b"]);
+        assert_eq!(case("ext_ublock &&env_chromium"), ["a", "b"]);
+    }
+
+    #[test]
+    fn raw_ag_unknown_token_is_false() {
+        // FiltersDownloader `resolveConditionConstant`: anything not defined is false.
+        let t = "!#if env_newthing\nyes\n!#else\nelse\n!#endif\n";
+        assert_eq!(active(t, Origin::AdguardRaw, false), ["else"]);
+    }
+
     #[test]
     fn origin_of_url_table() {
         use Origin::{AdguardRaw as Ag, Ubo};
@@ -1967,6 +2190,21 @@ mod tests {
             ("https://raw.githubusercontent.com/notadguardteam/x/master/a.txt", Ubo),
             ("https://example.com/adguard.com/list.txt", Ubo),
             ("https://notadguard.com/list.txt", Ubo),
+            ("https://cdn.jsdelivr.net/gh/AdguardTeam/AdguardFilters@master/BaseFilter/sections/adservers.txt", Ag),
+            ("https://cdn.jsdelivr.net/gh/someone/AdguardFilters@master/a.txt", Ubo),
+            ("https://cdn.jsdelivr.net/npm/AdguardTeam/a.txt", Ubo),
+            // Hostile spellings: the request goes to the real host the URL parser finds.
+            ("https://evil.test\\@raw.githubusercontent.com/AdguardTeam/x", Ubo),
+            ("https://evil.test?@raw.githubusercontent.com/AdguardTeam/x", Ubo),
+            ("https://evil.test#@raw.githubusercontent.com/AdguardTeam/x", Ubo),
+            ("https://raw.githubusercontent.com@evil.test/AdguardTeam/x", Ubo),
+            ("https://raw.githubusercontent.com:pw@evil.test/AdguardTeam/x", Ubo),
+            ("https://raw.githubusercontent.com.evil.test/AdguardTeam/x", Ubo),
+            ("https://evil.test/https://raw.githubusercontent.com/AdguardTeam/x", Ubo),
+            ("https://evil.test/?u=https://filters.adguard.com/x", Ubo),
+            ("https://evil.test@filters.adguard.com/x", Ag),
+            ("ftp://filters.adguard.com/x", Ubo),
+            ("https://RAW.GithubUserContent.com/AdguardTeam/x", Ag),
             ("not a url", Ubo),
         ];
         for (url, want) in cases {
