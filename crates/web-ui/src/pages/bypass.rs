@@ -1,5 +1,6 @@
 //! Bypass: Argus lists, fail-safe banner, your entries (vlist), subscriptions.
 
+use crate::components::select::{pair_options, Select};
 use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
@@ -453,10 +454,7 @@ pub fn BypassPage() -> impl IntoView {
                                 </button>
                             }).collect_view()}
                         </div>
-                        <select class="select" aria-label="Sort" prop:value=move || sort.get() on:change=move |ev| sort.set(event_target_value(&ev))>
-                            <option value="az">"A to Z"</option>
-                            <option value="recent">"Recent"</option>
-                        </select>
+                        <Select label="Sort" options=pair_options(&[("az", "A to Z"), ("recent", "Recent")]) value=sort on_change=Callback::new(move |v: String| sort.set(v)) />
                     </div>
                 </div>
                 <Show

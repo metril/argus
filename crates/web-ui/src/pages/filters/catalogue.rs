@@ -1,6 +1,7 @@
 //! The argus-lists catalogue: the status strip above the Lists toolbar and the catalogue modal
 //! with its two collection cards.
 
+use crate::components::select::{Select, SelectOption};
 use std::collections::HashMap;
 
 use leptos::prelude::*;
@@ -461,14 +462,20 @@ pub fn CatalogueModal(
             <div class="cat-filters">
                 <input class="input" placeholder="Search the catalogue" aria-label="Search the catalogue"
                     prop:value=move || q.get() on:input=move |ev| q.set(event_target_value(&ev)) />
-                <select class="select" aria-label="Category" on:change=move |ev| category.set(event_target_value(&ev))>
-                    <option value="">"All categories"</option>
-                    {move || categories.get().into_iter().map(|c| view! { <option value=c.clone()>{c.clone()}</option> }).collect_view()}
-                </select>
-                <select class="select" aria-label="Region" on:change=move |ev| region.set(event_target_value(&ev))>
-                    <option value="">"All regions"</option>
-                    {move || regions.get().into_iter().map(|c| view! { <option value=c.clone()>{c.clone()}</option> }).collect_view()}
-                </select>
+                <Select label="Category"
+                    options=Signal::derive(move || {
+                        let mut v = vec![SelectOption::new("", "All categories")];
+                        v.extend(categories.get().into_iter().map(|c| SelectOption::new(c.clone(), c)));
+                        v
+                    })
+                    value=category on_change=Callback::new(move |v: String| category.set(v)) />
+                <Select label="Region"
+                    options=Signal::derive(move || {
+                        let mut v = vec![SelectOption::new("", "All regions")];
+                        v.extend(regions.get().into_iter().map(|c| SelectOption::new(c.clone(), c)));
+                        v
+                    })
+                    value=region on_change=Callback::new(move |v: String| region.set(v)) />
             </div>
             {move || (groups.get().is_empty() && !entries.get().is_empty()).then(|| view! { <p class="hint">"No catalogue list matches."</p> })}
             <For each=move || groups.get() key=|(c, items)| (c.clone(), items.iter().map(|e| (e.id.clone(), e.installed)).collect::<Vec<_>>())

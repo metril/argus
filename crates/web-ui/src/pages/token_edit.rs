@@ -1,5 +1,6 @@
 //! New, duplicate and edit token: one form container with Purpose, Details and Review steps.
 
+use crate::components::select::{pair_options, Select};
 use api_types::scopes::{PermGroup, PermKind, PermRow};
 use api_types::{ProfileDto, TokenPurpose};
 use leptos::prelude::*;
@@ -685,14 +686,8 @@ fn Wizard(init: Init) -> impl IntoView {
                             </div>
                             <div class="field">
                                 <label for="tk-exp">"Expires"</label>
-                                <select
-                                    class="select"
-                                    id="tk-exp"
-                                    prop:value=move || choice.get()
-                                    on:change=move |ev| choice.set(event_target_value(&ev))
-                                >
-                                    {EXPIRY_OPTIONS.iter().map(|(v, l)| view! { <option value=*v selected=move || choice.get() == *v>{*l}</option> }).collect_view()}
-                                </select>
+                                <Select id="tk-exp" options=pair_options(&EXPIRY_OPTIONS) value=choice
+                                    on_change=Callback::new(move |v: String| choice.set(v)) />
                                 <Show when=move || choice.get() == "custom">
                                     <input
                                         class="input"

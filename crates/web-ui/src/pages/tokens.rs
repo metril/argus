@@ -1,6 +1,7 @@
 //! API tokens list: status filter, table, details drawer, revoke and regenerate. Creating and
 //! editing live in `token_edit`, the permission model and wording in `token_form`.
 
+use crate::components::select::{pair_options, Select};
 use api_types::{ApiTokenInfo, ProfileDto, Scope};
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
@@ -427,19 +428,15 @@ fn RegenerateCard(
                 <Show when=move || !expired()>
                 <div class="field">
                     <label for="tk-grace">"Old secret keeps working for"</label>
-                    <select class="select" id="tk-grace" prop:value=move || grace.get()
-                        on:change=move |ev| grace.set(event_target_value(&ev))>
-                        {GRACE_OPTIONS.iter().map(|(v, l)| view! { <option value=*v selected=move || grace.get() == *v>{*l}</option> }).collect_view()}
-                    </select>
+                    <Select id="tk-grace" options=pair_options(&GRACE_OPTIONS) value=grace
+                        on_change=Callback::new(move |v: String| grace.set(v)) />
                 </div>
                 </Show>
                 <Show when=expired>
                     <div class="field">
                         <label for="tk-rexp">"New expiry"</label>
-                        <select class="select" id="tk-rexp" prop:value=move || choice.get()
-                            on:change=move |ev| choice.set(event_target_value(&ev))>
-                            {EXPIRY_OPTIONS.iter().map(|(v, l)| view! { <option value=*v selected=move || choice.get() == *v>{*l}</option> }).collect_view()}
-                        </select>
+                        <Select id="tk-rexp" options=pair_options(&EXPIRY_OPTIONS) value=choice
+                            on_change=Callback::new(move |v: String| choice.set(v)) />
                         <Show when=move || choice.get() == "custom">
                             <input class="input" type="date" aria-label="New expiry date"
                                 prop:value=move || custom.get()

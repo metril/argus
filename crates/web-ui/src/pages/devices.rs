@@ -2,6 +2,7 @@
 //! dialog with a copy button and the proxy URL to configure. Uses only the public
 //! `/api/v1/devices` API; every user-supplied name is rendered as text.
 
+use crate::components::select::{pair_options, Select, SelectOption};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -315,19 +316,17 @@ pub fn DevicesPage() -> impl IntoView {
                                     debounce.set_value(Some(Timeout::new(150, move || q.set(v))));
                                 } />
                         </div>
-                        <select class="select" aria-label="Filter by profile" prop:value=move || prof.get()
-                            on:change=move |ev| prof.set(event_target_value(&ev))>
-                            <option value="">{move || format!("All profiles ({})", format_number(profiles.with(|p| p.len()) as u64))}</option>
-                            {move || profiles.get().into_iter().map(|p| {
-                                let n = counts.get().and_then(|c| c.by_profile.get(&p.id).copied()).unwrap_or(0);
-                                view! { <option value=p.id.clone()>{format!("{} ({} {})", p.name, format_number(n as u64), if n == 1 { "device" } else { "devices" })}</option> }
-                            }).collect_view()}
-                        </select>
-                        <select class="select" aria-label="Sort" prop:value=move || sort.get()
-                            on:change=move |ev| sort.set(event_target_value(&ev))>
-                            <option value="name">"Name"</option>
-                            <option value="last_seen">"Last seen"</option>
-                        </select>
+                        <Select label="Filter by profile"
+                            options=Signal::derive(move || {
+                                let mut v = vec![SelectOption::new("", format!("All profiles ({})", format_number(profiles.with(|p| p.len()) as u64)))];
+                                v.extend(profiles.get().into_iter().map(|p| {
+                                    let n = counts.get().and_then(|c| c.by_profile.get(&p.id).copied()).unwrap_or(0);
+                                    SelectOption::new(p.id.clone(), format!("{} ({} {})", p.name, format_number(n as u64), if n == 1 { "device" } else { "devices" }))
+                                }));
+                                v
+                            })
+                            value=prof on_change=Callback::new(move |v: String| prof.set(v)) />
+                        <Select label="Sort" options=pair_options(&[("name", "Name"), ("last_seen", "Last seen")]) value=sort on_change=Callback::new(move |v: String| sort.set(v)) />
                         <button class="btn primary right" type="button" on:click=open_create><Icon name="plus" />"New device"</button>
                     </div>
                 </div>
@@ -414,19 +413,9 @@ pub fn DevicesPage() -> impl IntoView {
                         on:input=move |ev| name.set(event_target_value(&ev)) />
                 </div>
                 <div class="field">
-                    <label>"Profile"</label>
-                    <select class="input"
-                        prop:value=move || profile_id.get()
-                        on:change=move |ev| profile_id.set(event_target_value(&ev))>
-                        {move || profiles.get().into_iter().map(|p| {
-                            let id = p.id.clone();
-                            view! {
-                                <option value=p.id.clone() selected=move || profile_id.get() == id>
-                                    {p.name.clone()}
-                                </option>
-                            }
-                        }).collect_view()}
-                    </select>
+                    <label for="dev-profile">"Profile"</label>
+                    <Select id="dev-profile" options=Signal::derive(move || profiles.get().into_iter().map(|p| SelectOption::new(p.id, p.name)).collect::<Vec<_>>())
+                        value=profile_id on_change=Callback::new(move |v: String| profile_id.set(v)) />
                 </div>
                 <div class="field">
                     <label>"Addresses"</label>

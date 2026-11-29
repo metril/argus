@@ -1,5 +1,6 @@
 //! Admin: users table with create/edit drawer.
 
+use crate::components::select::{Select, SelectOption};
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -330,10 +331,13 @@ fn UsersInner() -> impl IntoView {
             <Show when=move || editing.read().is_some()>
                 <div class="field">
                     <label for="uProf">"Default profile"</label>
-                    <select class="select" id="uProf" prop:value=move || f_profile.get() on:change=move |ev| f_profile.set(event_target_value(&ev))>
-                        <option value="">"None"</option>
-                        <For each=move || profiles.get() key=|p| p.0.clone() children=|p| { let v = p.0.clone(); view! { <option value=v>{p.1}</option> } } />
-                    </select>
+                    <Select id="uProf"
+                        options=Signal::derive(move || {
+                            let mut v = vec![SelectOption::new("", "None")];
+                            v.extend(profiles.get().into_iter().map(|p| SelectOption::new(p.0, p.1)));
+                            v
+                        })
+                        value=f_profile on_change=Callback::new(move |v: String| f_profile.set(v)) />
                     <span class="hint">"The profile this account starts on in the UI."</span>
                 </div>
                 <div class="srow">

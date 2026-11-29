@@ -1,5 +1,6 @@
 //! Admin: audit log, newest first, filtered on the server, infinite scroll.
 
+use crate::components::select::{pair_options, Select};
 use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
@@ -104,13 +105,8 @@ fn AuditInner() -> impl IntoView {
             </div>
             <input class="input" aria-label="Actor" placeholder="Actor (name or id)" prop:value=move || actor_raw.get() on:input=debounced(actor_raw, actor, ta) />
             <input class="input mono" aria-label="Action" placeholder="Action, e.g. DELETE /lists" prop:value=move || action_raw.get() on:input=debounced(action_raw, action, tc) />
-            <select class="select" aria-label="Time window" prop:value=move || window.get() on:change=move |ev| window.set(event_target_value(&ev))>
-                <option value="">"All time"</option>
-                <option value="1h">"Last hour"</option>
-                <option value="24h">"Last 24 hours"</option>
-                <option value="7d">"Last 7 days"</option>
-                <option value="30d">"Last 30 days"</option>
-            </select>
+            <Select label="Time window" options=pair_options(&[("", "All time"), ("1h", "Last hour"), ("24h", "Last 24 hours"), ("7d", "Last 7 days"), ("30d", "Last 30 days")])
+                value=window on_change=Callback::new(move |v: String| window.set(v)) />
             <Segmented
                 label="Result"
                 options=vec![("".into(), "All".into()), ("success".into(), "Success".into()), ("denied".into(), "Denied".into()), ("error".into(), "Error".into())]
