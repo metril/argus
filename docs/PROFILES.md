@@ -93,7 +93,7 @@ the `default` profile it uses the global custom rules as before.
 
 Each profile (the default one too) has its own per-site switches, after uBlock Origin's "My rules":
 `no-popups`, `no-scripting`, `no-remote-fonts`, `no-cosmetic-filtering`, `no-csp-reports` and
-`no-large-media` (stored and exported; large media is not held back yet), each `on` or `off` for a
+`no-large-media`, each `on` or `off` for a
 site or for every site (`*`). For a page, the most specific entry wins (the host, then each parent
 domain, then `*`) and an explicit `off` beats an inherited `on`; a switch nothing sets is off.
 An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `*`), as in uBO.
@@ -120,6 +120,41 @@ An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `
   the same from `font-src *` plus its request block).
 * `no-cosmetic-filtering`: nothing is hidden on the page (as `$elemhide`); scriptlets and HTML
   filters stay on.
+* `no-large-media`: an image (`img`, favicon, CSS background) or media (`video`, `audio`, `track`)
+  request whose response is large is not delivered. The page is the request's page (its `Referer`,
+  or the page a stylesheet belongs to for the images a stylesheet loads), so a CDN's own host never
+  needs the switch. "Large" is the profile's `large_media_kib` (default 50): the response's
+  `Content-Length`, in whole KiB rounded down, at or above it (as in uBO). A `206` is judged by the
+  whole file's size from `Content-Range` (uBO judges the part, which lets a ranged player through);
+  without a usable `Content-Range` total the part's own length counts. A body with no length
+  (chunked, or HTTP/2 without `content-length`) is forwarded and cut off (HTTP/1: the connection
+  is closed; HTTP/2: the stream is reset) once the bytes forwarded reach the threshold, where uBO
+  lets it through; a threshold of 0 holds back everything, at the headers. The answer is a `403`
+  with no body, `Cache-Control: no-store` and `x-adblock: large-media`, so the element fires
+  `error` and is never cached as failed, and the request is logged as blocked with the rule
+  `no-large-media: <site> true` (the cut-off kind is logged when it is cut, once). `HEAD`,
+  `304`, redirects and error responses are not judged; fetches (`XHR`), fonts, scripts and
+  documents are not covered (a media document opened on its own is a document). Where the
+  switch is on, the encoded length counts (a `Content-Encoding` is not undone first). Argus being off for the
+  site outranks the switch. Without the switch for the page nothing changes: no table walk, and
+  the response is byte-identical.
+
+  The browser extension adds click-to-load: when something was held back it puts "Click to load"
+  on the failed image or video, and the popup's Switches card shows the count with "Load all on
+  this page". One click lets large images and media of the page through for 5 seconds (uBO's window)
+  and remembers the media URLs loaded in it, so seeking in a video you started keeps working.
+  "Load all" lasts until the tab leaves the page's site or 30 minutes pass without a large
+  response being let through. The allowance belongs to the extension's session (the browser, i.e.
+  the device) and the page's host, never to other devices or other sites, and it only applies to traffic
+  that arrives on the extension's own proxy route (so the proxy can tell the browser); it is kept in memory
+  only, so a restart of Argus or the end of the session clears it. "Load all" stays alive as long as
+  the page keeps loading large media (each let-through response extends the 30 minutes), so it lasts
+  until the tab leaves the site or the page goes quiet. Click-to-load needs the extension route:
+  without the extension, held-back media stays held back and there is no button.
+
+  Without the extension the switch is judged per frame, by the `Referer` of each request (the
+  frame's own URL), where uBO judges per tab; with the extension a click or "Load all" is scoped the
+  same way, to the page host of the frame the request belongs to.
 * `no-csp-reports`: CSP violation reports (a `POST` with `application/csp-report` or
   `application/reports+json`) are blocked. As in uBO the switch is looked up by the report's own
   host, not the page's.

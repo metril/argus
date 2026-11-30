@@ -70,6 +70,21 @@ async fn eval(page: &Page, js: &str) -> Value {
 /// Evaluate `js` in target `target` over a second CDP connection (chromiumoxide cannot attach to
 /// a popup target): attach with flattened sessions, `Runtime.evaluate`, detach.
 async fn cdp_eval(ws_url: &str, target: &str, js: &str) -> Value {
+    let r = cdp_calls(
+        ws_url,
+        target,
+        &[(
+            "Runtime.evaluate",
+            json!({"expression": js, "awaitPromise": true, "returnByValue": true}),
+        )],
+    )
+    .await;
+    r["result"]["result"]["value"].clone()
+}
+
+/// Run CDP `calls` in target `target` over a fresh connection and session (the driver's own page
+/// handle can hold a session the browser already dropped); the answer of the last call.
+async fn cdp_calls(ws_url: &str, target: &str, calls: &[(&str, Value)]) -> Value {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
@@ -108,14 +123,13 @@ async fn cdp_eval(ws_url: &str, target: &str, js: &str) -> Value {
         .as_str()
         .expect("session")
         .to_string();
-    let (id, m) = call(
-        "Runtime.evaluate",
-        json!({"expression": js, "awaitPromise": true, "returnByValue": true}),
-        Some(&sid),
-    );
-    ws.send(m).await.unwrap();
-    let r = answer(&mut ws, id).await;
-    r["result"]["result"]["value"].clone()
+    let mut r = Value::Null;
+    for (method, params) in calls {
+        let (id, m) = call(method, params.clone(), Some(&sid));
+        ws.send(m).await.unwrap();
+        r = answer(&mut ws, id).await;
+    }
+    r
 }
 
 async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
@@ -741,6 +755,13 @@ impl ChromiumDrv {
         .await;
         self.ext_page = page;
     }
+    /// The id of the page target whose URL contains `needle` (asked of the browser, not of the driver's cache).
+    async fn page_target(&mut self, needle: &str) -> Option<String> {
+        let ts = self.browser.fetch_targets().await.unwrap_or_default();
+        ts.iter()
+            .find(|t| t.r#type == "page" && t.url.contains(needle))
+            .map(|t| t.target_id.as_ref().to_string())
+    }
     async fn popup_target(&mut self) -> Option<String> {
         let url = format!("chrome-extension://{}/popup.html", self.id);
         let ts = self.browser.fetch_targets().await.unwrap_or_default();
@@ -774,10 +795,19 @@ impl popfix::Drv for ChromiumDrv {
                 .flatten()
                 .is_some_and(|u| u.contains(needle))
             {
-                return p.content().await.is_ok_and(|c| c.contains(text));
+                if let Ok(c) = p.content().await {
+                    return c.contains(text);
+                }
             }
         }
-        false
+        // The driver's page handle can hold a CDP session the browser already dropped (the page
+        // moved to another process on a reload: "Session with given id not found"), or not list
+        // the page yet. The extension reads the tab's markup without any such session.
+        self.ext_eval(&format!(
+            "const t = (await api.tabs.query(J({{}}))).find(t => (t.url||'').includes({needle:?})); if (!t) return false; try {{ const r = await api.scripting.executeScript(J({{ target: {{ tabId: t.id }}, func: () => document.documentElement.outerHTML }})); return String(r[0].result).includes({text:?}); }} catch (e) {{ return false; }}"
+        ))
+        .await
+            == true
     }
     async fn click(&mut self, needle: &str, sel: &str) {
         for _ in 0..50 {
@@ -789,7 +819,16 @@ impl popfix::Drv for ChromiumDrv {
                     .is_some_and(|u| u.contains(needle))
                 {
                     if let Ok(el) = p.find_element(sel).await {
-                        el.click().await.expect("trusted click");
+                        // `Input.dispatchMouseEvent` is answered only once the page has handled
+                        // the press; a click that opens a pop-up can wait on the driver attaching
+                        // to the new target for ever. The press and release were sent by then, so
+                        // stop waiting: what the click did is what the case asserts next.
+                        match tokio::time::timeout(Duration::from_secs(8), el.click()).await {
+                            Ok(r) => {
+                                r.expect("trusted click");
+                            }
+                            Err(_) => eprintln!("click on `{sel}` was not acknowledged in 8 s"),
+                        }
                         return;
                     }
                 }
@@ -797,6 +836,37 @@ impl popfix::Drv for ChromiumDrv {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("no tab with `{needle}` and `{sel}`");
+    }
+    async fn page_eval(&mut self, needle: &str, expr: &str) -> Value {
+        match self.page_target(needle).await {
+            Some(t) => cdp_eval(&self.browser.websocket_address().clone(), &t, expr).await,
+            None => Value::Null,
+        }
+    }
+    async fn click_at(&mut self, needle: &str, x: f64, y: f64) {
+        let t = self
+            .page_target(needle)
+            .await
+            .unwrap_or_else(|| panic!("no tab with `{needle}`"));
+        let ev = |ty: &str| {
+            (
+                "Input.dispatchMouseEvent",
+                json!({"type": ty, "x": x, "y": y, "button": "left", "clickCount": 1}),
+            )
+        };
+        cdp_calls(
+            &self.browser.websocket_address().clone(),
+            &t,
+            &[
+                (
+                    "Input.dispatchMouseEvent",
+                    json!({"type": "mouseMoved", "x": x, "y": y}),
+                ),
+                ev("mousePressed"),
+                ev("mouseReleased"),
+            ],
+        )
+        .await;
     }
     async fn goto(&mut self, needle: &str, url: &str) {
         for p in self.browser.pages().await.unwrap_or_default() {
@@ -1002,6 +1072,7 @@ async fn popfix_chromium(group: popfix::Group) {
             popfix::no_scripting_stops_every_script(&mut d, &argus, &origin).await;
             popfix::switch_from_popup(&mut d, &argus, &origin).await;
             popfix::switch_from_popup_past_a_service_worker(&mut d, &argus, &origin).await;
+            popfix::large_media_click_to_load(&mut d, &argus, &origin).await;
         }
     }
 

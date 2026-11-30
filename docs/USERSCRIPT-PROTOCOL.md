@@ -434,6 +434,15 @@ The extension's background script opens a WebSocket `GET /api/v1/ext/channel` on
     is not blocked as a pop-up; the later `popcheck` still judges and may close it). The click message
     of the content script is sent on `mousedown` / `submit`, ahead of the new-tab event, so clicked
     evidence normally precedes the report.
+  * Click-to-load for the per-site switch `no-large-media` (see `docs/PROFILES.md`): ext to server
+    `{"t":"allowmedia","id":<u32>,"page":<http(s) URL>,"all":<bool>}` lets the large images and media of the
+    page's host through for this session, for 5 seconds (`all` false: one click, and the media URLs loaded in the
+    window keep passing, 64 at most per page, so seeking works) or (`all` true) until
+    `{"t":"revokemedia","page":<URL>}` or 30 minutes without use. The server answers
+    `{"t":"mediaallowed","id":<u32>,"bound":<bool>}`; `bound` is false when no proxy connection is bound to the
+    session right now (the proxy then cannot tell this browser's requests, so nothing is let through). A `page` that is
+    not an http(s) URL of at most 8192 bytes is ignored without an answer. Allowances live in memory, up
+    to 64 pages per session, and end with the session.
 * Firefox event pages are suspended: the extension reconnects from an `alarms` tick every 30 seconds.
 * A token may hold at most 8 concurrent sessions (the oldest is closed with `4409`). In Chrome the
   incognito instance (manifest `incognito: "split"`) is a second client with its own session.
