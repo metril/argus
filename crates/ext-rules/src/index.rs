@@ -389,15 +389,17 @@ struct Ctx<'a> {
     cname: bool,
     /// Candidate test for `$ipaddress` rules: the address condition is assumed to hold.
     ip_any: bool,
-    /// Allowance of backtracking-regex work for this whole evaluation (every rule, every
-    /// parameter / cookie / header it looks at), used when the caller shares none.
-    own_budget: std::sync::Mutex<Budget>,
-    /// The caller's allowance, shared with its other evaluations of the same request or response.
-    shared_budget: Option<&'a crate::re::SharedBudget>,
+    /// Allowance of backtracking-regex work: the caller's, shared with its other evaluations of
+    /// the same request or response, else the entry point's own (on its stack frame).
+    shared: Option<&'a crate::re::SharedBudget>,
+    own: &'a std::cell::OnceCell<crate::re::SharedBudget>,
 }
 
 impl<'a> Ctx<'a> {
-    fn new(r: &RequestInfo<'a>) -> Option<Ctx<'a>> {
+    fn new(
+        r: &RequestInfo<'a>,
+        own: &'a std::cell::OnceCell<crate::re::SharedBudget>,
+    ) -> Option<Ctx<'a>> {
         let hr = host_range(r.url)?;
         let host = lower(&r.url[hr.0..hr.1]);
         let src = r
@@ -420,15 +422,20 @@ impl<'a> Ctx<'a> {
             ip: None,
             cname: false,
             ip_any: false,
-            own_budget: std::sync::Mutex::new(Budget::new()),
-            shared_budget: r.budget,
+            shared: r.budget,
+            own,
         })
     }
 
     /// The allowance this evaluation spends (only rules that can give up ever reach it).
     #[inline]
     fn budget(&self) -> &crate::re::SharedBudget {
-        self.shared_budget.unwrap_or(&self.own_budget)
+        match self.shared {
+            Some(b) => b,
+            None => self
+                .own
+                .get_or_init(|| crate::re::SharedBudget::new(Budget::new())),
+        }
     }
 
     fn third_party(&self) -> bool {
@@ -761,7 +768,7 @@ impl ExtIndex {
             rules[*i as usize]
                 .net
                 .as_ref()
-                .is_some_and(|n| n.backtracks)
+                .is_some_and(|n| n.pat.is_fallback())
         };
         for nx in [&mut self.req, &mut self.resp] {
             let NetIdx {
@@ -873,7 +880,8 @@ impl ExtIndex {
         if self.ip_rules == 0 {
             return false;
         }
-        let Some(mut ctx) = Ctx::new(req) else {
+        let own = std::cell::OnceCell::new();
+        let Some(mut ctx) = Ctx::new(req, &own) else {
             return false;
         };
         ctx.ip_any = true;
@@ -897,7 +905,8 @@ impl ExtIndex {
             return false;
         }
         let info = RequestInfo::new(url, "GET", ResourceType::Document);
-        let Some(ctx) = Ctx::new(&info) else {
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(&info, &own) else {
             return false;
         };
         self.net_ids(&self.resp, &ctx).into_iter().any(|i| {
@@ -1066,7 +1075,8 @@ impl ExtIndex {
         if self.req.len == 0 {
             return None;
         }
-        let ctx = Ctx::new(req)?;
+        let own = std::cell::OnceCell::new();
+        let ctx = Ctx::new(req, &own)?;
         let mut out: Option<bool> = None;
         for i in self.net_ids(&self.req, &ctx) {
             let r = &self.rules[i as usize];
@@ -1084,7 +1094,10 @@ impl ExtIndex {
         if self.present & target::STEALTH == 0 || self.req.len == 0 {
             return 0;
         }
-        let Some(ctx) = Ctx::new(req) else { return 0 };
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
+            return 0;
+        };
         self.net_ids(&self.req, &ctx)
             .into_iter()
             .map(|i| &self.rules[i as usize])
@@ -1100,7 +1113,10 @@ impl ExtIndex {
         if self.req.len == 0 {
             return d;
         }
-        let Some(ctx) = Ctx::new(req) else { return d };
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
+            return d;
+        };
         let ids = self.net_ids_named(&self.req, &ctx, |f| request_cookie_names(req.headers, f));
         if ids.is_empty() {
             return d;
@@ -1230,7 +1246,8 @@ impl ExtIndex {
         if self.present & target::URLSKIP == 0 {
             return None;
         }
-        let ctx = Ctx::new(req)?;
+        let own = std::cell::OnceCell::new();
+        let ctx = Ctx::new(req, &own)?;
         let ids = self.net_ids(&self.req, &ctx);
         self.survivors(&ids, target::URLSKIP)
             .into_iter()
@@ -1248,7 +1265,8 @@ impl ExtIndex {
         if self.ip_rules == 0 {
             return None;
         }
-        let mut ctx = Ctx::new(req)?;
+        let own = std::cell::OnceCell::new();
+        let mut ctx = Ctx::new(req, &own)?;
         ctx.ip = Some(ip);
         let ids = self.net_ids(&self.req, &ctx);
         self.survivors(&ids, target::BLOCK).into_iter().find(|&i| {
@@ -1271,7 +1289,8 @@ impl ExtIndex {
         };
         let url = format!("{}{}{}", &req.url[..a], cname_host, &req.url[b..]);
         let info = RequestInfo { url: &url, ..*req };
-        let Some(mut ctx) = Ctx::new(&info) else {
+        let own = std::cell::OnceCell::new();
+        let Some(mut ctx) = Ctx::new(&info, &own) else {
             return out;
         };
         ctx.cname = true;
@@ -1290,7 +1309,8 @@ impl ExtIndex {
         if self.present & target::REMOVEPARAM == 0 {
             return None;
         }
-        let ctx = Ctx::new(req)?;
+        let own = std::cell::OnceCell::new();
+        let ctx = Ctx::new(req, &own)?;
         let mut out: Option<(bool, Vec<String>)> = None;
         for id in self.net_ids(&self.req, &ctx) {
             let r = &self.rules[id as usize];
@@ -1313,7 +1333,8 @@ impl ExtIndex {
         if self.present & mask == 0 {
             return false;
         }
-        let Some(ctx) = Ctx::new(req) else {
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
             return false;
         };
         self.net_ids(&self.req, &ctx).into_iter().any(|id| {
@@ -1379,7 +1400,8 @@ impl ExtIndex {
         if !self.has_response_rules() {
             return plan;
         }
-        let Some(ctx) = Ctx::new(req) else {
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
             return plan;
         };
         let mime_raw = resp
@@ -1591,7 +1613,8 @@ impl ExtIndex {
         response_stage: bool,
         indexed: bool,
     ) -> Vec<RuleId> {
-        let Some(ctx) = Ctx::new(req) else {
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
             return vec![];
         };
         let (idx, bit) = if response_stage {

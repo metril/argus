@@ -126,7 +126,8 @@ impl ExtIndex {
             return false;
         }
         let info = RequestInfo::new(url, "GET", ResourceType::Document);
-        let Some(ctx) = Ctx::new(&info) else {
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(&info, &own) else {
             return false;
         };
         self.ref_net_ids(rf, &rf.resp, &ctx).into_iter().any(|i| {
@@ -203,7 +204,10 @@ impl ExtIndex {
         if self.present & target::STEALTH == 0 || self.req.len == 0 {
             return 0;
         }
-        let Some(ctx) = Ctx::new(req) else { return 0 };
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
+            return 0;
+        };
         self.ref_net_ids(rf, &rf.req, &ctx)
             .into_iter()
             .map(|i| &self.rules[i as usize])
@@ -223,7 +227,10 @@ impl ExtIndex {
         if self.req.len == 0 {
             return d;
         }
-        let Some(ctx) = Ctx::new(req) else { return d };
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
+            return d;
+        };
         let ids = self.ref_net_ids(rf, &rf.req, &ctx);
         if ids.is_empty() {
             return d;
@@ -344,7 +351,8 @@ impl ExtIndex {
         if self.present & target::URLSKIP == 0 {
             return None;
         }
-        let ctx = Ctx::new(req)?;
+        let own = std::cell::OnceCell::new();
+        let ctx = Ctx::new(req, &own)?;
         let ids = self.ref_net_ids(rf, &rf.req, &ctx);
         self.ref_survivors(rf, &ids, target::URLSKIP)
             .into_iter()
@@ -367,7 +375,8 @@ impl ExtIndex {
         if self.ip_rules == 0 {
             return None;
         }
-        let mut ctx = Ctx::new(req)?;
+        let own = std::cell::OnceCell::new();
+        let mut ctx = Ctx::new(req, &own)?;
         ctx.ip = Some(ip);
         let ids = self.ref_net_ids(rf, &rf.req, &ctx);
         self.ref_survivors(rf, &ids, target::BLOCK)
@@ -397,7 +406,8 @@ impl ExtIndex {
         };
         let url = format!("{}{}{}", &req.url[..a], cname_host, &req.url[b..]);
         let info = RequestInfo { url: &url, ..*req };
-        let Some(mut ctx) = Ctx::new(&info) else {
+        let own = std::cell::OnceCell::new();
+        let Some(mut ctx) = Ctx::new(&info, &own) else {
             return out;
         };
         ctx.cname = true;
@@ -423,7 +433,8 @@ impl ExtIndex {
         if self.present & target::REMOVEPARAM == 0 {
             return None;
         }
-        let ctx = Ctx::new(req)?;
+        let own = std::cell::OnceCell::new();
+        let ctx = Ctx::new(req, &own)?;
         let mut out: Option<(bool, Vec<String>)> = None;
         for id in self.ref_net_ids(rf, &rf.req, &ctx) {
             let r = &self.rules[id as usize];
@@ -446,7 +457,8 @@ impl ExtIndex {
         if self.present & mask == 0 {
             return false;
         }
-        let Some(ctx) = Ctx::new(req) else {
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
             return false;
         };
         self.ref_net_ids(rf, &rf.req, &ctx).into_iter().any(|id| {
@@ -466,7 +478,8 @@ impl ExtIndex {
         if !self.has_response_rules() {
             return plan;
         }
-        let Some(ctx) = Ctx::new(req) else {
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
             return plan;
         };
         let mime_raw = resp
