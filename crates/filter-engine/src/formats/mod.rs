@@ -79,11 +79,15 @@ pub use iplist::{IpRange, IpSet};
 /// enforced), `$elemhide` no longer switches HTML filtering off, and a build keeps a second
 /// engine of its rules minus the generic blocking ones (persisted with the first).
 ///
-/// 18: `[$url=]`, `$app` / `[$app=]` (shown as not enforced) and `$extension` are understood, and
+/// 18: every `$csp` rule and exception, `$inline-script` / `$inline-font` and `$referrerpolicy`
+/// is handed to the extended-rule index (none is compiled into the engine any more), so the
+/// compiled engine and the stored extended-rule states change.
+///
+/// 19: `[$url=]`, `$app` / `[$app=]` (shown as not enforced) and `$extension` are understood, and
 /// the HTML filters `##^` / `$$` with operators, `:has()` or `parent-elements` are applied on a
 /// parsed document, so stored extended-rule states change from unsupported to enforced or
 /// not enforced.
-pub const CONVERTER_VERSION: u32 = 18;
+pub const CONVERTER_VERSION: u32 = 19;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

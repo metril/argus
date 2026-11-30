@@ -17,7 +17,11 @@ mapping uses the built-in `default` profile.
   remove the non-class/id generic selectors already in the list's static stylesheet; and
   `$elemhide` is not supported (in lists or overlay). A `$genericblock` exception in the overlay
   does work (it and the lists' exceptions each switch off the generic blocking rules of both
-  engines for that page); every other extended rule in the overlay is still not applied.
+  engines for that page), and so do `$csp`, `$inline-script` / `$inline-font` and
+  `$referrerpolicy` rules and their exceptions: they are judged together with the lists' (an
+  exception of either cancels the policies of both, `$important` and `@@$document` / `@@$urlblock`
+  work across them, the lists' `$referrerpolicy` comes before the profile's). Every other extended
+  rule in the overlay is still not applied (see "Rule limits").
 - **Userscripts and script policy**: stored under the profile's storage namespace (installed
   scripts, GM values and cookies, site and source rules, temporary grants, panel settings and PIN).
   The namespace is `default` for the default profile and `p<id>` for every other profile. It is
@@ -72,7 +76,12 @@ connections at their next request.
 
 A profile's own rules support network, cosmetic and exception rules. Rules that rewrite pages or
 responses (`$replace`, `$urltransform`, `#%#` scripts, snippets) are not applied from a profile's
-rules; keep those in the global lists or rules.
+rules; keep those in the global lists or rules. The same holds for the other rules Argus keeps in
+its extended index: `$removeheader`, `$cookie`, `$permissions`, `$jsonprune`, `$xmlprune`, `$hls`,
+`$method`, `$header`, `$denyallow`, a `$to` with a pattern, `$popup` / `$popunder`, `$urltransform`,
+HTML filters (`##^`, `$$`), `#%#` and snippet rules, scriptlets with no uBO equivalent, and cosmetic
+rules scoped by `$path` or a regex host. Only `$genericblock` exceptions and the header policies
+named under "Rules" are the exception to that.
 
 ## `$extension` exceptions: any list can switch userscripts off
 
@@ -181,6 +190,24 @@ answers to what it can know:
   an entry is evicted only inheritance two or more levels up is lost, never a direct parent's own
   switch. The same origin framed in a switched tab and open in another tab is switched in both for
   its own frames, for up to 30 minutes.
+* A page that sends `Referrer-Policy: no-referrer` (its own policy, or a `$referrerpolicy=no-referrer`
+  rule from a list, which replaces or tightens it, and the `<meta name="referrer">` the same) sends no
+  `Referer` from its frames and subrequests, and Argus reads page attribution from that header, so
+  for those requests:
+  * the no-scripting register is unaffected (it is set by construction, above); more frames of such
+    pages arrive with no `Referer`, so more of them are shaped by the register while it is held (the
+    over-block above widens, it never narrows);
+  * `$domain=`, `$genericblock` and third-party checks name the requesting page by, in order, the
+    page hint (the navigation Argus served for that tab, recorded per device), the `Referer`, the
+    `Origin` header (sent on CORS and POST requests even under `no-referrer`), then the request's
+    own address when `Sec-Fetch-Site` is not `cross-site`; a cross-site request with none of them has
+    no page at all. So under `no-referrer` without a hint, a `$domain=site` rule can miss, a
+    cross-site request is judged with no source page (rules that depend on the page, such as
+    `$domain=` and `$genericblock` exceptions, cannot apply), and a same-site one looks first-party. A
+    `strict-origin`-style policy still gives the origin, enough for host-based checks but not for a
+    path-scoped rule.
+  A list can only add this for pages it names, and from an untrusted list only values no looser than
+  the browser default.
 * A script or font request is blocked on the host of its literal `Referer` only, which is a strict
   subset of what the page's own policy blocks; the policy decides the rest (a font fetched by a
   CDN stylesheet is stopped by `font-src 'none'`, not by the request block).

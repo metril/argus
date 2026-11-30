@@ -915,6 +915,183 @@ dual_test!(
     }
 );
 
+// ---- `$csp` and Argus's own scripts ---------------------------------------------------------------
+
+// A `$csp=script-src 'none'` rule stops the page's scripts, not the scriptlet Argus injects (its
+// nonce is added to the policy), so the scriptlet still runs and the cosmetic rule still applies.
+dual_test!(
+    csp_rule_script_src_none_keeps_scriptlets_running,
+    [
+        "csp.test##+js(set-constant, foo, 42)",
+        "csp.test##.ad",
+        "/none^$csp=script-src 'none',domain=csp.test"
+    ],
+    |s, br| {
+        s.origin.route(
+            "/none",
+            MockResponse::html(
+                "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                 <script>window.__page='ran'</script></body></html>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/none")).await;
+        // `eval_any`: the page's own policy forbids `eval`, which `eval` would need in Firefox; there
+        // the page's globals are on `wrappedJSObject`.
+        assert_eq!(
+            s.eval_any(
+                "(w => String(typeof w.foo === 'undefined' ? 'undef' : w.foo))(window.wrappedJSObject || window)"
+            )
+            .await,
+            "42",
+            "{br}: the scriptlet must run under the rule's policy"
+        );
+        assert_eq!(
+            s.eval_any("(w => String(w.__page))(window.wrappedJSObject || window)")
+                .await,
+            "undefined",
+            "{br}: the page's own inline script must be stopped by the rule"
+        );
+        assert_eq!(
+            s.eval_any(
+                "(e => e ? window.getComputedStyle(e).display : 'missing')(window.document.querySelector('#a1'))"
+            )
+            .await,
+            "none",
+            "{br}: cosmetic rule applies"
+        );
+    }
+);
+
+// A script the page's policy lets run (here `script-src 'nonce-page'`, from the site's own header and
+// from a `$csp` rule) must not be able to turn what it can read of Argus's injected tags into
+// inline code: it collects every `.nonce` in the document but the page's own and tries each as an inline script's
+// nonce. Argus's `<style>` stays in the page and `element.nonce` is readable even where the
+// browser hides the attribute, so its nonce must admit styles only.
+const NONCE_SPY: &str = "(function(){var r={nonces:[],pwned:false,attrs:0};\
+var els=document.querySelectorAll('script,style');\
+for(var i=0;i<els.length;i++){if(els[i].nonce&&els[i].nonce!=='page'){r.nonces.push(els[i].nonce);}if(els[i].getAttribute('nonce'))r.attrs++;}\
+r.styles=document.querySelectorAll('style').length;\
+for(var j=0;j<r.nonces.length;j++){var s=document.createElement('script');s.nonce=r.nonces[j];s.textContent='window.__pwned=1';document.head.appendChild(s);\
+var t=document.createElement('script');t.setAttribute('nonce',r.nonces[j]);t.textContent='window.__pwned=1';document.head.appendChild(t);}\
+r.pwned=window.__pwned===1;window.__f5=r;})();";
+
+dual_test!(
+    a_script_the_policy_allows_cannot_reuse_argus_nonces,
+    [
+        "csp.test##+js(set-constant, foo, 42)",
+        "csp.test##.ad",
+        "/rule^$csp=script-src 'nonce-page',domain=csp.test"
+    ],
+    |s, br| {
+        let page = "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                    <script src=\"/spy.js\" nonce=\"page\"></script></body></html>";
+        s.origin.route(
+            "/spy.js",
+            MockResponse::ok(NONCE_SPY).header("content-type", "application/javascript"),
+        );
+        s.origin.route(
+            "/own",
+            MockResponse::html(page).header("content-security-policy", "script-src 'nonce-page'"),
+        );
+        s.origin.route("/rule", MockResponse::html(page));
+        for path in ["/own", "/rule"] {
+            s.goto(&s.url("csp.test", path)).await;
+            let got = s
+                .eval_any("(w => JSON.stringify(w.__f5))(window.wrappedJSObject || window)")
+                .await
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            eprintln!("{br} {path}: {got}");
+            assert!(
+                got.contains("\"pwned\":false"),
+                "{br} {path}: a nonce read from the page ran inline code: {got}"
+            );
+            // The cosmetic style is there, so there was something to find, and it applied.
+            assert!(!got.contains("\"styles\":0"), "{br} {path}: {got}");
+            assert_eq!(
+                s.eval_any(
+                    "(e => e ? window.getComputedStyle(e).display : 'missing')(window.document.querySelector('#a1'))"
+                )
+                .await,
+                "none",
+                "{br} {path}: cosmetic rule applies"
+            );
+        }
+    }
+);
+
+// A friendly frame (about:blank) is booted through the parent, with a script the parent makes, fills
+// and appends. A page script the policy lets run reaches the frame's realm through `window[0]`, which
+// skips the `contentWindow` hook, and patches `setAttribute`, `appendChild` and the `textContent`
+// setter there before touching `iframe.contentWindow`; none of them may see the script nonce. In
+// Firefox the same script listens to the synchronous `DOMNodeInserted` of the frame's document.
+// What it learns is tried as the nonce of an inline script in the page (a nonce-only policy).
+const FRAME_SPY: &str = "(function(){var R={leaks:[],inserted:0,readable:0,control:0,pwned:false,patched:false};\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><img src=\"/slow.png\">';document.body.appendChild(f);\
+function leak(v){if(typeof v==='string'&&v&&v!=='page')R.leaks.push(v);}\
+function patch(w){var E=w.Element.prototype,N=w.Node.prototype,S=w.HTMLScriptElement.prototype;\
+var sa=E.setAttribute;E.setAttribute=function(n,v){if(String(n).toLowerCase()==='nonce')leak(String(v));return sa.apply(this,arguments);};\
+var ac=N.appendChild;N.appendChild=function(n){try{if(n&&n.nonce)leak(n.nonce);}catch(e){}return ac.apply(this,arguments);};\
+[N,S].forEach(function(P){var d=Object.getOwnPropertyDescriptor(P,'textContent');if(!d||!d.set)return;\
+Object.defineProperty(P,'textContent',{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){String(v).replace(/\"([A-Za-z0-9+\\/=_-]{16,})\"/g,function(m,g){leak(g);});return d.set.call(this,v);}});});\
+w.document.addEventListener('DOMNodeInserted',function(e){var t=e.target;if(t&&t.tagName==='SCRIPT'){R.inserted++;try{if(t.nonce){R.readable++;leak(t.nonce);}}catch(x){}}},true);}\
+var ctl=function(e){if(e.target&&e.target.id==='ctl')R.control++;};document.addEventListener('DOMNodeInserted',ctl,true);var cd=document.createElement('div');cd.id='ctl';document.body.appendChild(cd);document.removeEventListener('DOMNodeInserted',ctl,true);\
+var iv=setInterval(function(){var w=window[0];if(!w||!w.document||!w.document.body||String(w.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+patch(w);R.patched=true;void f.contentWindow;},2);\
+setTimeout(function(){var seen={};R.leaks=R.leaks.filter(function(v){return seen[v]?false:(seen[v]=1);});\
+for(var j=0;j<R.leaks.length;j++){var s=document.createElement('script');s.setAttribute('nonce',R.leaks[j]);s.textContent='window.__pwned=1';document.head.appendChild(s);}\
+R.pwned=window.__pwned===1;window.__f2=R;},2500);})();";
+
+dual_test!(
+    a_page_that_patched_a_friendly_frames_realm_cannot_get_the_script_nonce,
+    ["csp.test##.ad"],
+    |s, br| {
+        let page = "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                    <script src=\"/spy2.js\" nonce=\"page\"></script></body></html>";
+        s.origin.route(
+            "/slow.png",
+            MockResponse::ok("x")
+                .header("content-type", "image/png")
+                .delayed(std::time::Duration::from_millis(1500)),
+        );
+        s.origin.route(
+            "/spy2.js",
+            MockResponse::ok(FRAME_SPY).header("content-type", "application/javascript"),
+        );
+        s.origin.route(
+            "/p",
+            MockResponse::html(page).header("content-security-policy", "script-src 'nonce-page'"),
+        );
+        s.goto(&s.url("csp.test", "/p")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        let got = s
+            .eval_any("(w => JSON.stringify(w.__f2))(window.wrappedJSObject || window)")
+            .await
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        eprintln!("{br}: {got}");
+        assert!(
+            got.contains("\"patched\":true"),
+            "{br}: the frame was never reached: {got}"
+        );
+        assert!(got.contains("\"pwned\":false"), "{br}: {got}");
+        assert!(
+            got.contains("\"leaks\":[]"),
+            "{br}: the nonce reached a patched native: {got}"
+        );
+        // Mutation events: a browser that still delivers them (`control` counts the page's own)
+        // would hand the nonce of a script appended after the page's scripts to a
+        // `DOMNodeInserted` listener. Chromium has none since 127 and Firefox 160 delivers none
+        // (not with `dom.mutation_events.enabled` either); this keeps it that way.
+        assert!(
+            got.contains("\"readable\":0"),
+            "{br}: a mutation event gave the nonce away: {got}"
+        );
+    }
+);
+
 // ---- scriptlet ordering -------------------------------------------------------------------------
 
 browser_test!(
@@ -1823,6 +2000,55 @@ dual_test!(
         s.goto(&s.url("csp.test", "/gated/x")).await;
         let seen = s.eval("typeof urlmark").await;
         assert_eq!(seen, "number", "{br}: [$url=] scriptlet on its own URL");
+    }
+);
+
+// A page with both a `$csp` rule and a `##^` rule that needs the parsed document: the document is
+// filtered AND carries the rule's policy (its own inline script is stopped), while Argus's own
+// scriptlet and style still run under that policy.
+dual_test!(
+    csp_rule_and_parsed_document_html_filter_on_one_page,
+    [
+        "csp.test##+js(set-constant, foo, 42)",
+        "csp.test##.ad",
+        "csp.test##^html > body:not(.keep):upward(1) > head > script:has-text(adscript_marker)",
+        "/both^$csp=script-src 'none',domain=csp.test"
+    ],
+    |s, br| {
+        s.origin.route(
+            "/both",
+            MockResponse::html(
+                "<!doctype html><html><head><title>t</title>\
+                 <script>window.adscript_marker = 1;</script></head>\
+                 <body><div class=\"ad\" id=a1>AD</div><script>window.__page='ran'</script></body></html>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/both")).await;
+        let w = "(window.wrappedJSObject || window)";
+        assert_eq!(
+            s.eval_any(&format!("String({w}.foo)")).await,
+            "42",
+            "{br}: Argus's scriptlet runs under the adapted policy"
+        );
+        assert_eq!(
+            s.eval_any(&format!("String({w}.__page)")).await,
+            "undefined",
+            "{br}: the policy stops the page's own inline script"
+        );
+        assert_eq!(
+            s.eval_any(
+                "String([...document.scripts].filter(x => x.textContent.includes('adscript_marker')).length)"
+            )
+            .await,
+            "0",
+            "{br}: the parsed-document filter removed the head script"
+        );
+        assert_eq!(
+            s.eval_any("window.getComputedStyle(document.querySelector('#a1')).display")
+                .await,
+            "none",
+            "{br}: cosmetic rule applies"
+        );
     }
 );
 

@@ -33,6 +33,7 @@ mod parse;
 mod pattern;
 mod permissions;
 mod re;
+pub mod referrer;
 /// Merge `Permissions-Policy` headers restrictively (never widening the site's own).
 pub use permissions::merge as merge_permissions_policy;
 mod removeparam;
@@ -57,8 +58,8 @@ pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};
 #[cfg(feature = "regex-stats")]
 pub use index::CAND;
 pub use index::{
-    set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats, HeavyRegex, KindStats,
-    RuleIssue, RuleState, IP_BLIND_WHY,
+    layered_header_plan, set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats,
+    HeavyRegex, KindStats, RuleIssue, RuleState, IP_BLIND_WHY,
 };
 pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 pub use parse::{

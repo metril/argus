@@ -368,12 +368,15 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 
 | Modifier / syntax | Status | Needs a trusted list |
 | --- | --- | --- |
-| Network rules, `@@`, `$important`, `$badfilter`, `$redirect`, `$csp`, `$removeparam`, `$generichide`, cosmetic `##` | enforced (engine) | no |
+| Network rules, `@@`, `$important`, `$badfilter`, `$redirect`, `$removeparam`, `$generichide`, cosmetic `##` | enforced (engine) | no |
 | `$replace` (text bodies up to 3 MiB; on HTML it runs first, see below) | enforced | yes |
 | `$jsonprune` (up to 4 MiB), `$xmlprune` (up to 4 MiB), `$hls` (up to 2 MiB) | enforced | no |
 | `$removeheader` (response and `request:`; forbidden list refused) | enforced | no |
 | `$cookie` (removal on requests; removal and attribute edits on `Set-Cookie`) | enforced | no |
 | `$permissions` (documents) | enforced | no |
+| `$csp=` (documents and frames) | enforced: one more `Content-Security-Policy` header per policy, after the site's own. With `$doc` / `$frame` (or `$subdocument`) a rule or exception covers only that kind; with `1p`/`3p`, `domain`, `to`, `denyallow`, `method`. `@@...$csp` cancels every policy, `@@...$csp=value` only that one, `$important` outlives a plain exception, `@@...$document` and `$urlblock` cancel them all. Argus adds its own nonce to each policy, so `$csp=script-src 'none'` stops the page's scripts but not Argus's scriptlets (two nonces: scripts and styles; the one on Argus's persistent `<style>` admits styles only, and its script tags drop theirs once they have run, so a script a policy lets run cannot reuse them). `report-uri` / `report-to` values are refused. See "Response-header modifiers" below | no |
+| `$inline-script`, `$inline-font` (uBO) | enforced: adds `script-src 'unsafe-eval' * blob: data:` / `font-src *` to the document; judged on the frame itself (as uBO does), `@@...$inline-script` cancels it | no |
+| `$referrerpolicy=` (AdGuard CoreLibs only) | enforced on documents and frames: every `Referrer-Policy` header becomes the one value, and a `<meta name="referrer">` gets it too. If several rules match, the first `$important` one wins, else the first in list order (AdGuard applies one and does not say which; kept as a documented choice). `@@...$referrerpolicy` cancels all, `=value` that one. From an untrusted list only values no looser than the browser default are honoured (`no-referrer`, `same-origin`, `strict-origin`, `strict-origin-when-cross-origin`), and they never replace a site policy (header or meta) that leaks less: the stricter of the two stands. `origin`, `origin-when-cross-origin`, `no-referrer-when-downgrade` and `unsafe-url` need a trusted list ("Needs Trusted"), which replaces the site's policy. See `docs/PROFILES.md` for what a `no-referrer` page does to page attribution | no |
 | `$urltransform` (same origin, path and query only, fetched transparently) | enforced | yes |
 | `$method`, `$to`, `$denyallow` | enforced | no |
 | `$redirect` / `$redirect-rule` the engine cannot hold (with `to`, `method`, `denyallow`, strict party): the named neutered resource is served; highest `:priority` wins; `@@` exceptions honoured | enforced | no |
@@ -392,7 +395,25 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 | ABP snippets (`#$#`) | enforced for the ten names AdGuard implements (`abort-current-inline-script`, `abort-on-property-read`/`-write`, `abort-on-stack-trace`, `json-prune`, `log`, `prevent-listener`, `cookie-remover`, `strip-fetch-query-parameter`, `override-property-read`), one scriptlet per `;`-separated call, no trust needed; any other name is unsupported (neither uBO nor AdGuard has it), `log-addEventListener` still runs from a trusted list | yes |
 | Extended CSS the engine rejected (`#?#`, `#$?#`) | partial: in-page evaluator (`:has-text`, `:matches-css*`, `:matches-attr`, `:matches-path`, `:min-text-length`, `:upward`, `:xpath`) | no |
 | `$popup` | parsed only (no opener information in request headers) | n/a |
-| `$stealth`, `$network`, `$referrerpolicy`, other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
+| `$stealth`, `$network`, other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
+
+**Response-header modifiers.** Sources: uBlock Origin's Static filter syntax wiki ("csp",
+"inline-script", "inline-font") and its `traffic.js` (`injectCSP`) and `static-net-filtering.js`
+(`matchAndFetchModifiers`: exceptions are paired by value, an empty one is "except-all" and does
+not apply to `$important` policies; `cspNoInlineScript` / `cspNoInlineFont` in `background.js`);
+AdGuard's Knowledge Base ("$csp", "$referrerpolicy") and `tsurlfilter`'s `MatchingResult`
+(`getCspRules`). Where the two differ: a plain `@@$csp` does not cancel an `$important` policy (uBO;
+AdGuard's value-less exception cancels everything, even `$important`), while an `$important`
+exception does cancel an `$important` policy (AdGuard, as for every other modifier in Argus; uBO keeps
+an `$important` policy against any exception of its value). A document-level exception
+(`@@...$document`, `@@...$urlblock`) cancels every policy, `$important` ones too, whichever index
+holds it (AdGuard KB: it "disables all the `$csp` rules"; uBO's document exception turns filtering off
+for the page), and the same for `$referrerpolicy`. `$removeheader=referrer-policy` is refused (AdGuard's forbidden list), so no other rule edits that
+header and cancelling a `$referrerpolicy` rule never drops an unrelated edit. A typeless `@@||x^$urlblock` covers documents and frames of x only, not its scripts or images (tsurlfilter's `NetworkRule.loadOption` gives `$urlblock` the document and subdocument request types alone, and a document-level allowlist rule lifts a document block), so it lifts a `||x^$document` block of x's own page; a request type of its own adds to those two. A `$csp` rule may only meet `doc`,
+`frame`, `subdocument` or `all` among the request types; another type is refused, as uBO refuses it.
+The policies are added whenever Argus is on for the site; a page Argus is switched off for gets none.
+
+**What a script the policy admits can learn of Argus's nonces.** Argus's own script tags are in the page before any page script runs and drop their nonce once used, so none of it is readable afterwards. Where Argus adds a script later (the panel, `document-end` / `document-idle` userscripts, `GM_addElement`, friendly frames), the tag carries the script nonce from its creation to the end of the insertion; a friendly frame's tag is made, filled and appended with the parent's own saved natives, so a page that patched the frame's prototypes through `window[0]` sees none of it. The one way left to read it in that window is a synchronous mutation event (`DOMNodeInserted`) on a browser that still delivers them: Chromium has none since 127, and Firefox 160 delivers none (not with `dom.mutation_events.enabled` either; tested). On an older Firefox that does, a page script that registered the listener before Argus's late insertion can read `e.target.nonce` and run inline script under a nonce-only policy; the nonce is per response, and the tags that can be seen this way are the ones listed. A friendly frame's own boot (which hands the same nonce to frames nested in it) runs with the frame realm's natives as the page left them, so a page that patched them before the first `iframe.contentWindow` access still sees the nonce used for nested friendly frames.
 
 **Redirect rules split across the engines.** A `$redirect-rule` the network engine holds is asked
 for when an extended rule blocks the request (the engine cannot see that block), and answers it with

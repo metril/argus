@@ -222,9 +222,6 @@ fn bench_html_path(c: &mut Criterion) {
         g.bench_function(format!("{n}/site_off"), |b| {
             b.iter(|| black_box(engine.site_off(black_box(url))))
         });
-        g.bench_function(format!("{n}/csp_for"), |b| {
-            b.iter(|| black_box(engine.csp_for(black_box(url), url, "document")))
-        });
         g.bench_function(format!("{n}/cosmetic_for"), |b| {
             b.iter(|| black_box(engine.cosmetic_for(black_box(url))))
         });

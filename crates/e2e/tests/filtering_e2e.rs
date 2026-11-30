@@ -108,7 +108,13 @@ e2e_test!(
             all.contains(&"img-src *".to_string()),
             "origin CSP kept: {all:?}"
         );
-        assert!(all.contains(&"script-src 'none'".to_string()), "{all:?}");
+        // The rule's policy keeps its meaning for the page; Argus's own script tag (nonce) is
+        // admitted by a narrower directive next to it, like for the origin's own policies.
+        assert!(
+            all.iter()
+                .any(|p| p.starts_with("script-src 'none'; script-src-elem 'nonce-")),
+            "{all:?}"
+        );
 
         // Not added to subresources.
         let resp = get_as(&env, &url, "image").await;

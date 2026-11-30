@@ -121,7 +121,21 @@ fn gen_rule(r: &mut StdRng) -> String {
         16 => opts.push("urltransform=/a/b/".into()),
         17 => opts.push("permissions=geolocation=()".into()),
         18 => opts.push("urlskip=?url".into()),
-        19 => opts.push(format!("csp=script-src {}", pick(r, &["'none'", "'self'"]))),
+        19 => {
+            // Typed, value-less (exceptions cancel every policy) and `$important` shapes.
+            match r.gen_range(0..6) {
+                0 => opts.push("csp".into()),
+                1 => opts.push(format!("csp=script-src {}", pick(r, &["'none'", "'self'"]))),
+                _ => opts.push(format!(
+                    "{}csp=script-src {}",
+                    pick(r, &["", "doc,", "frame,", "subdocument,"]),
+                    pick(r, &["'none'", "'self'"])
+                )),
+            }
+            if r.gen_bool(0.2) {
+                opts.push("important".into());
+            }
+        }
         20 => opts.push("jsonprune=a.b".into()),
         21 => opts.push("cname".into()),
         22 => opts.push(format!(
@@ -142,6 +156,12 @@ fn gen_rule(r: &mut StdRng) -> String {
                     "document",
                     "stealth=referrer",
                     "inline-script",
+                    "inline-font",
+                    "inline-script,inline-font",
+                    "referrerpolicy=origin",
+                    "referrerpolicy=unsafe-url",
+                    "referrerpolicy",
+                    "urlblock",
                 ],
             )
             .to_string(),
@@ -505,6 +525,9 @@ pub(super) struct Harness {
     resp_map: HashMap<u32, String>,
     pub compared: usize,
     pub nontrivial: usize,
+    /// Responses that got a `$csp` / `$inline-*` policy, and one that got a `$referrerpolicy`.
+    pub csp_plans: usize,
+    pub referrer_plans: usize,
 }
 
 impl Harness {
@@ -519,6 +542,8 @@ impl Harness {
             resp_map,
             compared: 0,
             nontrivial: 0,
+            csp_plans: 0,
+            referrer_plans: 0,
         }
     }
 
@@ -676,6 +701,14 @@ impl Harness {
             format!("{:?}", old.injections)
         );
         same!("disabled", new.disabled, old.disabled);
+        same!("csp", &new.csp, &old.csp);
+        same!(
+            "referrer_policy",
+            &new.referrer_policy,
+            &old.referrer_policy
+        );
+        self.csp_plans += !new.csp.is_empty() as usize;
+        self.referrer_plans += new.referrer_policy.is_some() as usize;
         same!("cookie_touches", &new.cookie_touches, &old.cookie_touches);
         same!(
             "userscripts_off",
@@ -787,6 +820,7 @@ fn strings(v: &[&str]) -> Vec<String> {
 fn synthetic_rules_decide_like_the_reference() {
     let mut total = 0;
     let mut nontrivial = 0;
+    let (mut csp_plans, mut referrer_plans) = (0, 0);
     for (seed, untrusted) in [(0u64, false), (1, false), (2, false), (3, true), (4, true)] {
         let rules = synthetic_rules(
             0xC00C1E + seed,
@@ -807,6 +841,8 @@ fn synthetic_rules_decide_like_the_reference() {
         run(&mut h, seed, 300, &strings(HOSTS), &strings(PATHS), &names);
         total += h.compared;
         nontrivial += h.nontrivial;
+        csp_plans += h.csp_plans;
+        referrer_plans += h.referrer_plans;
         // rules on the backtracking engine take part (otherwise nothing is proved about them)
         assert!(h.idx.fallbacks.len() >= 5, "{}", h.idx.fallbacks.len());
         // the map is used (otherwise the test proves nothing about it)
@@ -814,6 +850,11 @@ fn synthetic_rules_decide_like_the_reference() {
     }
     eprintln!("synthetic: {total} decisions compared, {nontrivial} non-trivial");
     assert!(total > 20_000 && nontrivial > 500, "{total} {nontrivial}");
+    // The header modifiers take part (otherwise nothing is proved about them).
+    assert!(
+        csp_plans > 30 && referrer_plans > 3,
+        "{csp_plans} csp plans, {referrer_plans} referrer plans"
+    );
 }
 
 #[test]

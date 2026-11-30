@@ -528,7 +528,7 @@ impl Inner {
             .map_err(|e| format!("rule compile task failed: {e}"))?
             .map_err(|e| format!("rules did not compile: {e}"))?;
         if let Some(o) = &overlay {
-            crate::ext::index_overlay_genericblock(o);
+            crate::ext::index_overlay_extended(o);
         }
         crate::ext::warm_genericblock(&engine, overlay.as_ref()).await;
         Ok(Compiled { engine, overlay })

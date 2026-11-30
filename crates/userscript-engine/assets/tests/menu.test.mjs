@@ -119,7 +119,7 @@ function page(mode) {
   Object.defineProperty(W.Document.prototype, "compatMode", { get() { return this.__compat || "CSS1Compat"; }, set() {}, configurable: true });
   Object.defineProperty(W.Document.prototype, "body", { get() { return this.__body; }, set() {}, configurable: true });
   env.document.__root = root;
-  env.document.currentScript = { nonce: "n1", getAttribute: (n) => (n === "data-m" ? mode : null) };
+  env.document.currentScript = { nonce: "script-n", getAttribute: (n) => (n === "data-m" ? mode : n === "data-sn" ? "n1" : null) };
   W.top = W;
   env.cs = new CSD(GOOD);
   W.getComputedStyle = (el) => {

@@ -47,13 +47,27 @@ pub mod target {
     pub const GENERICHIDE: u32 = 1 << 20;
     /// Exception only: `$genericblock` switches off generic network rules.
     pub const GENERICBLOCK: u32 = 1 << 21;
+    /// `$csp=` (and its exceptions).
+    pub const CSP: u32 = 1 << 22;
+    /// `$inline-script` / `$inline-font` (and their exceptions): the policies uBO injects for
+    /// them. Separate from [`CSP`]: an `@@...$csp` exception does not cancel them, as in uBO.
+    pub const INLINE: u32 = 1 << 23;
+    /// `$referrerpolicy=` (and its exceptions).
+    pub const REFERRERPOLICY: u32 = 1 << 24;
     /// Exception only: `$extension` switches off userscripts (all, or those its value names).
     /// Not part of [`ALL`]: a `$document` exception does not reach userscripts here, because the
     /// network engine, which takes most `$document` exceptions, cannot tell which list dialect
     /// wrote one, and an EasyList `$document` exception must not silently disable the user's own
     /// userscripts.
-    pub const USERSCRIPT: u32 = 1 << 22;
-    pub const ALL: u32 = ((1 << 17) - 1) | REDIRECT | URLSKIP | GENERICHIDE | GENERICBLOCK;
+    pub const USERSCRIPT: u32 = 1 << 25;
+    pub const ALL: u32 = ((1 << 17) - 1)
+        | REDIRECT
+        | URLSKIP
+        | GENERICHIDE
+        | GENERICBLOCK
+        | CSP
+        | INLINE
+        | REFERRERPOLICY;
 }
 
 /// Stage bits: when a rule is evaluated.
@@ -391,6 +405,16 @@ pub enum Action {
     Cookie(CookieSpec),
     /// `Permissions-Policy` directives to add.
     Permissions(String),
+    /// `$csp=`: one more `Content-Security-Policy` header on a document or frame response.
+    Csp(String),
+    /// uBO's `$inline-script` / `$inline-font`: the policy that forbids inline script (`script-src
+    /// 'unsafe-eval' * blob: data:`) / inline fonts (`font-src *`) on the frame itself.
+    Inline {
+        script: bool,
+        font: bool,
+    },
+    /// AdGuard's `$referrerpolicy=`: the response's `Referrer-Policy` becomes this one token.
+    ReferrerPolicy(String),
     UrlTransform(ReplaceSpec),
     /// `$removeparam` (regex, negated or bare forms).
     RemoveParam(RemoveParam),
@@ -429,6 +453,9 @@ impl Action {
             Self::RemoveHeader { .. } => REMOVEHEADER,
             Self::Cookie(_) => COOKIE,
             Self::Permissions(_) => PERMISSIONS,
+            Self::Csp(_) => CSP,
+            Self::Inline { .. } => INLINE,
+            Self::ReferrerPolicy(_) => REFERRERPOLICY,
             Self::UrlTransform(_) => URLTRANSFORM,
             Self::RemoveParam(_) => REMOVEPARAM,
             Self::Header(_) => HEADER,
@@ -624,6 +651,12 @@ impl ParsedRule {
             && matches!(self.action, Action::Disable { .. })
     }
 
+    /// A `$csp`, `$inline-*` or `$referrerpolicy` rule, or an exception of one (also
+    /// `@@$urlblock`, which switches the `$csp` rules off).
+    pub fn is_header_policy(&self) -> bool {
+        self.target_mask() & (target::CSP | target::INLINE | target::REFERRERPOLICY) != 0
+    }
+
     /// How far this `$genericblock` exception reaches: an `$important` one also covers the
     /// generic `$important` blocks.
     pub fn generic_off(&self) -> filter_engine::GenericOff {
@@ -798,6 +831,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     let mut stealth_val = String::new();
     let mut ext_val = String::new();
     let mut app_only = false;
+    let (mut inline_script, mut inline_font) = (false, false);
     // (target, value, compiled-lazily action builder input)
     let mut act: Option<(String, String)> = None;
 
@@ -889,6 +923,24 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             // `reason=` is a free-text note for list maintainers.
             "reason" => {}
             "popunder" => popunder = !neg,
+            // uBO's pseudo-types: the policy is injected into the document that matches.
+            "inline-script" | "inline-font" => {
+                if neg {
+                    return inv("`$inline-script` and `$inline-font` cannot be negated");
+                }
+                if val.is_some() {
+                    return inv("`$inline-script` and `$inline-font` take no value");
+                }
+                if matches!(&act, Some((n, _)) if n != "inline") {
+                    return inv("more than one action modifier");
+                }
+                if name == "inline-script" {
+                    inline_script = true;
+                } else {
+                    inline_font = true;
+                }
+                act = Some(("inline".to_string(), String::new()));
+            }
             // Deprecated in both products: `media,redirect=noopmp4-1s` (block-only).
             "mp4" => {
                 if neg || exception || val.is_some() {
@@ -943,7 +995,14 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             // `$content` switches that off), and `$specifichide` never touched it either.
             "elemhide" | "ehide" if exception => scope_mask |= PCSS | SPECIFICHIDE,
             "specifichide" | "shide" if exception => scope_mask |= SPECIFICHIDE,
-            "urlblock" if exception => scope_mask |= BLOCK | URLTRANSFORM | REMOVEPARAM,
+            // AdGuard KB "$urlblock": it also switches off every `$csp` rule of the page.
+            // It gives the rule the document and subdocument types, as tsurlfilter's
+            // `NetworkRule.loadOption` does (`OPTIONS.URLBLOCK` sets `Document` and `SubDocument`):
+            // without a type of its own it does not match script, image... requests.
+            "urlblock" if exception => {
+                scope_mask |= BLOCK | URLTRANSFORM | REMOVEPARAM | CSP;
+                incl |= T_DOC | 2;
+            }
             "stealth" if exception && !neg => {
                 if crate::stealth::parse_value(val.unwrap_or("")).is_none() {
                     return inv("unknown $stealth option");
@@ -953,7 +1012,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             }
             "replace" | "jsonprune" | "xmlprune" | "hls" | "cookie" | "removeheader"
             | "permissions" | "urltransform" | "header" | "removeparam" | "redirect"
-            | "redirect-rule" | "urlskip" => {
+            | "redirect-rule" | "urlskip" | "csp" | "referrerpolicy" => {
                 if neg {
                     return inv("action modifiers cannot be negated");
                 }
@@ -983,6 +1042,13 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     // Build the action.
     let mut value = String::new();
     let mut stage = STAGE_REQ;
+    let header_only = matches!(
+        act.as_ref().map(|a| a.0.as_str()),
+        Some("csp" | "inline" | "referrerpolicy")
+    );
+    if header_only && (popup || popunder) {
+        return inv("a response-header modifier cannot be combined with `$popup` or `$popunder`");
+    }
     let action = match &act {
         None => {
             if exception {
@@ -1013,7 +1079,13 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
         }
         Some((name, v)) => {
             value = v.clone();
+            if name == "inline" {
+                value = inline_policy(inline_script, inline_font);
+            }
             let tgt = match name.as_str() {
+                "csp" => CSP,
+                "inline" => INLINE,
+                "referrerpolicy" => REFERRERPOLICY,
                 "replace" => REPLACE,
                 "jsonprune" => JSONPRUNE,
                 "xmlprune" => XMLPRUNE,
@@ -1041,6 +1113,19 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             stage =
                 (if req_side { STAGE_REQ } else { 0 }) | (if resp_side { STAGE_RESP } else { 0 });
             if exception {
+                match name.as_str() {
+                    "csp" if !v.trim().is_empty() => {
+                        check_csp_value(v)?;
+                        value = v.trim().to_string();
+                    }
+                    "referrerpolicy" if !v.trim().is_empty() => {
+                        value = v.trim().to_ascii_lowercase();
+                        if !REFERRER_POLICIES.contains(&value.as_str()) {
+                            return inv(format!("`{v}` is not a Referrer-Policy token"));
+                        }
+                    }
+                    _ => {}
+                }
                 Action::Disable { mask: tgt }
             } else {
                 let need_val = || -> Result<(), RuleError> {
@@ -1099,6 +1184,25 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                         Action::UrlSkip(UrlSkip::parse(v).map_err(unsupported_or_invalid)?)
                     }
                     "cookie" => Action::Cookie(CookieSpec::parse(v).map_err(RuleError::Invalid)?),
+                    "csp" => {
+                        need_val()?;
+                        check_csp_value(v)?;
+                        value = v.trim().to_string();
+                        Action::Csp(value.clone())
+                    }
+                    "inline" => Action::Inline {
+                        script: inline_script,
+                        font: inline_font,
+                    },
+                    "referrerpolicy" => {
+                        need_val()?;
+                        let t = v.trim().to_ascii_lowercase();
+                        if !REFERRER_POLICIES.contains(&t.as_str()) {
+                            return inv(format!("`{v}` is not a Referrer-Policy token"));
+                        }
+                        value = t.clone();
+                        Action::ReferrerPolicy(t)
+                    }
                     "permissions" => {
                         need_val()?;
                         let v = v.replace("\\,", ",");
@@ -1132,6 +1236,19 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
         || matches!(&action, Action::Disable { mask } if mask & BLOCK != 0);
     let types = if popup || popunder {
         T_DOC
+    } else if header_only {
+        // Documents and frames only (uBO: "implicitly apply only to document/subdocument", an
+        // explicit `doc` / `frame` narrows it; AdGuard: documents and frames). Another request
+        // type cannot carry the header: uBO refuses the rule, so do we. `all` is every type.
+        const FRAMES: u16 = T_DOC | 2;
+        if incl != 0 && incl != T_ALL && incl & !FRAMES != 0 {
+            return inv("applies to documents and frames only, not to other request types");
+        }
+        (if incl == 0 || incl == T_ALL {
+            FRAMES
+        } else {
+            incl
+        }) & !excl
     } else {
         let base = if incl != 0 {
             incl
@@ -1183,6 +1300,50 @@ pub(crate) fn unsupported_or_invalid(e: String) -> RuleError {
     } else {
         RuleError::Invalid(e)
     }
+}
+
+/// The `Referrer-Policy` tokens a `$referrerpolicy` value may name (Referrer Policy spec).
+const REFERRER_POLICIES: &[&str] = &[
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "origin",
+    "origin-when-cross-origin",
+    "same-origin",
+    "strict-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+];
+
+/// uBO's `cspNoInlineScript` and `cspNoInlineFont` (background.js): what `$inline-script` and
+/// `$inline-font` inject. Both together make two policies.
+pub(crate) const INLINE_SCRIPT_CSP: &str = "script-src 'unsafe-eval' * blob: data:";
+pub(crate) const INLINE_FONT_CSP: &str = "font-src *";
+
+fn inline_policy(script: bool, font: bool) -> String {
+    match (script, font) {
+        (true, true) => format!("{INLINE_SCRIPT_CSP}, {INLINE_FONT_CSP}"),
+        (true, false) => INLINE_SCRIPT_CSP.to_string(),
+        _ => INLINE_FONT_CSP.to_string(),
+    }
+}
+
+/// uBO refuses a `$csp` value that sets a reporting endpoint (`report-uri`, `report-to`): a list
+/// must not make pages send reports to it (`reBadCSP`, static-filtering-parser.js).
+fn check_csp_value(v: &str) -> Result<(), RuleError> {
+    let l = v.to_ascii_lowercase();
+    let bad = l.split([';', ',']).any(|d| {
+        matches!(
+            d.split_whitespace().next(),
+            Some("report-uri" | "report-to")
+        )
+    });
+    if bad {
+        return inv("`$csp` may not set `report-uri` or `report-to`");
+    }
+    if v.trim().is_empty() {
+        return inv("`$csp` needs a value");
+    }
+    Ok(())
 }
 
 /// Split on `sep` outside quotes and parentheses.
@@ -2102,5 +2263,141 @@ mod option_tests {
         assert!(r.net.unwrap().ip.is_some());
         // Underscore padding is ignored.
         assert!(parse_rule(&ExtRule::new(ExtKind::Other, "||a^$script,_____,3p")).is_ok());
+    }
+
+    /// Every `$csp` shape of the real lists parses, with the types it narrows to.
+    #[test]
+    fn csp_shapes() {
+        let ty = |raw: &str| {
+            let r = net(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            (r.action.clone(), r.exception, r.net.unwrap().types, r.value)
+        };
+        let (a, e, t, v) = ty("||a.test^$csp=script-src 'none'");
+        assert!(matches!(&a, Action::Csp(x) if x == "script-src 'none'") && !e);
+        assert_eq!((t, v.as_str()), (T_DOC | 2, "script-src 'none'"));
+        // `doc` narrows to top-level documents, `frame` / `subdocument` to frames.
+        assert_eq!(ty("*$doc,csp=worker-src 'none',domain=a.test").2, T_DOC);
+        assert_eq!(ty("||a.test^$document,csp=x").2, T_DOC);
+        assert_eq!(ty("||a.test^$frame,csp=x").2, 2);
+        assert_eq!(ty("||a.test^$csp=x,subdocument").2, 2);
+        assert_eq!(ty("||a.test^$all,csp=x").2, T_DOC | 2);
+        assert_eq!(ty("||a.test^$~document,csp=x").2, 2);
+        // Exceptions: no value cancels every `$csp`, a value only that one.
+        let (a, e, t, v) = ty("@@||google.com/recaptcha/$csp,subdocument");
+        assert!(matches!(a, Action::Disable { mask } if mask == target::CSP) && e);
+        assert_eq!((t, v.as_str()), (2, ""));
+        let (_, _, t, v) = ty("@@||recaptcha.net^$frame,csp=script-src 'self'");
+        assert_eq!((t, v.as_str()), (2, "script-src 'self'"));
+        assert_eq!(ty("@@||a.test^$csp").2, T_DOC | 2);
+        // Combinations uBO has and the engine could not hold.
+        for ok in [
+            "||a.test^$csp=x,denyallow=b.test",
+            "||a.test^$csp=x,to=b.test|~c.test",
+            "||a.test^$csp=x,method=get,3p",
+            "||a.test^$csp=x,important",
+            "@@||a.test^$csp=x,important",
+            "||a.test^$csp=x,from=b.test,badfilter",
+        ] {
+            assert!(net(ok).is_ok(), "{ok}");
+        }
+        assert!(net("||a.test^$csp=x,important").unwrap().important);
+    }
+
+    #[test]
+    fn csp_refusals() {
+        for bad in [
+            "||a.test^$csp",
+            "||a.test^$csp=",
+            "||a.test^$script,csp=x",
+            "||a.test^$image,csp=x",
+            "||a.test^$csp=x,popup",
+            "||a.test^$csp=script-src 'none'; report-uri https://e.test",
+            "||a.test^$csp=report-to grp",
+            "@@||a.test^$csp=report-uri https://e.test",
+            "||a.test^$csp=x,redirect=noopjs",
+            "||a.test^$csp=x,cookie",
+            "||a.test^$~csp=x",
+        ] {
+            assert!(
+                matches!(net(bad), Err(RuleError::Invalid(_))),
+                "{bad}: {:?}",
+                net(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn inline_pseudo_types() {
+        let r = net("||au.ign.com^$inline-script").unwrap();
+        assert!(matches!(
+            r.action,
+            Action::Inline {
+                script: true,
+                font: false
+            }
+        ));
+        assert_eq!(r.value, INLINE_SCRIPT_CSP);
+        assert_eq!(r.net.as_ref().unwrap().types, T_DOC | 2);
+        assert_eq!(r.target_mask(), target::INLINE);
+        let r = net("||a.test^$inline-font,domain=b.test").unwrap();
+        assert_eq!(r.value, INLINE_FONT_CSP);
+        let e = net("@@||a.test^$inline-script").unwrap();
+        assert!(matches!(e.action, Action::Disable { mask } if mask == target::INLINE));
+        assert_eq!(e.value, INLINE_SCRIPT_CSP);
+        // Both on one rule make two policies; neither takes `~` or a value or another action.
+        let r = net("||a.test^$inline-script,inline-font").unwrap();
+        assert!(matches!(
+            r.action,
+            Action::Inline {
+                script: true,
+                font: true
+            }
+        ));
+        for bad in [
+            "||a.test^$~inline-script",
+            "||a.test^$inline-script=x",
+            "||a.test^$inline-script,csp=x",
+            "||a.test^$inline-script,popup",
+            "||a.test^$script,inline-font",
+        ] {
+            assert!(net(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn referrerpolicy_shapes() {
+        let r = net("||a.test^$referrerpolicy=Unsafe-URL").unwrap();
+        assert!(matches!(&r.action, Action::ReferrerPolicy(v) if v == "unsafe-url"));
+        assert_eq!(r.net.as_ref().unwrap().types, T_DOC | 2);
+        let e = net("@@||a.test^$referrerpolicy").unwrap();
+        assert!(matches!(e.action, Action::Disable { mask } if mask == target::REFERRERPOLICY));
+        assert_eq!(
+            net("@@||a.test^$referrerpolicy=origin").unwrap().value,
+            "origin"
+        );
+        for bad in [
+            "||a.test^$referrerpolicy",
+            "||a.test^$referrerpolicy=sometimes",
+            "||a.test^$referrerpolicy=origin,script",
+            "@@||a.test^$referrerpolicy=nope",
+        ] {
+            assert!(net(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `$document` and `$urlblock` exceptions switch the policies off (AdGuard KB), but a plain
+    /// `@@$csp` does not touch the `$inline-*` ones (uBO judges those on their own).
+    #[test]
+    fn page_exceptions_reach_csp() {
+        for raw in ["@@||a.test^$document", "@@||a.test^$urlblock"] {
+            let m = net(raw).unwrap().target_mask();
+            assert!(m & target::CSP != 0, "{raw}");
+        }
+        assert!(net("@@||a.test^$document").unwrap().target_mask() & target::INLINE != 0);
+        assert!(net("@@||a.test^$document").unwrap().target_mask() & target::REFERRERPOLICY != 0);
+        assert_eq!(
+            net("@@||a.test^$csp").unwrap().target_mask() & target::INLINE,
+            0
+        );
     }
 }

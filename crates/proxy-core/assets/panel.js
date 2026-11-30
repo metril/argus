@@ -170,7 +170,7 @@ function open() {
   host = D.createElement("div");
   shadow = host.attachShadow({ mode: "closed" });
   try { var sh = new CSSStyleSheet(); sh.replaceSync(CSS); shadow.adoptedStyleSheets = [sh]; }
-  catch (e) { var s = D.createElement("style"); var n = D.querySelector("script[nonce]"); if (n && (n.nonce || n.getAttribute("nonce"))) { s.setAttribute("nonce", n.nonce || n.getAttribute("nonce")); } s.textContent = CSS; shadow.appendChild(s); }
+  catch (e) { var s = D.createElement("style"); if (hand && hand.sn) { s.setAttribute("nonce", hand.sn); } s.textContent = CSS; shadow.appendChild(s); }
   wrap = h("div", { class: "w" }, [h("div", { class: "s", on: { click: close } })]);
   shadow.appendChild(wrap);
   panelEl = null; st = null; lastJ = ""; openedGen = null; staged = {}; stagedPreset = null; stagedAdblock = null; stagedUs = {}; allowAll = false; revoke = false;

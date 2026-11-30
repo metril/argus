@@ -231,17 +231,6 @@ impl RequestMatcher {
         }
     }
 
-    /// Extra CSP directives (`$csp`) to add to the response of a document/subdocument request.
-    pub fn csp_directives(
-        engine: &adblock::Engine,
-        url: &str,
-        source_url: &str,
-        resource_type: &str,
-    ) -> Option<String> {
-        let request = AdblockRequest::new(url, source_url, resource_type).ok()?;
-        engine.get_csp_directives(&request)
-    }
-
     /// Host part of an absolute URL, without allocating (strips userinfo and port).
     pub fn host_of(url: &str) -> &str {
         let rest = url.split_once("://").map_or(url, |(_, r)| r);
