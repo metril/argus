@@ -17,6 +17,8 @@ export interface BridgeDeps {
   storeRelay?: StoreRelay;
   /** Content script for about:blank / srcdoc / blob: frames, present while connected. */
   frames?: { sync(connected: boolean): Promise<void> };
+  /** The proxy now knows the session's profile: pop-up checks it answered "not yet" are asked again. */
+  onPopRetry?: () => void;
 }
 
 const MAX_JOBS = 8;
@@ -27,6 +29,8 @@ const FORBIDDEN = new Set(['cookie', 'origin', 'host', 'content-length']);
 const PING_MS = 20_000;
 /** How long a pop-up check waits for the proxy's verdict. */
 export const POPCHECK_TIMEOUT_MS = 1500;
+/** How long a click-to-load waits for the proxy's answer. */
+export const MEDIA_TIMEOUT_MS = 3000;
 const MAX_POP_URL = 8192;
 const noFrag = (u: string) => u.replace(/#.*$/, '');
 
@@ -72,6 +76,8 @@ export class Bridge {
   /** The proxy's `close_popups` setting (welcome / `popups` push); an older proxy says nothing, which means on. */
   private popsOn = true;
   private pops = new Map<number, { resolve: (v: { id: number; close: boolean } | null) => void; timer: ReturnType<typeof setTimeout> }>();
+  private mediaSeq = 0;
+  private media = new Map<number, { resolve: (v: { ok: boolean; bound: boolean } | null) => void; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(private d: BridgeDeps) {}
 
@@ -83,6 +89,9 @@ export class Bridge {
   async connect(): Promise<void> {
     this.stopped = false;
     if (this.ws) return;
+    // A fresh worker has not read its stored session yet: connecting before that would not resume
+    // it, and the browser's open connections would stay bound to the abandoned session.
+    await this.d.proxy?.initialised?.();
     const s = await this.d.getSettings();
     if (this.ws || this.stopped) return;
     if (!s.argusUrl || !s.token) { await this.d.proxy?.release(); return; }
@@ -129,6 +138,8 @@ export class Bridge {
     // No verdict can arrive any more: nothing closes.
     for (const p of this.pops.values()) { clearTimeout(p.timer); p.resolve(null); }
     this.pops.clear();
+    for (const p of this.media.values()) { clearTimeout(p.timer); p.resolve(null); }
+    this.media.clear();
     if (ws && closeSocket) { try { ws.close(); } catch { /* ignore */ } }
     // Disconnected: the proxy setting stays (fail closed) and the last sid is kept to resume.
     await this.d.proxy?.setSid(null);
@@ -174,7 +185,7 @@ export class Bridge {
    * Ask the proxy whether a new tab is a blocked pop-up / pop-under. Resolves `null` (do nothing)
    * when not connected, on an oversize or non-http(s) URL, after 1.5 s, or when the socket drops.
    */
-  popcheck(m: PopCheck): Promise<{ id: number; close: boolean } | null> {
+  popcheck(m: PopCheck): Promise<{ id: number; close: boolean; unknown?: boolean } | null> {
     if (!this.popsOn) return Promise.resolve(null);
     // No fragment ever leaves the browser.
     m = { ...m, target: noFrag(m.target), opener: noFrag(m.opener), ...(m.opener_was ? { opener_was: noFrag(m.opener_was) } : {}) };
@@ -186,6 +197,30 @@ export class Bridge {
       this.pops.set(id, { resolve, timer });
       try { this.ws.send(JSON.stringify({ t: 'popcheck', id, ...m })); } catch { clearTimeout(timer); this.pops.delete(id); resolve(null); }
     });
+  }
+
+  /**
+   * Click-to-load for `no-large-media`: let the large images and media of the page (a tab or frame
+   * URL) through, for a moment or (`all`) until revoked. Resolves `bound` false when none of the
+   * browser's proxy connections is bound to the session (the proxy then cannot tell this browser),
+   * and `null` when not connected, on a non-http(s) URL, or after 3 s.
+   */
+  allowMedia(page: string, all: boolean): Promise<{ ok: boolean; bound: boolean } | null> {
+    page = noFrag(page);
+    if (!this.sid || !this.ws || !/^https?:/i.test(page) || page.length > MAX_POP_URL) return Promise.resolve(null);
+    const id = ++this.mediaSeq >>> 0;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { this.media.delete(id); resolve(null); }, MEDIA_TIMEOUT_MS);
+      this.media.set(id, { resolve, timer });
+      try { this.ws.send(JSON.stringify({ t: 'allowmedia', id, page, all })); } catch { clearTimeout(timer); this.media.delete(id); resolve(null); }
+    });
+  }
+
+  /** The tab left the page's site: take "Load all" back. */
+  revokeMedia(page: string): void {
+    page = noFrag(page);
+    if (!this.sid || !this.ws || !/^https?:/i.test(page) || page.length > MAX_POP_URL) return;
+    try { this.ws.send(JSON.stringify({ t: 'revokemedia', page })); } catch { /* ignore */ }
   }
 
   /** What became of a `close: true` verdict (the only message the proxy logs). */
@@ -210,7 +245,12 @@ export class Bridge {
         this.popsOn = m.on !== false;
       } else if (m?.t === 'popverdict' && this.sid) {
         const p = typeof m.id === 'number' ? this.pops.get(m.id) : undefined;
-        if (p) { clearTimeout(p.timer); this.pops.delete(m.id); p.resolve({ id: m.id, close: m.close === true }); }
+        if (p) { clearTimeout(p.timer); this.pops.delete(m.id); p.resolve({ id: m.id, close: m.close === true, ...(m.unknown === true ? { unknown: true } : {}) }); }
+      } else if (m?.t === 'popretry' && this.sid) {
+        this.d.onPopRetry?.();
+      } else if (m?.t === 'mediaallowed' && this.sid) {
+        const p = typeof m.id === 'number' ? this.media.get(m.id) : undefined;
+        if (p) { clearTimeout(p.timer); this.media.delete(m.id); p.resolve({ ok: true, bound: m.bound === true }); }
       } else if (m?.t === 'proxy' && this.sid) {
         const p = m as ProxyMsg;
         await this.d.proxy?.setServer(p.host, p.port);

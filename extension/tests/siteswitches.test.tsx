@@ -16,6 +16,9 @@ let root: HTMLElement;
 let url: string;
 let calls: { method: string; path: string; profile: string | null; body?: unknown }[];
 let messages: { type: string; tabId?: number; host?: string }[];
+/** What the background answers about large media on the page. */
+let lm: { count: number; all: boolean; allOk: boolean };
+let lmCalls: string[];
 /** What the profile lookup answers. */
 let profileReply: unknown;
 /** The host's own entries, and what its parents decide (`from`). */
@@ -41,6 +44,7 @@ beforeEach(() => {
   fakeBrowser.reset(); clearCache();
   root = document.createElement('div'); document.body.append(root);
   url = 'https://www.a.example/page';
+  lm = { count: 0, all: false, allOk: true }; lmCalls = [];
   calls = []; messages = []; own = {}; inherited = {}; inert = undefined; refuse = {}; bypassed = false; siteOff = false; held = undefined; heldPut = undefined;
   profileReply = { ok: true, profile: '3', name: 'Kids', how: 'seen' };
   settings.value = { argusUrl: 'https://argus.lan', token: 'tok' };
@@ -52,6 +56,8 @@ beforeEach(() => {
     if (m.type === 'interception') return { route: 'argus' };
     if (m.type === 'ext-profile') return profileReply;
     if (m.type === 'switch-changed' || m.type === 'switch-reload') { messages.push(m); return { ok: true }; }
+    if (m.type === 'lm-state') { lmCalls.push(`state ${m.tabId}`); return { count: lm.count, all: lm.all }; }
+    if (m.type === 'lm-all') { lmCalls.push(`all ${m.tabId}`); return { ok: lm.allOk }; }
     return undefined;
   };
   vi.stubGlobal('close', vi.fn());
@@ -88,11 +94,11 @@ const flip = async (kind: SwitchKind) => { await act(async () => { swBtn(kind).c
 const writes = () => calls.filter((c) => c.method !== 'GET' && c.path.includes('/my-rules/')).map((c) => `${c.method} ${c.path.split('/').slice(-2).join('/')} ${c.profile}${c.body ? ' ' + JSON.stringify(c.body) : ''}`);
 
 describe('switches section', () => {
-  it('shows the four switches of the exact host, in uBO order, with their state; no-large-media and no-csp-reports stay out', async () => {
+  it('shows the five switches of the exact host, in uBO order, with their state; no-csp-reports stays out', async () => {
     own = { 'no-scripting': true };
     await mount();
     expect(text('switches')).toContain('Switches for www.a.example');
-    expect([...root.querySelectorAll('[data-testid^="sw-no-"]')].map((e) => e.getAttribute('data-testid'))).toEqual(['sw-no-popups', 'sw-no-scripting', 'sw-no-remote-fonts', 'sw-no-cosmetic-filtering']);
+    expect([...root.querySelectorAll('[data-testid^="sw-no-"]')].map((e) => e.getAttribute('data-testid'))).toEqual(['sw-no-popups', 'sw-no-large-media', 'sw-no-cosmetic-filtering', 'sw-no-remote-fonts', 'sw-no-scripting']);
     expect(swBtn('no-scripting').getAttribute('aria-checked')).toBe('true');
     expect(swBtn('no-popups').getAttribute('aria-checked')).toBe('false');
     // read for the device's profile and the exact host (never the registrable domain)
@@ -188,6 +194,17 @@ describe('toggling', () => {
     expect(swBtn('no-popups').getAttribute('aria-checked')).toBe('true');
     expect(text('sw-note')).toBe('boom');
     expect(messages).toHaveLength(1); // something did change, so the page still reloads
+  });
+  it('when the write after the removal fails and the state cannot be read back either, the page still reloads', async () => {
+    own = { 'no-popups': true }; inherited = { 'no-popups': { on: true, from: '*' } };
+    await mount();
+    refuse.put = err(500, 'internal', 'boom');
+    refuse.get = json(500, {});
+    await flip('no-popups');
+    // the entry was deleted: the site's switches changed whatever the card can show now
+    expect(own['no-popups']).toBeUndefined();
+    expect(messages).toEqual([{ type: 'switch-changed', tabId: 7, host: 'www.a.example', popup: expect.any(String) }]);
+    expect(q('sw-error')).not.toBeNull();
   });
   it('a second flip while one is running is ignored', async () => {
     await mount();
@@ -285,5 +302,61 @@ describe('Argus on this site follows the device\'s profile', () => {
     await mount();
     expect(q('site-switch')).toBeNull();
     expect(calls.filter((c) => c.path.startsWith('/rules/site-exceptions/'))).toEqual([]);
+  });
+});
+
+describe('large media', () => {
+  it('turning no-large-media on queues the reload like every switch (the proxy then holds large media back on the reloaded page)', async () => {
+    await mount();
+    await flip('no-large-media');
+    expect(writes()).toEqual(['PUT www.a.example/no-large-media 3 {"on":true}']);
+    expect(messages).toEqual([{ type: 'switch-changed', tabId: 7, host: 'www.a.example', popup: expect.any(String) }]);
+    expect(text('sw-saved')).toContain('the page reloads when you close this');
+  });
+  it('shows nothing about the page while the switch is off, and asks nothing', async () => {
+    await mount();
+    expect(q('lm-count')).toBeNull(); expect(q('lm-all')).toBeNull();
+    expect(lmCalls).toEqual([]);
+  });
+  it('shows how many files were held back and "Load all on this page" while the switch is on', async () => {
+    own = { 'no-large-media': true }; lm.count = 3;
+    await mount();
+    expect(text('lm-count')).toBe('3 files held back on this page.');
+    expect(lmCalls).toContain('state 7');
+    expect(q('lm-all')).not.toBeNull();
+    lm.count = 1;
+    await act(async () => { await new Promise((r) => setTimeout(r, 2100)); });
+    expect(text('lm-count')).toBe('1 file held back on this page.');
+  });
+  it('shows no button when nothing was held back', async () => {
+    own = { 'no-large-media': true }; lm.count = 0;
+    await mount();
+    expect(q('lm-count')).toBeNull(); expect(q('lm-all')).toBeNull();
+  });
+  it('"Load all on this page" asks the background for this tab and then says it is on', async () => {
+    own = { 'no-large-media': true }; lm.count = 2;
+    await mount();
+    await act(async () => { q('lm-all')!.click(); }); await tick(); await tick();
+    expect(lmCalls).toContain('all 7');
+    expect(q('lm-all')).toBeNull();
+    expect(text('lm-all-on')).toBe('Large media loads on this page.');
+    expect(q('lm-count')).toBeNull();
+  });
+  it('a refused "Load all" keeps the button and says so', async () => {
+    own = { 'no-large-media': true }; lm.count = 2; lm.allOk = false;
+    await mount();
+    await act(async () => { q('lm-all')!.click(); }); await tick(); await tick();
+    expect(q('lm-all')).not.toBeNull();
+    expect(text('lm-failed')).toContain('Could not load them');
+  });
+  it('is shown as already on when "Load all" was pressed before', async () => {
+    own = { 'no-large-media': true }; lm.count = 0; lm.all = true;
+    await mount();
+    expect(text('lm-all-on')).toBe('Large media loads on this page.');
+  });
+  it('the button is off where Argus does not filter the site', async () => {
+    own = { 'no-large-media': true }; lm.count = 2; siteOff = true;
+    await mount();
+    expect(q('lm-all')!.hasAttribute('disabled')).toBe(true);
   });
 });

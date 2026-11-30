@@ -965,3 +965,63 @@ dual_test!(
         }
     }
 );
+
+// `no-large-media` without the extension: a large image and a large video are held back (the
+// element fails, as the browser sees a refusal), the small image loads, and turning the switch off
+// loads them again. Click-to-load is the extension's, tested in `extension_{chromium,firefox}.rs`.
+dual_test!(large_media_is_held_back_and_small_media_loads, |s| {
+    use e2e_browser::media::{svg_of, wav_of, LM_PAGE};
+    s.origin.route("/lm", MockResponse::html(LM_PAGE));
+    s.origin.route(
+        "/big.svg",
+        MockResponse::ok(svg_of(100 * 1024))
+            .header("content-type", "image/svg+xml")
+            .header("cache-control", "no-store"),
+    );
+    s.origin.route(
+        "/small.svg",
+        MockResponse::ok(svg_of(10 * 1024))
+            .header("content-type", "image/svg+xml")
+            .header("cache-control", "no-store"),
+    );
+    s.origin.route(
+        "/big.wav",
+        MockResponse::ok(wav_of(100 * 1024))
+            .header("content-type", "audio/wav")
+            .header("cache-control", "no-store"),
+    );
+    let state = "document.body.getAttribute('data-st')";
+    let url = s.url("page.test", "/lm");
+    // another site, where the switch is off: everything loads
+    s.goto(&s.url("victim.test", "/lm")).await;
+    s.wait_for(
+        "everything to load",
+        &format!("{state} === 'big=ok small=ok v=ok'"),
+    )
+    .await;
+    // on: the large image has no pixels, the video fails, the small image loads
+    flip(&s.proxy, "page.test", Switch::LargeMedia, Some(true));
+    s.goto(&url).await;
+    s.wait_for(
+        "the large media to be held back",
+        &format!("{state} === 'big=fail small=ok v=fail'"),
+    )
+    .await;
+    assert_eq!(
+        s.eval("document.getElementById('big').naturalWidth").await,
+        0
+    );
+    assert_eq!(
+        s.eval("document.getElementById('small').naturalWidth")
+            .await,
+        40
+    );
+    // the switch off again: loaded as before (a copy of the media that was let through is not reused)
+    flip(&s.proxy, "page.test", Switch::LargeMedia, None);
+    s.goto(&url).await;
+    s.wait_for(
+        "everything to load again",
+        &format!("{state} === 'big=ok small=ok v=ok'"),
+    )
+    .await;
+});

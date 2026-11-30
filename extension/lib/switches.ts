@@ -1,11 +1,12 @@
 import type { Call, SiteSwitches, SwitchKind, SwitchState } from './api';
 
-/** The switches the popup offers, in uBlock Origin's order. no-large-media (not enforced yet) and no-csp-reports (My rules only, as in uBO) stay out. */
+/** The switches the popup offers, in uBlock Origin's order. no-csp-reports (My rules only, as in uBO) stays out. */
 export const POPUP_SWITCHES: { kind: SwitchKind; label: string; hint: string }[] = [
   { kind: 'no-popups', label: 'Block pop-ups', hint: 'Close pop-ups this site opens.' },
-  { kind: 'no-scripting', label: 'Disable JavaScript', hint: "Stop this site's scripts from running." },
-  { kind: 'no-remote-fonts', label: 'Block remote fonts', hint: 'Do not load web fonts.' },
+  { kind: 'no-large-media', label: 'Block large media files', hint: 'Hold back images and media over the size limit.' },
   { kind: 'no-cosmetic-filtering', label: 'Disable cosmetic filtering', hint: 'Do not hide page elements.' },
+  { kind: 'no-remote-fonts', label: 'Block remote fonts', hint: 'Do not load web fonts.' },
+  { kind: 'no-scripting', label: 'Disable JavaScript', hint: "Stop this site's scripts from running." },
 ];
 
 /**
