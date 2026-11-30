@@ -766,8 +766,8 @@ dual_test!(a_copy_stored_while_argus_was_off_never_runs_script, |s| {
     settle(500).await;
     assert_eq!(
         s.origin.requests_for("/a").len(),
-        1,
-        "stored and fresh: the control"
+        2,
+        "R1: not shaped, but never fresh: asked again, not served from the cache"
     );
     let ran = count(&s.origin, "a");
     // Argus on again
@@ -778,11 +778,53 @@ dual_test!(a_copy_stored_while_argus_was_off_never_runs_script, |s| {
     settle(800).await;
     assert_eq!(
         s.origin.requests_for("/a").len(),
-        2,
-        "the stale copy was used"
+        3,
+        "the stored copy was used without asking"
     );
-    assert_eq!(count(&s.origin, "a"), ran, "the copy ran its script");
+    assert_eq!(count(&s.origin, "a"), ran, "the page ran its script");
 });
+
+// (q) R1: a third-party frame of a switched page, answered while Argus was paused (the engine
+// off) with a long max-age, is not served fresh from the browser's cache after Argus is back: it
+// is asked for again and shaped, so its script does not run inside the switched page.
+dual_test!(
+    a_frame_stored_while_argus_was_paused_never_runs_script,
+    |s| {
+        beacon_route(&s.origin);
+        s.origin.route(
+            "/ad",
+            MockResponse::html(reporting("ad", "")).header("cache-control", "max-age=3600"),
+        );
+        let ad = s.url("victim.test", "/ad");
+        s.origin.route(
+            "/t",
+            MockResponse::html(format!(
+                "<!doctype html><title>t</title><iframe src=\"{ad}\"></iframe>"
+            )),
+        );
+        s.origin.route(
+            "/other",
+            MockResponse::html("<!doctype html><title>o</title>"),
+        );
+        flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+        // paused: the frame runs (nothing shapes it) and the browser stores it
+        s.proxy.engine.set_enabled(false);
+        s.goto(&s.url("top.test", "/t")).await;
+        until_n(&s.origin, "ad", 1).await;
+        // back on
+        s.proxy.engine.set_enabled(true);
+        s.goto(&s.url("top.test", "/other")).await;
+        settle(300).await;
+        s.goto(&s.url("top.test", "/t")).await;
+        settle(1500).await;
+        assert_eq!(count(&s.origin, "ad"), 1, "the stored frame ran its script");
+        assert_eq!(
+            s.origin.requests_for("/ad").len(),
+            2,
+            "the frame was asked for again"
+        );
+    }
+);
 
 // (h) Argus's own scripts keep running under `no-scripting`, across reloads (the earlier test in
 // this file), and the cosmetic runtime hides what it should while the page's script stays dead.

@@ -87,7 +87,8 @@ domain, then `*`) and an explicit `off` beats an inherited `on`; a switch nothin
 An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `*`), as in uBO.
 
 * `no-popups`: every pop-up the site opens is closed, with or without a `$popup` rule and before
-  any exception is looked at; links you click still open, pop-unders are left to `$popunder`
+  any exception is looked at (a static `@@||x^$document` exception does not lift it, as in uBO's
+  `popupMatch`, which checks the switch first; Argus being off for the site does); links you click still open, pop-unders are left to `$popunder`
   rules. It needs the browser extension and the `close_popups` setting, which stays the master
   switch for all closing: with "Close pop-ups" off in Settings the switch does nothing, and
   `GET /my-rules/switches/site/{host}` says so in an `inert` field next to `no-popups`.
@@ -200,11 +201,26 @@ copy of a document stored while shaping was suppressed is cleared by the first s
 response of its origin afterwards; until a document of that origin reaches Argus again (a copy
 served from the cache needs no request), it is served as stored.
 
+While `no-scripting` is on for some site, a frame or document that Argus decrypts but does not
+shape (the engine or the listener's ad blocking is off, Argus is off for that site) gets the same
+`Cache-Control` rewrite as above and nothing else (validators, `Expires` and every other header stay,
+a `304` included): a browser that stores it meanwhile asks again once Argus is back, and the answer
+is then shaped. So a third-party frame of a switched page cannot run from a copy stored during a
+pause. A host forwarded as-is (full bypass) is not touched, and neither is a profile with no
+`no-scripting` on anywhere (served as without the feature). A response Argus cannot change is not
+covered: a connection that is tunnelled (not decrypted: "Don't decrypt this site", Extended
+Validation sites, the fail-safe before the lists load) leaves the origin's own `Cache-Control` as
+sent. A copy stored through such a tunnel, or from a host forwarded as-is, is served from the
+cache without asking Argus until it expires; Argus then forgets that the origin was cleared (for
+a tunnelled host with `no-scripting` of its own) so its next shaped document clears the cache
+again, but a frame of another host that inherits the switch is not covered.
+
 A site Argus is switched off for (the per-site "ad blocking off") is left alone by every switch,
 as uBlock Origin's power button is. A static `@@||x^$document` exception from a list is not
 Argus being off: as in uBO (`traffic.js` `injectCSP` and `pagestore.js` `filterScripting` look at
 the trusted-sites list and the switches, never at a `$document` filter), a switch still applies
-there. A flip is saved and live on the next request: the
+there. Nor is any other exception a list may carry (`@@*$domain=x`): only the per-site line
+(`@@$domain=x`, written next to the sentinel rule `||adblock.invalid^`) counts. A flip is saved and live on the next request: the
 switches live in their own table, so no engine or profile is rebuilt, and a profile without
 switches costs one atomic read per request. Deleting a profile deletes its switches.
 

@@ -210,6 +210,15 @@ pub(crate) fn document_mask(on: u8) -> u8 {
 /// and take effect when the browser next receives a full copy of the page.
 pub(crate) const BOUNDARY: u8 = bits::SCRIPTING;
 
+/// Does the profile have a switch table (some switch is on)? One atomic load; a profile without
+/// one is served exactly as without the feature.
+pub(crate) fn has_table(profile: &Profile) -> bool {
+    profile
+        .switches
+        .as_ref()
+        .is_some_and(|c| c.load().is_some())
+}
+
 /// Is `no-scripting` on for some site of this profile (so a worker script, a prefetch or an
 /// unshaped document may matter to it)? One atomic load.
 pub(crate) fn scripting_in_use(profile: &Profile) -> bool {
@@ -526,6 +535,22 @@ mod tests {
                 t.elapsed().as_nanos() as f64 / n as f64
             );
         }
+        // the F2 gate in front of the response path and `note_tunnel`
+        for (name, p) in [
+            ("no cell", &none),
+            ("cell, nothing on", &empty),
+            ("scripting on", &on),
+        ] {
+            let t = Instant::now();
+            let mut hits = 0u32;
+            for _ in 0..n {
+                hits += has_table(black_box(p)) as u32;
+            }
+            println!(
+                "GATE has_table, {name}: {:.1} ns/response ({hits} hits)",
+                t.elapsed().as_nanos() as f64 / n as f64
+            );
+        }
         time("switches on, walk and hit", &on);
         // an unswitched site on a profile with a table: what a frame or document-like response
         // pays (the N3 forget: table walk, no hit), and a tableless one (one load)
@@ -745,6 +770,30 @@ mod tests {
         assert!(crate::filtering::site_off(&off, url));
         assert!(lookup(&off, BOUNDARY, url, url).is_none());
         assert!(lookup(&off, BOUNDARY, url, "https://b.test/").is_some());
+    }
+
+    /// F4: Argus off for a site is the per-site line (or one written against the sentinel host),
+    /// not any untyped exception a list carries.
+    #[test]
+    fn a_list_exception_scoped_to_a_domain_is_not_argus_off() {
+        let url = "https://a.test/p";
+        let with = |rules: &str| {
+            profile("no-scripting: a.test true\n").with(|p| p.engine = engine_with(rules))
+        };
+        let listed = with("||adblock.invalid^\n@@*$domain=a.test\n");
+        assert!(
+            listed
+                .engine
+                .site_off_with(&filter_engine::SharedEngine::site_probe(url)),
+            "control: the engine's own probe sees the exception"
+        );
+        assert!(!crate::filtering::site_off(&listed, url));
+        assert!(lookup(&listed, BOUNDARY, url, url).is_some());
+        for rule in ["@@$domain=a.test", "@@||adblock.invalid^$domain=a.test"] {
+            let p = with(&format!("||adblock.invalid^\n{rule}\n"));
+            assert!(crate::filtering::site_off(&p, url), "{rule}");
+            assert!(lookup(&p, BOUNDARY, url, url).is_none(), "{rule}");
+        }
     }
 
     /// N3: only a host with `no-scripting` of its own is forgotten; the record moves with the

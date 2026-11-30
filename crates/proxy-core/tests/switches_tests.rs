@@ -152,12 +152,26 @@ fn no_popups_beats_popup_exception() {
 fn no_popups_inert_when_argus_off_for_site() {
     // Argus off for the opener's site, or for the new tab's site, outranks the switch
     for off in ["page.test", "fine.test"] {
-        let (_d, ctx, slot, _s) = setup(&format!("@@||{off}^$document\n"));
+        let (_d, ctx, slot, _s) = setup(&format!(
+            "||adblock.invalid^\n@@||adblock.invalid^$domain={off}\n"
+        ));
         let j = ctx.judge_popup(
             Some(&slot),
             &popup("https://fine.test/", "https://page.test/"),
         );
         assert!(!j.close && j.rule.is_none(), "off on {off}");
+    }
+    // F3 (uBO `popupMatch` checks the switch before any static filter and asks only
+    // `isTrustedSite` first): a static `@@||x^$document` exception does not lift `no-popups`,
+    // as it does not lift `no-scripting`
+    for off in ["page.test", "fine.test"] {
+        let (_d, ctx, slot, _s) = setup(&format!("@@||{off}^$document\n"));
+        let j = ctx.judge_popup(
+            Some(&slot),
+            &popup("https://fine.test/", "https://page.test/"),
+        );
+        assert!(j.close, "$document on {off}");
+        assert_eq!(j.rule.unwrap().0, "no-popups: page.test true");
     }
     // also with the engine itself off
     let (_d, ctx, slot, _s) = setup("");

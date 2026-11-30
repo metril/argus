@@ -447,3 +447,57 @@ e2e_test!(
         );
     }
 );
+
+// N3 for a tunnel: the proxy sees only the host of a CONNECT it does not decrypt, but a copy of
+// that origin's documents may be stored meanwhile, so a switched origin is no longer "cleared"
+// and its next shaped document clears the cache again (`ProxyContext::note_tunnel`).
+e2e_test!(
+    a_tunnel_to_a_switched_origin_makes_it_cleared_again,
+    rules = Vec::<&str>::new(),
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin
+            .route("/p", MockResponse::html("<!doctype html><title>t</title>"));
+        let host = "tun.test";
+        let r = api
+            .put(&format!("/my-rules/switches/site/{host}/no-scripting"))
+            .json(&serde_json::json!({"on": true}))
+            .await;
+        r.assert_status_ok();
+        let doc = || async {
+            env.client()
+                .request(reqwest::Method::GET, &env.origin.https_url(host, "/p"))
+                .header("sec-fetch-dest", "document")
+                .header("sec-fetch-mode", "navigate")
+                .header("accept", "text/html")
+                .send()
+                .await
+                .expect("document")
+        };
+        let csd = |r: &reqwest::Response| {
+            r.headers()
+                .get("clear-site-data")
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(csd(&doc().await), "\"cache\"");
+        assert_eq!(csd(&doc().await), "", "once");
+        // a tunnel to the origin (never decrypted)
+        api.put(&format!("/bypass/sites/{host}"))
+            .await
+            .assert_status_ok();
+        let resp = origin_only_client(&env)
+            .get(&env.origin.https_url(host, "/p"))
+            .await;
+        assert_eq!(resp.status(), 200);
+        api.delete(&format!("/bypass/sites/{host}"))
+            .await
+            .assert_status_ok();
+        assert_eq!(
+            csd(&doc().await),
+            "\"cache\"",
+            "cleared again after the tunnel"
+        );
+        assert_eq!(csd(&doc().await), "", "and once");
+    }
+);

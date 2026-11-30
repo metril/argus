@@ -305,6 +305,13 @@ type RedirectStore = (Arc<Vec<Resource>>, Arc<adblock::resources::ResourceStorag
 /// URL probed by [`SharedEngine::site_off`]; the sentinel rule `||adblock.invalid^` blocks it.
 pub const SITE_OFF_PROBE: &str = "https://adblock.invalid/__site_off__";
 
+/// Is `rule` (as typed) one of the per-site "Argus off" exceptions: `@@$domain=...`, or one
+/// written against the sentinel host?
+fn is_site_off_rule(rule: &str) -> bool {
+    let r = rule.trim();
+    r.starts_with("@@$domain=") || r.contains("adblock.invalid")
+}
+
 impl SharedEngine {
     /// Create an empty shared engine (allows everything until rules are installed).
     pub fn new() -> Self {
@@ -896,6 +903,20 @@ impl SharedEngine {
                 .decide_q(&self.engine.load().engine, probe)
                 .exception_rule
                 .is_some()
+    }
+
+    /// [`Self::site_off_with`] for a decision that must not be forged by a list: true only when
+    /// the exception that matched is one of the per-site "Argus off" lines (`@@$domain=site`, or
+    /// one written against the sentinel host), never any other untyped exception such as
+    /// `@@*$domain=site` or `@@||x^$domain=site` from a subscribed list. (A list that spells the
+    /// exact per-site line counts: it cannot be told from the user's own.)
+    pub fn site_switched_off_with(&self, probe: &Query<'_>) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+            && self
+                .decide_q(&self.engine.load().engine, probe)
+                .exception_rule
+                .as_deref()
+                .is_some_and(is_site_off_rule)
     }
 
     /// Check whether a network request should be blocked, recording statistics and (on a block)

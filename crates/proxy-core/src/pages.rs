@@ -66,13 +66,13 @@ pub struct PageTracker {
 /// before the profile had switches (see docs/PROFILES.md), at a rate of at most 1/8 per origin
 /// only when the set is nearly full, and `marked / 4M` generally.
 struct Cleared {
-    k0: AtomicU64,
-    k1: AtomicU64,
+    /// The hash key. Every index computation and bit operation holds a read lock; the
+    /// zero-and-re-key step holds the write lock, so no operation sees a torn key or sets or
+    /// clears a bit of the old generation after the zeroing.
+    keys: std::sync::RwLock<(u64, u64)>,
     nbits: usize,
     /// Bits set now.
     count: AtomicUsize,
-    /// Serialises the zero-and-re-key step.
-    rekey: std::sync::Mutex<()>,
     bits: Box<[AtomicU64]>,
     path: Option<PathBuf>,
     dirty: AtomicBool,
@@ -119,11 +119,9 @@ impl Cleared {
             .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
             .sum();
         Self {
-            k0: AtomicU64::new(k0),
-            k1: AtomicU64::new(k1),
+            keys: std::sync::RwLock::new((k0, k1)),
             nbits,
             count: AtomicUsize::new(count),
-            rekey: std::sync::Mutex::new(()),
             bits: bits.into_boxed_slice(),
             path,
             dirty: AtomicBool::new(false),
@@ -132,30 +130,34 @@ impl Cleared {
         }
     }
 
-    fn index(&self, key: &str) -> usize {
-        let mut h = siphasher::sip::SipHasher13::new_with_keys(
-            self.k0.load(Ordering::Relaxed),
-            self.k1.load(Ordering::Relaxed),
-        );
+    #[cfg(test)]
+    fn keys(&self) -> (u64, u64) {
+        *self.keys.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn index(&self, keys: (u64, u64), key: &str) -> usize {
+        let mut h = siphasher::sip::SipHasher13::new_with_keys(keys.0, keys.1);
         h.write(key.as_bytes());
         (h.finish() as usize) & (self.nbits - 1)
     }
 
+    fn is_full(&self) -> bool {
+        self.count.load(Ordering::Relaxed).saturating_mul(FULL_DIV) > self.nbits
+    }
+
     /// More than 1/8 full: zero the set and draw a new key.
     fn rekey_if_full(&self) {
-        if self.count.load(Ordering::Relaxed) * FULL_DIV <= self.nbits {
+        if !self.is_full() {
             return;
         }
-        let _g = self.rekey.lock().unwrap_or_else(|e| e.into_inner());
-        if self.count.load(Ordering::Relaxed) * FULL_DIV <= self.nbits {
+        let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        if !self.is_full() {
             return;
         }
         for w in self.bits.iter() {
             w.store(0, Ordering::Relaxed);
         }
-        let (k0, k1) = random_keys();
-        self.k0.store(k0, Ordering::Relaxed);
-        self.k1.store(k1, Ordering::Relaxed);
+        *keys = random_keys();
         self.count.store(0, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Release);
     }
@@ -163,10 +165,20 @@ impl Cleared {
     /// Forget `key`: its origin is cleared again the next time it is asked. (A collision with
     /// another key only costs that one an extra clear.)
     fn unmark(self: &Arc<Self>, key: &str) {
-        let i = self.index(key);
-        let bit = 1u64 << (i % 64);
-        if self.bits[i / 64].fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
-            self.count.fetch_sub(1, Ordering::Relaxed);
+        let was = {
+            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            let i = self.index(*keys, key);
+            let bit = 1u64 << (i % 64);
+            let was = self.bits[i / 64].fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+            if was {
+                // never below zero, whatever interleaving the re-key allows
+                let _ = self
+                    .count
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1));
+            }
+            was
+        };
+        if was {
             self.dirty.store(true, Ordering::Release);
             self.save_soon();
         }
@@ -175,13 +187,15 @@ impl Cleared {
     /// Mark `key`; true when it was not marked before.
     fn mark(self: &Arc<Self>, key: &str) -> bool {
         self.rekey_if_full();
-        let i = self.index(key);
-        let bit = 1u64 << (i % 64);
-        let was = self.bits[i / 64].fetch_or(bit, Ordering::Relaxed);
-        if was & bit != 0 {
-            return false;
+        {
+            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            let i = self.index(*keys, key);
+            let bit = 1u64 << (i % 64);
+            if self.bits[i / 64].fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+                return false;
+            }
+            self.count.fetch_add(1, Ordering::Relaxed);
         }
-        self.count.fetch_add(1, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Release);
         self.save_soon();
         true
@@ -190,8 +204,10 @@ impl Cleared {
     fn snapshot(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(24 + self.bits.len() * 8);
         out.extend_from_slice(CLEARED_MAGIC);
-        out.extend_from_slice(&self.k0.load(Ordering::Relaxed).to_le_bytes());
-        out.extend_from_slice(&self.k1.load(Ordering::Relaxed).to_le_bytes());
+        // the key and the bits of one generation
+        let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        out.extend_from_slice(&keys.0.to_le_bytes());
+        out.extend_from_slice(&keys.1.to_le_bytes());
         for w in self.bits.iter() {
             out.extend_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
         }
@@ -588,27 +604,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.bits");
         let c = Arc::new(Cleared::with_bits(Some(path.clone()), 1024));
-        let keys = (c.k0.load(Ordering::Relaxed), c.k1.load(Ordering::Relaxed));
+        let keys = c.keys();
         let mut fresh = 0;
         // 128 bits is 1/8 of 1024: stay at or below it and nothing is zeroed
         for i in 0..100 {
             fresh += usize::from(c.mark(&format!("k{i}")));
         }
         assert!(fresh >= 90, "{fresh}");
-        assert_eq!(
-            keys,
-            (c.k0.load(Ordering::Relaxed), c.k1.load(Ordering::Relaxed))
-        );
+        assert_eq!(keys, c.keys());
         assert!(!c.mark("k0"), "still marked");
         // push past 1/8
         for i in 100..400 {
             c.mark(&format!("k{i}"));
         }
-        assert_ne!(
-            keys,
-            (c.k0.load(Ordering::Relaxed), c.k1.load(Ordering::Relaxed)),
-            "re-keyed"
-        );
+        assert_ne!(keys, c.keys(), "re-keyed");
         assert!(
             c.count.load(Ordering::Relaxed) * FULL_DIV <= 1024 + FULL_DIV,
             "{}",
@@ -623,17 +632,49 @@ mod tests {
         // what is saved is the new key and the new bits
         c.save();
         let again = Cleared::with_bits(Some(path), 1024);
-        assert_eq!(
-            (
-                again.k0.load(Ordering::Relaxed),
-                again.k1.load(Ordering::Relaxed)
-            ),
-            (c.k0.load(Ordering::Relaxed), c.k1.load(Ordering::Relaxed))
-        );
+        assert_eq!(again.keys(), c.keys());
         assert_eq!(
             again.count.load(Ordering::Relaxed),
             c.count.load(Ordering::Relaxed)
         );
+    }
+
+    /// F1: forgetting a bit never takes the count below zero (the re-key can zero it between the
+    /// bit and the count), and concurrent marks, forgets and re-keys leave the count equal to the
+    /// bits that are set.
+    #[test]
+    fn forgetting_never_wraps_the_count_and_it_matches_the_bits_after_a_race() {
+        let c = Arc::new(Cleared::with_bits(None, 1024));
+        assert!(c.mark("a"));
+        // what the re-key does between unmark's bit and its count
+        c.count.store(0, Ordering::Relaxed);
+        c.unmark("a");
+        assert_eq!(c.count.load(Ordering::Relaxed), 0, "no wrap");
+        let c = Arc::new(Cleared::with_bits(None, 1024));
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20_000usize {
+                        let k = format!("k{}", (i * 7 + t) % 400);
+                        if i % 3 == 0 {
+                            c.unmark(&k);
+                        } else {
+                            c.mark(&k);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let set: usize = c
+            .bits
+            .iter()
+            .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
+            .sum();
+        assert_eq!(c.count.load(Ordering::Relaxed), set);
     }
 
     /// The hash is keyed: two records over the same marks with different keys disagree about
@@ -645,7 +686,7 @@ mod tests {
             Cleared::with_bits(None, 1 << 16),
         );
         let differ = (0..64)
-            .filter(|i| a.index(&format!("k{i}")) != b.index(&format!("k{i}")))
+            .filter(|i| a.index(a.keys(), &format!("k{i}")) != b.index(b.keys(), &format!("k{i}")))
             .count();
         assert!(differ > 50, "{differ}");
     }

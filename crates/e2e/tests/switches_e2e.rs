@@ -1569,8 +1569,8 @@ async fn clears_again_after(
     let r = doc(env, host, "/p").await;
     assert_eq!(
         header(&r, "cache-control"),
-        "max-age=3600",
-        "served as the origin sent it (the browser may now store it)"
+        "no-cache",
+        "R1: not shaped, but never fresh while `no-scripting` is on somewhere"
     );
     assert!(csp(&r).is_empty() && csd(&r).is_empty());
     let _ = frame(env, host, "/p", Some(&parent), "cross-site", &[]).await;
@@ -1636,7 +1636,11 @@ async fn a_listener_with_blocking_off_is_never_shaped() {
     );
     flip(&api, H, "no-scripting", true).await;
     let r = doc(&env, H, "/p").await;
-    assert_eq!(header(&r, "cache-control"), "max-age=3600");
+    assert_eq!(
+        header(&r, "cache-control"),
+        "no-cache",
+        "R1: never fresh, nothing else"
+    );
     assert!(csp(&r).is_empty());
     assert!(!has_header(&r, "clear-site-data"));
 }
@@ -2044,9 +2048,15 @@ e2e_test!(
             };
             for dest in ["document", "iframe", "empty", "image"] {
                 let r = req("/g", dest).send().await.unwrap();
+                // R1: a decrypted page of a host Argus is off for is never fresh (`Cache-Control`
+                // only); a host forwarded as-is is not touched at all
                 assert_eq!(
                     header(&r, "cache-control"),
-                    "public, max-age=3600",
+                    if https {
+                        "public, no-cache"
+                    } else {
+                        "public, max-age=3600"
+                    },
                     "{host} {dest}"
                 );
                 assert_eq!(header(&r, "expires"), "Wed, 21 Oct 2037 07:28:00 GMT");
@@ -2060,6 +2070,12 @@ e2e_test!(
                     .unwrap();
                 assert_eq!(r.status().as_u16(), 304, "{host} {dest}");
                 for (k, v) in ALL_304_HEADERS {
+                    let v = if https && k == "cache-control" && dest != "image" && dest != "empty" {
+                        // R1: a frame's or document's `304` cannot make a stored copy fresh
+                        "no-cache"
+                    } else {
+                        v
+                    };
                     assert_eq!(header(&r, k), v, "{host} {dest} {k}");
                 }
                 // a `304` nobody asked for is the origin's
@@ -2189,5 +2205,210 @@ e2e_test!(
         let r = get(&env, H, "/n", "empty", &[]).await;
         assert_eq!(r.status().as_u16(), 304);
         assert_eq!(walks(&env), 0, "no table: not one lookup");
+    }
+);
+
+// ---------------------------------------------------------------------------------------------
+// R1: while `no-scripting` is on for some site, a frame or document that Argus decrypts but does
+// not shape (a pause) is never fresh, so a copy a browser stores meanwhile is revalidated, and
+// then shaped, once Argus is back. `Cache-Control` only.
+// ---------------------------------------------------------------------------------------------
+
+const TOP: &str = "https://top.test/p";
+
+fn ad_route(env: &TestEnv) {
+    env.origin.route_fn("/ad", |req| {
+        if req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+        {
+            MockResponse::new(304, "")
+                .header("etag", "\"a1\"")
+                .header("cache-control", "max-age=31536000")
+        } else {
+            MockResponse::html(PAGE)
+                .header("etag", "\"a1\"")
+                .header("cache-control", "public, max-age=31536000")
+        }
+    });
+}
+
+/// The third-party frame `ad.test` of a page of `top.test`, with a validator or without.
+async fn ad_frame(env: &TestEnv, conditional: bool) -> reqwest::Response {
+    let extra: &[(&str, &str)] = if conditional {
+        &[("if-none-match", "\"a1\"")]
+    } else {
+        &[]
+    };
+    frame(env, "ad.test", "/ad", Some(TOP), "cross-site", extra).await
+}
+
+/// Shaped: never stored, with the switch's policy.
+async fn assert_frame_shaped(env: &TestEnv) {
+    let r = ad_frame(env, false).await;
+    assert_eq!(header(&r, "cache-control"), "no-store");
+    assert!(!csp(&r).is_empty());
+}
+
+/// Paused: the origin's page, never fresh: `Cache-Control` and nothing else changed.
+async fn assert_frame_stale_only(env: &TestEnv, policy_expected: bool) {
+    let r = ad_frame(env, false).await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(header(&r, "cache-control"), "public, no-cache");
+    assert!(has_header(&r, "etag"), "validators stay");
+    // (a site Argus is off for still gets the inherited policy header: it is set before the
+    // per-site check, and a stored copy carries it)
+    assert_eq!(!csp(&r).is_empty(), policy_expected, "{:?}", csp(&r));
+    assert!(!has_header(&r, "clear-site-data"));
+    // its `304` cannot make a stored copy fresh either
+    let r = ad_frame(env, true).await;
+    assert_eq!(r.status().as_u16(), 304);
+    assert_eq!(header(&r, "cache-control"), "no-cache");
+    assert_eq!(header(&r, "etag"), "\"a1\"");
+}
+
+e2e_test!(
+    a_frame_served_while_the_engine_is_off_is_never_fresh_and_shaped_after,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        ad_route(&env);
+        flip(&api, "top.test", "no-scripting", true).await;
+        assert_frame_shaped(&env).await;
+        env.proxy.engine.set_enabled(false);
+        assert_frame_stale_only(&env, false).await;
+        // a document of the same kind
+        let r = doc(&env, "ad.test", "/ad").await;
+        assert_eq!(header(&r, "cache-control"), "public, no-cache");
+        env.proxy.engine.set_enabled(true);
+        assert_frame_shaped(&env).await;
+    }
+);
+
+e2e_test!(
+    a_frame_served_while_argus_is_off_for_its_site_is_never_fresh_and_shaped_after,
+    rules = ["||adblock.invalid^"],
+    |env| {
+        let api = env.proxy.api().await;
+        ad_route(&env);
+        flip(&api, "top.test", "no-scripting", true).await;
+        assert_frame_shaped(&env).await;
+        env.proxy
+            .install_rules(&["||adblock.invalid^", "@@||adblock.invalid^$domain=ad.test"]);
+        assert_frame_stale_only(&env, true).await;
+        env.proxy.install_rules(&["||adblock.invalid^"]);
+        assert_frame_shaped(&env).await;
+    }
+);
+
+#[tokio::test]
+async fn a_frame_served_by_a_listener_with_blocking_off_is_never_fresh() {
+    use e2e::EntryMode;
+    let env = TestEnv::start_tweaked(EntryMode::Explicit, &[], &|c| {
+        c.proxy.explicit.enable_adblock = Some(false);
+    })
+    .await;
+    let api = env.proxy.api().await;
+    ad_route(&env);
+    flip(&api, "top.test", "no-scripting", true).await;
+    assert_frame_stale_only(&env, false).await;
+}
+
+// "Byte-identical": a profile with no table, or no `no-scripting` on, is not touched by R1.
+e2e_test!(
+    a_pause_changes_nothing_unless_no_scripting_is_on_somewhere,
+    rules = [],
+    |env| {
+        let api = env.proxy.api().await;
+        ad_route(&env);
+        env.proxy.engine.set_enabled(false);
+        let cc = |r: reqwest::Response| header(&r, "cache-control");
+        assert_eq!(cc(ad_frame(&env, false).await), "public, max-age=31536000");
+        for sw in ["no-remote-fonts", "no-cosmetic-filtering", "no-popups"] {
+            flip(&api, "top.test", sw, true).await;
+            assert_eq!(
+                cc(ad_frame(&env, false).await),
+                "public, max-age=31536000",
+                "{sw}"
+            );
+            assert_eq!(cc(ad_frame(&env, true).await), "max-age=31536000", "{sw}");
+        }
+        flip(&api, "elsewhere.test", "no-scripting", true).await;
+        assert_eq!(cc(ad_frame(&env, false).await), "public, no-cache");
+        // what is not a frame or a document is left alone, and so is a redirect
+        env.origin.route(
+            "/j",
+            MockResponse::ok("{}")
+                .header("content-type", "application/json")
+                .header("cache-control", "max-age=60"),
+        );
+        env.origin.route(
+            "/r",
+            MockResponse::new(301, "")
+                .header("location", "/ad")
+                .header("cache-control", "max-age=600"),
+        );
+        assert_eq!(
+            cc(get(&env, "ad.test", "/j", "empty", &[]).await),
+            "max-age=60"
+        );
+        assert_eq!(cc(doc(&env, "ad.test", "/r").await), "max-age=600");
+    }
+);
+
+// F3 (uBO `popupMatch` checks the `no-popups` switch before any static filter): a static
+// `@@||x^$document` exception does not lift it, as it does not lift `no-scripting`.
+e2e_test!(
+    no_popups_ignores_a_static_document_exception,
+    rules = ["@@||pop.test^$document"],
+    explicit_only,
+    |env| {
+        let api = env.proxy.api().await;
+        let h = hub(&env);
+        let (s, sid, _rx) = h.open(api_types::ExtIdent {
+            token_id: "t".into(),
+            user: "u".into(),
+            profiles: None,
+        });
+        env.origin.route("/x", MockResponse::html(PAGE));
+        let addr = env.proxy.ext_addr().await;
+        let c = e2e::TestClient::via_ext(&env.proxy, addr, &sid, "");
+        let url = env.origin.https_url("pop.test", "/x");
+        flip(&api, "page.test", "no-popups", true).await;
+        h.on_text(
+            s,
+            &json!({"t":"popup","url":url,"opener":"https://page.test/","clicked":false})
+                .to_string(),
+        )
+        .await;
+        let r = c
+            .request(reqwest::Method::GET, &url)
+            .header("sec-fetch-dest", "document")
+            .header("accept", "text/html")
+            .send()
+            .await;
+        assert!(was_blocked(&r));
+    }
+);
+
+// F4: a list's untyped exception (`@@*$domain=x`) is not "Argus off for x": `no-scripting` stays.
+e2e_test!(
+    a_list_exception_scoped_to_a_domain_does_not_turn_argus_off,
+    rules = [
+        "||adblock.invalid^",
+        "@@*$domain=listed.test",
+        "@@$domain=off.test"
+    ],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/p", MockResponse::html(PAGE));
+        flip(&api, "*", "no-scripting", true).await;
+        let r = doc(&env, "listed.test", "/p").await;
+        assert!(!csp(&r).is_empty(), "no-scripting stays on");
+        assert_eq!(header(&r, "cache-control"), "no-store");
+        // control: the per-site line itself does turn it off
+        let r = doc(&env, "off.test", "/p").await;
+        assert!(csp(&r).is_empty(), "{:?}", csp(&r));
     }
 );

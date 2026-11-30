@@ -287,14 +287,15 @@ pub(crate) fn urlskip_suppressed(profile: &Profile, url: &str) -> bool {
 }
 
 /// Is Argus switched off for the page at `url` (the per-site switch, in either engine)? That, and
-/// not an `@@...$document` exception, is what outranks a per-site switch (see `switches`).
+/// neither an `@@...$document` exception nor any other exception a list may carry (`@@*$domain=x`),
+/// is what outranks a per-site switch (see `switches`).
 pub(crate) fn site_off(profile: &Profile, url: &str) -> bool {
     let probe = SharedEngine::site_probe(url);
-    profile.engine.site_off_with(&probe)
+    profile.engine.site_switched_off_with(&probe)
         || profile
             .overlay
             .as_ref()
-            .is_some_and(|o| o.site_off_with(&probe))
+            .is_some_and(|o| o.site_switched_off_with(&probe))
 }
 
 /// Can the request be shown to be a top-level navigation? Only Fetch Metadata says so reliably
@@ -681,8 +682,10 @@ impl ProxyContext {
             return none;
         }
         let was = chk.opener_was.as_deref();
-        let off = |u: &str| urlskip_suppressed(&profile, u);
-        if off(&chk.target) || off(&chk.opener) || was.is_some_and(off) {
+        // Argus off for either page ends it all; `@@...$document` is judged below with the
+        // rules, not for the switch (uBO `popupMatch`: only `isTrustedSite` comes before it).
+        let argus_off = |u: &str| site_off(&profile, u);
+        if argus_off(&chk.target) || argus_off(&chk.opener) || was.is_some_and(argus_off) {
             return none;
         }
         // Argus's own pages (web UI, panel host) are never a pop-up or a pop-under.
@@ -708,6 +711,10 @@ impl ProxyContext {
                     rule: Some((hit.rule(common::switches::Switch::Popups), None)),
                 };
             }
+        }
+        let off = |u: &str| urlskip_suppressed(&profile, u);
+        if off(&chk.target) || off(&chk.opener) || was.is_some_and(off) {
+            return none;
         }
         if chk.kind == ext::PopKind::Popunder && was.is_none() {
             return none;
@@ -1234,17 +1241,18 @@ impl ProxyContext {
     /// of it may be stored. If `no-scripting` is on for the host, its origin is no longer
     /// "cleared" (N3).
     pub(crate) fn note_tunnel(&self, rctx: &RequestCtx, host: &str, port: u16) {
+        // Nothing to forget unless some site has `no-scripting` on: a profile with no table pays
+        // one atomic load, no allocation.
+        let profile = rctx.profile.load();
+        if !crate::switches::scripting_in_use(&profile) {
+            return;
+        }
         let url = if port == 443 {
             format!("https://{}/", authority::url_host(host))
         } else {
             format!("https://{}:{port}/", authority::url_host(host))
         };
-        crate::switches::forget_cleared(
-            &self.internal.pages,
-            &rctx.profile.load(),
-            &device_key(rctx),
-            &url,
-        );
+        crate::switches::forget_cleared(&self.internal.pages, &profile, &device_key(rctx), &url);
     }
 
     /// The bypass engine (built-in defaults until [`Self::set_bypass`] installs the persisted one).
@@ -1948,7 +1956,9 @@ impl ProxyContext {
                             if let Some(hit) =
                                 crate::switches::lookup(&profile, bits::POPUPS, op, op)
                             {
-                                if !urlskip_suppressed(&profile, &url) {
+                                // uBO checks the switch before any static filter, `$document`
+                                // exceptions included; only Argus off for the target ends it.
+                                if !site_off(&profile, &url) {
                                     return self.switch_block(
                                         rctx,
                                         &profile,
@@ -3643,46 +3653,92 @@ impl ProxyContext {
                 &host,
             );
         }
-        // What shaping must see: a frame, a document-like response or a worker script. Anything
-        // else (scripts, styles, images, JSON) is never looked at, so a table profile pays
-        // nothing for it.
-        let sw_relevant = rtype.is_frame()
-            || crate::switches::document_like(content_type.as_deref())
-            || is_service_worker_fetch(&headers);
-        let shaped = sw_gate && sw_relevant && sw_shape!();
-        // N3: a document-like response that is not shaped (the engine or the listener is off, the
-        // host is bypassed, Argus is off for the site) may be stored under the origin's own
-        // max-age when `no-scripting` is on for the host. The origin is no longer "cleared", so
-        // its next shaped response clears the cache again. (A tunnelled CONNECT does the same in
-        // `connection.rs`: only the host is visible there.)
-        if sw_relevant && !shaped {
-            crate::switches::forget_cleared(&self.internal.pages, &rctx.profile.load(), &dev, &url);
-        }
-        if shaped && status != StatusCode::NOT_MODIFIED {
-            let profile = rctx.profile.load();
-            let kind = if rtype == RequestType::Document {
-                SwFrame::Top
-            } else if rtype.is_frame() {
-                SwFrame::Frame
-            } else {
-                SwFrame::Other
-            };
-            self.shape_switched_response(
-                &mut response,
-                &profile,
-                &SwShape {
-                    kind,
-                    dev: &dev,
-                    url: &url,
-                    https: scheme != "http",
-                    sw_mask,
-                    sw_own,
-                    prefetch: is_prefetch(&headers) && rtype != RequestType::Document,
-                    service_worker: is_service_worker_fetch(&headers),
-                },
-            );
+        // A profile with no switch table is served exactly as without the feature: this one
+        // atomic load is all it pays (no header lookup, no allocation).
+        if crate::switches::has_table(&rctx.profile.load()) {
+            // What shaping must see: a frame, a document-like response or a worker script.
+            // Anything else (scripts, styles, images, JSON) is never looked at, so a table
+            // profile pays nothing for it.
+            let sw_relevant = rtype.is_frame()
+                || crate::switches::document_like(content_type.as_deref())
+                || is_service_worker_fetch(&headers);
+            let shaped = sw_gate && sw_relevant && sw_shape!();
+            // N3: a document-like response that is not shaped (the engine or the listener is
+            // off, the host is bypassed, Argus is off for the site) may be stored under the
+            // origin's own max-age when `no-scripting` is on for the host. The origin is no
+            // longer "cleared", so its next shaped response clears the cache again. (A
+            // tunnelled CONNECT does the same in `connection.rs`: only the host is visible
+            // there.)
+            if sw_relevant && !shaped {
+                let profile = rctx.profile.load();
+                crate::switches::forget_cleared(&self.internal.pages, &profile, &dev, &url);
+                // R1: while `no-scripting` is on for some site, a frame or document Argus
+                // decrypted but did not shape (a pause: the engine, the listener or the site
+                // off) must not be stored fresh either: a frame of a switched page would run
+                // from that copy after Argus is back, without asking it. A2 only (`no-cache`;
+                // validators and everything else stay). A host forwarded as-is is not touched.
+                // A `304` counts for frames only: it merges its headers into the stored copy.
+                let doc_response = if status == StatusCode::NOT_MODIFIED {
+                    rtype.is_frame()
+                } else {
+                    rtype.is_frame() || crate::switches::document_like(content_type.as_deref())
+                };
+                if !bypass_full && doc_response && crate::switches::scripting_in_use(&profile) {
+                    Self::stale_unshaped(&mut response);
+                }
+            }
+            if shaped && status != StatusCode::NOT_MODIFIED {
+                let profile = rctx.profile.load();
+                let kind = if rtype == RequestType::Document {
+                    SwFrame::Top
+                } else if rtype.is_frame() {
+                    SwFrame::Frame
+                } else {
+                    SwFrame::Other
+                };
+                self.shape_switched_response(
+                    &mut response,
+                    &profile,
+                    &SwShape {
+                        kind,
+                        dev: &dev,
+                        url: &url,
+                        https: scheme != "http",
+                        sw_mask,
+                        sw_own,
+                        prefetch: is_prefetch(&headers) && rtype != RequestType::Document,
+                        service_worker: is_service_worker_fetch(&headers),
+                    },
+                );
+            }
         }
         Ok(response)
+    }
+
+    /// A2 for a frame or document Argus did not shape (R1): never fresh, so a browser that stored
+    /// it while Argus was paused asks again once Argus is back. `Cache-Control` only: freshness
+    /// directives out, `no-cache` in, `private`/`public`, validators and every other header as
+    /// the origin sent them. A redirect with a `Location` and an origin `no-store` stay.
+    fn stale_unshaped(response: &mut Response<ProxyBody>) {
+        use hyper::header::CACHE_CONTROL;
+        let status = response.status();
+        if status != StatusCode::NOT_MODIFIED
+            && !crate::switches::renders_body(status, response.headers())
+        {
+            return;
+        }
+        let origin: Vec<String> = response
+            .headers()
+            .get_all(CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        let refs: Vec<&str> = origin.iter().map(String::as_str).collect();
+        if let Some(v) =
+            crate::switches::stale_cache_control(&refs).and_then(|v| HeaderValue::from_str(&v).ok())
+        {
+            response.headers_mut().insert(CACHE_CONTROL, v);
+        }
     }
 
     /// The cache and storage rules of a profile with switches, applied to a finished response
