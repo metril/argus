@@ -59,7 +59,20 @@ pub fn install_rules(engine: &SharedEngine, rules: &[&str]) {
 /// Compile `text` (one ABP list) and install it as [`install_rules`] does; the same steps the
 /// list service runs after a rebuild.
 pub fn install_rules_text(engine: &SharedEngine, text: String, trusted: bool) {
-    let built = filter_engine::build_set(&[filter_engine::ListInput {
+    install_text(engine, text, trusted, false);
+}
+
+/// [`install_rules`] under the scriptlet policy of the engine's loaded library, as the list
+/// service compiles: an engine `+js()` rule the policy refuses is dropped.
+pub fn install_rules_gated(engine: &SharedEngine, rules: &[&str]) {
+    let trusted = !rules.contains(&"!untrusted");
+    let text: String = rules.iter().map(|r| format!("{r}\n")).collect();
+    install_text(engine, text, trusted, true);
+}
+
+fn install_text(engine: &SharedEngine, text: String, trusted: bool, gated: bool) {
+    let policy = filter_engine::ScriptletPolicy::from_resources(&engine.resources());
+    let input = [filter_engine::ListInput {
         id: "test".into(),
         content: text,
         format: filter_engine::ListFormat::Abp,
@@ -67,7 +80,12 @@ pub fn install_rules_text(engine: &SharedEngine, text: String, trusted: bool) {
         trusted,
         includes: Default::default(),
         source_url: None,
-    }]);
+    }];
+    let built = if gated {
+        filter_engine::build_set_checked(&input, None, Some(&policy))
+    } else {
+        filter_engine::build_set(&input)
+    };
     let mut ext = built.ext;
     for e in &mut ext {
         e.trusted = trusted;
@@ -195,6 +213,11 @@ impl TestProxy {
     /// Replace the installed rules (engine and extended-rule index swap as one generation).
     pub fn install_rules(&self, rules: &[&str]) {
         install_rules(&self.engine, rules);
+    }
+
+    /// Like [`Self::install_rules`], compiled under the loaded library's scriptlet policy.
+    pub fn install_rules_gated(&self, rules: &[&str]) {
+        install_rules_gated(&self.engine, rules);
     }
 
     /// Start a proxy that trusts `origin`'s CA, resolves every hostname to the origin, and

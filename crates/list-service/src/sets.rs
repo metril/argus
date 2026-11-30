@@ -104,6 +104,8 @@ impl ListService {
         if let Some(e) = self.sets.live(&key) {
             return Ok(e);
         }
+        // Never build under a library that is still loading.
+        self.load_initial_resources().await;
         let lock = self.sets.lock_for(&key);
         let _held = lock.lock().await;
         if let Some(e) = self.sets.live(&key) {
@@ -138,9 +140,10 @@ impl ListService {
 
     /// Signature of the stored state of each member list.
     fn current_sig(&self, key: &SetKey) -> Vec<String> {
-        key.ids()
-            .iter()
-            .map(|id| match self.store().get(id) {
+        // The scriptlet policy of the loaded library is part of what a set was built from: the
+        // compiler drops the `+js()` rules it refuses.
+        std::iter::once(format!("policy:{:016x}", self.policy_digest()))
+            .chain(key.ids().iter().map(|id| match self.store().get(id) {
                 Ok(Some(l)) => {
                     let sha = self
                         .store()
@@ -157,7 +160,7 @@ impl ListService {
                     )
                 }
                 _ => format!("{id}|missing"),
-            })
+            }))
             .collect()
     }
 
@@ -182,9 +185,15 @@ impl ListService {
             .filter(|i| i.trusted)
             .map(|i| i.id.clone())
             .collect();
-        let resources = target.resources();
+        // Set engines run under the service's library, like the global one.
+        let resources = self.engine.resources();
+        let report = self.engine.resource_report();
+        #[cfg(test)]
+        let fail = self.fail_compile.swap(false, Ordering::AcqRel);
+        #[cfg(not(test))]
+        let fail = false;
         let pool = self.build_pool();
-        let (built, engine, index) = tokio::task::spawn_blocking(move || {
+        let (built, engine, index, library) = tokio::task::spawn_blocking(move || {
             let list_inputs: Vec<ListInput> = inputs
                 .into_iter()
                 .map(|i| ListInput {
@@ -198,17 +207,22 @@ impl ListService {
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);
-            let known_js = filter_engine::known_scriptlet_names(&resources);
+            let known_js = filter_engine::ScriptletPolicy::from_resources(&resources);
             let mut built =
                 pool.install(|| build_set_checked(&list_inputs, Some(&known), Some(&known_js)));
             drop(list_inputs);
             mark_trusted(&mut built.ext, &trusted);
+            if fail {
+                return Err(Error::Other("injected compile failure".into()));
+            }
             let engine = try_build_engine(&built.blob, &resources).map_err(Error::Other)?;
             let index = build_ext_index(&built.ext, &trusted);
-            Ok::<_, Error>((built, engine, index))
+            Ok::<_, Error>((built, engine, index, resources))
         })
         .await
         .map_err(|e| Error::Other(format!("compile task failed: {e}")))??;
+        // The library goes in with the rules compiled under it, never before.
+        target.adopt_library(library, report);
         target.install_set_with(
             Arc::new(built.blob),
             engine,
@@ -391,5 +405,79 @@ mod tests {
         s.reload_now().await;
         assert_eq!(s.set_build_count(), 3);
         assert!(blocked(&e, "hinted.test"));
+    }
+
+    const LIBRARY: &str = r#"[{"name":"zz-extra.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"ZnVuY3Rpb24genpFeHRyYSgpIHt9"}]"#;
+
+    fn injects(e: &SharedEngine) -> bool {
+        e.cosmetic_for("https://site.test/")
+            .injected_script
+            .contains("zzExtra")
+    }
+
+    #[tokio::test]
+    async fn set_engines_run_under_the_services_library_and_follow_its_policy() {
+        let (_d, s) = svc(&[("a", "site.test##+js(zz-extra)\n||a.test^\n")]);
+        // No library yet: the policy refuses the scriptlet, so the set engine has no such rule.
+        let e = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(!injects(&e));
+        assert_eq!(s.set_build_count(), 1);
+        // The library arrives: the set is rebuilt in place (its lists did not change), and the
+        // scriptlet's code comes from that library.
+        s.engine().set_resources_from_json(LIBRARY).unwrap();
+        s.refresh_sets().await;
+        assert_eq!(s.set_build_count(), 2, "rebuilt for the new policy");
+        assert!(injects(&e));
+        // Nothing changed since: no rebuild.
+        s.refresh_sets().await;
+        assert_eq!(s.set_build_count(), 2);
+        // A set first built after the library is loaded gets it as well.
+        let b = s.engine_for(&ids(&["a", "a"])).await.unwrap();
+        assert!(Arc::ptr_eq(&e, &b));
+        drop((e, b));
+        let fresh = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(injects(&fresh));
+    }
+
+    #[tokio::test]
+    async fn a_failed_set_build_leaves_the_old_rules_with_the_old_library() {
+        let (_d, s) = svc(&[("a", "site.test##+js(zz-extra)\n")]);
+        let e = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(e.resources().is_empty());
+        s.engine().set_resources_from_json(LIBRARY).unwrap();
+        s.fail_compile.store(true, Ordering::Release);
+        s.refresh_sets().await;
+        assert!(
+            e.resources().is_empty(),
+            "the new library must not reach rules compiled under the old policy"
+        );
+        s.refresh_sets().await;
+        assert!(injects(&e));
+    }
+
+    #[tokio::test]
+    async fn a_set_requested_at_startup_waits_for_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ListStore::open(dir.path()).unwrap();
+        let mut l = FilterList::new("a".into(), "a".into(), "https://127.0.0.1:1/a.txt".into());
+        l.enabled = true;
+        store.upsert(&l).unwrap();
+        store
+            .put_content("a", "site.test##+js(zz-extra)\n")
+            .unwrap();
+        std::fs::write(dir.path().join("resources.json"), LIBRARY).unwrap();
+        let cfg = ListServiceConfig {
+            data_dir: dir.path().to_path_buf(),
+            scriptlet_resources_url: "http://127.0.0.1:1/resources.json".into(),
+            ..Default::default()
+        };
+        let s = ListService::new(
+            cfg,
+            store,
+            Arc::new(SharedEngine::new()),
+            reqwest::Client::new(),
+        );
+        let e = s.engine_for(&ids(&["a"])).await.unwrap();
+        assert!(injects(&e), "built under the cached library");
     }
 }

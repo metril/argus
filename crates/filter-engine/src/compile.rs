@@ -18,6 +18,7 @@ use rayon::prelude::*;
 
 use crate::domainset::{is_set_host, DomainSetBuilder, Entry, Scheme};
 use crate::formats::{classify_rejected, ExtRule, MAX_ERRORS};
+use crate::ubo_redirects::{ScriptletPolicy, ScriptletVerdict};
 
 const CHUNK: usize = 16 * 1024;
 
@@ -46,6 +47,11 @@ pub struct ListCompileStats {
     pub scriptlet_missing: usize,
     /// First few distinct missing scriptlet names.
     pub scriptlet_missing_names: Vec<String>,
+    /// `##+js(name, ...)` rules of an untrusted list naming a scriptlet uBO requires trust for
+    /// (the `trusted-*` ones, `google-ima-dai`): they inject nothing until the list is trusted.
+    pub scriptlet_needs_trust: usize,
+    /// First few distinct such names.
+    pub scriptlet_needs_trust_names: Vec<String>,
 }
 
 /// A compiled engine.
@@ -73,7 +79,7 @@ fn parse_chunk(
     lines: &[&str],
     permissions: PermissionMask,
     known: Option<&HashSet<String>>,
-    known_scriptlets: Option<&HashSet<String>>,
+    policy: Option<&ScriptletPolicy>,
 ) -> ChunkOut {
     let mut out = ChunkOut {
         list,
@@ -99,9 +105,10 @@ fn parse_chunk(
                         && !f.mask.contains(NetworkFilterMask::IS_EXCEPTION),
                 ) {
                     if let Some(name) = f.modifier_option.as_deref() {
-                        // `name:priority` form.
+                        // `name:priority` form (the engine reads the priority as an `i32`, so
+                        // `noopjs:-1` is a priority too).
                         let name = match name.rsplit_once(':') {
-                            Some((n, p)) if p.bytes().all(|b| b.is_ascii_digit()) => n,
+                            Some((n, p)) if p.parse::<i32>().is_ok() => n,
                             _ => name,
                         };
                         if !known.contains(name) {
@@ -123,14 +130,25 @@ fn parse_chunk(
                 out.stats.network += 1;
             }
             Ok(ParsedFilter::Cosmetic(f)) => {
-                if let Some(known) = known_scriptlets {
-                    if let Some(name) = missing_scriptlet(&f, known) {
-                        out.stats.scriptlet_missing += 1;
-                        push_distinct(&mut out.stats.scriptlet_missing_names, name);
+                out.stats.cosmetic += 1;
+                if let Some(policy) = policy {
+                    if let Some((name, verdict)) = scriptlet_verdict(&f, policy, permissions) {
+                        // The engine never sees a rule the policy refuses, so it cannot inject
+                        // what the report calls unsupported or waiting on trust.
+                        match verdict {
+                            ScriptletVerdict::Unsupported => {
+                                out.stats.scriptlet_missing += 1;
+                                push_distinct(&mut out.stats.scriptlet_missing_names, name);
+                            }
+                            _ => {
+                                out.stats.scriptlet_needs_trust += 1;
+                                push_distinct(&mut out.stats.scriptlet_needs_trust_names, name);
+                            }
+                        }
+                        continue;
                     }
                 }
                 out.cos.push(f);
-                out.stats.cosmetic += 1;
             }
             Err(FilterParseError::Empty) => {}
             Err(e) => match classify_rejected(line) {
@@ -157,9 +175,14 @@ fn push_distinct(names: &mut Vec<String>, n: String) {
     }
 }
 
-/// The scriptlet an engine `##+js(name, ...)` rule names, when `known` (bare names, see
-/// [`crate::known_scriptlet_names`]) lacks it. Exceptions never inject, so they are not checked.
-fn missing_scriptlet(f: &CosmeticFilter, known: &HashSet<String>) -> Option<String> {
+/// The scriptlet an engine `##+js(name, ...)` rule names and what the policy says it can do in a
+/// list with `permissions`, when that is not "runs". Exceptions never inject, so they are not
+/// checked.
+fn scriptlet_verdict(
+    f: &CosmeticFilter,
+    policy: &ScriptletPolicy,
+    permissions: PermissionMask,
+) -> Option<(String, ScriptletVerdict)> {
     use adblock::filters::cosmetic::CosmeticFilterMask;
     if !f.mask.contains(CosmeticFilterMask::SCRIPT_INJECT)
         || f.mask.contains(CosmeticFilterMask::UNHIDE)
@@ -169,8 +192,13 @@ fn missing_scriptlet(f: &CosmeticFilter, known: &HashSet<String>) -> Option<Stri
     let raw = f.raw_line.as_deref()?;
     let call = raw.split_once("+js(")?.1;
     let name = call.split([',', ')']).next()?.trim();
-    let bare = name.trim_end_matches(".js");
-    (!bare.is_empty() && !known.contains(bare)).then(|| name.to_string())
+    if name.trim_end_matches(".js").is_empty() {
+        return None;
+    }
+    match policy.verdict(name, permissions.to_bits() != 0) {
+        ScriptletVerdict::Runs => None,
+        v => Some((name.to_string(), v)),
+    }
 }
 
 /// Parse and compile `lists` (each: converted rule text, one rule per line); no list is trusted.
@@ -191,7 +219,7 @@ pub fn compile_lists_checked(
     lists: &[&str],
     trusted: &[bool],
     known_redirects: Option<&HashSet<String>>,
-    known_scriptlets: Option<&HashSet<String>>,
+    policy: Option<&ScriptletPolicy>,
 ) -> Compiled {
     let line_vecs: Vec<Vec<&str>> = lists.iter().map(|t| t.lines().collect()).collect();
     let chunks: Vec<(usize, usize, &[&str])> = line_vecs
@@ -211,7 +239,7 @@ pub fn compile_lists_checked(
             } else {
                 PermissionMask::default()
             };
-            parse_chunk(*li, *first, c, perm, known_redirects, known_scriptlets)
+            parse_chunk(*li, *first, c, perm, known_redirects, policy)
         })
         .collect();
 
@@ -229,6 +257,10 @@ pub fn compile_lists_checked(
         s.scriptlet_missing += o.stats.scriptlet_missing;
         for n in o.stats.scriptlet_missing_names {
             push_distinct(&mut s.scriptlet_missing_names, n);
+        }
+        s.scriptlet_needs_trust += o.stats.scriptlet_needs_trust;
+        for n in o.stats.scriptlet_needs_trust_names {
+            push_distinct(&mut s.scriptlet_needs_trust_names, n);
         }
         for n in o.stats.redirect_missing_names {
             if s.redirect_missing_names.len() < 8 && !s.redirect_missing_names.contains(&n) {
