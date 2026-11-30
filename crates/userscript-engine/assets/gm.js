@@ -66,6 +66,19 @@ function (cfg, entries, W) {
   var csDesc = docProto && ObjDesc(docProto, "currentScript");
   var cur = csDesc && csDesc.get ? csDesc.get.call(D) : (D && D.currentScript);
   var nonce = cur ? (cur.nonce || "") : "";
+  // Styles get their own nonce (`data-sn`): the <style> elements stay in the page, and their
+  // `.nonce` is readable by page script, so it must admit styles only. The script nonce goes on
+  // script elements only, and is wiped from them once they are in (the browser hides the content
+  // attribute from selectors, not `element.nonce`).
+  var snonce = "";
+  try { if (cur && typeof cur.getAttribute === "function") { snonce = cur.getAttribute("data-sn") || ""; } } catch (e) { /* none */ }
+  var nonceDesc = W.HTMLElement && ObjDesc(W.HTMLElement.prototype, "nonce");
+  var nonceSet = nonceDesc && nonceDesc.set ? uncurry(nonceDesc.set) : null;
+  function unnonce(el) {
+    try { if (nonceSet) { nonceSet(el, ""); } else { el.nonce = ""; } } catch (e) { /* ignore */ }
+    try { el.removeAttribute("nonce"); } catch (e) { /* ignore */ }
+  }
+  if (cur) { unnonce(cur); }
   if (cur && cur.parentNode) { try { removeC(cur.parentNode, cur); } catch (e) { /* ignore */ } }
 
   // ---- 1. small helpers --------------------------------------------------------------------
@@ -387,7 +400,7 @@ function (cfg, entries, W) {
     function addStyle(css) {
       var el = mkEl(D, "style");
       setAttr(el, "type", "text/css");
-      if (nonce) { setAttr(el, "nonce", nonce); }
+      if (snonce) { setAttr(el, "nonce", snonce); }
       setText(el, Str(css));
       whenRoot(function (root) { appendC(root, el); });
       return el;
@@ -404,8 +417,13 @@ function (cfg, entries, W) {
         else if (k === "on" || sIndexOf(sLower(k), "on") === 0 && sLower(k) === k && isFn(attrs[k])) { /* ignore handlers */ }
         else { setAttr(el, k, Str(attrs[k])); }
       }
-      if (tag === "script" || tag === "style") { if (nonce) { setAttr(el, "nonce", nonce); } }
-      if (parent) { appendC(parent, el); } else { whenRoot(function (root) { appendC(root, el); }); }
+      var isScript = sLower(Str(tag)) === "script";
+      if (isScript || sLower(Str(tag)) === "style") {
+        var tn = isScript ? nonce : snonce;
+        if (tn) { setAttr(el, "nonce", tn); }
+      }
+      if (parent) { appendC(parent, el); if (isScript) { unnonce(el); } }
+      else { whenRoot(function (root) { appendC(root, el); if (isScript) { unnonce(el); } }); }
       return el;
     }
     expose("gm_addstyle", "GM_addStyle", "addStyle", addStyle, function (c) { return resolved(addStyle(c)); });
@@ -989,6 +1007,7 @@ function (cfg, entries, W) {
     if (nonce) { setAttr(s, "nonce", nonce); }
     setText(s, code + "\n//# sourceURL=adblock-userscript/" + Str(name).replace(/[^A-Za-z0-9._-]/g, "_") + ".user.js");
     appendC(D.documentElement || D.head, s);
+    unnonce(s);
     removeC(s.parentNode, s);
   }
   var groups = { "document-start": [], "document-body": [], "document-end": [], "document-idle": [] };

@@ -216,7 +216,7 @@ impl ExtIndex {
                     e.exception
                         && e.target_mask() & r.target_mask() != 0
                         && (e.value.is_empty() || same_value(e, r))
-                        && (!r.important || e.important)
+                        && (!r.important || e.important || super::document_level_for(e, r))
                 })
             })
             .collect()
@@ -561,7 +561,7 @@ impl ExtIndex {
         let mut set_cookie_ids: Vec<u32> = Vec::new();
         let (mut perm_restrict, mut perm_trusted): (Vec<&str>, Vec<&str>) =
             (Vec::new(), Vec::new());
-        let mut referrer: Option<(bool, String)> = None;
+        let mut referrer: Option<(bool, String, bool)> = None;
         for id in live {
             let r = &self.rules[id as usize];
             let mut used = true;
@@ -651,12 +651,8 @@ impl ExtIndex {
                 plan.matched.push(id);
             }
         }
-        if let Some((_, v)) = referrer {
-            plan.header_edits.push(HeaderEdit::SetAll(
-                "referrer-policy".into(),
-                vec![v.clone()],
-            ));
-            plan.referrer_policy = Some(v);
+        if let Some((_, v, tighten)) = referrer {
+            crate::index::finish_referrer(&mut plan, resp.headers.iter(), v, tighten);
         }
         if !perm_restrict.is_empty() || !perm_trusted.is_empty() {
             let site: Vec<&str> = resp

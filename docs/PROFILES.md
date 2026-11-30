@@ -136,6 +136,24 @@ answers to what it can know:
   an entry is evicted only inheritance two or more levels up is lost, never a direct parent's own
   switch. The same origin framed in a switched tab and open in another tab is switched in both for
   its own frames, for up to 30 minutes.
+* A page that sends `Referrer-Policy: no-referrer` (its own policy, or a `$referrerpolicy=no-referrer`
+  rule from a list, which replaces or tightens it, and the `<meta name="referrer">` the same) sends no
+  `Referer` from its frames and subrequests, and Argus reads page attribution from that header, so
+  for those requests:
+  * the no-scripting register is unaffected (it is set by construction, above); more frames of such
+    pages arrive with no `Referer`, so more of them are shaped by the register while it is held (the
+    over-block above widens, it never narrows);
+  * `$domain=`, `$genericblock` and third-party checks name the requesting page by, in order, the
+    page hint (the navigation Argus served for that tab, recorded per device), the `Referer`, the
+    `Origin` header (sent on CORS and POST requests even under `no-referrer`), then the request's
+    own address when `Sec-Fetch-Site` is not `cross-site`; a cross-site request with none of them has
+    no page at all. So under `no-referrer` without a hint, a `$domain=site` rule can miss, a
+    cross-site request is judged with no source page (rules that depend on the page, such as
+    `$domain=` and `$genericblock` exceptions, cannot apply), and a same-site one looks first-party. A
+    `strict-origin`-style policy still gives the origin, enough for host-based checks but not for a
+    path-scoped rule.
+  A list can only add this for pages it names, and from an untrusted list only values no looser than
+  the browser default.
 * A script or font request is blocked on the host of its literal `Referer` only, which is a strict
   subset of what the page's own policy blocks; the policy decides the rest (a font fetched by a
   CDN stylesheet is stopped by `font-src 'none'`, not by the request block).

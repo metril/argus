@@ -4,9 +4,22 @@
 use ext_rules::*;
 
 fn build(raws: &[&str]) -> ExtIndex {
+    build_as(raws, false)
+}
+
+/// The rules as if they came from a trusted list.
+fn build_trusted(raws: &[&str]) -> ExtIndex {
+    build_as(raws, true)
+}
+
+fn build_as(raws: &[&str], trusted: bool) -> ExtIndex {
     let rules: Vec<ExtRule> = raws
         .iter()
-        .map(|r| ExtRule::new(filter_engine::formats::ExtKind::Csp, r))
+        .map(|r| {
+            let mut r = ExtRule::new(filter_engine::formats::ExtKind::Csp, r);
+            r.trusted = trusted;
+            r
+        })
         .collect();
     ExtIndex::build(&rules)
 }
@@ -215,7 +228,7 @@ fn inline_script_is_judged_on_the_frame_itself() {
 
 #[test]
 fn referrerpolicy_replaces_one_header_and_exceptions_cancel_it() {
-    let i = build(&[
+    let i = build_trusted(&[
         "||a.test^$referrerpolicy=origin",
         "||a.test^$referrerpolicy=no-referrer,important",
         "||a.test^$referrerpolicy=same-origin",
@@ -249,6 +262,173 @@ fn referrerpolicy_replaces_one_header_and_exceptions_cancel_it() {
         .is_none());
 }
 
+/// The response plan for `url` with the site's own response headers.
+fn plan_with<'a>(
+    i: &'a ExtIndex,
+    url: &'a str,
+    site: &'a [(&'a str, &'a str)],
+) -> ResponsePlan<'a> {
+    let r = RequestInfo::new(url, "GET", Doc);
+    i.response_plan(
+        &r,
+        &ResponseInfo {
+            status: 200,
+            headers: site,
+        },
+    )
+}
+
+fn header_of(p: &ResponsePlan<'_>) -> Option<String> {
+    p.header_edits.iter().find_map(|e| match e {
+        HeaderEdit::SetAll(n, v) if n == "referrer-policy" => v.first().cloned(),
+        _ => None,
+    })
+}
+
+/// A list nobody vouches for may only tighten: `unsafe-url` on a bank that sends `no-referrer`
+/// would send full URLs (tokens included) to every third party. Values looser than the browser
+/// default need a trusted list; the others never replace a stricter site policy.
+#[test]
+fn an_untrusted_referrerpolicy_only_tightens() {
+    let loose = [
+        "unsafe-url",
+        "no-referrer-when-downgrade",
+        "origin",
+        "origin-when-cross-origin",
+    ];
+    for v in loose {
+        let raw = format!("||bank.test^$referrerpolicy={v}");
+        let i = build(&[raw.as_str()]);
+        assert_eq!(i.state_of(0), Some(&RuleState::DroppedUntrusted), "{v}");
+        let site = [
+            ("content-type", "text/html"),
+            ("referrer-policy", "no-referrer"),
+        ];
+        let p = plan_with(&i, "https://bank.test/", &site);
+        assert!(
+            p.referrer_policy.is_none() && p.header_edits.is_empty(),
+            "{v}"
+        );
+        // The same rule from a trusted list does replace the site's policy.
+        let t = build_trusted(&[raw.as_str()]);
+        assert_eq!(t.state_of(0), Some(&RuleState::Active), "{v}");
+        let p = plan_with(&t, "https://bank.test/", &site);
+        assert_eq!(header_of(&p).as_deref(), Some(v), "{v}");
+        assert!(!p.referrer_tighten);
+    }
+    for v in [
+        "no-referrer",
+        "same-origin",
+        "strict-origin",
+        "strict-origin-when-cross-origin",
+    ] {
+        let raw = format!("||bank.test^$referrerpolicy={v}");
+        let i = build(&[raw.as_str()]);
+        assert_eq!(i.state_of(0), Some(&RuleState::Active), "{v}");
+        // No site policy: the rule's value.
+        let p = plan_with(&i, "https://bank.test/", &HTML);
+        assert_eq!(header_of(&p).as_deref(), Some(v), "{v}");
+        assert!(p.referrer_tighten);
+        // A looser site policy is tightened to the rule's.
+        let site = [
+            ("content-type", "text/html"),
+            ("referrer-policy", "unsafe-url"),
+        ];
+        let p = plan_with(&i, "https://bank.test/", &site);
+        assert_eq!(header_of(&p).as_deref(), Some(v), "{v} over unsafe-url");
+    }
+    // The bank scenario: the site's `no-referrer` (also as the last token of several lines) is
+    // never loosened by a list that asks for `strict-origin`; a stricter-than-site rule wins.
+    let i = build(&["||bank.test^$referrerpolicy=strict-origin"]);
+    for site in [
+        vec![("referrer-policy", "no-referrer")],
+        vec![
+            ("referrer-policy", "unsafe-url"),
+            ("referrer-policy", "no-referrer"),
+        ],
+        vec![("referrer-policy", "bogus, same-origin")],
+    ] {
+        let want = if site[0].1 == "bogus, same-origin" {
+            "same-origin"
+        } else {
+            "no-referrer"
+        };
+        let p = plan_with(&i, "https://bank.test/", &site);
+        assert_eq!(header_of(&p).as_deref(), Some(want), "{site:?}");
+        // The rule's own value still goes to `<meta name=referrer>`, merged there.
+        assert_eq!(p.referrer_policy.as_deref(), Some("strict-origin"));
+        assert!(p.referrer_tighten);
+    }
+    // A trusted rule replaces the site's policy outright, even a stricter one.
+    let t = build_trusted(&["||bank.test^$referrerpolicy=strict-origin"]);
+    let site = [("referrer-policy", "no-referrer")];
+    assert_eq!(
+        header_of(&plan_with(&t, "https://bank.test/", &site)).as_deref(),
+        Some("strict-origin")
+    );
+}
+
+/// AdGuard's KB: `@@...$document` and `$urlblock` "disable all the `$csp` rules"; uBO's document
+/// exception switches filtering off for the page. Neither carves out `$important`, whichever
+/// index holds the exception. (A plain `@@$csp` never beats `$important`: uBO's "except-all".)
+#[test]
+fn a_document_exception_cancels_important_policies_too() {
+    let i = build_trusted(&[
+        "||a.test^$csp=p-1,important",
+        "@@||a.test^$document",
+        "||b.test^$csp=p-2,important",
+        "@@||b.test^$urlblock",
+        "||c.test^$csp=p-3,important",
+        "@@||c.test^$csp",
+        "||d.test^$inline-script,important",
+        "@@||d.test^$document",
+        "||e.test^$referrerpolicy=origin,important",
+        "@@||e.test^$document",
+        "||f.test^$referrerpolicy=origin,important",
+        "@@||f.test^$referrerpolicy",
+        "||g.test^$csp=p-4,important",
+        "@@||g.test^$document,important",
+    ]);
+    assert!(csp(&i, "https://a.test/", Doc, None).is_empty());
+    assert!(csp(&i, "https://b.test/", Doc, None).is_empty());
+    assert_eq!(csp(&i, "https://c.test/", Doc, None), ["p-3"]);
+    assert!(csp(&i, "https://d.test/", Doc, None).is_empty());
+    assert!(plan(&i, "https://e.test/", Doc, None)
+        .referrer_policy
+        .is_none());
+    assert_eq!(
+        plan(&i, "https://f.test/", Doc, None)
+            .referrer_policy
+            .as_deref(),
+        Some("origin")
+    );
+    assert!(csp(&i, "https://g.test/", Doc, None).is_empty());
+}
+
+/// tsurlfilter: `$urlblock` gives a rule the request types document and subdocument, and a
+/// document-level allowlist rule (`isDocumentLevelAllowlistRule`) in the `basicRule` slot makes
+/// `getDocumentBlockingResult` return null. So a typeless `@@||x^$urlblock` does lift a block of
+/// x's own document, and this widening is what the source says.
+#[test]
+fn a_typeless_urlblock_exception_lifts_a_document_block_as_in_tsurlfilter() {
+    let rules = build(&[
+        "||x.test^$document,method=get",
+        "@@||x.test^$urlblock",
+        "||y.test^$document,method=get",
+        "@@||y.test^$elemhide",
+        "||z.test^$document,method=get",
+        "@@||z.test^$csp",
+    ]);
+    let doc = |u: &'static str| RequestInfo::new(u, "GET", Doc);
+    let (x, y, z) = ("https://x.test/", "https://y.test/", "https://z.test/");
+    assert!(rules.request_decision(&doc(x)).block.is_none());
+    assert_eq!(rules.block_exception(&doc(x)), Some(false));
+    // Other exceptions do not reach a block: `$elemhide` is cosmetic, `@@$csp` only a policy.
+    assert!(rules.request_decision(&doc(y)).block.is_some());
+    assert!(rules.request_decision(&doc(z)).block.is_some());
+    assert_eq!(rules.block_exception(&doc(z)), None);
+}
+
 #[test]
 fn every_list_shape_is_active() {
     let raws = [
@@ -259,7 +439,7 @@ fn every_list_shape_is_active() {
         "||au.ign.com^$inline-script",
         "||a.test^$referrerpolicy=origin",
     ];
-    let i = build(&raws);
+    let i = build_trusted(&raws);
     for (n, raw) in raws.iter().enumerate() {
         assert_eq!(i.state_of(n), Some(&RuleState::Active), "{raw}");
     }

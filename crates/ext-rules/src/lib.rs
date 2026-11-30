@@ -29,6 +29,7 @@ mod parse;
 mod pattern;
 mod permissions;
 mod re;
+pub mod referrer;
 /// Merge `Permissions-Policy` headers restrictively (never widening the site's own).
 pub use permissions::merge as merge_permissions_policy;
 mod removeparam;

@@ -3315,10 +3315,7 @@ impl ProxyContext {
             if off {
                 transforms.csp.clear();
                 transforms.referrer_policy = None;
-                transforms.header_edits.retain(|e| {
-                    !matches!(e, HeaderEdit::Set(n, _) | HeaderEdit::Append(n, _) | HeaderEdit::Remove(n)
-                        if n.as_str() == "referrer-policy")
-                });
+                transforms.referrer_header = None;
             }
         }
         if let Some(rule) = transforms.block.take() {
@@ -3398,6 +3395,7 @@ impl ProxyContext {
             transforms = ResponseTransforms {
                 header_edits: std::mem::take(&mut transforms.header_edits),
                 csp: std::mem::take(&mut transforms.csp),
+                referrer_header: transforms.referrer_header.take(),
                 ..Default::default()
             };
         }
@@ -3440,6 +3438,11 @@ impl ProxyContext {
                 let nonce = policy_nonce
                     .clone()
                     .unwrap_or_else(crate::inject::new_nonce);
+                let style_nonce = crate::inject::new_nonce();
+                let nonces = csp::Nonces {
+                    script: &nonce,
+                    style: &style_nonce,
+                };
                 let mut csp_headers: Vec<&str> = resp_headers
                     .get_all("content-security-policy")
                     .iter()
@@ -3637,6 +3640,7 @@ impl ProxyContext {
                         internal: &self.internal,
                         host: &host,
                         nonce: &nonce,
+                        style_nonce: &style_nonce,
                         script_ok: !blocks_scripts,
                         // The observer is the cosmetic-filter runtime: not with the site switch
                         // off. Userscripts and the panel do not need it.
@@ -3654,13 +3658,17 @@ impl ProxyContext {
                         || us.as_ref().is_some_and(|p| p.connect),
                 };
                 let meta_csp: Option<crate::rewrite::MetaCsp> = if needs.connect {
-                    let (origin, nonce) = (origin.clone(), nonce.clone());
+                    let (origin, nonce, style_nonce) =
+                        (origin.clone(), nonce.clone(), style_nonce.clone());
                     Some(Arc::new(move |c: &str| {
                         let a = csp::adapt(
                             c,
                             csp::PolicyKind::Meta,
                             &origin,
-                            &nonce,
+                            csp::Nonces {
+                                script: &nonce,
+                                style: &style_nonce,
+                            },
                             csp::Needs {
                                 connect: true,
                                 ..Default::default()
@@ -3679,6 +3687,7 @@ impl ProxyContext {
                     element_filters: transforms.element_filters.clone(),
                     meta_csp,
                     meta_referrer: transforms.referrer_policy.clone(),
+                    meta_referrer_tighten: transforms.referrer_tighten,
                     policy: spol.as_ref().and_then(|e| e.html.clone()),
                     unwrap_noscript: sw_on & common::switches::bits::SCRIPTING != 0,
                 };
@@ -3691,7 +3700,7 @@ impl ProxyContext {
                 if plan.is_empty() && pre.is_none() {
                     passthrough_body(resp)
                 } else {
-                    csp_values = csp::adapt_headers(&csp_headers, &origin, &nonce, needs).0;
+                    csp_values = csp::adapt_headers(&csp_headers, &origin, nonces, needs).0;
                     // Report-Only policies get the same allowances so that our own tags do not
                     // produce violation reports (they are not enforced: nothing is weakened).
                     let ro_headers: Vec<&str> = resp_headers
@@ -3700,7 +3709,7 @@ impl ProxyContext {
                         .filter_map(|v| v.to_str().ok())
                         .collect();
                     csp_ro_values =
-                        csp::adapt_report_only(&ro_headers, &origin, &nonce, needs, blocks_scripts);
+                        csp::adapt_report_only(&ro_headers, &origin, nonces, needs, blocks_scripts);
                     match transform_html(resp, codings, out_coding, content_type.clone(), plan, pre)
                         .await
                     {
@@ -3962,6 +3971,9 @@ impl ProxyContext {
                     response.headers_mut().remove(n);
                 }
             }
+        }
+        if let Some(v) = &transforms.referrer_header {
+            response.headers_mut().insert("referrer-policy", v.clone());
         }
         if let Some(e) = spol.as_ref().filter(|_| !revalidated_doc) {
             self.add_policy_headers(

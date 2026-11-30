@@ -176,6 +176,10 @@ fn needs_trust(r: &ParsedRule) -> bool {
     if let Action::Permissions(v) = &r.action {
         return !r.exception && !crate::permissions::is_restrictive(v);
     }
+    // `$referrerpolicy` likewise: only values no looser than the browser default.
+    if let Action::ReferrerPolicy(v) = &r.action {
+        return !r.exception && !crate::referrer::is_tightening(v);
+    }
     // Scriptlets are gated where they are resolved, by the resource's own trust requirement
     // (the rule's `trusted` flag travels with the injection); never by name, aliases exist.
     // `$urlskip` turns a list rule into a redirect of the user's navigations: uBO accepts it only
@@ -1078,7 +1082,7 @@ impl ExtIndex {
             let off = excs.iter().any(|e| {
                 e.target_mask() & t != 0
                     && (e.value.is_empty() || same_value(e, r))
-                    && (!r.important || e.important)
+                    && (!r.important || e.important || document_level_for(e, r))
             });
             if !off {
                 if out.capacity() == 0 {
@@ -1505,7 +1509,7 @@ impl ExtIndex {
         let mut set_cookie_ids: Vec<u32> = Vec::new();
         let (mut perm_restrict, mut perm_trusted): (Vec<&str>, Vec<&str>) =
             (Vec::new(), Vec::new());
-        let mut referrer: Option<(bool, String)> = None;
+        let mut referrer: Option<(bool, String, bool)> = None;
         for id in live {
             let r = &self.rules[id as usize];
             let mut used = true;
@@ -1601,12 +1605,8 @@ impl ExtIndex {
                 plan.matched.push(id);
             }
         }
-        if let Some((_, v)) = referrer {
-            plan.header_edits.push(HeaderEdit::SetAll(
-                "referrer-policy".into(),
-                vec![v.clone()],
-            ));
-            plan.referrer_policy = Some(v);
+        if let Some((_, v, tighten)) = referrer {
+            crate::index::finish_referrer(&mut plan, resp.headers.iter(), v, tighten);
         }
         if !perm_restrict.is_empty() || !perm_trusted.is_empty() {
             let site: Vec<&str> = resp
@@ -1727,6 +1727,18 @@ impl ExtIndex {
     }
 }
 
+/// Does the exception `e` switch off the header policy `r` even though `r` is `$important`? A
+/// document-level exception (`@@$document`, `@@$urlblock`) does: AdGuard's KB says it "disables
+/// all the `$csp` rules" on the page, with no carve-out for `$important`, and uBO treats the
+/// document exception as switching filtering off for the page (so no policy is sent). A plain
+/// `@@$csp` / `@@$referrerpolicy` is not document-level and, as in uBO, never beats `$important`.
+/// The engine-held `@@$document` clears the policies in the proxy, important or not, so both
+/// holders agree.
+pub(crate) fn document_level_for(e: &ParsedRule, r: &ParsedRule) -> bool {
+    const HEADER: u32 = target::CSP | target::INLINE | target::REFERRERPOLICY;
+    e.value.is_empty() && e.target_mask() & target::BLOCK != 0 && r.target_mask() & !HEADER == 0
+}
+
 /// A `$inline-script` rule or exception (told apart from `$inline-font` by its policy).
 fn inline_script_rule(r: &ParsedRule) -> bool {
     r.target_mask() & target::INLINE != 0 && r.value.starts_with("script-src")
@@ -1739,7 +1751,7 @@ fn inline_script_rule(r: &ParsedRule) -> bool {
 pub(crate) fn collect_header_policy(
     r: &ParsedRule,
     plan: &mut ResponsePlan<'_>,
-    referrer: &mut Option<(bool, String)>,
+    referrer: &mut Option<(bool, String, bool)>,
 ) -> bool {
     match &r.action {
         // One header per policy: the browser enforces the intersection of them all.
@@ -1759,13 +1771,38 @@ pub(crate) fn collect_header_policy(
             }
         }
         Action::ReferrerPolicy(v) => match referrer {
-            None => *referrer = Some((r.important, v.clone())),
-            Some((false, _)) if r.important => *referrer = Some((true, v.clone())),
+            None => *referrer = Some((r.important, v.clone(), !r.trusted)),
+            Some((false, _, _)) if r.important => *referrer = Some((true, v.clone(), !r.trusted)),
             _ => {}
         },
         _ => return false,
     }
     true
+}
+
+/// Set the plan's `$referrerpolicy` outcome. `tighten`: the rule's list is untrusted, so the
+/// header keeps the stricter of the site's own policy and the rule's value (a trusted rule
+/// replaces it). `plan.referrer_policy` stays the rule's own value, for `<meta name="referrer">`.
+pub(crate) fn finish_referrer<'a>(
+    plan: &mut ResponsePlan<'_>,
+    headers: impl Iterator<Item = &'a (&'a str, &'a str)>,
+    rule: String,
+    tighten: bool,
+) {
+    let header = if tighten {
+        let site = crate::referrer::effective(
+            headers
+                .filter(|(n, _)| n.eq_ignore_ascii_case("referrer-policy"))
+                .map(|(_, v)| *v),
+        );
+        crate::referrer::stricter(site.as_deref(), &rule)
+    } else {
+        rule.clone()
+    };
+    plan.header_edits
+        .push(HeaderEdit::SetAll("referrer-policy".into(), vec![header]));
+    plan.referrer_policy = Some(rule);
+    plan.referrer_tighten = tighten;
 }
 
 /// The names in the `Cookie` request headers of `headers`, as the cookie filters read them.

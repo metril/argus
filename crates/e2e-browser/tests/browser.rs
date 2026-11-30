@@ -962,6 +962,65 @@ dual_test!(
     }
 );
 
+// A script the page's policy lets run (here `script-src 'nonce-page'`, from the site's own header and
+// from a `$csp` rule) must not be able to turn what it can read of Argus's injected tags into
+// inline code: it collects every `.nonce` in the document but the page's own and tries each as an inline script's
+// nonce. Argus's `<style>` stays in the page and `element.nonce` is readable even where the
+// browser hides the attribute, so its nonce must admit styles only.
+const NONCE_SPY: &str = "(function(){var r={nonces:[],pwned:false,attrs:0};\
+var els=document.querySelectorAll('script,style');\
+for(var i=0;i<els.length;i++){if(els[i].nonce&&els[i].nonce!=='page'){r.nonces.push(els[i].nonce);}if(els[i].getAttribute('nonce'))r.attrs++;}\
+r.styles=document.querySelectorAll('style').length;\
+for(var j=0;j<r.nonces.length;j++){var s=document.createElement('script');s.nonce=r.nonces[j];s.textContent='window.__pwned=1';document.head.appendChild(s);\
+var t=document.createElement('script');t.setAttribute('nonce',r.nonces[j]);t.textContent='window.__pwned=1';document.head.appendChild(t);}\
+r.pwned=window.__pwned===1;window.__f5=r;})();";
+
+dual_test!(
+    a_script_the_policy_allows_cannot_reuse_argus_nonces,
+    [
+        "csp.test##+js(set-constant, foo, 42)",
+        "csp.test##.ad",
+        "/rule^$csp=script-src 'nonce-page',domain=csp.test"
+    ],
+    |s, br| {
+        let page = "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                    <script src=\"/spy.js\" nonce=\"page\"></script></body></html>";
+        s.origin.route(
+            "/spy.js",
+            MockResponse::ok(NONCE_SPY).header("content-type", "application/javascript"),
+        );
+        s.origin.route(
+            "/own",
+            MockResponse::html(page).header("content-security-policy", "script-src 'nonce-page'"),
+        );
+        s.origin.route("/rule", MockResponse::html(page));
+        for path in ["/own", "/rule"] {
+            s.goto(&s.url("csp.test", path)).await;
+            let got = s
+                .eval_any("(w => JSON.stringify(w.__f5))(window.wrappedJSObject || window)")
+                .await
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            eprintln!("{br} {path}: {got}");
+            assert!(
+                got.contains("\"pwned\":false"),
+                "{br} {path}: a nonce read from the page ran inline code: {got}"
+            );
+            // The cosmetic style is there, so there was something to find, and it applied.
+            assert!(!got.contains("\"styles\":0"), "{br} {path}: {got}");
+            assert_eq!(
+                s.eval_any(
+                    "(e => e ? window.getComputedStyle(e).display : 'missing')(window.document.querySelector('#a1'))"
+                )
+                .await,
+                "none",
+                "{br} {path}: cosmetic rule applies"
+            );
+        }
+    }
+);
+
 // ---- scriptlet ordering -------------------------------------------------------------------------
 
 browser_test!(

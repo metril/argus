@@ -374,9 +374,9 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 | `$removeheader` (response and `request:`; forbidden list refused) | enforced | no |
 | `$cookie` (removal on requests; removal and attribute edits on `Set-Cookie`) | enforced | no |
 | `$permissions` (documents) | enforced | no |
-| `$csp=` (documents and frames) | enforced: one more `Content-Security-Policy` header per policy, after the site's own. With `$doc` / `$frame` (or `$subdocument`) a rule or exception covers only that kind; with `1p`/`3p`, `domain`, `to`, `denyallow`, `method`. `@@...$csp` cancels every policy, `@@...$csp=value` only that one, `$important` outlives a plain exception, `@@...$document` and `$urlblock` cancel them all. Argus adds its own nonce to each policy, so `$csp=script-src 'none'` stops the page's scripts but not Argus's scriptlets. `report-uri` / `report-to` values are refused. See "Response-header modifiers" below | no |
+| `$csp=` (documents and frames) | enforced: one more `Content-Security-Policy` header per policy, after the site's own. With `$doc` / `$frame` (or `$subdocument`) a rule or exception covers only that kind; with `1p`/`3p`, `domain`, `to`, `denyallow`, `method`. `@@...$csp` cancels every policy, `@@...$csp=value` only that one, `$important` outlives a plain exception, `@@...$document` and `$urlblock` cancel them all. Argus adds its own nonce to each policy, so `$csp=script-src 'none'` stops the page's scripts but not Argus's scriptlets (two nonces: scripts and styles; the one on Argus's persistent `<style>` admits styles only, and its script tags drop theirs once they have run, so a script a policy lets run cannot reuse them). `report-uri` / `report-to` values are refused. See "Response-header modifiers" below | no |
 | `$inline-script`, `$inline-font` (uBO) | enforced: adds `script-src 'unsafe-eval' * blob: data:` / `font-src *` to the document; judged on the frame itself (as uBO does), `@@...$inline-script` cancels it | no |
-| `$referrerpolicy=` (AdGuard CoreLibs only) | enforced on documents and frames: every `Referrer-Policy` header becomes the one value, and a `<meta name="referrer">` gets it too. If several rules match, the first `$important` one wins, else the first in list order (AdGuard applies one and does not say which). `@@...$referrerpolicy` cancels all, `=value` that one | no |
+| `$referrerpolicy=` (AdGuard CoreLibs only) | enforced on documents and frames: every `Referrer-Policy` header becomes the one value, and a `<meta name="referrer">` gets it too. If several rules match, the first `$important` one wins, else the first in list order (AdGuard applies one and does not say which; kept as a documented choice). `@@...$referrerpolicy` cancels all, `=value` that one. From an untrusted list only values no looser than the browser default are honoured (`no-referrer`, `same-origin`, `strict-origin`, `strict-origin-when-cross-origin`), and they never replace a site policy (header or meta) that leaks less: the stricter of the two stands. `origin`, `origin-when-cross-origin`, `no-referrer-when-downgrade` and `unsafe-url` need a trusted list ("Needs Trusted"), which replaces the site's policy. See `docs/PROFILES.md` for what a `no-referrer` page does to page attribution | no |
 | `$urltransform` (same origin, path and query only, fetched transparently) | enforced | yes |
 | `$method`, `$to`, `$denyallow` | enforced | no |
 | `$redirect` / `$redirect-rule` the engine cannot hold (with `to`, `method`, `denyallow`, strict party): the named neutered resource is served; highest `:priority` wins; `@@` exceptions honoured | enforced | no |
@@ -402,7 +402,13 @@ AdGuard's Knowledge Base ("$csp", "$referrerpolicy") and `tsurlfilter`'s `Matchi
 (`getCspRules`). Where the two differ: a plain `@@$csp` does not cancel an `$important` policy (uBO;
 AdGuard's value-less exception cancels everything, even `$important`), while an `$important`
 exception does cancel an `$important` policy (AdGuard, as for every other modifier in Argus; uBO keeps
-an `$important` policy against any exception of its value). A `$csp` rule may only meet `doc`,
+an `$important` policy against any exception of its value). A document-level exception
+(`@@...$document`, `@@...$urlblock`) cancels every policy, `$important` ones too, whichever index
+holds it (AdGuard KB: it "disables all the `$csp` rules"; uBO's document exception turns filtering off
+for the page), and the same for `$referrerpolicy`. `$removeheader=referrer-policy` is refused (AdGuard's forbidden list), so no other rule edits that
+header and cancelling a `$referrerpolicy` rule never drops an unrelated edit. A typeless `@@||x^$urlblock` covers documents and frames
+of x as well as its requests (tsurlfilter gives `$urlblock` the document and subdocument types, and a
+document-level allowlist rule lifts a document block), so it lifts a `||x^$document` block of x's own page. A `$csp` rule may only meet `doc`,
 `frame`, `subdocument` or `all` among the request types; another type is refused, as uBO refuses it.
 The policies are added whenever Argus is on for the site; a page Argus is switched off for gets none.
 

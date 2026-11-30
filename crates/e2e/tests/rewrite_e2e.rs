@@ -536,18 +536,28 @@ e2e_test!(strict_nonce_csp_gets_our_nonce, rules = AD, |env| {
         let csp = csp_values(&r);
         assert_eq!(csp.len(), 1);
         let html = body_text(r).await;
-        let nonce = attr_after(&html, "<style id=\"__adblock_cosmetic\"", "nonce");
-        assert_eq!(
-            nonce,
-            attr_after(&html, "<script src=\"/__adblock__/boot.", "nonce")
-        );
+        // Two nonces: the `<style>` stays in the page and its `.nonce` is readable, so it must not
+        // be the one that lets the script tags run.
+        let style_nonce = attr_after(&html, "<style id=\"__adblock_cosmetic\"", "nonce");
+        let nonce = attr_after(&html, "<script src=\"/__adblock__/boot.", "nonce");
+        assert_ne!(nonce, style_nonce);
         let want = format!("'nonce-{nonce}'");
+        let want_style = format!("'nonce-{style_nonce}'");
         let c = &csp[0];
         assert!(
             c.contains(&format!("script-src 'nonce-page' 'strict-dynamic' {want}")),
             "{c}"
         );
-        assert!(c.contains(&format!("style-src 'nonce-page' {want}")), "{c}");
+        assert!(
+            c.contains(&format!("style-src 'nonce-page' {want_style}")),
+            "{c}"
+        );
+        assert!(
+            !c.contains(&format!("style-src 'nonce-page' {want}")),
+            "{c}"
+        );
+        let scripts: String = c.split(';').filter(|d| d.contains("script-src")).collect();
+        assert!(!scripts.contains(&style_nonce), "{c}");
         // A `'none'` source list is replaced by our source, never extended (that would make the
         // browser ignore the `'none'`).
         assert!(c.contains("connect-src https://rw.test"), "{c}");
@@ -804,6 +814,120 @@ e2e_test!(
         // A request type that is no document or frame is left alone.
         let r = nav(&env, "/ref", "script").await;
         assert_eq!(r.headers().get_all("referrer-policy").iter().count(), 2);
+    }
+);
+
+const UNTRUSTED_REFERRER_RULES: [&str; 6] = [
+    "!untrusted",
+    "/bank-loose^$referrerpolicy=unsafe-url",
+    "/bank-tight^$referrerpolicy=strict-origin",
+    "/bank-same^$referrerpolicy=same-origin",
+    "/bank-none^$referrerpolicy=no-referrer",
+    "/bank-origin^$referrerpolicy=origin",
+];
+
+fn referrer_page(meta: &str) -> String {
+    format!("<!DOCTYPE html><html><head><meta name=\"referrer\" content=\"{meta}\"><title>t</title></head><body>x</body></html>")
+}
+
+// A list nobody vouches for must not loosen what a site asks of its visitors' Referer: a bank
+// that sends `no-referrer` (header and meta) keeps it under `unsafe-url` / `origin` rules, and a
+// tightening rule never replaces a stricter site policy.
+e2e_test!(
+    an_untrusted_referrerpolicy_never_loosens_the_site,
+    rules = UNTRUSTED_REFERRER_RULES,
+    |env| {
+        let route = |path: &str, header: Option<&str>, meta: &str| {
+            let mut r = MockResponse::html(referrer_page(meta));
+            if let Some(h) = header {
+                r = r.header("referrer-policy", h);
+            }
+            env.origin.route(path, r);
+        };
+        route("/bank-loose", Some("no-referrer"), "no-referrer");
+        route("/bank-origin", Some("same-origin"), "same-origin");
+        route("/bank-tight", Some("unsafe-url"), "unsafe-url");
+        route("/bank-same", Some("no-referrer"), "origin");
+        route("/bank-none", None, "unsafe-url");
+        let seen = |p: &'static str| {
+            let env = &env;
+            async move {
+                let (h, html) = headers_of(env, p, "document").await;
+                let rp: Vec<String> = h
+                    .get_all("referrer-policy")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect();
+                let meta = html
+                    .split("name=\"referrer\" content=\"")
+                    .nth(1)
+                    .and_then(|t| t.split('"').next())
+                    .unwrap_or("")
+                    .to_string();
+                (rp, meta)
+            }
+        };
+        // Looser rules need trust: the site's policy stands, in header and meta.
+        assert_eq!(
+            seen("/bank-loose").await,
+            (vec!["no-referrer".into()], "no-referrer".into())
+        );
+        assert_eq!(
+            seen("/bank-origin").await,
+            (vec!["same-origin".into()], "same-origin".into())
+        );
+        // A tighter rule replaces a looser site policy, in header and meta.
+        assert_eq!(
+            seen("/bank-tight").await,
+            (vec!["strict-origin".into()], "strict-origin".into())
+        );
+        // A stricter site header stays; the looser meta is tightened to the rule's value.
+        assert_eq!(
+            seen("/bank-same").await,
+            (vec!["no-referrer".into()], "same-origin".into())
+        );
+        // No site header: the rule adds one, and tightens the meta.
+        assert_eq!(
+            seen("/bank-none").await,
+            (vec!["no-referrer".into()], "no-referrer".into())
+        );
+    }
+);
+
+const DOC_EXCEPTION_RULES: [&str; 6] = [
+    // The extended index holds the policies; the engine holds the `@@...$document`.
+    "/imp-doc^$csp=worker-src 'none',important",
+    "@@/imp-doc^$document",
+    "/imp-plain^$csp=worker-src 'none',important",
+    "@@/imp-plain^$csp",
+    "/rm^$referrerpolicy=origin",
+    "@@/rm^$document",
+];
+
+// `@@...$document` switches off every `$csp` policy of the page, `$important` ones too (AdGuard
+// KB "$document", `$urlblock`; uBO's document exception turns filtering off for the page),
+// whichever index holds the exception; a plain `@@$csp` does not beat `$important`. The
+// `$referrerpolicy` rule's header edit goes with it, and nothing else of the response changes
+// (`$removeheader=referrer-policy` is refused, so no other rule edits that header).
+e2e_test!(
+    an_engine_document_exception_cancels_important_policies,
+    rules = DOC_EXCEPTION_RULES,
+    |env| {
+        for p in ["/imp-doc", "/imp-plain"] {
+            env.origin.route(p, MockResponse::html(PAGE));
+        }
+        env.origin.route(
+            "/rm",
+            MockResponse::html(PAGE).header("referrer-policy", "no-referrer"),
+        );
+        assert!(csp_of(&headers_of(&env, "/imp-doc", "document").await.0).is_empty());
+        assert_eq!(
+            csp_of(&headers_of(&env, "/imp-plain", "document").await.0),
+            ["worker-src 'none'"]
+        );
+        let (h, _) = headers_of(&env, "/rm", "document").await;
+        let rp: Vec<_> = h.get_all("referrer-policy").iter().collect();
+        assert_eq!(rp, ["no-referrer"], "the site's own policy stands: {h:?}");
     }
 );
 

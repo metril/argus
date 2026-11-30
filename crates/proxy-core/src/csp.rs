@@ -334,12 +334,22 @@ pub struct Adapted {
     pub opaque_origin: bool,
 }
 
-/// Add what `needs` requires to one policy. `nonce` is the base64 nonce on our tags.
+/// The nonces on the tags Argus injects. Two, so that a script the page's policy lets run cannot
+/// turn what it can read of our persistent `<style>` into a way to run inline code: the style
+/// nonce is granted only in `style-src` / `style-src-elem`, the script nonce only where scripts
+/// are judged, and the script tags are cleaned of theirs once they have run.
+#[derive(Debug, Clone, Copy)]
+pub struct Nonces<'a> {
+    pub script: &'a str,
+    pub style: &'a str,
+}
+
+/// Add what `needs` requires to one policy.
 pub fn adapt(
     policy: &str,
     kind: PolicyKind,
     origin: &PageOrigin,
-    nonce: &str,
+    nonces: Nonces<'_>,
     needs: Needs,
 ) -> Adapted {
     let mut p = Policy::parse(policy);
@@ -347,7 +357,8 @@ pub fn adapt(
     let blocks_scripts = kind == PolicyKind::Header && p.sandbox_blocks_scripts();
     let opaque_origin = kind == PolicyKind::Header && p.sandbox_opaque_origin();
     let our_path = format!("{INTERNAL_PREFIX}boot.js");
-    let nonce_tok = format!("'nonce-{nonce}'");
+    let nonce_tok = format!("'nonce-{}'", nonces.script);
+    let style_tok = format!("'nonce-{}'", nonces.style);
     let host_tok = format!("{}{INTERNAL_PREFIX}", origin.serialize());
 
     if needs.script && kind != PolicyKind::Meta && !blocks_scripts {
@@ -385,10 +396,10 @@ pub fn adapt(
     if needs.style && kind != PolicyKind::Meta {
         if let Some(name) = p.effective(STYLE_ELEM) {
             let list = p.get(name).cloned().unwrap_or_default();
-            if !allows_inline(&list, false, Some(nonce)) {
+            if !allows_inline(&list, false, Some(nonces.style)) {
                 // No `'unsafe-inline'` to preserve here (it would have allowed us), or it is
                 // already ignored because of other nonces/hashes: our nonce is safe to add.
-                grant(&mut p, STYLE_ELEM, name, &nonce_tok);
+                grant(&mut p, STYLE_ELEM, name, &style_tok);
             }
         }
     }
@@ -435,7 +446,7 @@ pub fn sandbox_facts(values: &[&str]) -> (bool, bool) {
 pub fn adapt_headers(
     values: &[&str],
     origin: &PageOrigin,
-    nonce: &str,
+    nonces: Nonces<'_>,
     needs: Needs,
 ) -> (Vec<Option<String>>, bool, bool) {
     let mut blocks = false;
@@ -459,7 +470,7 @@ pub fn adapt_headers(
             let mut any = false;
             let adapted: Vec<String> = split_policies(v)
                 .map(|pol| {
-                    let a = adapt(pol, PolicyKind::Header, origin, nonce, needs);
+                    let a = adapt(pol, PolicyKind::Header, origin, nonces, needs);
                     any |= a.changed;
                     a.text
                 })
@@ -476,7 +487,7 @@ pub fn adapt_headers(
 pub fn adapt_report_only(
     values: &[&str],
     origin: &PageOrigin,
-    nonce: &str,
+    nonces: Nonces<'_>,
     needs: Needs,
     blocks_scripts: bool,
 ) -> Vec<Option<String>> {
@@ -491,7 +502,7 @@ pub fn adapt_report_only(
             let mut any = false;
             let adapted: Vec<String> = split_policies(v)
                 .map(|pol| {
-                    let a = adapt(pol, PolicyKind::ReportOnly, origin, nonce, needs);
+                    let a = adapt(pol, PolicyKind::ReportOnly, origin, nonces, needs);
                     any |= a.changed;
                     a.text
                 })
@@ -509,12 +520,17 @@ fn split_policies(value: &str) -> impl Iterator<Item = &str> {
 mod tests {
     use super::*;
 
+    const NN: Nonces<'static> = Nonces {
+        script: "N0nce",
+        style: "S7yle",
+    };
+
     fn origin() -> PageOrigin {
         PageOrigin::new("https", "example.test", 443)
     }
 
     fn run(policy: &str, needs: Needs) -> Adapted {
-        adapt(policy, PolicyKind::Header, &origin(), "N0nce", needs)
+        adapt(policy, PolicyKind::Header, &origin(), NN, needs)
     }
 
     const ALL: Needs = Needs {
@@ -536,7 +552,7 @@ mod tests {
             // default-src fallback is used for script, style and connect.
             (
                 "default-src 'none'",
-                "default-src 'none'; script-src-elem 'nonce-N0nce'; style-src-elem 'nonce-N0nce'; \
+                "default-src 'none'; script-src-elem 'nonce-N0nce'; style-src-elem 'nonce-S7yle'; \
                  connect-src https://example.test/__adblock__/",
             ),
             // script-src-elem wins over script-src.
@@ -564,7 +580,7 @@ mod tests {
             // style-src with hash: unsafe-inline is already ignored, add nonce.
             (
                 "style-src 'unsafe-inline' 'sha256-xyz'",
-                "style-src 'unsafe-inline' 'sha256-xyz' 'nonce-N0nce'",
+                "style-src 'unsafe-inline' 'sha256-xyz' 'nonce-S7yle'",
             ),
             // connect-src that does not allow us.
             (
@@ -612,7 +628,7 @@ mod tests {
                 ..Needs::default()
             },
         );
-        assert_eq!(a.text, "style-src 'self' 'nonce-N0nce'");
+        assert_eq!(a.text, "style-src 'self' 'nonce-S7yle'");
     }
 
     #[test]
@@ -624,6 +640,38 @@ mod tests {
         ] {
             let a = run(p, ALL);
             assert!(!a.text.contains("nonce-"), "{p} -> {}", a.text);
+        }
+    }
+
+    /// The nonce on our `<style>` stays readable to page script: it must only ever admit styles,
+    /// and the script nonce must never sit in a style directive.
+    #[test]
+    fn style_and_script_nonces_stay_in_their_own_directives() {
+        for p in [
+            "script-src https://cdn.test",
+            "script-src 'none'",
+            "default-src 'none'",
+            "default-src 'self'; style-src 'self'",
+            "script-src https://cdn.test; style-src https://cdn.test",
+            "script-src-elem 'none'; style-src-elem 'none'",
+        ] {
+            let a = run(p, ALL);
+            for d in a.text.split(';').map(str::trim) {
+                let name = d.split_whitespace().next().unwrap_or("");
+                let script_side = matches!(name, "script-src" | "script-src-elem" | "default-src");
+                let style_side = matches!(name, "style-src" | "style-src-elem");
+                assert!(
+                    !(style_side && d.contains("N0nce")),
+                    "{p} -> script nonce in `{d}`"
+                );
+                assert!(
+                    !(script_side && d.contains("S7yle")),
+                    "{p} -> style nonce in `{d}`"
+                );
+            }
+            if p.contains("style-src") || p.contains("default-src") {
+                assert!(a.text.contains("S7yle"), "{p} -> {}", a.text);
+            }
         }
     }
 
@@ -671,7 +719,7 @@ mod tests {
                 "script-src 'nonce-abc', default-src 'self'",
             ],
             &origin(),
-            "N0nce",
+            NN,
             Needs {
                 script: true,
                 ..Needs::default()
@@ -690,7 +738,7 @@ mod tests {
         let (out, blocks, _) = adapt_headers(
             &["script-src 'nonce-a'", "sandbox"],
             &origin(),
-            "N0nce",
+            NN,
             Needs {
                 script: true,
                 ..Needs::default()
@@ -706,7 +754,7 @@ mod tests {
             "script-src 'none'; connect-src https://api.test",
             PolicyKind::Meta,
             &origin(),
-            "N0nce",
+            NN,
             ALL,
         );
         assert_eq!(
@@ -726,9 +774,9 @@ mod tests {
     #[test]
     fn nonstandard_port_origin() {
         let o = PageOrigin::new("https", "example.test", 8443);
-        let a = adapt("script-src 'self'", PolicyKind::Header, &o, "N", ALL);
+        let a = adapt("script-src 'self'", PolicyKind::Header, &o, NN, ALL);
         assert!(!a.changed);
-        let a = adapt("script-src example.test", PolicyKind::Header, &o, "N", ALL);
+        let a = adapt("script-src example.test", PolicyKind::Header, &o, NN, ALL);
         assert!(
             a.changed,
             "host-source without port means default port only"
@@ -749,20 +797,21 @@ mod tests {
     #[test]
     fn none_lists_are_never_edited_only_narrowed() {
         const N: &str = "'nonce-N0nce'";
+        const S: &str = "'nonce-S7yle'";
         const H: &str = "https://example.test/__adblock__/";
         let cases: &[(&str, &str, Needs)] = &[
             // default-src 'none' stays byte-for-byte; narrow directives are added.
             (
                 "default-src 'none'",
                 &format!(
-                    "default-src 'none'; script-src-elem {N}; style-src-elem {N}; connect-src {H}"
+                    "default-src 'none'; script-src-elem {N}; style-src-elem {S}; connect-src {H}"
                 ),
                 ALL,
             ),
             (
                 "default-src 'none'; img-src 'self'",
                 &format!(
-                    "default-src 'none'; img-src 'self'; script-src-elem {N}; style-src-elem {N}; connect-src {H}"
+                    "default-src 'none'; img-src 'self'; script-src-elem {N}; style-src-elem {S}; connect-src {H}"
                 ),
                 ALL,
             ),
@@ -770,7 +819,7 @@ mod tests {
             (
                 "default-src",
                 &format!(
-                    "default-src; script-src-elem {N}; style-src-elem {N}; connect-src {H}"
+                    "default-src; script-src-elem {N}; style-src-elem {S}; connect-src {H}"
                 ),
                 ALL,
             ),
@@ -788,24 +837,24 @@ mod tests {
             ),
             (
                 "style-src-elem 'none'",
-                &format!("style-src-elem {N}"),
+                &format!("style-src-elem {S}"),
                 ALL,
             ),
-            ("style-src 'none'", &format!("style-src 'none'; style-src-elem {N}"), ALL),
+            ("style-src 'none'", &format!("style-src 'none'; style-src-elem {S}"), ALL),
             ("connect-src 'none'", &format!("connect-src {H}"), ALL),
             // default-src with sources: copied into the narrow directive, default-src untouched.
             (
                 "default-src https://cdn.test",
                 &format!(
                     "default-src https://cdn.test; script-src-elem https://cdn.test {N}; \
-                     style-src-elem https://cdn.test {N}; connect-src https://cdn.test {H}"
+                     style-src-elem https://cdn.test {S}; connect-src https://cdn.test {H}"
                 ),
                 ALL,
             ),
             // default-src 'self' already covers script and beacon; only style needs a narrow one.
             (
                 "default-src 'self'",
-                &format!("default-src 'self'; style-src-elem 'self' {N}"),
+                &format!("default-src 'self'; style-src-elem 'self' {S}"),
                 ALL,
             ),
             // script-src 'none' with an unrelated default-src: still just script-src-elem.
@@ -863,7 +912,7 @@ mod tests {
 
     #[test]
     fn report_only_is_adapted_like_enforced() {
-        let ro = |p: &str| adapt(p, PolicyKind::ReportOnly, &origin(), "N0nce", ALL);
+        let ro = |p: &str| adapt(p, PolicyKind::ReportOnly, &origin(), NN, ALL);
         let a = ro("default-src 'none'; report-uri /r; report-to grp");
         assert!(a.changed);
         assert!(a.text.contains("report-uri /r") && a.text.contains("report-to grp"));
@@ -879,7 +928,7 @@ mod tests {
         let out = adapt_report_only(
             &["script-src 'nonce-abc', default-src 'none'", "img-src *"],
             &origin(),
-            "N0nce",
+            NN,
             ALL,
             false,
         );
@@ -890,7 +939,7 @@ mod tests {
             .contains("'nonce-abc' 'nonce-N0nce'"));
         assert_eq!(out[1], None);
         // Enforced sandbox without allow-scripts: nothing script-ish to allow.
-        let out = adapt_report_only(&["script-src 'self'"], &origin(), "N", ALL, true);
+        let out = adapt_report_only(&["script-src 'self'"], &origin(), NN, ALL, true);
         assert_eq!(out[0], None);
     }
 

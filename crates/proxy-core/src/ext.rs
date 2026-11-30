@@ -578,9 +578,20 @@ impl TransformSource for ExtTransformSource {
             }),
             ..Default::default()
         };
-        response_edits(&plan.header_edits, &mut t.header_edits);
+        // The `$referrerpolicy` header is held apart, so an `@@$document` can cancel it alone.
+        let (rp, other): (Vec<_>, Vec<_>) = plan.header_edits.iter().cloned().partition(
+            |e| matches!(e, ext_rules::HeaderEdit::SetAll(n, _) if n == "referrer-policy"),
+        );
+        response_edits(&other, &mut t.header_edits);
+        t.referrer_header = rp.iter().find_map(|e| match e {
+            ext_rules::HeaderEdit::SetAll(_, v) => {
+                v.first().and_then(|v| HeaderValue::from_str(v).ok())
+            }
+            _ => None,
+        });
         t.csp = plan.csp.clone();
         t.referrer_policy = plan.referrer_policy.clone();
+        t.referrer_tighten = plan.referrer_tighten;
         t.cookie_touches = plan
             .cookie_touches
             .iter()
