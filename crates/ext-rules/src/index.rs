@@ -204,6 +204,9 @@ fn not_enforced(_r: &ParsedRule) -> Option<&'static str> {
 /// Why `$ipaddress=` rules cannot be judged while an upstream proxy carries the traffic.
 pub const IP_BLIND_WHY: &str = "ipaddress cannot be enforced while an upstream proxy is configured: the origin's address is unknown to Argus (the proxy resolves and connects)";
 
+/// Why `$network` rules cannot be judged while an upstream proxy carries the traffic.
+pub const NETWORK_BLIND_WHY: &str = "network cannot be enforced while an upstream proxy is configured: the remote endpoint's address is unknown to Argus (the proxy resolves and connects)";
+
 static ORIGIN_IP_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tell the index that the origin's IP is not visible (an upstream proxy is configured), so
@@ -211,6 +214,11 @@ static ORIGIN_IP_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// proxy sets it whenever its upstream proxy changes.
 pub fn set_origin_ip_unknown(on: bool) {
     ORIGIN_IP_UNKNOWN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// An `@@...$header=` / `@@...$requestheader=` exception (a header-targeted `Disable`).
+fn is_header_exception(p: &ParsedRule) -> bool {
+    matches!(p.action, Action::Disable { mask } if mask == target::HEADER)
 }
 
 /// Does exception `e` name the same value as rule `r`? A redirect's value is `name[:priority]`;
@@ -372,6 +380,8 @@ struct Ctx<'a> {
     host: Cow<'a, str>,
     hr: (usize, usize),
     src_host: Cow<'a, str>,
+    /// Hostname of the top document (`top=`); empty when unknown.
+    top_host: Cow<'a, str>,
     has_source: bool,
     source_url: Option<&'a str>,
     rt: u16,
@@ -403,7 +413,12 @@ impl<'a> Ctx<'a> {
             .source_url
             .and_then(|s| host_range(s).map(|h| lower(&s[h.0..h.1])));
         let has_source = src.is_some();
+        let top_host = r
+            .top_url
+            .and_then(|s| host_range(s).map(|h| lower(&s[h.0..h.1])))
+            .unwrap_or(Cow::Borrowed(""));
         Some(Ctx {
+            top_host,
             url: r.url,
             src_host: src.unwrap_or_else(|| host.clone()),
             host,
@@ -489,6 +504,7 @@ impl<'a> Ctx<'a> {
             && n.method_ok(self.method)
             && n.pat.matches(self.url, self.hr)
             && (n.src.is_unrestricted() || n.src.matches_plain_set(&self.src_host))
+            && (n.top.is_unrestricted() || n.top.matches_plain_set(&self.top_host))
             && ((n.to.is_unrestricted() && n.deny.is_empty()) || n.host_ok(&self.host))
             && match n.party {
                 Party::Any => true,
@@ -515,6 +531,7 @@ impl<'a> Ctx<'a> {
             && (!n.pat_last
                 || (self.url.len() >= n.min_url as usize && self.party_may_hold(n.party)))
             && (n.src.is_unrestricted() || n.src.matches_cell(&self.src_host, self.budget()))
+            && (n.top.is_unrestricted() || n.top.matches_cell(&self.top_host, self.budget()))
             && ((n.to.is_unrestricted() && n.deny.is_empty())
                 || n.host_ok_cell(&self.host, self.budget()))
             && (!n.pat_last || n.pat.may_match(self.url))
@@ -542,6 +559,16 @@ pub struct CnameDecision {
     pub exempt: Option<RuleId>,
 }
 
+/// What `$network` rules say about a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkVerdict {
+    None,
+    /// A blocking rule matches: drop the connection.
+    Block(RuleId),
+    /// An exception matches: carry the connection through without filtering it.
+    Bypass(RuleId),
+}
+
 /// Immutable, shareable index of extended rules.
 pub struct ExtIndex {
     rules: Vec<ParsedRule>,
@@ -556,6 +583,14 @@ pub struct ExtIndex {
     ip_rules: usize,
     cname_rules: usize,
     needs_req_headers: bool,
+    /// Active rules with a `top=` condition.
+    top_rules: usize,
+    /// Ids (in `rules`) of the active `$network` rules, blocks and exceptions alike.
+    network: Vec<u32>,
+    /// Input indices of the same rules; they read as not enforced while the origin address is
+    /// unknown (see [`set_origin_ip_unknown`]).
+    network_ids: Vec<usize>,
+    network_blind: RuleState,
     stats: ExtStats,
     /// Fate of every input rule, in input order.
     states: Vec<RuleState>,
@@ -700,6 +735,10 @@ impl ExtIndex {
             ip_rules: 0,
             cname_rules: 0,
             needs_req_headers: false,
+            top_rules: 0,
+            network: Vec::new(),
+            network_ids: Vec::new(),
+            network_blind: RuleState::NotEnforced(NETWORK_BLIND_WHY.to_string()),
             stats: ExtStats::default(),
             states: Vec::new(),
             ip_ids: Vec::new(),
@@ -707,7 +746,16 @@ impl ExtIndex {
             fallbacks,
             heavy,
         };
+        // A `$header` exception also has to cancel `$requestheader` blocks (uBO keeps both in one
+        // realm): it joins the request stage, but only when such a block exists.
+        let any_request_header = parsed.iter().any(|(_, p)| {
+            !p.badfilter && !p.exception && matches!(&p.action, Action::Header(h) if h.request)
+        });
         for (ri, p) in parsed {
+            let mut p = p;
+            if any_request_header && p.exception && is_header_exception(&p) {
+                p.stage |= crate::parse::STAGE_REQ;
+            }
             let k = stats
                 .per_kind
                 .get_mut(p.src_kind.as_str())
@@ -739,6 +787,9 @@ impl ExtIndex {
                     && p.net.as_ref().is_some_and(|n| n.ip.is_some())
                 {
                     idx.ip_ids.push(ri);
+                }
+                if matches!(p.action, Action::Network(_)) {
+                    idx.network_ids.push(ri);
                 }
             }
             let mut p = p;
@@ -788,12 +839,14 @@ impl ExtIndex {
         let id = self.rules.len() as u32;
         self.present |= p.target_mask();
         if let Some(n) = &p.net {
+            self.top_rules += !n.top.is_unrestricted() as usize;
             self.ip_rules += n.ip.is_some() as usize;
             self.cname_rules += n.cname as usize;
             if p.stage & crate::parse::STAGE_REQ != 0 {
                 self.req.add(id, &p, n);
                 if matches!(p.action, Action::Cookie(_))
                     || matches!(p.action, Action::RemoveHeader { request: true, .. })
+                    || matches!(&p.action, Action::Header(h) if h.request)
                 {
                     self.needs_req_headers = true;
                 }
@@ -812,6 +865,9 @@ impl ExtIndex {
             if generic {
                 self.dom.generic.push(id);
             }
+        }
+        if matches!(p.action, Action::Network(_)) {
+            self.network.push(id);
         }
         self.net_types.push(p.net.as_ref().map_or(0, |n| n.types));
         self.rules.push(p);
@@ -837,7 +893,8 @@ impl ExtIndex {
     pub fn kinds_present(&self) -> u32 {
         self.present
     }
-    /// Does any request-side rule read request headers (cookie / removeheader)?
+    /// Does any request-side rule read request headers (`$cookie`, `$removeheader=request:`,
+    /// `$requestheader`)?
     pub fn needs_request_headers(&self) -> bool {
         self.needs_req_headers
     }
@@ -846,6 +903,12 @@ impl ExtIndex {
     }
     /// Fate of the `i`-th rule handed to [`Self::build_with`].
     pub fn state_of(&self, i: usize) -> Option<&RuleState> {
+        if !self.network_ids.is_empty()
+            && ORIGIN_IP_UNKNOWN.load(std::sync::atomic::Ordering::Relaxed)
+            && self.network_ids.binary_search(&i).is_ok()
+        {
+            return Some(&self.network_blind);
+        }
         if !self.ip_ids.is_empty()
             && ORIGIN_IP_UNKNOWN.load(std::sync::atomic::Ordering::Relaxed)
             && self.ip_ids.binary_search(&i).is_ok()
@@ -857,6 +920,45 @@ impl ExtIndex {
     /// Any live `$ipaddress` blocking rule? (The proxy then checks connected addresses.)
     pub fn has_ip_rules(&self) -> bool {
         self.ip_rules > 0
+    }
+    /// Any `top=` rule? (The proxy then resolves each request's top page and keeps its frame
+    /// bookkeeping.)
+    pub fn has_top_rules(&self) -> bool {
+        self.top_rules > 0
+    }
+    /// Any active `$network` rule (block or bypass)?
+    pub fn has_network_rules(&self) -> bool {
+        !self.network.is_empty()
+    }
+    /// The `$network` verdict for a connection to `ip:port`. An exception ("bypass data to the
+    /// endpoint", AdGuard KB) beats a block, unless the block is `$important` and no matching
+    /// exception is.
+    pub fn network_decision(&self, ip: IpAddr, port: u16) -> NetworkVerdict {
+        let (mut block, mut exc): (Option<u32>, Option<u32>) = (None, None);
+        for &i in &self.network {
+            let r = &self.rules[i as usize];
+            let Action::Network(ep) = &r.action else {
+                continue;
+            };
+            if !ep.matches(ip, port) {
+                continue;
+            }
+            let slot = if r.exception { &mut exc } else { &mut block };
+            // `$important` ones are the strongest of their kind.
+            if slot.is_none_or(|c| r.important && !self.rules[c as usize].important) {
+                *slot = Some(i);
+            }
+        }
+        match (block, exc) {
+            (Some(b), Some(e))
+                if self.rules[b as usize].important && !self.rules[e as usize].important =>
+            {
+                NetworkVerdict::Block(b)
+            }
+            (_, Some(e)) => NetworkVerdict::Bypass(e),
+            (Some(b), None) => NetworkVerdict::Block(b),
+            (None, None) => NetworkVerdict::None,
+        }
     }
     /// Any `$cname` rule?
     pub fn has_cname_rules(&self) -> bool {
@@ -1150,7 +1252,8 @@ impl ExtIndex {
                 | target::COOKIE
                 | target::REMOVEHEADER
                 | target::REMOVEPARAM
-                | target::REDIRECT,
+                | target::REDIRECT
+                | target::HEADER,
         );
         let mut cur: Cow<'_, str> = Cow::Borrowed(req.url);
         // `$removeparam` first (so `$urltransform` sees the cleaned URL); all rules in one pass.
@@ -1185,6 +1288,14 @@ impl ExtIndex {
             match &self.rules[id as usize].action {
                 Action::Block => {
                     d.block.get_or_insert(id);
+                }
+                // `$requestheader`: the request's own headers, judged before it is sent.
+                Action::Header(h) if h.request => {
+                    if h.matches_with(req.headers, &mut crate::re::lock(ctx.budget())) {
+                        d.block.get_or_insert(id);
+                    } else {
+                        continue;
+                    }
                 }
                 Action::Redirect {
                     resource,

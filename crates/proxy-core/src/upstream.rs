@@ -755,14 +755,22 @@ impl UpstreamRequest {
     /// blocks it. Skipped when the connection goes through a proxy of any kind (HTTP, CONNECT
     /// tunnel or SOCKS: the address is the proxy's) or reports no address. A refusal surfaces as [`UpstreamError::blocked_rule`].
     pub fn ip_gate(
-        mut self,
+        self,
         check: impl Fn(IpAddr) -> Option<ext_rules::RuleId> + Send + Sync + 'static,
+    ) -> Self {
+        self.endpoint_gate(move |a| check(a.ip()))
+    }
+
+    /// [`Self::ip_gate`] judging the address and the port (`$network` rules name both).
+    pub fn endpoint_gate(
+        mut self,
+        check: impl Fn(std::net::SocketAddr) -> Option<ext_rules::RuleId> + Send + Sync + 'static,
     ) -> Self {
         self.gate = Some(wreq::ConnectGate(Arc::new(move |remote, proxied| {
             if proxied {
                 return Ok(());
             }
-            match remote.and_then(|a| check(a.ip())) {
+            match remote.and_then(&check) {
                 Some(id) => Err(Box::new(ConnectBlocked(id))),
                 None => Ok(()),
             }

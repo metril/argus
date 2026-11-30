@@ -631,6 +631,9 @@ const KNOWN_OPTS: &[&str] = &[
     "rewrite",
     "responseheader",
     "header",
+    "requestheader",
+    "top",
+    "network",
     "object-subrequest",
     "empty",
 ];
@@ -1300,7 +1303,7 @@ fn network_rule(t: &str) -> Rule {
             "permissions" => ExtKind::Permissions,
             "urltransform" => ExtKind::UrlTransform,
             "method" => ExtKind::Method,
-            "header" => ExtKind::Header,
+            "header" | "requestheader" => ExtKind::Header,
             _ => continue,
         };
         return ext(kind);
@@ -3545,6 +3548,42 @@ mod tests {
             (e.kind, e.raw.as_str()),
             (ExtKind::Header, "||a.com^$header=via")
         );
+    }
+
+    #[test]
+    fn request_context_options_reach_the_extended_rules() {
+        for (line, kind) in [
+            (
+                "||a.com^$script,top=b.com|~c.com",
+                ExtKind::UnsupportedOption,
+            ),
+            (
+                "||a.com^$script,3p,requestheader=Cookie:*x*",
+                ExtKind::Header,
+            ),
+            ("@@||a.com^$requestheader=x", ExtKind::Header),
+            ("1.2.3.4$network", ExtKind::UnsupportedOption),
+            ("@@1.2.3.4:443$network", ExtKind::UnsupportedOption),
+            (
+                "[2001:4860:4860::8888]:443^$network",
+                ExtKind::UnsupportedOption,
+            ),
+            (
+                "/.+:3[0-9]{4}/$network,important",
+                ExtKind::UnsupportedOption,
+            ),
+        ] {
+            let e = match convert_line(line, false) {
+                Some(Rule::Ext(e)) => e,
+                // Left to the engine, which rejects the option it does not know; the rejected
+                // line is then handed off as an unsupported option.
+                Some(Rule::Emit(r, false)) if r == [line] => {
+                    crate::formats::classify_rejected(line).expect("handed off")
+                }
+                _ => panic!("{line}: {}", routed(line)),
+            };
+            assert_eq!((e.kind, e.raw.as_str()), (kind, line), "{line}");
+        }
     }
 
     #[test]

@@ -95,7 +95,44 @@ fn gen_rule(r: &mut StdRng) -> String {
     };
     let mut opts: Vec<String> = Vec::new();
     let mut exc = r.gen_bool(0.2);
-    match r.gen_range(0..26) {
+    match r.gen_range(0..29) {
+        26 => opts.push(format!(
+            "requestheader={}",
+            pick(
+                r,
+                &[
+                    "x-a",
+                    "x-a:~1",
+                    "x-a:1*",
+                    "user-agent:bot",
+                    "user-agent:/^Mozilla/i",
+                    "x-a:*b?",
+                    "x-a:",
+                    "x-a:~",
+                    "cookie:*_ga*",
+                ]
+            )
+        )),
+        27 => opts.push(format!(
+            "header={}",
+            pick(
+                r,
+                &[
+                    "x-ad:*1",
+                    "x-ad:~0",
+                    "x-ad:~",
+                    "x-ad:",
+                    "content-type:JSON",
+                    "content-type:text/?tml*",
+                    "content-type:/^text/i",
+                ]
+            )
+        )),
+        28 => {
+            // A response header exception that must cancel a request-header block too.
+            exc = true;
+            opts.push(format!("header={}", pick(r, &["x-a", "x-a:~1", "x-ad"])));
+        }
         0..=7 => opts.push(format!("cookie={}", cookie_spec(r))),
         8 => opts.push("cookie".into()),
         9 => opts.push(format!(
@@ -221,6 +258,24 @@ fn gen_rule(r: &mut StdRng) -> String {
     if r.gen_bool(0.12) {
         opts.push("important".into());
     }
+    if r.gen_bool(0.12) {
+        opts.push(format!(
+            "top={}",
+            pick(
+                r,
+                &[
+                    "a.example",
+                    "~a.example",
+                    "a.example|~sub.a.example",
+                    "page.example|t.co",
+                    "ads.*",
+                    "~site.*",
+                    "/^p[a-z]+\\.example$/",
+                    "~/^p[a-z]+\\.example$/",
+                ]
+            )
+        ));
+    }
     let mut text = format!("{}{pat}${}", if exc { "@@" } else { "" }, opts.join(","));
     if r.gen_bool(0.04) {
         text.push_str(",badfilter");
@@ -315,6 +370,8 @@ struct Req {
     popunder: bool,
     popup_check: bool,
     headers: Vec<(String, String)>,
+    /// The top document's URL, when the caller knows it.
+    top: Option<String>,
     drops: bool,
     /// Judge it as made by a page a `$genericblock` exception covers, and how far it reaches.
     gb: Option<filter_engine::GenericOff>,
@@ -387,7 +444,25 @@ fn random_req(r: &mut StdRng, hosts: &[String], paths: &[String], names: &[Strin
         popup: r.gen_bool(0.05),
         popunder,
         popup_check,
-        headers: random_cookie_header(r, names),
+        headers: {
+            let mut h = random_cookie_header(r, names);
+            if r.gen_bool(0.3) {
+                h.push((
+                    pick(r, &["X-A", "x-a"]).into(),
+                    pick(r, &["1", "abc", "2b"]).into(),
+                ));
+            }
+            if r.gen_bool(0.2) {
+                h.push((
+                    "User-Agent".into(),
+                    pick(r, &["Mozilla/5.0", "curl bot/1"]).into(),
+                ));
+            }
+            h
+        },
+        top: r
+            .gen_bool(0.7)
+            .then(|| format!("https://{}/", hosts[r.gen_range(0..hosts.len())])),
         drops: r.gen_bool(0.5),
         gb: match r.gen_range(0..10) {
             0..=1 => Some(filter_engine::GenericOff::Normal),
@@ -411,6 +486,7 @@ fn info<'a>(q: &'a Req, h: &'a [(&'a str, &'a str)]) -> RequestInfo<'a> {
         headers: h,
         want_cookie_drops: q.drops,
         generic_block_off: q.gb,
+        top_url: q.top.as_deref(),
         ..RequestInfo::new(&q.url, q.method, q.rt)
     }
 }
@@ -857,6 +933,7 @@ fn map_cookie_rules_still_act() {
             popunder: false,
             popup_check: false,
             headers: vec![("cookie".into(), hdr[0].1.into())],
+            top: None,
             drops: true,
             gb: None,
         };

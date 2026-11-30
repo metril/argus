@@ -81,6 +81,8 @@ pub struct ConnectionTarget {
     pub client_addr: SocketAddr,
     /// Terminate TLS and filter (true) or tunnel opaquely (false).
     pub intercept_tls: bool,
+    /// An `@@...$network` exception for the endpoint is why the connection is tunnelled.
+    pub via_network: bool,
 }
 
 /// Where decrypted/plain HTTP requests are headed (origin-form URIs carry no host of their own).
@@ -372,6 +374,77 @@ impl ConnectionHandler {
         true
     }
 
+    /// What the profile's `$network` rules say about `host:port` (`known`: its address, when the
+    /// caller has it; otherwise the host is resolved).
+    pub(crate) async fn network_check(
+        &self,
+        host: &str,
+        port: u16,
+        known: Option<std::net::IpAddr>,
+    ) -> Option<crate::filtering::NetworkHit> {
+        let ctx = &self.shared.ctx;
+        let rctx = self
+            .conn
+            .current(ctx.profiles(), ctx.require_device_token());
+        ctx.network_verdict(
+            &rctx,
+            host,
+            port,
+            known,
+            self.shared.timeouts.load().handshake,
+        )
+        .await
+    }
+
+    /// Count and log a connection a `$network` rule refused (nothing was sent to the endpoint).
+    pub(crate) fn log_network_block(
+        &self,
+        host: &str,
+        port: u16,
+        hit: &crate::filtering::NetworkHit,
+    ) {
+        let rctx = self.conn.current(
+            self.shared.ctx.profiles(),
+            self.shared.ctx.require_device_token(),
+        );
+        let profile = rctx.profile.load();
+        debug!(
+            "Refused a connection to {host}:{port} by extended rule {}",
+            hit.rule
+        );
+        profile.engine.stats_handle().record_blocked_by(
+            "other",
+            host,
+            hit.list.as_deref(),
+            Some(&hit.rule),
+        );
+        let url = if port == 443 {
+            format!("https://{host}")
+        } else {
+            format!("{host}:{port}")
+        };
+        profile.engine.record_request(&filter_engine::EventRef {
+            action: filter_engine::EventAction::Blocked,
+            method: "CONNECT",
+            url: &url,
+            source_host: "",
+            request_type: "tunnel",
+            rule: &hit.rule,
+            list_id: hit.list.as_deref(),
+            client: Some(profile.label.as_ref()),
+            status: None,
+            error_kind: None,
+            cert_fp: None,
+            outcome: Some(filter_engine::EventOutcome::Aborted),
+            session: None,
+            mode: if rctx.transparent {
+                filter_engine::EventMode::Transparent
+            } else {
+                filter_engine::EventMode::Explicit
+            },
+        });
+    }
+
     /// Record a CONNECT-level event (opaque tunnel, failed handshake) in the request log.
     fn log_connection(
         &self,
@@ -549,7 +622,7 @@ impl ConnectionHandler {
         let leftover = buf.split_off(head_len);
 
         debug!("CONNECT {}:{} from {}", host, port, self.client_addr);
-        let intercept_tls = self.intercepts(&host);
+        let mut intercept_tls = self.intercepts(&host);
 
         // Destination policy, answered with a 403 before the tunnel is established. Intercepted
         // connections only need the literal check here (every request is checked again when it
@@ -572,6 +645,24 @@ impl ConnectionHandler {
                 .await
                 .map_err(|e| Error::Connection(format!("Failed to send 200 response: {}", e)))?;
             return Ok(Entry::WebUi(Prefixed::new(leftover, stream), web, port));
+        }
+        // `$network` (AdGuard): a blocked endpoint is refused before the tunnel opens; a
+        // bypassed one is tunnelled without decryption.
+        let mut via_network = false;
+        if let Some(hit) = self.network_check(&host, port, None).await {
+            if hit.block {
+                self.log_network_block(&host, port, &hit);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nx-adblock: blocked-endpoint\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                    )
+                    .await;
+                return Err(Error::Connection(format!(
+                    "{host}:{port} is blocked ($network rule)"
+                )));
+            }
+            intercept_tls = false;
+            via_network = true;
         }
         let mut sinkhole = false;
         let mut unresolved = false;
@@ -632,6 +723,7 @@ impl ConnectionHandler {
             port,
             client_addr: self.client_addr,
             intercept_tls,
+            via_network,
         };
         Ok(Entry::Target(target, Prefixed::new(leftover, stream)))
     }
@@ -730,7 +822,7 @@ impl ConnectionHandler {
             return Err(fail("invalid host"));
         };
         debug!("SOCKS5 CONNECT {host}:{port} from {}", self.client_addr);
-        let intercept_tls = self.intercepts(&host);
+        let mut intercept_tls = self.intercepts(&host);
         let ctx = &self.shared.ctx;
         if let Some(web) = ctx
             .web_ui_for(&host, port, self.client_addr.ip(), self.conn.local_ip())
@@ -738,6 +830,18 @@ impl ConnectionHandler {
         {
             stream.write_all(&reply(0)).await?;
             return Ok(Entry::WebUi(Prefixed::new(leftover, stream), web, port));
+        }
+        let mut via_network = false;
+        if let Some(hit) = self.network_check(&host, port, None).await {
+            if hit.block {
+                self.log_network_block(&host, port, &hit);
+                let _ = stream.write_all(&reply(2)).await;
+                return Err(Error::Connection(format!(
+                    "{host}:{port} is blocked ($network rule)"
+                )));
+            }
+            intercept_tls = false;
+            via_network = true;
         }
         let refused = if intercept_tls {
             ctx.policy().check_literal(&host, port).is_err()
@@ -769,6 +873,7 @@ impl ConnectionHandler {
                 port,
                 client_addr: self.client_addr,
                 intercept_tls,
+                via_network,
             };
             return Ok(Entry::Target(target, Prefixed::new(leftover, stream)));
         }
@@ -808,7 +913,9 @@ impl ConnectionHandler {
             }
             _ => {
                 ct.set_handling(crate::traffic::Handling::Tunnelled);
-                return self.tunnel(io, &target).await;
+                return self
+                    .tunnel_with(io, &target, target.via_network.then_some("network"))
+                    .await;
             }
         };
         // Extended Validation sites are tunnelled: an intercepting certificate would replace the
@@ -922,15 +1029,8 @@ impl ConnectionHandler {
             })
     }
 
-    /// Opaque tunnel (no interception) to the target.
-    async fn tunnel<IO>(&self, client: IO, target: &ConnectionTarget) -> Result<()>
-    where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        self.tunnel_with(client, target, None).await
-    }
-
-    /// [`Self::tunnel`], with `source` (why it is a tunnel, e.g. `ev`) recorded on its events.
+    /// Opaque tunnel (no interception) to the target, with `source` (why it is a tunnel, e.g.
+    /// `ev`) recorded on its events.
     async fn tunnel_with<IO>(
         &self,
         client: IO,
@@ -1025,6 +1125,21 @@ impl ConnectionHandler {
             }
         };
         let _ = server.set_nodelay(true);
+        // The name may resolve differently here than where `$network` was judged: judge the
+        // address actually connected.
+        if let Ok(peer) = server.peer_addr() {
+            if let Some(hit) = self
+                .network_check(&target.host, target.port, Some(peer.ip()))
+                .await
+                .filter(|h| h.block)
+            {
+                self.log_network_block(&target.host, target.port, &hit);
+                return Err(Error::Connection(format!(
+                    "{}:{} is blocked ($network rule)",
+                    target.host, target.port
+                )));
+            }
+        }
         self.log_connection(
             filter_engine::EventAction::Passthrough,
             target,

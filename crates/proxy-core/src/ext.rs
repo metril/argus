@@ -40,6 +40,22 @@
 //!   `ext_rules::set_origin_ip_unknown`). Argus never speaks HTTP/3 upstream (the client has no
 //!   QUIC transport, and `Alt-Svc` is stripped so browsers stay on TCP), so there is no QUIC
 //!   path to gate.
+//! * `$network` (AdGuard KB "$network"): an IP, `IP:port` or `/regex/` judged on the connection's
+//!   real endpoint. A block drops the connection: before the 200 of a CONNECT / SOCKS reply (the
+//!   host is resolved through the destination policy), on a transparent connection's original
+//!   destination, on the address a tunnel dialled, and through the same connect gate as
+//!   `$ipaddress` for every upstream connection of a decrypted or plain request and WebSocket
+//!   handshake. An `@@` exception ("bypass data") tunnels the connection without decrypting it
+//!   (plain HTTP to it is forwarded unfiltered like a `full` bypass). With an upstream proxy set
+//!   the endpoint is the proxy's, so nothing is judged and the rules report `not_enforced`.
+//! * `top=` (uBO): the rule sees the tab's top page: a navigation is its own, a request of the top
+//!   document is judged by its `Referer`, a frame's requests by the page that framed it (the
+//!   `PageTracker` map the `$genericblock` support keeps; it is kept, and looked up, only while
+//!   the profile has a `$genericblock` exception or a `top=` rule). An unknown top is uBO's empty
+//!   `$topHostname`.
+//! * `requestheader=` (uBO): judged on the browser's request headers before the request goes
+//!   upstream; the headers are collected only while such a rule (or `$cookie`, request
+//!   `$removeheader`) exists.
 //! * `$cname`: judged on the canonical name the resolver already returned for the dial (no extra
 //!   lookup), only while CNAME uncloaking is on; `@@...$cname` exempts the request even from the
 //!   network engine's block of the uncloaked name.
@@ -120,6 +136,9 @@ pub struct DecisionCtx<'a> {
     /// A `$genericblock` exception covers the page that issued the request (and how far it
     /// reaches): the index leaves its generic `Block` rules out.
     pub generic_block_off: Option<filter_engine::GenericOff>,
+    /// The tab's top page, when the proxy resolved it (only needed while the index has `top=`
+    /// rules); a navigation is its own top page.
+    pub top: Option<&'a str>,
 }
 
 /// Request-side verdict from the ext index. `None` (without building anything) when the index
@@ -139,6 +158,7 @@ pub fn request_decision(
         cookie_drops,
         budget,
         generic_block_off,
+        top,
     } = ctx;
     if !idx.has_request_rules() {
         return None;
@@ -166,6 +186,11 @@ pub fn request_decision(
     info.want_cookie_drops = cookie_drops;
     info.budget = budget;
     info.generic_block_off = generic_block_off;
+    info.top_url = if rtype == RequestType::Document {
+        Some(&url)
+    } else {
+        top
+    };
     let mut d = idx.request_decision(&info);
     if engine_exception {
         // The engine's `@@` exception wins over an ext block (as uBO does for `$denyallow`,
@@ -376,11 +401,14 @@ impl IpCheck {
         rtype: RequestType,
         exception: bool,
     ) -> Option<Self> {
-        let idx = generation.aux::<ExtIndex>().filter(|i| i.has_ip_rules())?;
+        let idx = generation
+            .aux::<ExtIndex>()
+            .filter(|i| i.has_ip_rules() || i.has_network_rules())?;
         let u = rule_url(url);
         let mut info = RequestInfo::new(&u, method, resource_type(rtype));
         info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
-        idx.ip_candidate(&info).then(|| Self {
+        // `$network` rules judge the endpoint alone: any request can meet one.
+        (idx.has_network_rules() || idx.ip_candidate(&info)).then(|| Self {
             generation: generation.clone(),
             url: url.to_string(),
             method: method.to_string(),
@@ -390,9 +418,21 @@ impl IpCheck {
         })
     }
 
-    /// The rule that blocks the request when it connects to `ip`.
-    pub fn verdict(&self, ip: std::net::IpAddr) -> Option<RuleId> {
+    /// The rule that blocks the request when it connects to `addr`: a `$network` block, unless a
+    /// `$network` exception covers the endpoint (no filtering at all), then `$ipaddress`.
+    pub fn verdict(&self, addr: std::net::SocketAddr) -> Option<RuleId> {
         let idx = self.generation.aux::<ExtIndex>()?;
+        if idx.has_network_rules() {
+            match idx.network_decision(addr.ip(), addr.port()) {
+                ext_rules::NetworkVerdict::Block(id) => return Some(id),
+                ext_rules::NetworkVerdict::Bypass(_) => return None,
+                ext_rules::NetworkVerdict::None => {}
+            }
+        }
+        if !idx.has_ip_rules() {
+            return None;
+        }
+        let ip = addr.ip();
         let u = rule_url(&self.url);
         let mut info = RequestInfo::new(&u, &self.method, resource_type(self.rtype));
         info.source_url = (self.rtype != RequestType::Document && !self.source.is_empty())
@@ -552,6 +592,11 @@ impl TransformSource for ExtTransformSource {
         req.source_url = (info.request_type != RequestType::Document
             && !info.source_url.is_empty())
         .then_some(info.source_url);
+        req.top_url = if info.request_type == RequestType::Document {
+            Some(&url)
+        } else {
+            (!info.top_url.is_empty()).then_some(info.top_url)
+        };
         let headers: Vec<(&str, &str)> = info
             .response_headers
             .iter()
@@ -975,14 +1020,12 @@ mod enforce_tests {
         let arm = |u: &str, exc| IpCheck::arm(&g, u, "GET", "", RequestType::Script, exc);
         assert!(arm("https://b.example/y", false).is_none());
         let c = arm("https://a.example/x", false).unwrap();
-        assert!(c.verdict("10.0.0.1".parse().unwrap()).is_some());
-        assert!(c.verdict("::ffff:10.0.0.1".parse().unwrap()).is_some());
-        assert!(c.verdict("10.0.0.2".parse().unwrap()).is_none());
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        assert!(c.verdict(at("10.0.0.1:443")).is_some());
+        assert!(c.verdict(at("[::ffff:10.0.0.1]:443")).is_some());
+        assert!(c.verdict(at("10.0.0.2:443")).is_none());
         let c = arm("https://a.example/x", true).unwrap();
-        assert!(
-            c.verdict("10.0.0.1".parse().unwrap()).is_none(),
-            "engine exception"
-        );
+        assert!(c.verdict(at("10.0.0.1:443")).is_none(), "engine exception");
     }
 }
 

@@ -216,6 +216,29 @@ impl TransparentEntry {
             )));
         }
 
+        // `$network` rules judge the original destination: a blocked endpoint is dropped, a
+        // bypassed one is tunnelled whatever the protocol (no decryption, no filtering).
+        if let Some(hit) = h
+            .network_check(&dst.ip().to_string(), dst.port(), Some(dst.ip()))
+            .await
+        {
+            if hit.block {
+                h.log_network_block(&dst.ip().to_string(), dst.port(), &hit);
+                return Err(Error::Connection(format!(
+                    "{dst} is blocked ($network rule)"
+                )));
+            }
+            let io = Prefixed::new(Vec::new(), h.counted(stream));
+            let target = ConnectionTarget {
+                host: dst.ip().to_string(),
+                port: dst.port(),
+                client_addr: h.client_addr,
+                intercept_tls: false,
+                via_network: true,
+            };
+            return h.intercept_and_serve(io, target).await;
+        }
+
         // Everything past the loop guard is counted on the client-facing socket.
         let mut stream = h.counted(stream);
         let limit = h.shared.timeouts.load().handshake;
@@ -229,6 +252,7 @@ impl TransparentEntry {
             port: dst.port(),
             client_addr: h.client_addr,
             intercept_tls,
+            via_network: false,
         };
 
         if buf[0] == 0x16 {

@@ -268,7 +268,8 @@ impl ExtIndex {
                 | target::COOKIE
                 | target::REMOVEHEADER
                 | target::REMOVEPARAM
-                | target::REDIRECT,
+                | target::REDIRECT
+                | target::HEADER,
         );
         let mut cur: Cow<'_, str> = Cow::Borrowed(req.url);
         // `$removeparam` first (so `$urltransform` sees the cleaned URL); all rules in one pass.
@@ -309,6 +310,13 @@ impl ExtIndex {
             match &self.rules[id as usize].action {
                 Action::Block => {
                     d.block.get_or_insert(id);
+                }
+                Action::Header(h) if h.request => {
+                    if h.matches(req.headers) {
+                        d.block.get_or_insert(id);
+                    } else {
+                        continue;
+                    }
                 }
                 Action::Redirect {
                     resource,

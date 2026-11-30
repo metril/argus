@@ -47,6 +47,9 @@ pub mod target {
     pub const GENERICHIDE: u32 = 1 << 20;
     /// Exception only: `$genericblock` switches off generic network rules.
     pub const GENERICBLOCK: u32 = 1 << 21;
+    /// AdGuard `$network`: a firewall-style rule on the remote endpoint (IP and port). Not part of
+    /// [`ALL`]; such rules sit in no request or response index and are judged at connect time.
+    pub const NETWORK: u32 = 1 << 22;
     pub const ALL: u32 = ((1 << 17) - 1) | REDIRECT | URLSKIP | GENERICHIDE | GENERICBLOCK;
 }
 
@@ -96,25 +99,72 @@ fn uns<T>(s: impl Into<String>) -> Result<T, RuleError> {
     Err(RuleError::Unsupported(s.into()))
 }
 
-/// A `$header=` condition on a response header.
+/// A `$header=` / `$requestheader=` condition on a response (or request) header.
+///
+/// Two dialects, chosen by the list the rule comes from:
+/// * uBO (`static-filtering-parser.js` `parseHeaderValue`, `static-net-filtering.js`
+///   `FilterOnHeaders`): the name is case-insensitive; a plain value is a case-insensitive
+///   unanchored substring in which `*` stands for any run and `?` for zero or one character
+///   (`.*` / `.?`); `/re/` or `/re/i` is a regular expression (case-sensitive unless `i`); a
+///   leading `~` negates; an absent header matches only a negated condition; an empty value only
+///   asks for the header's presence.
+/// * AdGuard KB "$header": the name is case-insensitive and the value is compared as a whole
+///   (a string, or a `/regex/`); the KB documents no glob, substring or negation form.
 #[derive(Debug, Clone)]
 pub struct HeaderMatch {
     pub value: String,
     name: String,
     cond: HeaderCond,
     negate: bool,
+    /// `requestheader=`: judged on the request's headers, before it is sent upstream.
+    pub request: bool,
 }
 
 #[derive(Debug, Clone)]
 enum HeaderCond {
     Present,
+    /// uBO `name:~`: an empty value asks only for presence, and a negated presence test holds
+    /// with or without the header.
+    Always,
+    /// AdGuard: the whole (trimmed) value, case-insensitive.
     Equals(String),
+    /// uBO: lower-cased substring.
+    Contains(String),
     Regex(JsRegex),
 }
 
+fn glob_to_regex(s: &str) -> String {
+    let esc = |t: &str| {
+        let mut o = String::with_capacity(t.len());
+        for c in t.chars() {
+            if "\\^$.*+?()[]{}|/".contains(c) {
+                o.push('\\');
+            }
+            o.push(c);
+        }
+        o
+    };
+    // uBO's `(?<!\\)[*?]`: a wildcard preceded by a backslash is not one.
+    let (mut out, mut beg, b) = (String::new(), 0, s.as_bytes());
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(c, b'*' | b'?') && (i == 0 || b[i - 1] != b'\\') {
+            out.push_str(&esc(&s[beg..i]));
+            out.push_str(if c == b'*' { ".*" } else { ".?" });
+            beg = i + 1;
+        }
+    }
+    out.push_str(&esc(&s[beg..]));
+    out
+}
+
 impl HeaderMatch {
-    /// `name`, `name:value`, `name:/regex/i`, `name:~value` (uBO "Static filter syntax: header=").
+    /// uBO dialect. `name`, `name:value`, `name:/regex/i`, `name:~value`.
     pub fn parse(v: &str) -> Result<Self, String> {
+        Self::parse_dialect(v, false)
+    }
+
+    /// Parse `v` as the AdGuard dialect when `adguard`, else as uBO's.
+    pub fn parse_dialect(v: &str, adguard: bool) -> Result<Self, String> {
         let (name, val) = match v.split_once(':') {
             Some((n, x)) => (n, Some(x)),
             None => (v, None),
@@ -132,15 +182,43 @@ impl HeaderMatch {
                 }
                 None => x,
             };
-            cond = match x
+            cond = if adguard {
+                match x
+                    .strip_prefix('/')
+                    .and_then(|r| r.rfind('/').map(|i| (&r[..i], &r[i + 1..])))
+                {
+                    Some((re, fl)) => HeaderCond::Regex(
+                        JsRegex::new(re, JsFlags::new(1 << 20).icase(fl.contains('i')))
+                            .map_err(|e| format!("unsupported regex: {e}"))?,
+                    ),
+                    None => HeaderCond::Equals(x.to_string()),
+                }
+            } else if x.is_empty() {
+                if negate {
+                    HeaderCond::Always
+                } else {
+                    HeaderCond::Present
+                }
+            } else if let Some((re, fl)) = x
                 .strip_prefix('/')
-                .and_then(|r| r.rfind('/').map(|i| (&r[..i], &r[i + 1..])))
+                .and_then(|r| {
+                    r.strip_suffix("/i")
+                        .map(|m| (m, true))
+                        .or(r.strip_suffix('/').map(|m| (m, false)))
+                })
+                .filter(|(m, _)| !m.is_empty())
             {
-                Some((re, fl)) => HeaderCond::Regex(
-                    JsRegex::new(re, JsFlags::new(1 << 20).icase(fl.contains('i')))
+                HeaderCond::Regex(
+                    JsRegex::new(re, JsFlags::new(1 << 20).icase(fl))
                         .map_err(|e| format!("unsupported regex: {e}"))?,
-                ),
-                None => HeaderCond::Equals(x.to_string()),
+                )
+            } else if x.contains(['*', '?']) {
+                HeaderCond::Regex(
+                    JsRegex::new(&glob_to_regex(x), JsFlags::new(1 << 20).icase(true))
+                        .map_err(|e| format!("unsupported regex: {e}"))?,
+                )
+            } else {
+                HeaderCond::Contains(x.to_ascii_lowercase())
             };
         }
         Ok(Self {
@@ -148,10 +226,11 @@ impl HeaderMatch {
             name,
             cond,
             negate,
+            request: false,
         })
     }
 
-    /// Does any response header satisfy the condition?
+    /// Does any header satisfy the condition?
     pub fn matches(&self, headers: &[(&str, &str)]) -> bool {
         self.matches_with(headers, &mut Budget::new())
     }
@@ -165,8 +244,9 @@ impl HeaderMatch {
             .filter(|(n, _)| n.eq_ignore_ascii_case(&self.name))
         {
             let m = match &self.cond {
-                HeaderCond::Present => true,
+                HeaderCond::Present | HeaderCond::Always => true,
                 HeaderCond::Equals(e) => v.trim().eq_ignore_ascii_case(e),
+                HeaderCond::Contains(c) => v.to_ascii_lowercase().contains(c.as_str()),
                 HeaderCond::Regex(r) => match r.try_match(v, budget) {
                     Some(m) => m,
                     None => return false,
@@ -175,6 +255,7 @@ impl HeaderMatch {
             any |= m;
         }
         match (&self.cond, self.negate) {
+            (HeaderCond::Always, _) => true,
             // `~value`: the header may be absent; it matches when no value equals / matches.
             (HeaderCond::Present, _) => any,
             (_, true) => !any,
@@ -348,6 +429,8 @@ pub enum Action {
     },
     /// `$urlskip=`: navigate to the URL extracted from the matching URL.
     UrlSkip(UrlSkip),
+    /// AdGuard `$network` (a block, or with `exception` the "bypass data" allowance).
+    Network(Endpoint),
     /// An exception: disables rules whose [`target`] bit is in `mask` and whose
     /// [`ParsedRule::value`] equals the exception's (an empty value disables all of them).
     Disable {
@@ -378,6 +461,7 @@ impl Action {
             Self::Inject(Injection::ProceduralCss { .. }) => PCSS,
             Self::Redirect { .. } => REDIRECT,
             Self::UrlSkip(_) => URLSKIP,
+            Self::Network(_) => NETWORK,
             Self::Disable { .. } => 0,
         }
     }
@@ -459,6 +543,75 @@ impl IpCond {
     }
 }
 
+/// The remote endpoint a `$network` rule names (AdGuard KB "$network"): `IP`, `IP:port`
+/// (`[v6]:port`; a trailing `^` is accepted), or a `/regex/` tested against `IP:port` (an IPv6
+/// address in brackets). Domains are never matched.
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    kind: EndpointKind,
+}
+
+#[derive(Debug, Clone)]
+enum EndpointKind {
+    Addr(IpAddr, Option<u16>),
+    Regex(JsRegex),
+}
+
+fn canonical_ip(a: IpAddr) -> IpAddr {
+    match a {
+        IpAddr::V6(x) => x.to_ipv4_mapped().map_or(a, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+impl Endpoint {
+    pub(crate) fn parse(p: &str) -> Result<Self, String> {
+        let p = p.trim();
+        if p.starts_with('/') {
+            return compile_slash_regex(p, false).map(|r| Self {
+                kind: EndpointKind::Regex(r),
+            });
+        }
+        let p = p.strip_suffix('^').unwrap_or(p);
+        let bad = || format!("bad $network endpoint `{p}`");
+        let (ip, port) = if let Some(rest) = p.strip_prefix('[') {
+            let (ip, tail) = rest.split_once(']').ok_or_else(bad)?;
+            let port = match tail {
+                "" => None,
+                t => Some(t.strip_prefix(':').ok_or_else(bad)?),
+            };
+            (ip, port)
+        } else {
+            match p.split_once(':') {
+                Some((ip, port)) if !port.contains(':') => (ip, Some(port)),
+                _ => (p, None),
+            }
+        };
+        let ip: IpAddr = ip.parse().map_err(|_| bad())?;
+        let port = match port {
+            None => None,
+            Some(t) => Some(t.parse::<u16>().map_err(|_| bad())?),
+        };
+        Ok(Self {
+            kind: EndpointKind::Addr(canonical_ip(ip), port),
+        })
+    }
+
+    pub fn matches(&self, ip: IpAddr, port: u16) -> bool {
+        let ip = canonical_ip(ip);
+        match &self.kind {
+            EndpointKind::Addr(a, p) => *a == ip && p.is_none_or(|p| p == port),
+            EndpointKind::Regex(r) => {
+                let s = match ip {
+                    IpAddr::V4(a) => format!("{a}:{port}"),
+                    IpAddr::V6(a) => format!("[{a}]:{port}"),
+                };
+                r.is_match(&s)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NetMatch {
     pub pat: Pattern,
@@ -476,6 +629,8 @@ pub(crate) struct NetMatch {
     pub src: DomainSet,
     pub to: DomainSet,
     pub deny: Box<[String]>,
+    /// `top=`: the top page's hostname (empty when the caller does not know it).
+    pub top: DomainSet,
     pub methods_in: Box<[String]>,
     pub methods_out: Box<[String]>,
     pub popup: bool,
@@ -669,8 +824,16 @@ pub fn parse_rule(r: &ExtRule) -> Result<ParsedRule, RuleError> {
         parse_network(raw)?
     };
     if r.adguard {
-        if let Action::Replace(s) | Action::UrlTransform(s) = &mut rule.action {
-            s.set_adguard();
+        match &mut rule.action {
+            Action::Replace(s) | Action::UrlTransform(s) => s.set_adguard(),
+            // AdGuard's `$header` value is compared whole, not as a uBO substring / glob.
+            Action::Header(h) => {
+                let request = h.request;
+                *h = HeaderMatch::parse_dialect(&h.value.clone(), true)
+                    .map_err(RuleError::Invalid)?;
+                h.request = request;
+            }
+            _ => {}
         }
     }
     rule.src_kind = r.kind;
@@ -721,6 +884,8 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     let (mut incl, mut excl) = (0u16, 0u16);
     let mut src = DomainSet::default();
     let mut to = DomainSet::default();
+    let mut top = DomainSet::default();
+    let mut network = false;
     let mut deny: Vec<String> = Vec::new();
     let (mut m_in, mut m_out) = (Vec::new(), Vec::new());
     let mut popup = false;
@@ -783,6 +948,19 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                 src = DomainSet::parse(need("domain")?, '|').map_err(unsupported_or_invalid)?
             }
             "to" => to = DomainSet::parse(need("to")?, '|').map_err(unsupported_or_invalid)?,
+            // uBO: the hostname of the tab's top document (`FilterTopDomain*`).
+            "top" => {
+                if neg {
+                    return inv("$top cannot be negated");
+                }
+                top = DomainSet::parse(need("top")?, '|').map_err(unsupported_or_invalid)?
+            }
+            "network" => {
+                if neg || val.is_some() {
+                    return inv("$network takes no `~` and no value");
+                }
+                network = true;
+            }
             "denyallow" => {
                 for d in need("denyallow")?.split('|') {
                     if d.starts_with('~') || d.is_empty() || d.contains('/') {
@@ -867,8 +1045,8 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                 scope_mask |= STEALTH;
             }
             "replace" | "jsonprune" | "xmlprune" | "hls" | "cookie" | "removeheader"
-            | "permissions" | "urltransform" | "header" | "removeparam" | "redirect"
-            | "redirect-rule" | "urlskip" => {
+            | "permissions" | "urltransform" | "header" | "requestheader" | "removeparam"
+            | "redirect" | "redirect-rule" | "urlskip" => {
                 if neg {
                     return inv("action modifiers cannot be negated");
                 }
@@ -893,6 +1071,38 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                 }
             }
         }
+    }
+
+    if network {
+        // AdGuard KB: "only be used ... together with the `$app` and `$important` modifiers".
+        if act.is_some()
+            || incl != 0
+            || excl != 0
+            || party != Party::Any
+            || !src.is_unrestricted()
+            || !to.is_unrestricted()
+            || !top.is_unrestricted()
+            || !deny.is_empty()
+            || !m_in.is_empty()
+            || !m_out.is_empty()
+            || popup
+            || popunder
+            || ip.is_some()
+            || cname
+            || match_case
+            || scope_mask != 0
+        {
+            return inv("$network can only be combined with $important and $app");
+        }
+        let mut r = blank(
+            raw,
+            Action::Network(Endpoint::parse(pat).map_err(unsupported_or_invalid)?),
+            exception,
+        );
+        r.important = important;
+        r.badfilter = badfilter;
+        r.key = key;
+        return Ok(r);
     }
 
     // Build the action.
@@ -943,6 +1153,8 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                     v.to_ascii_lowercase().starts_with("request:"),
                     !v.to_ascii_lowercase().starts_with("request:"),
                 ),
+                // An exception also joins the response stage, so it can cancel a `$header` block.
+                "requestheader" => (true, exception),
                 _ => (false, true),
             };
             stage =
@@ -1028,7 +1240,9 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                     }
                     _ => {
                         need_val()?;
-                        Action::Header(HeaderMatch::parse(v).map_err(RuleError::Invalid)?)
+                        let mut h = HeaderMatch::parse(v).map_err(RuleError::Invalid)?;
+                        h.request = name == "requestheader";
+                        Action::Header(h)
                     }
                 }
             }
@@ -1058,7 +1272,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     let pat = Pattern::parse(pat, match_case).map_err(unsupported_or_invalid)?;
     let net = NetMatch {
         pat_last: pat.is_gated(),
-        special: pat.is_gated() || src.can_give_up() || to.can_give_up(),
+        special: pat.is_gated() || src.can_give_up() || to.can_give_up() || top.can_give_up(),
         min_url: u32::try_from(pat.min_len()).unwrap_or(u32::MAX),
         pat,
         types,
@@ -1066,6 +1280,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
         src,
         to,
         deny: deny.into_boxed_slice(),
+        top,
         methods_in: m_in.into_boxed_slice(),
         methods_out: m_out.into_boxed_slice(),
         popup,

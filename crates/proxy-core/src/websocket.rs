@@ -292,7 +292,7 @@ async fn upgrade(
     // `$ipaddress` rules judge the address the handshake connects to, before any byte is sent.
     if let Some(c) = &ip_check {
         let c = c.clone();
-        rb = rb.ip_gate(move |ip| c.verdict(ip));
+        rb = rb.endpoint_gate(move |a| c.verdict(a));
     }
     if let Some(s) = rctx.upstream_scope() {
         rb = rb.scope(s);

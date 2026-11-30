@@ -52,12 +52,12 @@ pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};
 pub use index::CAND;
 pub use index::{
     set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats, HeavyRegex, KindStats,
-    RuleIssue, RuleState, IP_BLIND_WHY,
+    NetworkVerdict, RuleIssue, RuleState, IP_BLIND_WHY, NETWORK_BLIND_WHY,
 };
 pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 pub use parse::{
-    parse_rule, target, Action, HeaderMatch, HtmlRemoval, Injection, ParsedRule, RuleError,
-    TextPred, DEFAULT_MAX_ELEMENT_LEN,
+    parse_rule, target, Action, Endpoint, HeaderMatch, HtmlRemoval, Injection, ParsedRule,
+    RuleError, TextPred, DEFAULT_MAX_ELEMENT_LEN,
 };
 pub use re::{
     cache_cap, cache_stats, set_cache_cap, set_time_bound, time_bound, Budget, SharedBudget,
@@ -76,6 +76,11 @@ pub use types::{
 };
 pub use urlskip::UrlSkip;
 pub use xmlprune::{apply_xmlprune, XmlPrune, MAX_XML_BYTES};
+
+/// Does the extended-rule index of `g` hold a rule that needs the request's top page (`top=`)?
+pub fn generation_has_top_rules(g: &filter_engine::Generation) -> bool {
+    g.aux::<ExtIndex>().is_some_and(|i| i.has_top_rules())
+}
 
 /// Does the extended-rule index of `g` hold a `$genericblock` exception (so a page can need the
 /// build's second engine)?
