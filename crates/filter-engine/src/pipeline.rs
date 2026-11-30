@@ -418,12 +418,18 @@ pub fn build_set_checked(
         deduped.push(dedupe(t, &mut seen));
     }
     drop(seen);
-    let origins = crate::origins::RuleOrigins::build(
+    let mut origins = crate::origins::RuleOrigins::build(
         inputs.iter().map(|i| i.id.clone()).collect(),
         deduped
             .iter()
             .enumerate()
             .flat_map(|(li, (t, _))| t.lines().map(move |l| (li, l))),
+    );
+    origins.set_site_off(
+        inputs
+            .iter()
+            .filter(|i| crate::origins::is_user_source(&i.id))
+            .map(|i| i.content.as_str()),
     );
     let domain_routed = routed.routed;
     drop(routed.engine_text);

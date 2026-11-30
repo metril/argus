@@ -220,7 +220,9 @@ as uBlock Origin's power button is. A static `@@||x^$document` exception from a 
 Argus being off: as in uBO (`traffic.js` `injectCSP` and `pagestore.js` `filterScripting` look at
 the trusted-sites list and the switches, never at a `$document` filter), a switch still applies
 there. Nor is any other exception a list may carry (`@@*$domain=x`): only the per-site line
-(`@@$domain=x`, written next to the sentinel rule `||adblock.invalid^`) counts. A flip is saved and live on the next request: the
+(`@@$domain=x`, written next to the sentinel rule `||adblock.invalid^`) in your own rules (My rules or
+a profile's overlay) counts, decided by where the line comes from: no subscribed list can turn a site
+off, whatever it contains, and a list exception that wins over your line does not hide it. A flip is saved and live on the next request: the
 switches live in their own table, so no engine or profile is rebuilt, and a profile without
 switches costs one atomic read per request. Deleting a profile deletes its switches.
 

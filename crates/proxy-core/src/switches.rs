@@ -311,13 +311,32 @@ pub(crate) fn cache_rule(shaped: bool, h: bool, prefetch: bool, origin: &[&str])
     }
 }
 
+/// The directives of a `Cache-Control` value: split at commas outside quoted strings.
+fn split_directives(v: &str) -> Vec<&str> {
+    let (mut out, mut start, mut quoted, mut esc) = (Vec::new(), 0, false, false);
+    for (i, c) in v.char_indices() {
+        match c {
+            _ if esc => esc = false,
+            '\\' if quoted => esc = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                out.push(&v[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&v[start..]);
+    out
+}
+
 /// Cache-Control for a document-like response that no switch shaped (A2): nothing fresh, ever,
 /// so every navigation reaches Argus. `private`/`public` and the validators stay (an unswitched
 /// site still gets its `304`s); an origin `no-store` stays too. `None` when the origin already
 /// said `no-store`.
 pub(crate) fn stale_cache_control(origin: &[&str]) -> Option<String> {
     let mut keep: Vec<String> = Vec::new();
-    for d in origin.iter().flat_map(|v| v.split(',')) {
+    for d in origin.iter().flat_map(|v| split_directives(v)) {
         let d = d.trim();
         let name = d
             .split('=')
@@ -634,6 +653,22 @@ mod tests {
 
     /// I2: nothing a document-like response says can make it fresh.
     #[test]
+    fn stale_cache_control_keeps_quoted_commas() {
+        assert_eq!(
+            stale_cache_control(&["x=\"a, max-age=5, b\", public"]).as_deref(),
+            Some("x=\"a, max-age=5, b\", public, no-cache")
+        );
+        assert_eq!(
+            stale_cache_control(&["private=\"a, b\", max-age=5"]).as_deref(),
+            Some("private=\"a, b\", no-cache")
+        );
+        assert_eq!(
+            stale_cache_control(&["x=\"a\\\", no-store\", max-age=1"]).as_deref(),
+            Some("x=\"a\\\", no-store\", no-cache")
+        );
+    }
+
+    #[test]
     fn stale_cache_control_removes_every_freshness_directive() {
         let s = |o: &[&str]| stale_cache_control(o);
         assert_eq!(s(&[]).as_deref(), Some("no-cache"));
@@ -732,9 +767,14 @@ mod tests {
         );
     }
 
+    /// Rules as the user's own (custom rules) text.
     fn engine_with(rules: &str) -> Arc<filter_engine::SharedEngine> {
+        engine_from("\0custom", rules)
+    }
+
+    fn engine_from(id: &str, rules: &str) -> Arc<filter_engine::SharedEngine> {
         let built = filter_engine::pipeline::build_set(&[filter_engine::pipeline::ListInput {
-            id: "L".into(),
+            id: id.into(),
             content: rules.into(),
             trusted: true,
             ..Default::default()
@@ -772,15 +812,15 @@ mod tests {
         assert!(lookup(&off, BOUNDARY, url, "https://b.test/").is_some());
     }
 
-    /// F4: Argus off for a site is the per-site line (or one written against the sentinel host),
-    /// not any untyped exception a list carries.
+    /// F4: Argus off for a site is decided by the rule's source: the user's own per-site line,
+    /// never anything a subscribed list carries.
     #[test]
-    fn a_list_exception_scoped_to_a_domain_is_not_argus_off() {
+    fn a_list_exception_is_never_argus_off() {
         let url = "https://a.test/p";
-        let with = |rules: &str| {
-            profile("no-scripting: a.test true\n").with(|p| p.engine = engine_with(rules))
+        let with = |id: &str, rules: &str| {
+            profile("no-scripting: a.test true\n").with(|p| p.engine = engine_from(id, rules))
         };
-        let listed = with("||adblock.invalid^\n@@*$domain=a.test\n");
+        let listed = with("L", "||adblock.invalid^\n@@*$domain=a.test\n");
         assert!(
             listed
                 .engine
@@ -789,11 +829,65 @@ mod tests {
         );
         assert!(!crate::filtering::site_off(&listed, url));
         assert!(lookup(&listed, BOUNDARY, url, url).is_some());
+        // the user's own lines count; a subscribed list spelling the same lines does not
         for rule in ["@@$domain=a.test", "@@||adblock.invalid^$domain=a.test"] {
-            let p = with(&format!("||adblock.invalid^\n{rule}\n"));
+            let text = format!("||adblock.invalid^\n{rule}\n");
+            let p = with("\0custom", &text);
             assert!(crate::filtering::site_off(&p, url), "{rule}");
             assert!(lookup(&p, BOUNDARY, url, url).is_none(), "{rule}");
+            let l = with("L", &text);
+            assert!(!crate::filtering::site_off(&l, url), "list {rule}");
+            assert!(lookup(&l, BOUNDARY, url, url).is_some(), "list {rule}");
         }
+        // wide or odd lines from a list lift no-scripting on no page
+        for rule in [
+            "@@||adblock.invalid^",
+            "@@*$domain=~x.invalid",
+            "@@$domain=~zzz.test",
+            "@@$domain=a.com|b.com",
+            "@@$domain=a.test|b.test",
+        ] {
+            let p = with("L", &format!("||adblock.invalid^\n{rule}\n"));
+            for u in [url, "https://b.test/", "https://a.com/"] {
+                assert!(!crate::filtering::site_off(&p, u), "{rule} {u}");
+            }
+            assert!(lookup(&p, BOUNDARY, url, url).is_some(), "{rule}");
+        }
+    }
+
+    /// FU1: a list exception that wins the engine's answer does not hide the user's own off rule.
+    #[test]
+    fn a_winning_list_exception_does_not_hide_the_users_off_rule() {
+        let url = "https://a.test/p";
+        let built = filter_engine::pipeline::build_set(&[
+            filter_engine::pipeline::ListInput {
+                id: "L".into(),
+                content: "||adblock.invalid^\n@@*$domain=a.test\n".into(),
+                trusted: true,
+                ..Default::default()
+            },
+            filter_engine::pipeline::ListInput {
+                id: "\0custom".into(),
+                content: "@@$domain=a.test\n".into(),
+                trusted: true,
+                ..Default::default()
+            },
+        ]);
+        let engine = filter_engine::SharedEngine::new();
+        engine.set_enabled(true);
+        let live = filter_engine::build_engine(&built.blob, &engine.resources());
+        engine.install_set_with(
+            Arc::new(built.blob),
+            live,
+            None,
+            Arc::new(Vec::new()),
+            Arc::new(built.ip),
+            Arc::new(built.domains),
+            Arc::new(built.origins),
+        );
+        let p = profile("no-scripting: a.test true\n").with(|p| p.engine = Arc::new(engine));
+        assert!(crate::filtering::site_off(&p, url));
+        assert!(lookup(&p, BOUNDARY, url, url).is_none());
     }
 
     /// N3: only a host with `no-scripting` of its own is forgotten; the record moves with the

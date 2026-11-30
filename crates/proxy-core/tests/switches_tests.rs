@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 fn engine(rules: &str) -> Arc<filter_engine::SharedEngine> {
     let built = build_set(&[ListInput {
-        id: "L".into(),
+        id: "\0custom".into(),
         content: rules.into(),
         trusted: true,
         ..Default::default()

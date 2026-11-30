@@ -17,6 +17,30 @@ pub struct RuleOrigins {
     keys: Vec<u64>,
     lists: Vec<u16>,
     overlap: Vec<String>,
+    /// Hosts the user's own rules switch Argus off for (see [`site_off_host`]), sorted.
+    site_off: Vec<String>,
+}
+
+/// List ids whose text is the user's own: the custom rules and a profile's overlay.
+pub fn is_user_source(id: &str) -> bool {
+    id == "\0custom" || id == "profile-overlay"
+}
+
+/// The host of a per-site "Argus off" line: exactly `@@$domain=<host>` (what Argus writes), or
+/// the same written against the sentinel host (`@@||adblock.invalid^$domain=<host>`); one plain
+/// host name, nothing else (no `~ | , $ *`).
+pub fn site_off_host(rule: &str) -> Option<&str> {
+    let r = rule.trim();
+    let h = r
+        .strip_prefix("@@$domain=")
+        .or_else(|| r.strip_prefix("@@||adblock.invalid^$domain="))?;
+    let ok = !h.is_empty()
+        && h.len() <= 253
+        && !h.starts_with(['.', '-'])
+        && !h.ends_with(['.', '-'])
+        && h.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    ok.then_some(h)
 }
 
 /// The cosmetic separators of an engine rule line, longest first at one position.
@@ -86,6 +110,41 @@ impl RuleOrigins {
             keys: v.iter().map(|(k, _)| *k).collect(),
             lists: v.iter().map(|(_, l)| *l).collect(),
             overlap,
+            site_off: Vec::new(),
+        }
+    }
+
+    /// Record the hosts the user's own rules switch Argus off for (from every user-source list's
+    /// raw text, before any cross-list dedupe).
+    pub fn set_site_off<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
+        let mut v: Vec<String> = texts
+            .flat_map(str::lines)
+            .filter_map(site_off_host)
+            .map(str::to_string)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        self.site_off = v;
+    }
+
+    /// Is `host` (or a parent domain of it) one the user's own rules switch Argus off for?
+    pub fn site_is_off(&self, host: &str) -> bool {
+        if self.site_off.is_empty() {
+            return false;
+        }
+        let mut h = host.trim_end_matches('.');
+        loop {
+            if self
+                .site_off
+                .binary_search_by(|x| x.as_str().cmp(h))
+                .is_ok()
+            {
+                return true;
+            }
+            match h.split_once('.') {
+                Some((_, rest)) => h = rest,
+                None => return false,
+            }
         }
     }
 
@@ -145,6 +204,11 @@ impl RuleOrigins {
             o.extend_from_slice(&(r.len() as u32).to_le_bytes());
             o.extend_from_slice(r.as_bytes());
         }
+        o.extend_from_slice(&(self.site_off.len() as u32).to_le_bytes());
+        for r in &self.site_off {
+            o.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            o.extend_from_slice(r.as_bytes());
+        }
         o
     }
 
@@ -186,6 +250,14 @@ impl RuleOrigins {
                 String::from_utf8(take(&mut b, n)?.to_vec()).map_err(|_| "bad overlap rule")?,
             );
         }
+        let n_so = u32::from_le_bytes(take(&mut b, 4)?.try_into().unwrap()) as usize;
+        let mut site_off = Vec::new();
+        for _ in 0..n_so {
+            let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().unwrap()) as usize;
+            site_off.push(
+                String::from_utf8(take(&mut b, n)?.to_vec()).map_err(|_| "bad site-off host")?,
+            );
+        }
         if !b.is_empty() {
             return Err("bad rule origins length".into());
         }
@@ -197,6 +269,7 @@ impl RuleOrigins {
             keys,
             lists,
             overlap,
+            site_off,
         })
     }
 }
@@ -222,6 +295,32 @@ mod tests {
         let r = RuleOrigins::from_bytes(&o.to_bytes()).unwrap();
         assert_eq!(r, o);
         assert!(RuleOrigins::from_bytes(&o.to_bytes()[..7]).is_err());
+    }
+
+    /// Only the user's own exact per-site lines count, by host and parent domain.
+    #[test]
+    fn site_off_hosts_are_strict() {
+        for bad in [
+            "@@||adblock.invalid^",
+            "@@*$domain=~x.invalid",
+            "@@$domain=~zzz.test",
+            "@@$domain=a.com|b.com",
+            "@@$domain=a.com,b.com",
+            "@@$domain=a.com$script",
+            "@@||x.test^$domain=a.test",
+            "@@$domain=",
+        ] {
+            assert_eq!(site_off_host(bad), None, "{bad}");
+        }
+        assert_eq!(site_off_host("@@$domain=a.test"), Some("a.test"));
+        let mut o = RuleOrigins::default();
+        o.set_site_off(
+            ["!c\n@@$domain=a.test\n@@||adblock.invalid^$domain=b.test\n@@$domain=~c.test"]
+                .into_iter(),
+        );
+        assert!(o.site_is_off("a.test") && o.site_is_off("x.a.test") && o.site_is_off("b.test"));
+        assert!(!o.site_is_off("c.test") && !o.site_is_off("ba.test") && !o.site_is_off("test"));
+        assert_eq!(RuleOrigins::from_bytes(&o.to_bytes()).unwrap(), o);
     }
 
     /// Only a host-scoped rule that shares its selector text with a generic one is kept.

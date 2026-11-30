@@ -289,12 +289,14 @@ fn overlay_with(
     }]);
     let engine = make();
     let live = try_build_engine(&built.blob, &engine.resources())?;
-    engine.install_set(
+    engine.install_set_with(
         Arc::new(built.blob),
         live,
+        None,
         Arc::new(built.ext),
         Arc::new(built.ip),
         Arc::new(built.domains),
+        Arc::new(built.origins),
     );
     Ok(Some(Arc::new(engine)))
 }
@@ -304,13 +306,6 @@ type RedirectStore = (Arc<Vec<Resource>>, Arc<adblock::resources::ResourceStorag
 
 /// URL probed by [`SharedEngine::site_off`]; the sentinel rule `||adblock.invalid^` blocks it.
 pub const SITE_OFF_PROBE: &str = "https://adblock.invalid/__site_off__";
-
-/// Is `rule` (as typed) one of the per-site "Argus off" exceptions: `@@$domain=...`, or one
-/// written against the sentinel host?
-fn is_site_off_rule(rule: &str) -> bool {
-    let r = rule.trim();
-    r.starts_with("@@$domain=") || r.contains("adblock.invalid")
-}
 
 impl SharedEngine {
     /// Create an empty shared engine (allows everything until rules are installed).
@@ -906,17 +901,17 @@ impl SharedEngine {
     }
 
     /// [`Self::site_off_with`] for a decision that must not be forged by a list: true only when
-    /// the exception that matched is one of the per-site "Argus off" lines (`@@$domain=site`, or
-    /// one written against the sentinel host), never any other untyped exception such as
-    /// `@@*$domain=site` or `@@||x^$domain=site` from a subscribed list. (A list that spells the
-    /// exact per-site line counts: it cannot be told from the user's own.)
+    /// the user's own rules (the custom rules, a profile overlay) carry the per-site "Argus off"
+    /// line for the page's host or a parent domain. Decided by the rule's source, so no
+    /// subscribed list can turn a site off, whatever it spells, and a list exception that wins
+    /// over the user's line in the engine's answer does not hide it.
     pub fn site_switched_off_with(&self, probe: &Query<'_>) -> bool {
         self.enabled.load(Ordering::Relaxed)
             && self
-                .decide_q(&self.engine.load().engine, probe)
-                .exception_rule
-                .as_deref()
-                .is_some_and(is_site_off_rule)
+                .engine
+                .load()
+                .origins
+                .site_is_off(crate::matcher::RequestMatcher::host_of(probe.source))
     }
 
     /// Check whether a network request should be blocked, recording statistics and (on a block)
