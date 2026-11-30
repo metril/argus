@@ -136,6 +136,7 @@ const RESTRICTED_GLOBAL_READS: [Scope; 6] = [
 ///   profile `0` (the bypass list is global),
 ///   own-token and own-session management and plain authenticated routes: allowed (a token can
 ///   never mint more than its parent holds, restriction included);
+/// - the caller's own profile (`GET /ext/profile` with `rules:site`, matched by route in [`check`]): allowed;
 /// - global reads of lists, stats, system status, CA info and the config: allowed;
 /// - custom rules are the default profile's overlay: readable only with access to profile `0`;
 /// - everything else (any write to global state, users, audit, admin routes): refused.
@@ -401,6 +402,16 @@ pub fn resolve(
     ))
 }
 
+/// The one global route a profile-restricted token may read with `rules:site` alone: it names the
+/// caller's own profile (and only if the token may use it). Matched by route, never by scope.
+pub const OWN_PROFILE_ROUTE: &str = "/api/v1/ext/profile";
+
+fn restricted_own_profile_route(route: &str, rule: &RouteAuth, method: &Method) -> bool {
+    route == OWN_PROFILE_ROUTE
+        && *method == Method::GET
+        && *rule == RouteAuth::Scopes(vec![Scope::RulesSite])
+}
+
 fn is_unsafe(m: &Method) -> bool {
     !matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
 }
@@ -476,7 +487,10 @@ fn check(
     }
     // Profile-restricted tokens: global routes are refused here; profile-aware routes check the
     // profile themselves (`ProfileParam`).
-    if principal.profiles.is_some() && !aware && !restricted_may_use(&principal, rule, req.method())
+    if principal.profiles.is_some()
+        && !aware
+        && !restricted_may_use(&principal, rule, req.method())
+        && !restricted_own_profile_route(&meta.route, rule, req.method())
     {
         return Err(ApiError::coded(
             axum::http::StatusCode::FORBIDDEN,

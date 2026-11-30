@@ -134,6 +134,10 @@ impl web_api::ExtBridge for crate::ext_bridge::ExtHub {
         crate::ext_bridge::ExtHub::trigger(self, session, store, req)
     }
 
+    fn session_profile(&self, session: u64) -> (Option<u64>, api_types::ExtProfileHow) {
+        crate::ext_bridge::ExtHub::session_profile(self, session)
+    }
+
     fn browser_fallback(&self, profile: &str, script: &str) -> bool {
         crate::ext_bridge::ExtHub::browser_fallback(self, profile, script)
     }
@@ -167,6 +171,12 @@ pub async fn build_api_state(ctx: &Arc<ProxyContext>, i: ApiInputs) -> ApiResult
         profiles: ctx.profile_store().cloned(),
         bypass: ctx.bypass().clone(),
     });
+    {
+        let weak = Arc::downgrade(ctx);
+        hub.set_epoch_source(Arc::new(move || {
+            weak.upgrade().map_or(0, |c| c.profiles().epoch())
+        }));
+    }
     hub.set_auditor(runtime.auditor().clone());
     let state = web_api::build_state_full(
         i.api_config,

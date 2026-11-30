@@ -714,10 +714,55 @@ mod popfix;
 struct ChromiumDrv {
     browser: Browser,
     ext_page: Page,
+    /// The extension's id (its popup is `chrome-extension://<id>/popup.html`).
+    id: String,
+    /// The open popup's CDP target.
+    popup: Option<String>,
+    /// New tabs let their service workers start (see `Drv::allow_service_workers`).
+    workers: bool,
+}
+
+impl ChromiumDrv {
+    /// The extension page the API calls go through. Signing in again (the extension's storage
+    /// changes under it) can end the page's context; then a fresh one is opened.
+    async fn ext_page_alive(&mut self) {
+        if self.ext_page.evaluate("1").await.is_ok() {
+            return;
+        }
+        let page = self.browser.new_page("about:blank").await.unwrap();
+        page.goto(format!("chrome-extension://{}/options.html", self.id))
+            .await
+            .unwrap();
+        until("the extension APIs on a fresh page", async || {
+            page.evaluate("typeof chrome !== 'undefined' && !!chrome.storage && !!chrome.scripting")
+                .await
+                .is_ok_and(|r| r.value().is_some_and(|v| v == true))
+        })
+        .await;
+        self.ext_page = page;
+    }
+    async fn popup_target(&mut self) -> Option<String> {
+        let url = format!("chrome-extension://{}/popup.html", self.id);
+        let ts = self.browser.fetch_targets().await.unwrap_or_default();
+        ts.iter()
+            .find(|t| t.url == url)
+            .map(|t| t.target_id.as_ref().to_string())
+    }
 }
 
 impl popfix::Drv for ChromiumDrv {
     async fn open(&mut self, url: &str) {
+        if self.workers {
+            // the driver attaches to a page's workers and never resumes them: tell it not to,
+            // before the page can register one
+            use chromiumoxide::cdp::browser_protocol::target::SetAutoAttachParams;
+            let p = self.browser.new_page("about:blank").await.expect("new tab");
+            p.execute(SetAutoAttachParams::new(false, false))
+                .await
+                .expect("stop attaching to new targets");
+            p.goto(url).await.expect("goto");
+            return;
+        }
         let p = self.browser.new_page(url).await.expect("new tab");
         let _ = p;
     }
@@ -784,11 +829,62 @@ impl popfix::Drv for ChromiumDrv {
         true
     }
     async fn ext_eval(&mut self, body: &str) -> Value {
+        self.ext_page_alive().await;
         eval(
             &self.ext_page,
             &format!("(async () => {{ const api = chrome; const J = (o) => o; {body} }})()"),
         )
         .await
+    }
+    async fn allow_service_workers(&mut self) {
+        self.workers = true;
+    }
+    async fn open_popup(&mut self, needle: &str) {
+        // the real toolbar popup, for the window's active tab (a fresh API page, if one is needed, first)
+        self.ext_page_alive().await;
+        for p in self.browser.pages().await.unwrap_or_default() {
+            if p.url()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|u| u.contains(needle))
+            {
+                p.bring_to_front().await.unwrap();
+            }
+        }
+        let opened = eval(
+            &self.ext_page,
+            "chrome.action.openPopup().then(() => 'ok', e => String(e))",
+        )
+        .await;
+        assert_eq!(opened, "ok", "chrome.action.openPopup: {opened}");
+        let mut target = None;
+        for _ in 0..100 {
+            target = self.popup_target().await;
+            if target.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.popup = Some(target.expect("the popup target"));
+    }
+    async fn popup_eval(&mut self, expr: &str) -> Value {
+        let t = self.popup.clone().expect("an open popup");
+        let ws = self.browser.websocket_address().clone();
+        cdp_eval(&ws, &t, expr).await
+    }
+    async fn close_popup(&mut self) {
+        let t = self.popup.take().expect("an open popup");
+        let ws = self.browser.websocket_address().clone();
+        // the popup's page goes away, as when the user clicks elsewhere
+        cdp_eval(&ws, &t, "setTimeout(() => window.close(), 20), true").await;
+        for _ in 0..100 {
+            if self.popup_target().await.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the popup did not close");
     }
 }
 
@@ -871,7 +967,13 @@ async fn popfix_chromium(group: popfix::Group) {
             == true
     })
     .await;
-    let mut d = ChromiumDrv { browser, ext_page };
+    let mut d = ChromiumDrv {
+        browser,
+        ext_page,
+        id: id.clone(),
+        popup: None,
+        workers: false,
+    };
     use popfix::Drv;
 
     // a tab opened before the extension connects
@@ -898,6 +1000,8 @@ async fn popfix_chromium(group: popfix::Group) {
         popfix::Group::Switches => {
             popfix::noscript_content_revealed(&mut d, &argus, &origin).await;
             popfix::no_scripting_stops_every_script(&mut d, &argus, &origin).await;
+            popfix::switch_from_popup(&mut d, &argus, &origin).await;
+            popfix::switch_from_popup_past_a_service_worker(&mut d, &argus, &origin).await;
         }
     }
 

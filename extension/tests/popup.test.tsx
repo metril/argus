@@ -39,6 +39,7 @@ beforeEach(() => {
   b.runtime.sendMessage = async (m: { type: string; tabId?: number }) => {
     if (m.type === 'tab-stats') return { stats: tabStats[m.tabId!] };
     if (m.type === 'interception') return { route: 'argus' };
+    if (m.type === 'ext-profile') return { ok: true, profile: '0', name: 'default', how: 'only' };
     return undefined;
   };
   vi.stubGlobal('close', vi.fn());

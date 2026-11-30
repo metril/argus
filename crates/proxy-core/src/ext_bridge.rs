@@ -265,7 +265,11 @@ struct Session {
     /// Namespaces the session's token may serve (`None`: all).
     profiles: Option<Vec<String>>,
     /// Profile id the session's proxy connections are pinned to (token restricted to profiles).
+    /// Never `Some(0)`: pin 0 means "no pin" on a connection.
     pinned: Option<u64>,
+    /// A proxy connection (extension listener or SOCKS `ext` credentials) was bound to this
+    /// session, so `pinned` is really applied to the browser's traffic.
+    bound: bool,
     tx: mpsc::Sender<ExtOut>,
     perms: Perms,
     jobs: HashMap<u32, (mpsc::Sender<JobEvent>, Arc<AtomicBool>)>,
@@ -282,6 +286,9 @@ struct Session {
     popups: VecDeque<(String, String, Instant)>,
     /// The profile the session's documents resolve to (see [`ProfileNote`]).
     profile: ProfileNote,
+    /// The profile-table epoch `profile` was noted at: a device moved to another profile (new
+    /// epoch) makes the note stale.
+    profile_epoch: u64,
     /// Pop-up / pop-under checks answered with a rule that matched, waiting for the extension's
     /// `popclosed`. Bounded by [`MAX_PENDING_CLOSES`], valid for [`PENDING_CLOSE_TTL`].
     pending_closes: VecDeque<PendingClose>,
@@ -436,8 +443,12 @@ impl Session {
         self.popups.remove(i).map(|p| p.1)
     }
 
-    fn note_profile(&mut self, slot: &crate::request_ctx::ProfileSlot) {
+    fn note_profile(&mut self, slot: &crate::request_ctx::ProfileSlot, epoch: u64) {
         let pid = slot.load().id;
+        if self.profile_epoch != epoch {
+            self.profile = ProfileNote::None;
+            self.profile_epoch = epoch;
+        }
         self.profile = match std::mem::take(&mut self.profile) {
             ProfileNote::None => ProfileNote::One(pid, slot.clone()),
             ProfileNote::One(id, _) if id == pid => ProfileNote::One(pid, slot.clone()),
@@ -577,6 +588,7 @@ pub struct ExtHub {
     own_guard: OnceLock<OwnGuard>,
     own_resolve: OnceLock<Arc<dyn OwnResolve>>,
     pop_judge: OnceLock<Arc<dyn PopJudge>>,
+    epoch_src: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
     /// `proxy.close_popups`, told to every session (`welcome.close_popups`, `{"t":"popups"}`).
     close_popups: AtomicBool,
 }
@@ -608,6 +620,7 @@ impl ExtHub {
             own_guard: OnceLock::new(),
             own_resolve: OnceLock::new(),
             pop_judge: OnceLock::new(),
+            epoch_src: OnceLock::new(),
             close_popups: AtomicBool::new(true),
         }
     }
@@ -796,7 +809,8 @@ impl ExtHub {
             .profiles
             .as_ref()
             .and_then(|v| v.first())
-            .and_then(|p| p.parse::<u64>().ok());
+            .and_then(|p| p.parse::<u64>().ok())
+            .filter(|p| *p != 0);
         let profiles = ident.profiles.clone().map(|v| {
             v.iter()
                 .filter_map(|p| p.parse::<u64>().ok())
@@ -812,6 +826,7 @@ impl ExtHub {
                 user: ident.user,
                 profiles,
                 pinned,
+                bound: false,
                 tx,
                 perms: Perms::default(),
                 jobs: HashMap::new(),
@@ -822,6 +837,7 @@ impl ExtHub {
                 grace_until,
                 popups: VecDeque::new(),
                 profile: ProfileNote::None,
+                profile_epoch: 0,
                 pending_closes: VecDeque::new(),
             },
         );
@@ -1150,6 +1166,42 @@ impl ExtHub {
         self.inner.lock().sessions.get(&session)?.pinned
     }
 
+    /// A proxy connection is being bound to `session`: records it (the pin is then really applied
+    /// to the browser's traffic) and returns the pin for the connection.
+    pub fn bind_pin(&self, session: u64) -> Option<u64> {
+        let mut g = self.inner.lock();
+        let s = g.sessions.get_mut(&session)?;
+        s.bound = true;
+        s.pinned
+    }
+
+    /// Where the current profile-table epoch is read from (a note from an older epoch is stale).
+    pub fn set_epoch_source(&self, f: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        let _ = self.epoch_src.set(f);
+    }
+
+    /// The profile `session`'s browser is filtered with, as far as the hub knows: the pin once a
+    /// connection was bound to the session, else the one every document of the session resolved
+    /// to since the profile table last changed. `Ambiguous` once two documents
+    /// differed; `Unknown` when nothing was seen (or the session is gone).
+    pub fn session_profile(&self, session: u64) -> (Option<u64>, api_types::ExtProfileHow) {
+        use api_types::ExtProfileHow as How;
+        let g = self.inner.lock();
+        let Some(s) = g.sessions.get(&session) else {
+            return (None, How::Unknown);
+        };
+        // The pin only filters traffic of connections bound to the session.
+        if let (true, Some(p)) = (s.bound, s.pinned) {
+            return (Some(p), How::Pinned);
+        }
+        let stale = self.epoch_src.get().is_some_and(|f| f() != s.profile_epoch);
+        match (&s.profile, stale) {
+            (_, true) | (ProfileNote::None, _) => (None, How::Unknown),
+            (ProfileNote::One(p, _), _) => (Some(*p), How::Seen),
+            (ProfileNote::Many, _) => (None, How::Ambiguous),
+        }
+    }
+
     /// The extension listener's port (0 = off), told to every session after hello.
     pub fn set_proxy(&self, host: Option<String>, port: u16) {
         let msg = self.proxy_msg_for(host.clone(), port);
@@ -1272,10 +1324,11 @@ impl ExtHub {
         id: u64,
         url: &str,
         slot: &crate::request_ctx::ProfileSlot,
+        epoch: u64,
     ) -> Option<String> {
         let mut g = self.inner.lock();
         let s = g.sessions.get_mut(&id)?;
-        s.note_profile(slot);
+        s.note_profile(slot, epoch);
         s.take_popup(url)
     }
 

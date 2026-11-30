@@ -3350,6 +3350,43 @@
         ],
         "type": "object"
       },
+      "ExtProfile": {
+        "description": "The profile this browser's traffic is filtered with (`GET /ext/profile`).",
+        "properties": {
+          "how": {
+            "$ref": "#/components/schemas/ExtProfileHow"
+          },
+          "name": {
+            "description": "The profile's name; null when `profile` is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "description": "Profile id (decimal); null when it cannot be told.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "how"
+        ],
+        "type": "object"
+      },
+      "ExtProfileHow": {
+        "description": "How the profile of an extension session was found.",
+        "enum": [
+          "pinned",
+          "seen",
+          "only",
+          "ambiguous",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ExtRuleRequest": {
         "description": "Add or remove one custom rule.",
         "properties": {
@@ -15492,6 +15529,79 @@
           }
         ],
         "summary": "Run one menu command in the page.",
+        "tags": [
+          "ext"
+        ]
+      }
+    },
+    "/api/v1/ext/profile": {
+      "get": {
+        "operationId": "profile",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtProfile"
+                }
+              }
+            },
+            "description": "The profile, or null when it cannot be told"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:site"
+            ]
+          }
+        ],
+        "summary": "Which profile this browser's traffic is filtered with, so the extension can read and set that\nprofile's per-site switches. Resolution: the session's pinned profile (only once a connection\nwas bound to the session), the one every document of the session resolved to, an Argus with\nonly the default profile; otherwise `profile` is null. A token's profile restriction is never\ntaken for the profile in use. The `X-Argus-Session` header is optional (an\nunknown session counts as none).",
         "tags": [
           "ext"
         ]

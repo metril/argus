@@ -319,6 +319,24 @@ async fn send(ctx: &TestContext, method: &str, path: &str, secret: Option<&str>)
     }
 }
 
+/// A profile-restricted token reaches a global route with a `rules:site`-only GET solely by the
+/// explicit route match: there must be exactly one such route, and it is `/ext/profile`.
+#[test]
+fn ext_profile_is_the_only_global_rules_site_get() {
+    use web_api::auth::authz::OWN_PROFILE_ROUTE;
+    let (_, table) = spec();
+    let found: Vec<&str> = table
+        .iter()
+        .filter(|((m, path), auth)| {
+            m == "GET"
+                && !table.is_profile_aware(m, path)
+                && **auth == RouteAuth::Scopes(vec![Scope::RulesSite])
+        })
+        .map(|((_, path), _)| path.as_str())
+        .collect();
+    assert_eq!(found, vec![OWN_PROFILE_ROUTE]);
+}
+
 #[tokio::test]
 async fn authorization_matrix_generated_from_the_spec() {
     let ctx = TestContext::new().await.unwrap();
