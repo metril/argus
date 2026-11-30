@@ -201,14 +201,47 @@ impl<'a> GbPage<'a> {
         source: &'a str,
         rtype: RequestType,
     ) -> Self {
-        if !source.is_empty() && profile_has_genericblock(profile) {
-            match rtype {
-                RequestType::Document => pages.forget_top(dev, url),
-                RequestType::Subdocument => pages.note_frame_top(dev, url, source),
-                _ => {}
-            }
+        Self::tracked(
+            profile_has_genericblock(profile),
+            pages,
+            dev,
+            url,
+            source,
+            rtype,
+        )
+    }
+
+    /// [`Self::of`] for a caller that already knows whether the profile has a `$genericblock`
+    /// exception (`has`); with none this is [`Self::plain`], and `dev` is not looked at.
+    fn tracked(
+        has: bool,
+        pages: &'a crate::pages::PageTracker,
+        dev: &'a str,
+        url: &str,
+        source: &'a str,
+        rtype: RequestType,
+    ) -> Self {
+        if !has {
+            return Self::plain(source);
         }
-        Self::lookup(pages, dev, profile, source, rtype)
+        match rtype {
+            RequestType::Document if !source.is_empty() => pages.forget_top(dev, url),
+            RequestType::Subdocument if !source.is_empty() => {
+                pages.note_frame_top(dev, url, source)
+            }
+            // A frame navigation that names no page (no `Referer`: the ad script may set
+            // `referrerpolicy=no-referrer`) must not keep an earlier covered page's record of
+            // this origin.
+            RequestType::Subdocument => pages.forget_top(dev, url),
+            _ => {}
+        }
+        if source.is_empty() || rtype == RequestType::Document {
+            return Self::plain(source);
+        }
+        Self {
+            tops: Some((pages, dev)),
+            ..Self::plain(source)
+        }
     }
 
     /// [`Self::of`] without the bookkeeping (the request's frame was recorded already).
@@ -1086,8 +1119,16 @@ impl ProxyContext {
             .await?;
         let replay = self.cname.replay_url(url, &host, &cn)?;
         let profile = rctx.profile.load();
-        let dev = device_key(rctx);
-        let gb = GbPage::of(&self.internal.pages, &dev, &profile, url, source, rtype);
+        let has = profile_has_genericblock(&profile);
+        let dev = has.then(|| device_key(rctx));
+        let gb = GbPage::tracked(
+            has,
+            &self.internal.pages,
+            dev.as_deref().unwrap_or_default(),
+            url,
+            source,
+            rtype,
+        );
         let (mut verdict, _) = judge_on(&profile, &replay, source, rtype.as_str(), &gb).await;
         // Extended `$cname` rules: an `@@...$cname` exception exempts the uncloaked request (even
         // from the network engine's own block); a `$cname` block rule judges the canonical name.
@@ -1708,11 +1749,12 @@ impl ProxyContext {
             return UpgradeVerdict::default();
         }
         // One adblock request serves the base engine and the overlay.
-        let dev = device_key(rctx);
-        let gb = GbPage::of(
+        let has = profile_has_genericblock(&profile);
+        let dev = has.then(|| device_key(rctx));
+        let gb = GbPage::tracked(
+            has,
             &self.internal.pages,
-            &dev,
-            &profile,
+            dev.as_deref().unwrap_or_default(),
             url,
             source_url,
             RequestType::Websocket,
@@ -5151,6 +5193,43 @@ mod genericblock_tests {
             RequestType::Document,
         );
         assert_eq!(level("https://frame.test/", RequestType::Script), None);
+    }
+
+    #[test]
+    fn a_frame_navigation_without_a_referer_drops_an_earlier_pages_claim() {
+        let p = Profile::new(0, 0, engine(RULES));
+        let pages = PageTracker::default();
+        let level = || {
+            GbPage::of(
+                &pages,
+                "d",
+                &p,
+                "https://x.test/a",
+                "https://tracker.test/",
+                RequestType::Script,
+            )
+            .level(&p)
+        };
+        // The covered page frames tracker.test: its subresources are judged by that page.
+        let _ = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            "https://tracker.test/f.html",
+            "https://page.example/",
+            RequestType::Subdocument,
+        );
+        assert!(level().is_some());
+        // A later frame navigation to it that names no page is not under that page.
+        let _ = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            "https://tracker.test/f.html",
+            "",
+            RequestType::Subdocument,
+        );
+        assert_eq!(level(), None);
     }
 
     #[test]
