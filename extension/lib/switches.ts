@@ -44,13 +44,18 @@ export interface SwitchWriter {
  * (or when there was no entry) write `want` at the host. An explicit off can still override an
  * inherited on.
  */
-export async function applyToggle(w: SwitchWriter, state: Pick<SwitchState, 'switch' | 'explicit'>, want: boolean): Promise<Call<SiteSwitches>> {
+export type Toggled = Call<SiteSwitches> | (Extract<Call<SiteSwitches>, { ok: false }> & { partial: true });
+
+/** `partial`: the entry was already deleted when the write failed, so the server's state differs from what was shown. */
+export async function applyToggle(w: SwitchWriter, state: Pick<SwitchState, 'switch' | 'explicit'>, want: boolean): Promise<Toggled> {
   const step = planToggle(state, want);
   if (step.op === 'put') return w.put(state.switch, step.on);
   const r = await w.del(state.switch);
   if (!r.ok) return r;
   const now = r.value.switches.find((x) => x.switch === state.switch);
-  return now && needsPut(now, want) ? w.put(state.switch, want) : r;
+  if (!now || !needsPut(now, want)) return r;
+  const p = await w.put(state.switch, want);
+  return p.ok ? p : { ...p, partial: true };
 }
 
 /** Where the effective state comes from, for the secondary line; empty when the host decides (or nothing does). */

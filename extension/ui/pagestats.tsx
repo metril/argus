@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { CATEGORIES, CATEGORY_LABELS, fetchFilterStats, fetchTimeseries, getSiteState, setSiteOff, type FilterStats, type Series, type SeriesRange, type Settings } from '../lib/api';
 import { chartData, type CategoryPick } from '../lib/chart';
 import { blockedTotal, percent, registrableDomain, totalRequests, type TabStats } from '../lib/stats';
@@ -113,6 +113,8 @@ export function useSiteSwitch(settings: Settings, site: string, onScope: () => v
   const [busy, setBusy] = useState(false);
   const [changed, setChanged] = useState(false);
   const [failed, setFailed] = useState(false);
+  const key = useRef('');
+  key.current = `${site}\n${profile}`;
   useEffect(() => {
     const ac = new AbortController();
     setOff(undefined); setChanged(false); setFailed(false);
@@ -128,8 +130,11 @@ export function useSiteSwitch(settings: Settings, site: string, onScope: () => v
     if (busy) return;
     setBusy(true); setFailed(false);
     if (!profile) { setBusy(false); return; }
+    const mine = key.current;
     const r = await setSiteOff(settings, site, !on, profile);
     setBusy(false);
+    // The tab or the profile changed while it was saving: this answer is for the old site.
+    if (key.current !== mine) return;
     if (r.ok) { setOff(!on); setChanged(true); } else if (r.scope) onScope(); else setFailed(true);
   };
   return { off, busy, changed, failed, toggle: (on) => void toggle(on) };

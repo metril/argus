@@ -3381,7 +3381,6 @@
         "enum": [
           "pinned",
           "seen",
-          "restricted",
           "only",
           "ambiguous",
           "unknown"
@@ -15515,7 +15514,7 @@
             ]
           }
         ],
-        "summary": "Which profile this browser's traffic is filtered with, so the extension can read and set that\nprofile's per-site switches. Resolution: the session's pinned profile, the one every document\nof the session resolved to, a token restricted to exactly one profile, an Argus with only the\ndefault profile; otherwise `profile` is null. The `X-Argus-Session` header is optional (an\nunknown session counts as none).",
+        "summary": "Which profile this browser's traffic is filtered with, so the extension can read and set that\nprofile's per-site switches. Resolution: the session's pinned profile (only once a connection\nwas bound to the session), the one every document of the session resolved to, an Argus with\nonly the default profile; otherwise `profile` is null. A token's profile restriction is never\ntaken for the profile in use. The `X-Argus-Session` header is optional (an\nunknown session counts as none).",
         "tags": [
           "ext"
         ]

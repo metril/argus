@@ -66,12 +66,10 @@ pub struct ExtTriggerResponse {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub enum ExtProfileHow {
-    /// The session's token pins one profile.
+    /// The session's token pins one profile and the browser's proxy connections are bound to it.
     Pinned,
     /// Every document of the session resolved to this profile.
     Seen,
-    /// The token is restricted to exactly this profile.
-    Restricted,
     /// Argus has only the default profile.
     Only,
     /// Several profiles are possible (devices share this address).

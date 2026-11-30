@@ -1348,6 +1348,16 @@ pub async fn switch_from_popup<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOr
     })
     .await;
     assert_eq!(docs_of(origin, "/ns", tag).len(), 1);
+    // the device's profile is the pinned one because the browser's traffic is bound to the session
+    // through the extension listener (not because the token is restricted)
+    let who = d
+        .ext_eval("return await api.runtime.sendMessage(J({type:'ext-profile'}));")
+        .await;
+    assert_eq!(
+        (who["profile"].as_str(), who["how"].as_str()),
+        (Some(profile.as_str()), Some("pinned")),
+        "{tag}: {who}"
+    );
 
     flip_in_popup(d, tag).await;
     let host = d

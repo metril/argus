@@ -100,11 +100,15 @@ export function useSiteSwitches(settings: Settings, host: string, profile: strin
       put: (k, on) => putSiteSwitch(settings, host, profile, k, on),
       del: (k) => deleteSiteSwitch(settings, host, profile, k),
     }, state, want);
-    if (r.ok) await changed(host);
+    // The entry was removed but the write after it failed: the server's state is not what the card shows, so read it again.
+    const fresh = !r.ok && 'partial' in r ? await getSiteSwitches(settings, host, profile) : undefined;
+    if (r.ok || fresh?.ok) await changed(host);
     writing.current = false;
     if (key.current !== mine) return;
     setBusy(false);
     if (r.ok) { setView({ k: 'ready', s: r.value }); setDid(true); return; }
+    if (fresh?.ok) { setView({ k: 'ready', s: fresh.value }); setDid(true); setNote(failNote(r)); return; }
+    if (fresh && !fresh.ok) { setView(fromRead(fresh)); if (fresh.scope) onScope(); return; }
     if (r.restricted) setView({ k: 'restricted' });
     else if (r.scope) { setView({ k: 'scope' }); onScope(); }
     else setNote(failNote(r));

@@ -370,7 +370,7 @@ async fn wired(
     ctx.install_pop_judge();
     let hub = ctx.internal().gm.ext().clone();
     let (s, _sid, rx) = hub.open(ident("t"));
-    hub.bound_document(s, "https://page.test/", &slot);
+    hub.bound_document(s, "https://page.test/", &slot, 0);
     (ctx, slot, hub, s, rx)
 }
 
@@ -498,7 +498,7 @@ async fn popcheck_without_a_known_profile_or_with_two_fails_open() {
     hub.on_text(s, &c).await;
     assert_eq!(verdict(&mut rx).await["close"], false);
     // one profile: judged
-    hub.bound_document(s, "https://page.test/", &slot);
+    hub.bound_document(s, "https://page.test/", &slot, 0);
     hub.on_text(s, &c).await;
     assert_eq!(verdict(&mut rx).await["close"], true);
     // a document of another profile on the same session: ambiguous from now on
@@ -513,10 +513,10 @@ async fn popcheck_without_a_known_profile_or_with_two_fails_open() {
         )));
         p
     };
-    hub.bound_document(s, "https://page.test/", &other);
+    hub.bound_document(s, "https://page.test/", &other, 0);
     hub.on_text(s, &c).await;
     assert_eq!(verdict(&mut rx).await["close"], false);
-    hub.bound_document(s, "https://page.test/", &slot);
+    hub.bound_document(s, "https://page.test/", &slot, 0);
     hub.on_text(s, &c).await;
     assert_eq!(verdict(&mut rx).await["close"], false, "stays ambiguous");
 }
@@ -748,28 +748,30 @@ async fn clicked_popup_report_is_never_judged_as_a_popup() {
     // a script-opened pop-up to the host: noted, so the request is judged by `$popup` rules
     hub.on_text(s, &report("https://pop.test/x#f", false)).await;
     assert_eq!(
-        hub.bound_document(s, "https://pop.test/x", &slot)
+        hub.bound_document(s, "https://pop.test/x", &slot, 0)
             .as_deref(),
         Some("https://page.test/")
     );
     // the user's clicked link to the same host: nothing noted, the document is an ordinary one
     hub.on_text(s, &report("https://pop.test/x", true)).await;
-    assert_eq!(hub.bound_document(s, "https://pop.test/x", &slot), None);
+    assert_eq!(hub.bound_document(s, "https://pop.test/x", &slot, 0), None);
     // a clicked report also drops an earlier unclicked one for the same URL
     hub.on_text(s, &report("https://pop.test/y", false)).await;
     hub.on_text(s, &report("https://pop.test/y#g", true)).await;
-    assert_eq!(hub.bound_document(s, "https://pop.test/y", &slot), None);
+    assert_eq!(hub.bound_document(s, "https://pop.test/y", &slot, 0), None);
 }
 
 #[tokio::test]
 async fn popup_report_after_the_request_fails_open_and_is_consumed_by_the_next_navigation() {
     let (_ctx, slot, hub, s, _rx) = wired(RULE).await;
     // the request came first: no opener known, so the document is not judged as a pop-up
-    assert_eq!(hub.bound_document(s, "https://pop.test/z", &slot), None);
+    assert_eq!(hub.bound_document(s, "https://pop.test/z", &slot, 0), None);
     // the late unclicked report waits for the next navigation to that URL
     hub.on_text(s, &report("https://pop.test/z", false)).await;
-    assert!(hub.bound_document(s, "https://pop.test/z", &slot).is_some());
-    assert_eq!(hub.bound_document(s, "https://pop.test/z", &slot), None);
+    assert!(hub
+        .bound_document(s, "https://pop.test/z", &slot, 0)
+        .is_some());
+    assert_eq!(hub.bound_document(s, "https://pop.test/z", &slot, 0), None);
 }
 
 #[tokio::test]

@@ -1288,7 +1288,7 @@ async fn ext_profile(ctx: &TestContext, tok: &str, sid: Option<&str>) -> Value {
 }
 
 #[tokio::test]
-async fn ext_profile_resolves_pinned_seen_restricted_only_and_ambiguous() {
+async fn ext_profile_resolves_pinned_seen_and_ambiguous_never_from_a_restriction() {
     let (ctx, fake) = with_bridge().await;
     let admin = ctx.admin().await;
     let tok = ctx
@@ -1333,13 +1333,10 @@ async fn ext_profile_resolves_pinned_seen_restricted_only_and_ambiguous() {
         let v = ext_profile(&ctx, &tok, sid).await;
         assert_eq!(v, json!({"profile": null, "name": null, "how": "unknown"}));
     }
-    // a token restricted to exactly one profile, with or without a session
+    // a token restricted to exactly one profile says nothing about the profile in use
     let one = restricted_bridge_token(&admin, &[&p]).await;
     let v = ext_profile(&ctx, &one, None).await;
-    assert_eq!(
-        v,
-        json!({"profile": p, "name": "Kids", "how": "restricted"})
-    );
+    assert_eq!(v, json!({"profile": null, "name": null, "how": "unknown"}));
     // restricted to two: ambiguous without a session
     let two = restricted_bridge_token(&admin, &[&p, "0"]).await;
     let v = ext_profile(&ctx, &two, None).await;

@@ -53,6 +53,14 @@ describe('applyToggle keeps the table minimal', () => {
   });
 });
 
+describe('applyToggle after a removal', () => {
+  it('marks a failed write after a successful delete as partial', async () => {
+    const view: SiteSwitches = { site: 'h', switches: [{ switch: 'no-popups', on: true, explicit: null, source: '*', inert: null }] } as never;
+    const w: SwitchWriter = { del: async () => ({ ok: true, value: view }), put: async () => ({ ok: false, scope: false, status: 500 }) };
+    expect(await applyToggle(w, { switch: 'no-popups', explicit: true }, false)).toEqual({ ok: false, scope: false, status: 500, partial: true });
+  });
+});
+
 describe('switchHost', () => {
   it.each([
     ['https://www.Example.com/a?b#c', 'www.example.com'],

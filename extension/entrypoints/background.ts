@@ -14,7 +14,7 @@ import { RouteTracker } from '../lib/route';
 import { StoreRelay } from '../lib/storerelay';
 import { Arming, type PickerMode } from '../lib/arming';
 import { handlePickerMessage } from '../lib/pickerbg';
-import { SwitchReload } from '../lib/switchreload';
+import { SwitchReload, sessionPendingStore } from '../lib/switchreload';
 import { createCookieService, registerCookieListeners, servePort } from '../lib/cookiejar/service';
 
 /** The toolbar badge is a colored dot for the site state; nothing when there is nothing to say. */
@@ -263,7 +263,9 @@ export default defineBackground(() => {
   });
 
   // The popup's per-site switches: its port closing reloads the pages it changed (bypassing the cache and the service worker).
-  const switchReload = new SwitchReload(browser.tabs as never, browser.runtime.id, browser.runtime.getURL('/' as any));
+  const switchReload = new SwitchReload(browser.tabs as never, browser.runtime.id, browser.runtime.getURL('/' as any), sessionPendingStore((browser.storage as any)?.session));
+  // A restart while a popup is open: its port comes back within the grace; what no popup is left for reloads now.
+  void switchReload.restore(3000);
   browser.runtime.onConnect.addListener((port: any) => { switchReload.onConnect(port); });
 
   // Cookie manager: activity log and auto-delete listeners at the top level; the page's port.

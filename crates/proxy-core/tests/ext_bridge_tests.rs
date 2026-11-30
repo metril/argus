@@ -1394,7 +1394,7 @@ fn profile_slot(id: u64) -> proxy_core::request_ctx::ProfileSlot {
 }
 
 #[tokio::test]
-async fn session_profile_is_pinned_then_seen_then_ambiguous_then_unknown() {
+async fn session_profile_is_seen_then_ambiguous_then_unknown() {
     let f = fx(true);
     let hub = f.gm.ext();
     // nothing seen yet, and a gone session
@@ -1402,18 +1402,66 @@ async fn session_profile_is_pinned_then_seen_then_ambiguous_then_unknown() {
     assert_eq!(hub.session_profile(s), (None, ExtProfileHow::Unknown));
     assert_eq!(hub.session_profile(999), (None, ExtProfileHow::Unknown));
     // every document resolved to profile 4
-    hub.bound_document(s, "https://a.test/", &profile_slot(4));
-    hub.bound_document(s, "https://b.test/", &profile_slot(4));
+    hub.bound_document(s, "https://a.test/", &profile_slot(4), 0);
+    hub.bound_document(s, "https://b.test/", &profile_slot(4), 0);
     assert_eq!(hub.session_profile(s), (Some(4), ExtProfileHow::Seen));
     // a document of another profile: the hub no longer knows
-    hub.bound_document(s, "https://c.test/", &profile_slot(5));
+    hub.bound_document(s, "https://c.test/", &profile_slot(5), 0);
     assert_eq!(hub.session_profile(s), (None, ExtProfileHow::Ambiguous));
-    // a pinned session answers its pin whatever its documents say
-    let (p, _sid, _rx) = hub.open(ExtIdent {
-        token_id: "t2".into(),
+}
+
+fn restricted_ident(token: &str, profiles: &[&str]) -> ExtIdent {
+    ExtIdent {
+        token_id: token.into(),
         user: "u".into(),
-        profiles: Some(vec!["3".into(), "9".into()]),
-    });
-    hub.bound_document(p, "https://a.test/", &profile_slot(9));
+        profiles: Some(profiles.iter().map(|p| p.to_string()).collect()),
+    }
+}
+
+#[tokio::test]
+async fn a_pin_is_reported_only_once_a_connection_is_bound_to_the_session() {
+    let f = fx(true);
+    let hub = f.gm.ext();
+    // extension listener off: the token is restricted to 3 but nothing binds a connection, so
+    // the browser's traffic is resolved by address (profile 5)
+    let (p, _sid, _rx) = hub.open(restricted_ident("t3", &["3", "9"]));
+    assert_eq!(hub.session_profile(p), (None, ExtProfileHow::Unknown));
+    hub.bound_document(p, "https://a.test/", &profile_slot(5), 0);
+    assert_eq!(hub.session_profile(p), (Some(5), ExtProfileHow::Seen));
+    // a connection binds: the pin applies from then on, whatever the documents say
+    assert_eq!(hub.bind_pin(p), Some(3));
     assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
+    hub.bound_document(p, "https://b.test/", &profile_slot(9), 0);
+    assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
+    // pin 0 is "no pin" on a connection, so it is never reported as one
+    let (z, _sid, _rx) = hub.open(restricted_ident("t0", &["0"]));
+    assert_eq!(hub.bind_pin(z), None);
+    assert_eq!(hub.session_profile(z), (None, ExtProfileHow::Unknown));
+    hub.bound_document(z, "https://a.test/", &profile_slot(7), 0);
+    assert_eq!(hub.session_profile(z), (Some(7), ExtProfileHow::Seen));
+}
+
+#[tokio::test]
+async fn the_noted_profile_resets_when_the_profile_table_changes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let f = fx(true);
+    let hub = f.gm.ext();
+    let epoch = Arc::new(AtomicU64::new(1));
+    let e = epoch.clone();
+    hub.set_epoch_source(Arc::new(move || e.load(Ordering::Relaxed)));
+    let (s, _sid, _rx) = hub.open(ident("t"));
+    hub.bound_document(s, "https://a.test/", &profile_slot(4), 1);
+    assert_eq!(hub.session_profile(s), (Some(4), ExtProfileHow::Seen));
+    // the device moved to profile 6: the old note is stale at once
+    epoch.store(2, Ordering::Relaxed);
+    assert_eq!(hub.session_profile(s), (None, ExtProfileHow::Unknown));
+    // the next document notes the new profile (not "ambiguous" with the old one)
+    hub.bound_document(s, "https://b.test/", &profile_slot(6), 2);
+    assert_eq!(hub.session_profile(s), (Some(6), ExtProfileHow::Seen));
+    // and the same goes for an ambiguous session
+    hub.bound_document(s, "https://c.test/", &profile_slot(7), 2);
+    assert_eq!(hub.session_profile(s), (None, ExtProfileHow::Ambiguous));
+    epoch.store(3, Ordering::Relaxed);
+    hub.bound_document(s, "https://d.test/", &profile_slot(7), 3);
+    assert_eq!(hub.session_profile(s), (Some(7), ExtProfileHow::Seen));
 }

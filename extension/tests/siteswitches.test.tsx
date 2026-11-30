@@ -26,6 +26,7 @@ let refuse: { get?: Response; put?: Response; del?: Response };
 let bypassed: boolean;
 let siteOff: boolean;
 let held: ((r: Response) => void) | undefined;
+let heldPut: ((r: Response) => void) | undefined;
 
 const view = (host: string) => ({
   site: host,
@@ -40,7 +41,7 @@ beforeEach(() => {
   fakeBrowser.reset(); clearCache();
   root = document.createElement('div'); document.body.append(root);
   url = 'https://www.a.example/page';
-  calls = []; messages = []; own = {}; inherited = {}; inert = undefined; refuse = {}; bypassed = false; siteOff = false; held = undefined;
+  calls = []; messages = []; own = {}; inherited = {}; inert = undefined; refuse = {}; bypassed = false; siteOff = false; held = undefined; heldPut = undefined;
   profileReply = { ok: true, profile: '3', name: 'Kids', how: 'seen' };
   settings.value = { argusUrl: 'https://argus.lan', token: 'tok' };
   const b: any = fakeBrowser;
@@ -70,6 +71,7 @@ beforeEach(() => {
     if (path.startsWith('/bypass/sites/')) return Promise.resolve(json(200, { host: 'x', bypassed, mode: null, source: bypassed ? 'manual' : 'none', name: null, removable: false, ev_auto_tunnel: true }));
     if (path.startsWith('/rules/site-exceptions/')) {
       calls.push({ method, path, profile: x.searchParams.get('profile') });
+      if (method === 'PUT' && heldPut !== undefined) return new Promise<Response>((r) => { heldPut = r; });
       return Promise.resolve(json(200, method === 'GET' ? { site: 'a.example', disabled: siteOff } : { sites: [] }));
     }
     if (path.startsWith('/certs/by-host/')) return Promise.resolve(json(200, { verdict: 'valid', issuer: 'CN=CA', not_after: '2099-01-01T00:00:00Z', ev: false }));
@@ -131,7 +133,7 @@ describe('toggling', () => {
     await flip('no-scripting');
     expect(writes()).toEqual(['PUT www.a.example/no-scripting 3 {"on":true}']);
     expect(swBtn('no-scripting').getAttribute('aria-checked')).toBe('true');
-    expect(messages).toEqual([{ type: 'switch-changed', tabId: 7, host: 'www.a.example' }]);
+    expect(messages).toEqual([{ type: 'switch-changed', tabId: 7, host: 'www.a.example', popup: expect.any(String) }]);
     expect(text('sw-saved')).toContain('the page reloads when you close this');
     // nothing is reloaded by the popup itself
     expect((fakeBrowser as any).tabs.reload).not.toHaveBeenCalled();
@@ -154,14 +156,14 @@ describe('toggling', () => {
   it('Reload now asks the background to reload this tab and closes the popup', async () => {
     await mount(); await flip('no-scripting');
     await act(async () => { q('sw-reload')!.click(); }); await tick();
-    expect(messages.at(-1)).toEqual({ type: 'switch-reload', tabId: 7 });
+    expect(messages.at(-1)).toEqual({ type: 'switch-reload', tabId: 7, popup: expect.any(String) });
     expect(window.close).toHaveBeenCalled();
   });
   it('opens a port for the background, closed with the popup', async () => {
-    const connect = vi.fn(() => ({ disconnect: vi.fn() }));
+    const connect = vi.fn(() => ({ disconnect: vi.fn(), onDisconnect: { addListener: vi.fn() } }));
     (fakeBrowser as any).runtime.connect = connect;
     await mount();
-    expect(connect).toHaveBeenCalledWith({ name: 'popup-switches' });
+    expect(connect).toHaveBeenCalledWith({ name: expect.stringMatching(/^popup-switches:.+/) });
   });
   it('a refused host is "Only the dashboard can set this"; too many sites shows the server\'s text; the state stays', async () => {
     await mount();
@@ -173,6 +175,19 @@ describe('toggling', () => {
     refuse.put = err(413, 'payload_too_large', 'Too many sites have switches (limit 5000)');
     await flip('no-scripting');
     expect(text('sw-note')).toBe('Too many sites have switches (limit 5000)');
+  });
+  it('when the write after the removal fails, reads the state again and shows it', async () => {
+    own = { 'no-popups': true }; inherited = { 'no-popups': { on: true, from: '*' } };
+    await mount();
+    expect(text('sw-no-popups')).not.toContain('from all sites'); // its own entry decides
+    refuse.put = err(500, 'internal', 'boom');
+    await flip('no-popups');
+    // the DELETE went through, the PUT did not, and the card shows what the server now has
+    expect(calls.filter((c) => c.path.includes('/my-rules/')).map((c) => c.method).slice(-3)).toEqual(['DELETE', 'PUT', 'GET']);
+    expect(text('sw-no-popups')).toContain('from all sites');
+    expect(swBtn('no-popups').getAttribute('aria-checked')).toBe('true');
+    expect(text('sw-note')).toBe('boom');
+    expect(messages).toHaveLength(1); // something did change, so the page still reloads
   });
   it('a second flip while one is running is ignored', async () => {
     await mount();
@@ -249,6 +264,21 @@ describe('Argus on this site follows the device\'s profile', () => {
     await act(async () => { q('site-switch')!.querySelector<HTMLElement>('button[role="switch"]')!.click(); }); await tick(); await tick();
     const ex = calls.filter((c) => c.path.startsWith('/rules/site-exceptions/'));
     expect(ex.map((c) => `${c.method} ${c.profile}`)).toEqual(['GET 3', 'PUT 3']);
+  });
+  it('drops the answer of a write that finishes after the tab moved to another site', async () => {
+    await mount();
+    heldPut = () => undefined; // the PUT does not answer yet
+    await act(async () => { q('site-switch')!.querySelector<HTMLElement>('button[role="switch"]')!.click(); }); await tick();
+    url = 'https://other.example/';
+    (fakeBrowser as any).tabs.query = async () => [{ id: 7, url }];
+    await act(async () => { (fakeBrowser as any).tabs.onUpdated.trigger(7, { url }, { id: 7, url }); }); await tick(); await tick();
+    expect(text('site-switch')).toBeTruthy();
+    const late = heldPut as unknown as (r: Response) => void;
+    heldPut = undefined;
+    await act(async () => { late(json(200, { sites: ['a.example'] })); }); await tick(); await tick();
+    // the new site is not shown as changed or off
+    expect(q('site-switch')!.querySelector('button[role="switch"]')!.getAttribute('aria-checked')).toBe('true');
+    expect(root.textContent).not.toContain('Reload this page');
   });
   it('shows no switch (and changes nothing) while the profile cannot be told', async () => {
     profileReply = { ok: true, profile: null, name: null, how: 'unknown' };

@@ -413,9 +413,10 @@ pub async fn menu(
 }
 
 /// Which profile this browser's traffic is filtered with, so the extension can read and set that
-/// profile's per-site switches. Resolution: the session's pinned profile, the one every document
-/// of the session resolved to, a token restricted to exactly one profile, an Argus with only the
-/// default profile; otherwise `profile` is null. The `X-Argus-Session` header is optional (an
+/// profile's per-site switches. Resolution: the session's pinned profile (only once a connection
+/// was bound to the session), the one every document of the session resolved to, an Argus with
+/// only the default profile; otherwise `profile` is null. A token's profile restriction is never
+/// taken for the profile in use. The `X-Argus-Session` header is optional (an
 /// unknown session counts as none).
 #[utoipa::path(
     get, path = "/ext/profile", tag = "ext",
@@ -436,18 +437,15 @@ pub async fn profile(
         _ => None,
     };
     let st = state.clone();
-    let restricted = p.profiles.clone();
     let (id, how) = blocking(move || {
         if let Some((Some(id), how)) = from_session {
             return Ok((Some(id), how));
         }
         let ambiguous = matches!(from_session, Some((_, ExtProfileHow::Ambiguous)));
-        if let Some([only]) = restricted.as_deref() {
-            if let Ok(id) = only.parse::<u64>() {
-                return Ok((Some(id), ExtProfileHow::Restricted));
-            }
-        }
-        if restricted.is_none() && st.profiles.list()?.len() == 1 {
+        // A token restricted to a profile says nothing about the profile its traffic is filtered
+        // with (that is resolved by address unless a connection is bound to the session), so
+        // only an Argus with a single profile is certain.
+        if st.profiles.list()?.len() == 1 {
             return Ok((Some(0), ExtProfileHow::Only));
         }
         Ok((

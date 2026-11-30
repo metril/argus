@@ -238,10 +238,11 @@ the host has its own entry removes that entry when the inherited state is alread
 an explicit `off` otherwise, so the table stays as small as uBO's. The extension only ever writes
 the host itself: parent domains, `*` and address prefixes are for the dashboard. The switches are
 the ones of the profile this browser's traffic is filtered with, which the extension asks Argus for
-(`GET /ext/profile`: the profile its token pins, else the one every page of its session
-resolved to, else the token's only profile, else the only profile there is). When that cannot be
-told (several devices share the address and no page has loaded yet) the card says so and changes
-nothing; "Argus on this site" follows the same profile. The card is greyed for a site Argus does
+(`GET /ext/profile`: the profile its token pins once the browser's proxy connections are bound
+to the session, else the one every page of its session resolved to since the devices last
+changed, else the only profile there is; a token's profile restriction alone proves nothing, as
+the traffic is resolved by address). When that cannot be told (no page has loaded yet, or devices
+sharing the address differ) the card says so and changes nothing; "Argus on this site" follows the same profile. The card is greyed for a site Argus does
 not decrypt or is off for. Private windows share the profile's switches.
 
 The page reloads when the popup closes (or at "Reload now"), with the browser's cache and any

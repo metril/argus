@@ -13,6 +13,7 @@ import { SiteBypassRow, useSiteBypass } from './sitebypass';
 import { SiteRulesCard, useSiteRules } from './siterules';
 import { SiteSwitchesCard, useDeviceProfile, useSiteSwitches } from './siteswitches';
 import { switchHost } from '../lib/switches';
+import { holdSwitchPort } from '../lib/switchreload';
 import { hostLabel, isSignedIn, settings } from './store';
 
 type Tab = { id?: number; url?: string; cookieStoreId?: string };
@@ -25,6 +26,8 @@ function Menu({ onSettings }: { onSettings: () => void }) {
   );
 }
 
+/** This popup's identity for the background: its pending reloads are its own. */
+const POPUP_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 const plainHost = (url?: string) => { try { const u = new URL(url ?? ''); return /^https?:$/.test(u.protocol) ? u.hostname : ''; } catch { return ''; } };
 
 export function App() {
@@ -72,9 +75,7 @@ export function App() {
 
   // While the popup shows, the background holds this port: when it closes, the pages whose switches changed reload.
   useEffect(() => {
-    let port: { disconnect(): void } | undefined;
-    try { port = browser.runtime.connect({ name: 'popup-switches' }); } catch { /* no background */ }
-    return () => { try { port?.disconnect(); } catch { /* gone */ } };
+    return holdSwitchPort(browser.runtime as never, POPUP_ID);
   }, []);
 
   const arm = async (id: number, mode: 'picker' | 'zapper') => {
@@ -117,7 +118,7 @@ export function App() {
   const sw = useSiteSwitch(s ?? { argusUrl: '', token: '' }, signed ? siteKey : '', () => setNeedScope(true), pid);
   const swHost = signed ? switchHost(tabUrl) : '';
   const sws = useSiteSwitches(s ?? { argusUrl: '', token: '' }, swHost, pid ?? undefined, async (h) => {
-    if (tabId !== undefined) await browser.runtime.sendMessage({ type: 'switch-changed', tabId, host: h }).catch(() => undefined);
+    if (tabId !== undefined) await browser.runtime.sendMessage({ type: 'switch-changed', tabId, host: h, popup: POPUP_ID }).catch(() => undefined);
   }, () => setNeedScope(true));
   if (s === null || tab === undefined) return <div class="pop"><Header /><div class="main"><Skeleton /></div></div>;
   const r = resolveState({ configured: signed, ...(tabUrl ? { tabUrl } : {}), ...(lookup ? { lookup } : {}) });
@@ -166,7 +167,7 @@ export function App() {
           <SiteSwitchesCard
             host={swHost} profile={profile} st={sws} dashboard={s.argusUrl}
             inactive={bp.view.k === 'ready' && bp.view.s.bypassed ? 'bypassed' : sw.off ? 'off' : undefined}
-            reload={() => { void (tabId !== undefined ? browser.runtime.sendMessage({ type: 'switch-reload', tabId }) : Promise.resolve()).catch(() => undefined).finally(() => window.close()); }}
+            reload={() => { void (tabId !== undefined ? browser.runtime.sendMessage({ type: 'switch-reload', tabId, popup: POPUP_ID }) : Promise.resolve()).catch(() => undefined).finally(() => window.close()); }}
           />
         )}
         {site && <SiteRulesCard site={site} sr={sr} />}
