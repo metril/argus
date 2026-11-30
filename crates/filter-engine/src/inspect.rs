@@ -27,7 +27,7 @@ use adblock::lists::{parse_filter, ParseOptions, ParsedFilter};
 use adblock::resources::PermissionMask;
 use rayon::prelude::*;
 
-use crate::compile::{route, Route};
+use crate::compile::{route, scriptlet_verdict, Route};
 use crate::domainset::{exact_key, push_ancestors, suffix_key, DomainSet, Scheme};
 use crate::formats::{
     classify_rejected, convert, convert_line_in, detect, preprocess_trace, ConvertOptions, ExtKind,
@@ -38,6 +38,10 @@ use crate::pipeline::{
     is_adguard_origin, is_host_only_exception, strip_redirects_line, ListInput, STRIPPED_HOST_ONLY,
     STRIPPED_REDIRECT,
 };
+use crate::ubo_redirects::{ScriptletPolicy, ScriptletVerdict};
+
+/// Why an `unsupported` scriptlet rule is not applied.
+pub const SCRIPTLET_MISSING: &str = "scriptlet not in the loaded library";
 
 /// `Record::other` when no other list is involved.
 pub const NO_LIST: u16 = u16::MAX;
@@ -233,6 +237,12 @@ pub struct Counts {
     pub ext_unsupported: usize,
     pub ext_invalid: usize,
     pub ext_needs_trust: usize,
+    /// `##+js()` rules naming a scriptlet the loaded library lacks (see
+    /// [`crate::ListReport::scriptlet_missing`]); counted in `cosmetic` too, as the build does.
+    pub scriptlet_missing: usize,
+    /// `##+js()` rules of an untrusted list naming a scriptlet that needs trust (see
+    /// [`crate::ListReport::scriptlet_needs_trust`]); counted in `cosmetic` too.
+    pub scriptlet_needs_trust: usize,
     /// Extended rules per state name, every state included.
     pub ext_states: std::collections::BTreeMap<&'static str, usize>,
     pub duplicate: usize,
@@ -691,22 +701,32 @@ pub fn locate(input: &ListInput, wanted: &HashSet<&str>) -> HashMap<String, (usi
 enum Parsed {
     Network,
     Cosmetic,
+    /// A `##+js()` rule the scriptlet policy refuses: not injected.
+    Scriptlet(ScriptletVerdict),
     Ext(Box<ExtRule>),
     Invalid(Box<str>),
 }
 
-fn parse_rule(rule: &str, trusted: bool) -> Parsed {
+fn parse_rule(rule: &str, trusted: bool, policy: Option<&ScriptletPolicy>) -> Parsed {
+    let permissions = if trusted {
+        crate::scriptlet_resources::TRUSTED_PERMISSION
+    } else {
+        PermissionMask::default()
+    };
     let opts = ParseOptions {
-        permissions: if trusted {
-            crate::scriptlet_resources::TRUSTED_PERMISSION
-        } else {
-            PermissionMask::default()
-        },
+        permissions,
         ..Default::default()
     };
     match parse_filter(rule, true, opts) {
         Ok(ParsedFilter::Network(_)) => Parsed::Network,
-        Ok(ParsedFilter::Cosmetic(_)) => Parsed::Cosmetic,
+        Ok(ParsedFilter::Cosmetic(f)) => {
+            // The same gate the build applies (`compile::parse_chunk`): the compiler drops what
+            // the policy refuses, so the line is not applied.
+            match policy.and_then(|p| scriptlet_verdict(&f, p, permissions)) {
+                Some((_, v)) => Parsed::Scriptlet(v),
+                None => Parsed::Cosmetic,
+            }
+        }
         // An empty rule never reaches the build's parser either.
         Err(adblock::lists::FilterParseError::Empty) => Parsed::Network,
         Err(e) => match classify_rejected(rule) {
@@ -750,6 +770,19 @@ fn record(line: u32, kind: Kind) -> Record {
 /// Classify every line of `input`. With `live` the list is judged inside the live build (it must
 /// be one of the build's lists and `input` must be what was built); otherwise standalone.
 pub fn classify_list(input: &ListInput, live: Option<Live<'_>>, judge: Judge<'_>) -> Classified {
+    classify_list_with(input, live, judge, None)
+}
+
+/// [`classify_list`] under a scriptlet `policy` (the loaded library's): a `##+js()` rule it
+/// refuses is an extended rule in the `needs_trust` (the list is not trusted) or `unsupported`
+/// (the library lacks the scriptlet) state, as the build leaves it out. Without a policy every
+/// scriptlet rule is a cosmetic rule.
+pub fn classify_list_with(
+    input: &ListInput,
+    live: Option<Live<'_>>,
+    judge: Judge<'_>,
+    policy: Option<&ScriptletPolicy>,
+) -> Classified {
     let live = live.filter(|l| l.origins.ids().contains(&input.id));
     let content = input
         .content
@@ -779,7 +812,7 @@ pub fn classify_list(input: &ListInput, live: Option<Live<'_>>, judge: Judge<'_>
             let origin = live.and_then(|l| l.origins.lookup_index(t));
             let parsed = match origin {
                 Some(o) if o != me => None,
-                _ => Some(parse_rule(t, input.trusted)),
+                _ => Some(parse_rule(t, input.trusted, policy)),
             };
             Some(Engine { origin, parsed })
         })
@@ -899,6 +932,22 @@ pub fn classify_list(input: &ListInput, live: Option<Live<'_>>, judge: Judge<'_>
                                 Parsed::Cosmetic => {
                                     r.kind = Kind::Cosmetic;
                                     counts.cosmetic += 1;
+                                }
+                                Parsed::Scriptlet(v) => {
+                                    // The build counts it as cosmetic as well as in the
+                                    // scriptlet figure; here the line is reported as it acts.
+                                    counts.cosmetic += 1;
+                                    r.kind = Kind::Extended;
+                                    r.ext_kind = Some(ExtKind::Scriptlet);
+                                    let (state, why) = if v == ScriptletVerdict::Unsupported {
+                                        counts.scriptlet_missing += 1;
+                                        (ExtState::UNSUPPORTED, SCRIPTLET_MISSING)
+                                    } else {
+                                        counts.scriptlet_needs_trust += 1;
+                                        (ExtState::NEEDS_TRUST, "the list is not trusted")
+                                    };
+                                    r.state = state_code(state);
+                                    r.reason = intern(why);
                                 }
                                 Parsed::Ext(mut e) => {
                                     e.raw = e.raw.trim().to_string();

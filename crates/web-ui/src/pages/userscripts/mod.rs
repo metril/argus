@@ -224,8 +224,10 @@ pub fn UserscriptsPage() -> impl IntoView {
         let total = ids.len();
         progress.set(Some((0, total)));
         ctx.checking.set(ids.clone());
+        // Every check of the batch goes to the profile it started on.
+        let profile = crate::api::client::current_profile();
         wasm_bindgen_futures::spawn_local(async move {
-            let client = ApiClient::new();
+            let client = ApiClient::for_profile(&profile);
             let (mut pending, mut failed) = (0, 0);
             ctx.failed.set(Vec::new());
             for (i, id) in ids.iter().enumerate() {

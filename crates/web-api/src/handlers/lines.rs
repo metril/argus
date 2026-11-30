@@ -175,7 +175,7 @@ fn parse_filters(status: Option<&str>) -> ApiResult<Vec<Filter>> {
 /// The API's name for a list id (the custom rules are stored under an internal id).
 fn display_id(id: &str) -> &str {
     if id == list_service::CUSTOM_REPORT_ID {
-        "custom"
+        filter_engine::origins::CUSTOM_API_ID
     } else {
         id
     }

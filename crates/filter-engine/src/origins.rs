@@ -26,6 +26,8 @@ pub fn is_user_source(id: &str) -> bool {
     id == CUSTOM_BUILD_ID || id == OVERLAY_ID
 }
 
+/// The API's id for the custom rules (the lists endpoints and the line viewer say `custom`).
+pub const CUSTOM_API_ID: &str = "custom";
 /// Build id of the custom rules.
 pub const CUSTOM_BUILD_ID: &str = "\0custom";
 /// Build id of a profile's overlay (NUL-prefixed: no API-supplied list id can carry it).
@@ -37,7 +39,7 @@ pub fn is_valid_list_id(id: &str) -> bool {
     !id.chars().any(char::is_control)
         && !matches!(
             id,
-            "custom" | "profile-overlay" | CUSTOM_BUILD_ID | OVERLAY_ID
+            CUSTOM_API_ID | "profile-overlay" | CUSTOM_BUILD_ID | OVERLAY_ID
         )
 }
 

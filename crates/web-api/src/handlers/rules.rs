@@ -84,6 +84,7 @@ pub fn validate_rules(
     format: filter_engine::ListFormat,
     allowlist: bool,
     trusted: bool,
+    policy: Option<&filter_engine::ScriptletPolicy>,
 ) -> ValidateRulesResponse {
     use filter_engine::inspect::{ExtClass, ExtState, Kind};
     let text: String = text
@@ -91,7 +92,7 @@ pub fn validate_rules(
         .take(MAX_VALIDATE_LINES)
         .collect::<Vec<_>>()
         .join("\n");
-    let c = list_service::inspect::classify_text(&text, format, allowlist, trusted);
+    let c = list_service::inspect::classify_text(&text, format, allowlist, trusted, policy);
     let mut lines = Vec::new();
     for r in &c.records {
         let reason = c.reason(r).map(str::to_string);
@@ -174,6 +175,7 @@ pub fn validate_rules(
     responses((status = 200, description = "Per-line results", body = ValidateRulesResponse))
 )]
 pub async fn validate(
+    State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<ValidateRulesRequest>,
 ) -> ApiResult<Json<ValidateRulesResponse>> {
     if req.rules.len() > 1_000_000 {
@@ -188,7 +190,17 @@ pub async fn validate(
         .unwrap_or_default();
     let allow = req.allowlist.unwrap_or(false);
     let trusted = req.trusted.unwrap_or(false);
-    let out = blocking(move || Ok(validate_rules(&req.rules, format, allow, trusted))).await?;
+    let policy = state.shared_engine.scriptlet_policy();
+    let out = blocking(move || {
+        Ok(validate_rules(
+            &req.rules,
+            format,
+            allow,
+            trusted,
+            Some(&policy),
+        ))
+    })
+    .await?;
     Ok(Json(out))
 }
 
@@ -265,6 +277,7 @@ mod tests {
             filter_engine::ListFormat::Auto,
             false,
             true,
+            None,
         );
         assert_eq!(r.accepted + r.rejected, r.lines.len());
         assert!(r.lines[0].accepted);

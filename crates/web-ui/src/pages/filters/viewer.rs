@@ -807,6 +807,9 @@ fn ListPage(id: String) -> impl IntoView {
                 </button>
             </div>
         })}
+        {move || list.with(|l| l.as_ref().and_then(super::logic::scriptlets_missing_text)).map(|t| view! {
+            <div class="muted">{t}" "<span class="dim">"Their rules are left out until the scriptlet library has them."</span></div>
+        })}
         {move || (in_build.get() == Some(false) && list.with(|l| l.is_some())).then(|| {
             let off = list.with(|l| l.as_ref().is_some_and(|l| !l.enabled));
             view! {

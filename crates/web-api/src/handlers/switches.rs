@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use api_types::{
     ImportMyRules, ImportMyRulesResult, MyRulesSettings, MyRulesText, Scope, SetSiteSwitch,
-    SiteSwitches, SkippedRule, SwitchKind, SwitchState,
+    SiteSwitches, SkippedRule, SwitchEntry, SwitchKind, SwitchState, SwitchTable,
 };
 use axum::{extract::State, Extension, Json};
 use common::switches::{self as sw, Settings, Switch};
@@ -90,6 +90,49 @@ async fn read_site(state: &Arc<AppState>, id: u64, host: String) -> ApiResult<Si
         ))
     })
     .await
+}
+
+/// Every switch entry of the profile, `*` first, then by host, then in uBlock Origin's switch
+/// order, with the large-media threshold and the site limit. The dashboard lists and edits
+/// these; reading them needs `rules:read`.
+#[utoipa::path(
+    get, path = "/my-rules/switches", tag = "rules",
+    security(("bearer_auth" = ["rules:read"])),
+    params(ProfileQuery),
+    responses((status = 200, description = "The profile's switch entries", body = SwitchTable))
+)]
+pub async fn get_switch_table(
+    State(state): State<Arc<AppState>>,
+    profile: ProfileParam,
+) -> ApiResult<Json<SwitchTable>> {
+    let (st, id) = (state.clone(), profile.id);
+    let s = blocking(move || Ok(st.profiles.switches().get(id)?)).await?;
+    Ok(Json(table_of(&s)))
+}
+
+fn table_of(s: &Settings) -> SwitchTable {
+    let mut entries: Vec<SwitchEntry> = s
+        .rules
+        .entries()
+        .filter(|(h, _)| *h != sw::INERT_HOST)
+        .flat_map(|(host, states)| {
+            Switch::ALL.iter().zip(states).filter_map(move |(&sw, on)| {
+                on.map(|on| SwitchEntry {
+                    host: host.to_string(),
+                    switch: to_kind(sw),
+                    on,
+                })
+            })
+        })
+        .collect();
+    // `*` first; the store iterates by host and `Switch::ALL` order already, so a stable sort
+    // on "is not *" is all that is left.
+    entries.sort_by_key(|e| e.host != "*");
+    SwitchTable {
+        entries,
+        large_media_kib: s.large_media_kib,
+        max_sites: sw::MAX_SITES as u32,
+    }
 }
 
 /// The six switches in force for one site: the effective state, the entry set at exactly this
