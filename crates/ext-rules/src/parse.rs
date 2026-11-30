@@ -223,10 +223,27 @@ impl TextPred {
 /// Why a generic HTML filter that needs the parsed document is not enforced. uBO rejects every
 /// generic `##^` filter (`html-filtering.js`, `compile`: "Only exception filters are allowed to be
 /// global", and "Not allowed since it's equivalent to forbidden generic HTML filters" for a host
-/// list of only negations). AdGuard's `$$` takes an empty domain list (`[domains] "$$" selector`),
-/// but a rule like that needing the parsed document would make Argus buffer and parse every HTML
-/// page of every site, so such a rule must name the sites it is for.
-pub const GENERIC_DOCUMENT_FILTER_WHY: &str = "a generic HTML filter that needs the parsed document (an operator other than :has-text, ancestor or sibling context) would parse every page; uBO rejects generic ##^ filters and Argus does not take them either, name the sites";
+/// list of only negations). AdGuard's `$$` takes an empty domain list (`[domains] "$$" selector`):
+/// those that the stream can decide from the element alone (its tag and attributes, its own text
+/// through `:contains()` / `:has-text()`, and `tag-content`, `wildcard` and the lengths of a
+/// `script` or `style`) are enforced on every site; one that needs more would make Argus buffer
+/// and parse every HTML page of every site, so it must name the sites it is for.
+fn generic_document_why(h: &HtmlRemoval) -> String {
+    let need = if !h.parent_elements.is_empty() {
+        "the element's ancestors (`parent-elements`)".to_string()
+    } else if !h.program.only_content_tasks() {
+        "ancestors, siblings or the rest of the document (an operator other than `:has-text()`)"
+            .to_string()
+    } else if !streams_css(&h.css) {
+        format!(
+            "ancestors or siblings (the selector `{}` is more than a streaming rewriter can run)",
+            h.css
+        )
+    } else {
+        "the element's markup (`tag-content`, `wildcard` and the lengths read it, which a stream only has for `script` and `style`; `:contains()` reads the element's text and is enforced)".to_string()
+    };
+    format!("a generic HTML filter that needs {need} would make Argus parse every page of every site; name the sites it is for (uBO rejects generic `##^` filters outright)")
+}
 
 /// An HTML element-removal filter (`##^`, AdGuard `$$`) as data for a streaming rewriter: select
 /// candidate elements with `css`, buffer at most `max_len` bytes of the element, require every
@@ -252,6 +269,10 @@ pub struct HtmlRemoval {
     /// context, or CSS `lol_html` does not parse): the document must be parsed. Fixed when the rule
     /// is parsed, so nothing is decided per response.
     pub needs_document: bool,
+    /// The element's own text (and its tag and attributes) decides the rule, so a stream can run
+    /// it whatever the tag: no ancestor, sibling or markup condition, and a selector the stream
+    /// parses. What lets a generic rule (no domain) be enforced on every site.
+    pub element_text_decides: bool,
 }
 
 impl HtmlRemoval {
@@ -1246,6 +1267,7 @@ fn parse_html_selector(body: &str) -> Result<HtmlRemoval, RuleError> {
     Ok(HtmlRemoval {
         tag: leading_tag(&css),
         needs_document: streamed.is_none() || !streams_css(&css),
+        element_text_decides: false,
         text: streamed.unwrap_or_default(),
         css,
         min_len: 0,
@@ -1274,6 +1296,8 @@ fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
     let mut css = String::new();
     let mut content: Vec<TextPred> = Vec::new();
     let (mut min_len, mut max_len, mut explicit) = (0usize, DEFAULT_MAX_ELEMENT_LEN, false);
+    // Markup conditions (`tag-content`, `wildcard`, the lengths), as against `:contains()` (text).
+    let mut markup = false;
     let mut parents: Vec<String> = Vec::new();
     let mut level = 3usize;
     let mut i = 0;
@@ -1319,8 +1343,12 @@ fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
                         .map_err(|_| RuleError::Invalid(format!("bad {what}")))
                 };
                 match (plain, val) {
-                    ("tag-content", Some(v)) => content.push(TextPred::Contains(unq(v))),
+                    ("tag-content", Some(v)) => {
+                        markup = true;
+                        content.push(TextPred::Contains(unq(v)))
+                    }
                     ("wildcard", Some(v)) => {
+                        markup = true;
                         let g = unq(v);
                         let re = format!(
                             "(?s)^{}$",
@@ -1337,10 +1365,12 @@ fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
                     ("max-length", Some(v)) => {
                         max_len = num(v, "max-length")?;
                         explicit = true;
+                        markup = true;
                     }
                     ("min-length", Some(v)) => {
                         min_len = num(v, "min-length")?;
                         explicit = true;
+                        markup = true;
                     }
                     ("parent-elements", Some(v)) => {
                         parents = unq(v)
@@ -1416,9 +1446,12 @@ fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
         || !program.only_content_tasks()
         || (bounded && !raw_text)
         || !streams_css(&css);
+    let element_text_decides =
+        parents.is_empty() && program.only_content_tasks() && !markup && streams_css(&css);
     Ok(HtmlRemoval {
         tag,
         css,
+        element_text_decides,
         text: content,
         min_len,
         max_len,
@@ -1523,7 +1556,7 @@ fn parse_cosmetic(
     }
     let loc = loc.filter(|l| l.is_scoped());
     let body_t = body.trim();
-    let (action, value) = match sep {
+    let (mut action, value) = match sep {
         "$$" => {
             let b = body.strip_prefix("@$").unwrap_or(body);
             if exception {
@@ -1721,9 +1754,14 @@ fn parse_cosmetic(
         }
         other => return uns(format!("cosmetic separator `{other}`")),
     };
-    if let Action::HtmlRemove(h) = &action {
+    if let Action::HtmlRemove(h) = &mut action {
         if h.needs_document && dom.include.is_empty() {
-            return uns(GENERIC_DOCUMENT_FILTER_WHY);
+            if h.element_text_decides {
+                // Generic, and the element's text decides it: the stream runs it on every site.
+                h.needs_document = false;
+            } else {
+                return uns(generic_document_why(h));
+            }
         }
     }
     let mut r = blank(raw, action, exception);

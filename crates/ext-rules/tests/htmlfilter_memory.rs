@@ -33,7 +33,13 @@ mod linux {
             "nodes" => NODES,
             _ => TEXT,
         };
-        let rule = match parse_rule(&ExtRule::new(ExtKind::Other, "x.test##^b.ad:upward(1)"))
+        let raw = if kind == "xpath" {
+            // Every element's string value is the whole page's text.
+            "x.test##^div:xpath(//*[.=//*])"
+        } else {
+            "x.test##^b.ad:upward(1)"
+        };
+        let rule = match parse_rule(&ExtRule::new(ExtKind::Other, raw))
             .unwrap()
             .action
         {
@@ -41,7 +47,12 @@ mod linux {
             a => panic!("{a:?}"),
         };
         let mut doc = String::from("<!DOCTYPE html><html><head></head><body>");
-        while doc.len() < CAP - 64 {
+        if kind == "xpath" {
+            // 500 nested elements around 3 MiB of text: each has a 3 MiB string value.
+            doc.push_str(&"<div>".repeat(500));
+            doc.push_str(&"abcdefgh ".repeat((CAP - 4096) / 9));
+        }
+        while doc.len() < CAP - 64 && kind != "xpath" {
             doc.push_str(body);
         }
         // A removable element at the end forces the document to be written back.
@@ -56,6 +67,9 @@ mod linux {
         let grown = peak_kib().saturating_sub(before) * 1024;
         if kind == "nodes" {
             assert!(out.is_err(), "the parse is abandoned at a limit");
+        } else if kind == "xpath" {
+            // Cut by the meter (or done): never an unbounded copy of the strings.
+            assert!(out.is_err(), "the comparison is cut by the meter");
         } else {
             assert!(out
                 .unwrap()
@@ -84,10 +98,14 @@ mod linux {
         let text = ratio_of("text");
         let dense = ratio_of("dense");
         let nodes = ratio_of("nodes");
-        eprintln!("text-heavy page: {text:.1}x the document, densest markup: {dense:.1}x, node-cap document: {nodes:.1}x");
+        let xpath = ratio_of("xpath");
+        eprintln!("text-heavy page: {text:.1}x the document, densest markup: {dense:.1}x, node-cap document: {nodes:.1}x, `.=//*` on 500 nested elements: {xpath:.1}x");
         // The input text and the raw buffer are the caller's copies; this is the tree and the output.
         assert!(text < 16.0, "{text:.1}x");
         assert!(dense < 25.0, "{dense:.1}x");
         assert!(nodes < 25.0, "{nodes:.1}x");
+        // `//*[.=//*]` compares 500 strings of 3 MiB each: borrowed slices, so no copy (copying
+        // them was 500x the document).
+        assert!(xpath < 25.0, "xpath comparison: {xpath:.1}x");
     }
 }

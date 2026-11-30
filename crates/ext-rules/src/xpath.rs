@@ -13,8 +13,10 @@
 //!   [`Meter`]; a rule that runs away (`//*//*//*`) is cut off by the deadline.
 //!
 //! What is left out: namespaces (a prefixed name is a compile error, as in a browser with no
-//! resolver), variables, and the `namespace` axis (always empty). Name tests compare ASCII case
+//! resolver), variables, and the `namespace` axis (refused when the rule is compiled). Name tests compare ASCII case
 //! insensitively, as an HTML document does.
+
+use std::borrow::Cow;
 
 use ego_tree::{NodeId, NodeRef, Tree};
 use scraper::Node;
@@ -26,6 +28,10 @@ use crate::meter::Meter;
 const MAX_NODES: usize = 300;
 /// Deepest nesting of parentheses and predicates.
 const MAX_NESTING: usize = 24;
+/// Longest string an expression may build (`concat()` of the document's text, many times over).
+const MAX_STRING: usize = 8 << 20;
+/// Marks a compile error as "not supported" rather than "malformed" (see [`XPath::compile`]).
+pub(crate) const UNSUPPORTED: char = '\u{1}';
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Axis {
@@ -41,7 +47,6 @@ enum Axis {
     Preceding,
     Attribute,
     This,
-    Namespace,
 }
 
 impl Axis {
@@ -594,7 +599,11 @@ impl Parser {
                 "preceding" => Axis::Preceding,
                 "attribute" => Axis::Attribute,
                 "self" => Axis::This,
-                "namespace" => Axis::Namespace,
+                "namespace" => {
+                    return Err(format!(
+                        "{UNSUPPORTED}the namespace axis is not supported (an HTML document has no namespace nodes to select)"
+                    ))
+                }
                 other => return Err(format!("unknown axis `{other}`")),
             };
             self.i += 2;
@@ -859,23 +868,32 @@ impl<'a, 'm> Ev<'a, 'm> {
         self.tree.get(id)
     }
 
-    fn string_value(&self, n: XN) -> String {
+    /// The string-value of `n`, borrowed from the tree or the document's index (never copied).
+    fn string_value(&self, n: XN) -> &'a str {
+        let ix: &'a Index = self.ix;
         match n {
             XN::A(id, i) => self
                 .node(id)
                 .and_then(|r| match r.value() {
-                    Node::Element(e) => e.attrs.get(i as usize).map(|(_, v)| v.to_string()),
+                    Node::Element(e) => e.attrs.get(i as usize).map(|(_, v)| &**v),
                     _ => None,
                 })
-                .unwrap_or_default(),
+                .unwrap_or(""),
             XN::N(id) => match self.node(id).map(|r| r.value()) {
-                Some(Node::Text(t)) => t.text.to_string(),
-                Some(Node::Comment(c)) => c.comment.to_string(),
-                Some(Node::ProcessingInstruction(p)) => p.data.to_string(),
-                Some(Node::Element(_) | Node::Document) => self.ix.text_of(id).to_string(),
-                _ => String::new(),
+                Some(Node::Text(t)) => &t.text,
+                Some(Node::Comment(c)) => &c.comment,
+                Some(Node::ProcessingInstruction(p)) => &p.data,
+                Some(Node::Element(_) | Node::Document) => ix.text_of(id),
+                _ => "",
             },
         }
+    }
+
+    /// [`Self::string_value`], charged by its length.
+    fn string_value_charged(&mut self, n: XN) -> R<&'a str> {
+        let s = self.string_value(n);
+        self.charge(1 + s.len() as u64 / 16)?;
+        Ok(s)
     }
 
     fn key(&self, n: XN) -> u64 {
@@ -903,10 +921,22 @@ impl<'a, 'm> Ev<'a, 'm> {
     }
     fn to_str(&self, v: &Val) -> String {
         match v {
-            Val::Nodes(n) => n.first().map(|&x| self.string_value(x)).unwrap_or_default(),
+            Val::Nodes(n) => n
+                .first()
+                .map(|&x| self.string_value(x).to_string())
+                .unwrap_or_default(),
             Val::Str(s) => s.clone(),
             Val::Num(n) => num_to_str(*n),
             Val::Bool(b) => if *b { "true" } else { "false" }.into(),
+        }
+    }
+    /// A value as a string without copying a node's text: borrowed from the tree, or the value's
+    /// own string moved out.
+    fn val_cow(&self, v: Val) -> Cow<'a, str> {
+        match v {
+            Val::Nodes(n) => Cow::Borrowed(n.first().map_or("", |&x| self.string_value(x))),
+            Val::Str(s) => Cow::Owned(s),
+            other => Cow::Owned(self.to_str(&other)),
         }
     }
     fn to_num(&self, v: &Val) -> f64 {
@@ -920,12 +950,17 @@ impl<'a, 'm> Ev<'a, 'm> {
     fn compare(&mut self, op: Cmp, a: &Val, b: &Val) -> R<bool> {
         match (a, b) {
             (Val::Nodes(x), Val::Nodes(y)) => {
-                let ys: Vec<String> = y.iter().map(|&n| self.string_value(n)).collect();
+                // Slices of the tree: nothing is copied; each pair is charged by the shorter
+                // string it compares (a number parse reads both).
+                let mut ys: Vec<&str> = Vec::with_capacity(y.len());
+                for &n in y {
+                    ys.push(self.string_value_charged(n)?);
+                }
                 for &n in x {
-                    self.charge(1 + ys.len() as u64)?;
-                    let s = self.string_value(n);
+                    let s = self.string_value_charged(n)?;
                     for t in &ys {
-                        if self.cmp_str(op, &s, t) {
+                        self.charge(1 + s.len().min(t.len()) as u64 / 16)?;
+                        if self.cmp_str(op, s, t) {
                             return Ok(true);
                         }
                     }
@@ -940,11 +975,10 @@ impl<'a, 'm> Ev<'a, 'm> {
                     return Ok(cmp_num(op, f64::from(u8::from(l)), f64::from(u8::from(r))));
                 }
                 for &n in x {
-                    self.charge(1)?;
-                    let s = self.string_value(n);
+                    let s = self.string_value_charged(n)?;
                     let hit = match other {
                         Val::Num(o) => {
-                            let v = str_to_num(&s);
+                            let v = str_to_num(s);
                             if flipped {
                                 cmp_num(op, *o, v)
                             } else {
@@ -953,9 +987,9 @@ impl<'a, 'm> Ev<'a, 'm> {
                         }
                         Val::Str(o) => {
                             if flipped {
-                                self.cmp_str(op, o, &s)
+                                self.cmp_str(op, o, s)
                             } else {
-                                self.cmp_str(op, &s, o)
+                                self.cmp_str(op, s, o)
                             }
                         }
                         _ => false,
@@ -1228,7 +1262,6 @@ impl<'a, 'm> Ev<'a, 'm> {
                     }
                 }
             }
-            Axis::Namespace => {}
             Axis::Child => {
                 if !attr {
                     for ch in node.children() {
@@ -1351,14 +1384,16 @@ impl<'a, 'm> Ev<'a, 'm> {
         }
     }
 
-    fn arg_str(&mut self, args: &[Expr], i: usize, c: &Ctx) -> R<String> {
-        match args.get(i) {
+    fn arg_str(&mut self, args: &[Expr], i: usize, c: &Ctx) -> R<Cow<'a, str>> {
+        let s = match args.get(i) {
             Some(e) => {
                 let v = self.eval(e, c)?;
-                Ok(self.to_str(&v))
+                self.val_cow(v)
             }
-            None => Ok(self.string_value(c.node)),
-        }
+            None => Cow::Borrowed(self.string_value(c.node)),
+        };
+        self.charge(1 + s.len() as u64 / 16)?;
+        Ok(s)
     }
 
     fn call(&mut self, name: &str, args: &[Expr], c: &Ctx) -> R<Val> {
@@ -1376,16 +1411,16 @@ impl<'a, 'm> Ev<'a, 'm> {
                 let v = self.eval(&args[0], c)?;
                 Val::Bool(self.to_bool(&v))
             }
-            "string" => Val::Str(self.arg_str(args, 0, c)?),
+            "string" => Val::Str(self.arg_str(args, 0, c)?.into_owned()),
             "number" => {
                 let s = match args.first() {
                     Some(e) => {
                         let v = self.eval(e, c)?;
                         return Ok(Val::Num(self.to_num(&v)));
                     }
-                    None => self.string_value(c.node),
+                    None => self.string_value_charged(c.node)?,
                 };
-                Val::Num(str_to_num(&s))
+                Val::Num(str_to_num(s))
             }
             "string-length" => Val::Num(self.arg_str(args, 0, c)?.chars().count() as f64),
             "normalize-space" => {
@@ -1402,9 +1437,14 @@ impl<'a, 'm> Ev<'a, 'm> {
                 let mut s = String::new();
                 for a in args {
                     let v = self.eval(a, c)?;
-                    s.push_str(&self.to_str(&v));
+                    let piece = self.val_cow(v);
+                    // A result never needs to be longer than a document can be.
+                    if s.len() + piece.len() > MAX_STRING {
+                        return Err(Stop::Meter);
+                    }
+                    self.charge(1 + piece.len() as u64 / 16)?;
+                    s.push_str(&piece);
                 }
-                self.charge(s.len() as u64 / 16)?;
                 Val::Str(s)
             }
             "starts-with" | "contains" | "substring-before" | "substring-after" => {
@@ -1412,13 +1452,13 @@ impl<'a, 'm> Ev<'a, 'm> {
                 let b = self.arg_str(args, 1, c)?;
                 self.charge((a.len() / 16) as u64)?;
                 match name {
-                    "starts-with" => Val::Bool(a.starts_with(&b)),
-                    "contains" => Val::Bool(a.contains(&b)),
+                    "starts-with" => Val::Bool(a.starts_with(&*b)),
+                    "contains" => Val::Bool(a.contains(&*b)),
                     "substring-before" => {
-                        Val::Str(a.find(&b).map(|i| a[..i].to_string()).unwrap_or_default())
+                        Val::Str(a.find(&*b).map(|i| a[..i].to_string()).unwrap_or_default())
                     }
                     _ => Val::Str(
-                        a.find(&b)
+                        a.find(&*b)
                             .map(|i| a[i + b.len()..].to_string())
                             .unwrap_or_default(),
                     ),
@@ -1475,7 +1515,11 @@ impl<'a, 'm> Ev<'a, 'm> {
             "sum" => {
                 let ns = self.arg_nodes(&args[0], c)?;
                 self.charge(ns.len() as u64)?;
-                Val::Num(ns.iter().map(|&n| str_to_num(&self.string_value(n))).sum())
+                let mut sum = 0.0;
+                for &n in &ns {
+                    sum += str_to_num(self.string_value_charged(n)?);
+                }
+                Val::Num(sum)
             }
             "local-name" | "name" => {
                 let n = match args.first() {
@@ -1484,7 +1528,20 @@ impl<'a, 'm> Ev<'a, 'm> {
                 };
                 Val::Str(n.map(|n| self.name_of(n)).unwrap_or_default())
             }
-            "namespace-uri" => Val::Str(String::new()),
+            "namespace-uri" => {
+                let n = match args.first() {
+                    Some(e) => self.arg_nodes(e, c)?.first().copied(),
+                    None => Some(c.node),
+                };
+                // What a browser reports: an element's namespace (XHTML for an HTML element).
+                Val::Str(match n {
+                    Some(XN::N(id)) => match self.node(id).map(|r| r.value()) {
+                        Some(Node::Element(e)) => e.name.ns.to_string(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                })
+            }
             "lang" => {
                 let want = self.arg_str(args, 0, c)?.to_ascii_lowercase();
                 let (XN::N(id) | XN::A(id, _)) = c.node;
@@ -1506,15 +1563,14 @@ impl<'a, 'm> Ev<'a, 'm> {
             "id" => {
                 let v = self.eval(&args[0], c)?;
                 let ids: Vec<String> = match &v {
-                    Val::Nodes(ns) => ns
-                        .iter()
-                        .flat_map(|&n| {
-                            self.string_value(n)
-                                .split_whitespace()
-                                .map(str::to_string)
-                                .collect::<Vec<_>>()
-                        })
-                        .collect(),
+                    Val::Nodes(ns) => {
+                        let mut ids = Vec::new();
+                        for &n in ns {
+                            let t = self.string_value_charged(n)?;
+                            ids.extend(t.split_whitespace().map(str::to_string));
+                        }
+                        ids
+                    }
                     other => self
                         .to_str(other)
                         .split_whitespace()

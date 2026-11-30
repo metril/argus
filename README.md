@@ -593,7 +593,8 @@ the document is buffered, parsed the way a browser parses it, filtered, and writ
   `wildcard`, `min-length`, `max-length` on `script` and `style`.
 - **Parsed document** (uBO `html-filtering.js` `PSelector`): everything else. uBO's operators are
   `:has()`, `:has-text()`, `:if()`, `:if-not()`, `:min-text-length()`, `:not()`, `:nth-ancestor()` /
-  `:upward()` (a number of levels, or a selector: the nearest ancestor), `:xpath()` (XPath 1.0) and
+  `:upward()` (a number of levels, or a selector: the nearest ancestor), `:xpath()` (XPath 1.0; a `namespace::` axis or a namespace prefix is refused when the rule is
+  loaded, never silently selecting nothing) and
   `:content()` (a `<template>`'s content), and the selector text that follows an operator
   (`html > body:not(.x):upward(1) > head > script:has-text(gtm)`) is evaluated from each node the
   operator gave. The CSS selector may use anything a browser does (`:has()`, `:is()`, sibling
@@ -606,18 +607,25 @@ the document is buffered, parsed the way a browser parses it, filtered, and writ
   substring test, `[attr]` tests presence) and, from AdGuard's own extension, `parent-elements`
   (the nearest listed ancestor within `parent-search-level`, default 3, is removed instead) .
 - **Generic rules.** uBO rejects every generic `##^` filter (`html-filtering.js`: "Only exception
-  filters are allowed to be global"). AdGuard's `$$` allows an empty domain list. A generic rule a
-  stream can run (a plain selector with `:has-text()`) works as it always did; a generic rule that
-  needs the parsed document would make Argus parse every page of every site, so it is listed
-  `unsupported` and must name its sites.
+  filters are allowed to be global"). AdGuard's `$$` allows an empty domain list, and Argus enforces
+  every such rule that the stream can decide from the element alone, on every site and without
+  buffering a document: `$$tag[attr="v"]`, `$$script[tag-content="banner"]` (AdGuard's own example),
+  `wildcard`, `min-length` and `max-length` on a `script` or `style`, and `:contains()` /
+  `:has-text()` on any tag (the element's own text, up to the same size cap as with a site). A
+  generic rule that needs ancestors, siblings or the whole document (`parent-elements`, `:upward()`,
+  `:has()` or `:xpath()`, `tag-content` / `wildcard` / lengths on a tag other than `script` and
+  `style`) would make Argus parse every page of every site, so it is listed `unsupported` with that
+  reason and must name its sites.
 - **Limits.** Only a document that a rule of the second kind matched is buffered, and the work is
   bounded so that no page can hurt the proxy (a panic or a stack overflow would end the process,
   so neither is caught: the code cannot reach them):
   at most 3 MiB decoded, in an ASCII-compatible encoding; at most 500 000 nodes and 512 levels of
   nesting (the parser is fed 4 KiB at a time and stopped as soon as the tree passes either);
   every loop over the document is metered, and one filtering gets 2 seconds and a fixed amount of
-  work (an element's text is read from one string built once per document; `:has()` and sibling
-  selectors are charged by the document's depth and fan-out before they run; `:xpath()` is an
+  work (an element's text is read from one string built once per document; `:has()`, descendant
+  combinators, `~` and `:nth-*` are charged by the document's depth or fan-out before they run
+  (`+` costs one neighbour and is not), and string comparisons in `:xpath()` read slices of that
+  one string and are charged by length; `:xpath()` is an
   XPath 1.0 evaluator of our own, with no recursion on the document, whose expression is capped
   when the rule is compiled); at most three filterings run at once and the slot belongs to the
   job, so a client that disconnects frees nothing early; at most eight documents wait for a slot,

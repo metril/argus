@@ -84,15 +84,62 @@ fn paren_depth(s: &str) -> usize {
     m
 }
 
-/// Selector text whose matching cost grows with the document's depth or fan-out.
-fn is_heavy(s: &str) -> bool {
-    s.contains(":has(")
-        || s.contains(":-abp-has(")
-        || s.contains('~')
-        || s.contains('+')
-        || s.contains(":nth-")
-        || s.contains(":last-")
-        || s.contains(":only-")
+/// What a selector's matching cost grows with. The selector matcher cannot be interrupted inside
+/// a match, so this is read from the selector text and charged before it runs.
+#[derive(Debug, Clone, Copy, Default)]
+struct Weight {
+    /// `:has()`: looks into subtrees, so costs the depths.
+    depth: bool,
+    /// `~`, `:nth-*`, `:last-*`, `:only-*`: counts siblings, so costs the fan-outs squared. (`+`
+    /// looks at one neighbour: O(1) per element, no charge.)
+    fanout: bool,
+    /// A descendant combinator (a space): walks up the ancestors of every element.
+    descendant: bool,
+}
+
+impl Weight {
+    fn of(s: &str) -> Weight {
+        let b = s.as_bytes();
+        let (mut sq, mut quote) = (0u32, 0u8);
+        let mut w = Weight {
+            depth: s.contains(":has(") || s.contains(":-abp-has("),
+            fanout: s.contains('~')
+                || s.contains(":nth-")
+                || s.contains(":last-")
+                || s.contains(":only-"),
+            descendant: false,
+        };
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if quote != 0 {
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'[' {
+                sq += 1;
+            } else if c == b']' {
+                sq = sq.saturating_sub(1);
+            } else if sq == 0 && c.is_ascii_whitespace() {
+                let prev = s[..i].trim_end().bytes().last();
+                let next = s[i..].trim_start().bytes().next();
+                let edge = |x: Option<u8>| {
+                    matches!(x, None | Some(b'>' | b'+' | b'~' | b',' | b'(' | b')'))
+                };
+                if !edge(prev) && !edge(next) {
+                    w.descendant = true;
+                }
+            }
+            i += 1;
+        }
+        w
+    }
 }
 
 fn is_op(name: &str) -> bool {
@@ -154,9 +201,9 @@ pub struct Program {
     /// `css` begins with a combinator (only in nested programs): relative to the tested node.
     rel: Option<(Selector, bool)>,
     tasks: Vec<Task>,
-    /// Some selector here costs more than a pass over the document (`:has()`, sibling
-    /// combinators, `:nth-*`): its work is charged by the document's depth and fan-out.
-    heavy: bool,
+    /// What the selectors here cost beyond a pass over the document: charged by the document's
+    /// depth and fan-out before they run.
+    heavy: Weight,
 }
 
 enum Piece {
@@ -379,7 +426,7 @@ impl Program {
             rel: None,
             css: first.clone(),
             tasks: Vec::new(),
-            heavy: is_heavy(raw),
+            heavy: Weight::of(raw),
         };
         if !first.is_empty() {
             if relative {
@@ -513,7 +560,12 @@ fn compile_op(name: &str, arg: &str, level: usize) -> Result<Task, RuleError> {
             let x = unquote(a);
             match XPath::compile(&x) {
                 Ok(p) => Task::Xpath(p),
-                Err(e) => return bad(format!("bad XPath `{x}`: {e}")),
+                Err(e) => match e.strip_prefix(crate::xpath::UNSUPPORTED) {
+                    Some(why) => {
+                        return Err(RuleError::Unsupported(format!(":xpath(): {why}")));
+                    }
+                    None => return bad(format!("bad XPath `{x}`: {e}")),
+                },
             }
         }
         "content" => Task::Template(css(a)?),
@@ -874,21 +926,34 @@ impl<'h> Cx<'h, '_> {
     }
 
     /// Charge a selector pass over the subtree of `node` (the whole document when `None`).
-    fn charge_pass(&mut self, node: Option<ElementRef<'_>>, heavy: bool) -> bool {
+    fn charge_pass(&mut self, node: Option<ElementRef<'_>>, heavy: Weight) -> bool {
         let size = match node {
             Some(n) => n.descendants().count() as u64,
             None => self.shape.nodes as u64,
         };
         // The selector matcher cannot be interrupted inside a match, so what it may cost is
         // charged first, generously (a step of work is about 10 ns; such a match costs several).
-        let extra = if heavy {
-            HEAVY_FACTOR
-                * match node {
-                    None => self.shape.sum_depth.max(self.shape.sum_fanout2),
-                    Some(_) => size * (1 + self.shape.max_depth.max(self.shape.max_fanout) as u64),
+        let (sd, sf) = (self.shape.sum_depth, self.shape.sum_fanout2);
+        let extra = match node {
+            None => {
+                let has = if heavy.depth { sd } else { 0 };
+                let sib = if heavy.fanout { sf } else { 0 };
+                HEAVY_FACTOR * has.max(sib) + if heavy.descendant { sd } else { 0 }
+            }
+            Some(_) => {
+                let mut per = 0usize;
+                if heavy.depth || heavy.descendant {
+                    per = per.max(self.shape.max_depth);
                 }
-        } else {
-            0
+                if heavy.fanout {
+                    per = per.max(self.shape.max_fanout);
+                }
+                if per == 0 {
+                    0
+                } else {
+                    size * (1 + per as u64)
+                }
+            }
         };
         self.m.charge(size + extra)
     }
@@ -1003,7 +1068,7 @@ fn scoped<'h>(
     node: ElementRef<'h>,
     sel: &Selector,
     down: bool,
-    heavy: bool,
+    heavy: Weight,
     cx: &mut Cx<'h, '_>,
 ) -> Vec<ElementRef<'h>> {
     let scope = Some(node);
@@ -1028,7 +1093,7 @@ fn scoped<'h>(
 fn transpose<'h>(
     t: &Task,
     node: ElementRef<'h>,
-    heavy: bool,
+    heavy: Weight,
     cx: &mut Cx<'h, '_>,
     out: &mut Vec<NodeId>,
 ) {
@@ -1052,7 +1117,7 @@ fn transpose<'h>(
             }
         }
         Task::Content(p) => {
-            if cx.charge_pass(Some(node), false) {
+            if cx.charge_pass(Some(node), Weight::default()) {
                 let html = node.inner_html();
                 if cx.m.charge(html.len() as u64 / 16)
                     && p.matches_with(&html, cx.budget).unwrap_or(false)
@@ -1062,7 +1127,7 @@ fn transpose<'h>(
             }
         }
         Task::Len { min, max } => {
-            if cx.charge_pass(Some(node), false) {
+            if cx.charge_pass(Some(node), Weight::default()) {
                 let html = node.inner_html();
                 let n = utf16_len(&html);
                 if cx.m.charge(html.len() as u64 / 16) && n >= *min && n <= *max {
@@ -1115,7 +1180,7 @@ fn transpose<'h>(
             }
         }
         Task::Template(s) => {
-            if node.value().name() == "template" && cx.charge_pass(Some(node), false) {
+            if node.value().name() == "template" && cx.charge_pass(Some(node), Weight::default()) {
                 out.extend(node.select(s).map(|e| e.id()));
             }
         }
@@ -1416,29 +1481,86 @@ mod tests {
 
     #[test]
     fn generic_filters_that_need_the_document_are_unsupported() {
-        let un = |raw: &str| {
-            matches!(
-                parse_rule(&ExtRule::new(ExtKind::Other, raw)),
-                Err(RuleError::Unsupported(w)) if w.contains("generic")
-            )
+        let why = |raw: &str| match parse_rule(&ExtRule::new(ExtKind::Other, raw)) {
+            Err(RuleError::Unsupported(w)) if w.contains("generic") => Some(w),
+            _ => None,
         };
-        // Needs the document and names no site: refused (uBO rejects generic `##^`).
-        assert!(un("##^div:upward(1)"));
-        assert!(un("~a.test##^div:has(> p)"));
-        assert!(un("$$div[min-length=\"3\"]"));
-        assert!(un("$$script[tag-content=\"x\"][parent-elements=\"td\"]"));
-        // The same with a site, and the generic rules a stream can run, are taken.
+        // Needs the document and names no site: refused, with the precise reason.
+        assert!(why("##^div:upward(1)").unwrap().contains("operator"));
+        assert!(why("~a.test##^div:has(> p)").is_some());
+        assert!(why("$$div[min-length=\"3\"]").unwrap().contains("markup"));
+        assert!(why("$$div[tag-content=\"x\"]").unwrap().contains("markup"));
+        assert!(why("$$script[tag-content=\"x\"][parent-elements=\"td\"]")
+            .unwrap()
+            .contains("parent-elements"));
+        assert!(why("$$div:has(> p)[tag-content=\"x\"]")
+            .unwrap()
+            .contains("ancestors or siblings"));
+        // The same with a site is taken, and so is every generic rule the element decides.
         for ok in [
             "a.test##^div:upward(1)",
+            "a.test$$div[min-length=\"3\"]",
+            "a.test$$script[tag-content=\"x\"][parent-elements=\"td\"]",
             "##^script:has-text(googletagmanager)",
             "$$script[tag-content=\"banner\"]",
-            "a.test$$div[min-length=\"3\"]",
+            "$$script[wildcard=\"*ad*\"]",
+            "$$script[min-length=\"3\"][max-length=\"900\"]",
+            "$$script[data-src=\"banner\"]",
+            "$$div[class*=\"ad\"]",
+            "$$div:contains(sponsored)",
+            "$$p:-abp-contains(advert)[class]",
         ] {
-            assert!(
-                parse_rule(&ExtRule::new(ExtKind::Other, ok)).is_ok(),
-                "{ok}"
-            );
+            let r = parse_rule(&ExtRule::new(ExtKind::Other, ok))
+                .unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+            if let Action::HtmlRemove(h) = r.action {
+                if r.dom.as_ref().is_some_and(|d| d.include.is_empty()) {
+                    assert!(!h.needs_document, "{ok} must stream");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn the_namespace_axis_is_refused_when_the_rule_is_compiled() {
+        let e = parse_rule(&ExtRule::new(
+            ExtKind::Other,
+            "x.test##^div:xpath(//namespace::*)",
+        ));
+        assert!(
+            matches!(e, Err(RuleError::Unsupported(ref w)) if w.contains("namespace axis")),
+            "{e:?}"
+        );
+        let e = parse_rule(&ExtRule::new(
+            ExtKind::Other,
+            "x.test##^div:xpath(//div[count(namespace::*) > 0])",
+        ));
+        assert!(matches!(e, Err(RuleError::Unsupported(_))), "{e:?}");
+        // A namespace prefix and an unknown axis stay malformed.
+        for bad in ["//svg:rect", "//sideways::div"] {
+            let e = parse_rule(&ExtRule::new(
+                ExtKind::Other,
+                &format!("x.test##^div:xpath({bad})"),
+            ));
+            assert!(matches!(e, Err(RuleError::Invalid(_))), "{bad}: {e:?}");
+        }
+        // `namespace-uri()` is what a browser says for an HTML element.
+        let out = run(
+            "<body><div id=a>x</div><p>y</p>",
+            &["x.test##^div:xpath(//p[namespace-uri()=\"http://www.w3.org/1999/xhtml\"])"],
+        );
+        assert!(!out.contains("<p>"), "{out}");
+    }
+
+    #[test]
+    fn selector_weights_charge_what_each_combinator_costs() {
+        let w = Weight::of;
+        assert!(w("div div span").descendant && !w("div > span").descendant);
+        assert!(!w("div + span").descendant && !w("a[title=\"x y\"]").descendant);
+        assert!(!w("div:not(a, b) > i").descendant && w("div:not(a b)").descendant);
+        let plus = w("p + i");
+        assert!(!plus.fanout && !plus.depth && !plus.descendant);
+        assert!(w("p ~ i").fanout && w("li:nth-child(2)").fanout && w("li:last-child").fanout);
+        assert!(w("li:only-child").fanout && w("div:has(a)").depth && !w("div:has(a)").fanout);
     }
 
     #[test]

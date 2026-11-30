@@ -1388,3 +1388,50 @@ e2e_test!(
         assert!(html.contains("googletagmanager"), "{html}");
     }
 );
+
+// ---- generic AdGuard `$$` rules the stream decides --------------------------------------------
+
+const GENERIC_PAGE: &str = "<!DOCTYPE html><html><head><script>var a='banner ads';</script><script>keep_me()</script></head><body><div>sponsored post</div><div>news</div><p>hello</p></body></html>";
+
+e2e_test!(
+    generic_dollar_dollar_rules_the_element_decides_run_on_every_site_without_buffering,
+    rules = [
+        // AdGuard's own example, a text condition on any tag, and one that needs ancestors.
+        "$$script[tag-content=\"banner\"]",
+        "$$div:contains(sponsored)",
+        "$$p[parent-elements=\"div\"]",
+    ],
+    |env| {
+        for host in ["rw.test", "other.test"] {
+            env.origin.route("/p", MockResponse::html(GENERIC_PAGE));
+            let docs = proxy_core::rewrite::pipeline::dom_documents_total();
+            for v in VERSIONS {
+                let r = env
+                    .client_with(v)
+                    .request(reqwest::Method::GET, &env.origin.https_url(host, "/p"))
+                    .header("sec-fetch-dest", "document")
+                    .header("sec-fetch-mode", "navigate")
+                    .header("accept", "text/html")
+                    .send()
+                    .await
+                    .unwrap();
+                let html = body_text(r).await;
+                assert!(
+                    !html.contains("banner ads") && html.contains("keep_me()"),
+                    "{host} {v:?}: {html}"
+                );
+                assert!(
+                    !html.contains("sponsored post") && html.contains("<div>news</div>"),
+                    "{host} {v:?}: {html}"
+                );
+                // The generic rule that needs ancestors is not enforced anywhere.
+                assert!(html.contains("<p>hello</p>"), "{host} {v:?}: {html}");
+            }
+            assert_eq!(
+                proxy_core::rewrite::pipeline::dom_documents_total(),
+                docs,
+                "{host}: no document was parsed"
+            );
+        }
+    }
+);

@@ -44,6 +44,9 @@ const ALL_OPS: &[&str] = &[
     "div:xpath(//*[following-sibling::b])",
     "i:has(+ b)",
     "b ~ i",
+    "div div b",
+    "div div div i",
+    "div b + i",
     "template:content(b)",
 ];
 
@@ -261,6 +264,69 @@ fn the_work_allowance_and_the_deadline_stop_the_filters() {
     let refs: Vec<&HtmlRemoval> = rs.iter().collect();
     let l = Limits::within(Duration::from_secs(60));
     assert!(apply(&doc, &refs, &mut Budget::new(), &l).is_ok_and(|a| a.html.is_some()));
+}
+
+/// A 3 MiB page of nested elements, each with the whole text as its string value, against a
+/// comparison of two sets of such elements: cut by the meter, in time (the memory side is in
+/// `htmlfilter_memory`).
+#[test]
+fn comparing_sets_of_huge_strings_is_cut_by_the_meter() {
+    let doc = format!(
+        "<body>{}{}",
+        "<div>".repeat(500),
+        "abcdefgh ".repeat(MB3 / 9 - 500)
+    );
+    let o = run(doc, &["div:xpath(//*[.=//*])", "div:xpath(//*[. < //*])"]);
+    bounded(&o);
+    assert_eq!(o.0, Err(Skip::TimedOut));
+}
+
+/// A descendant combinator on a forest of 480-deep trees walks about 1e8 ancestors in one match
+/// that cannot be interrupted, so it is charged first: with an allowance that covers the forest
+/// and a child combinator, the descendant rule is cut before it runs.
+#[test]
+fn descendant_combinators_on_a_deep_forest_are_charged_before_they_run() {
+    let unit = format!("{}<b>x</b>{}", "<div>".repeat(480), "</div>".repeat(480));
+    // A sixth of the cap keeps the unoptimised test build quick; the ratio is what matters.
+    let doc = format!("<body>{}", unit.repeat(MB3 / 6 / unit.len()));
+    let with = |r: &str, work: u64| {
+        let rs = rules(&[r]);
+        let doc = doc.clone();
+        std::thread::Builder::new()
+            .stack_size(POOL_STACK)
+            .spawn(move || {
+                let refs: Vec<&HtmlRemoval> = rs.iter().collect();
+                let l = Limits {
+                    max_work: work,
+                    ..Limits::within(Duration::from_secs(30))
+                };
+                apply(&doc, &refs, &mut Budget::new(), &l).map(|a| a.html.is_some())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    assert_eq!(with("div > b", 8_000_000), Ok(true));
+    assert_eq!(with("div div b", 8_000_000), Err(Skip::TimedOut));
+}
+
+/// Flat lists of a few thousand siblings are what real pages have: `+` costs one neighbour per
+/// element and `:has()` the depths, so neither may make such a page be skipped. (`~` and `:nth-*`
+/// count siblings and are charged by the fan-out squared.)
+#[test]
+fn a_flat_list_with_a_plus_or_has_rule_is_filtered() {
+    let list = "<p>row</p>".repeat(6000);
+    let doc = format!("<body><div>{list}<b class=ad>x</b></div><p>z</p><i class=ad>y</i>");
+    for r in [
+        "p + i.ad",
+        "div:has(> b.ad)",
+        "div:has(+ p)",
+        "b.ad:upward(div)",
+    ] {
+        let o = run(doc.clone(), &[r]);
+        bounded(&o);
+        assert!(matches!(o.0, Ok(Some(_))), "{r}: {:?}", o.0);
+    }
 }
 
 #[test]
