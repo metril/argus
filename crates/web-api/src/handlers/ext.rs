@@ -872,7 +872,10 @@ fn check_options(opts: &str) -> Result<ExtOptions, String> {
 /// and `@@` exception rules alike, so one line cannot switch blocking off, or on, beyond a site.
 /// Plain `domain##selector` hiding rules are checked by `check_ext_cosmetic`. Exception, scriptlet, redirect, rewrite, header, `$badfilter` and every other rule form fail
 /// the allowlist.
-pub fn check_ext_rule(rule: &str) -> Result<String, String> {
+pub fn check_ext_rule(
+    rule: &str,
+    policy: &filter_engine::ScriptletPolicy,
+) -> Result<String, String> {
     if rule.len() > RULE_MAX {
         return Err("The rule is longer than 2 KB".into());
     }
@@ -887,7 +890,7 @@ pub fn check_ext_rule(rule: &str) -> Result<String, String> {
         return Err("Comments, includes and preprocessor lines are not accepted".into());
     }
     if let Some(c) = filter_engine::formats::split_cosmetic(r) {
-        return check_ext_cosmetic(r, &c);
+        return check_ext_cosmetic(r, &c, policy);
     }
     let body = r.strip_prefix("@@").unwrap_or(r);
     let (pat, opts) = match body.split_once('$') {
@@ -913,7 +916,13 @@ pub fn check_ext_rule(rule: &str) -> Result<String, String> {
                 .into(),
         );
     }
-    let v = super::rules::validate_rules(r, filter_engine::ListFormat::Abp, false, false);
+    let v = super::rules::validate_rules(
+        r,
+        filter_engine::ListFormat::Abp,
+        false,
+        false,
+        Some(policy),
+    );
     match v.lines.as_slice() {
         [l] if l.outcome == "accepted" || l.outcome == "translated" => Ok(lower_host(r)),
         [l] => Err(l
@@ -1163,7 +1172,11 @@ fn specific_compound(part: &str) -> bool {
     has_id_class || has_valued_attr
 }
 
-fn check_ext_cosmetic(r: &str, c: &filter_engine::formats::Cosmetic<'_>) -> Result<String, String> {
+fn check_ext_cosmetic(
+    r: &str,
+    c: &filter_engine::formats::Cosmetic<'_>,
+    policy: &filter_engine::ScriptletPolicy,
+) -> Result<String, String> {
     if r.len() > COSMETIC_MAX {
         return Err("A cosmetic rule is limited to 1 KB".into());
     }
@@ -1198,7 +1211,13 @@ fn check_ext_cosmetic(r: &str, c: &filter_engine::formats::Cosmetic<'_>) -> Resu
         }
     }
     let rule = format!("{}##{sel}", domains.to_ascii_lowercase());
-    let v = super::rules::validate_rules(&rule, filter_engine::ListFormat::Abp, false, false);
+    let v = super::rules::validate_rules(
+        &rule,
+        filter_engine::ListFormat::Abp,
+        false,
+        false,
+        Some(policy),
+    );
     match v.lines.as_slice() {
         [l] if l.outcome == "accepted" => Ok(rule),
         [l] => Err(l
@@ -1290,7 +1309,8 @@ pub async fn post_rule(
         _ => return Err(ApiError::ValidationError("op must be add or remove".into())),
     };
     // Removing is held to the same rules: only a line the extension could have added can go.
-    let rule = check_ext_rule(&req.rule).map_err(ApiError::ValidationError)?;
+    let policy = state.shared_engine.scriptlet_policy();
+    let rule = check_ext_rule(&req.rule, &policy).map_err(ApiError::ValidationError)?;
     let (st, r) = (state.clone(), rule.clone());
     let (count, changed) = blocking(move || {
         let _g = RULES_LOCK.lock();
@@ -1437,9 +1457,21 @@ pub async fn get_rules(
 
 #[cfg(test)]
 mod tests {
+    /// `check_ext_rule` under the policy of a library with no scriptlets.
+    pub(super) fn ok(rule: &str) -> Result<String, String> {
+        super::check_ext_rule(rule, &filter_engine::ScriptletPolicy::default())
+    }
+
+    #[test]
+    fn scriptlet_rules_are_refused_whatever_the_policy() {
+        for r in ["example.com##+js(abort-on-read, x)", "example.com#@#+js()"] {
+            assert!(ok(r).is_err(), "{r}");
+        }
+    }
+
     #[test]
     fn ext_rule_allowlist() {
-        use super::check_ext_rule as ok;
+        use super::tests::ok;
         // Site-scoped blocks and allows.
         for good in [
             "||ads.example.com^",
@@ -1510,24 +1542,18 @@ mod tests {
 
     #[test]
     fn ext_rule_host_lowercased() {
-        assert_eq!(
-            super::check_ext_rule("||Example.COM^").unwrap(),
-            "||example.com^"
-        );
+        assert_eq!(ok("||Example.COM^").unwrap(), "||example.com^");
         // Add and remove both go through this, so the case never matters.
+        assert_eq!(ok("||Example.com^").unwrap(), ok("||example.com^").unwrap());
         assert_eq!(
-            super::check_ext_rule("||Example.com^").unwrap(),
-            super::check_ext_rule("||example.com^").unwrap()
-        );
-        assert_eq!(
-            super::check_ext_rule("|https://Example.com/A|").unwrap(),
+            ok("|https://Example.com/A|").unwrap(),
             "|https://example.com/A|"
         );
     }
 
     #[test]
     fn ext_cosmetic_rules() {
-        use super::check_ext_rule as ok;
+        use super::tests::ok;
         for good in [
             "example.com##.ad-banner",
             "example.com,example.org###sidebar",

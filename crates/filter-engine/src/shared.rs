@@ -533,6 +533,12 @@ impl SharedEngine {
         ExtScriptlet::of(&js)
     }
 
+    /// What the loaded library lets lists run (see [`ScriptletPolicy`]); the same policy the
+    /// builds and the extended-rule path apply.
+    pub fn scriptlet_policy(&self) -> Arc<ScriptletPolicy> {
+        self.policy.load_full()
+    }
+
     /// Serve `library` (the list service's, for the engines of list sets): the code `+js()`
     /// resolves from, and the policy that decides what runs. No rebuild: call it together with
     /// installing rules compiled under that same library, never before.

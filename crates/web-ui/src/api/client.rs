@@ -177,9 +177,14 @@ pub fn current_profile() -> String {
 /// Append `profile=<id>` to a path that operates on one profile. Other paths and the default
 /// profile (`0`) are left alone.
 pub fn scope_to_profile(path: &str, profile: &str) -> String {
-    let scoped = ["/userscripts", "/policy", "/rules/site-exceptions"]
-        .iter()
-        .any(|p| path.starts_with(p));
+    let scoped = [
+        "/userscripts",
+        "/policy",
+        "/rules/site-exceptions",
+        "/my-rules",
+    ]
+    .iter()
+    .any(|p| path.starts_with(p));
     if !scoped || profile == "0" || profile.is_empty() {
         return path.to_string();
     }
@@ -208,6 +213,8 @@ const REFRESH_FAIL_TTL_MS: f64 = 5000.0;
 #[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
+    /// A profile fixed at construction; none follows the navbar's selection.
+    profile: Option<String>,
 }
 
 impl Default for ApiClient {
@@ -221,21 +228,34 @@ impl ApiClient {
     pub fn new() -> Self {
         Self {
             base_url: api_base_url(),
+            profile: None,
+        }
+    }
+
+    /// A client whose profile-scoped calls all go to `profile`, whatever the navbar selects later.
+    pub fn for_profile(profile: &str) -> Self {
+        Self {
+            profile: Some(profile.to_string()),
+            ..Self::new()
         }
     }
 
     /// Create a client with a custom base URL
     pub fn with_base_url(base_url: String) -> Self {
-        Self { base_url }
+        Self {
+            base_url,
+            profile: None,
+        }
     }
 
     /// Build a full URL from a path
     fn url(&self, path: &str) -> String {
+        let profile = self.profile.clone().unwrap_or_else(current_profile);
         format!(
             "{}{}{}",
             self.base_url,
             API_PREFIX,
-            scope_to_profile(path, &current_profile())
+            scope_to_profile(path, &profile)
         )
     }
 
@@ -488,7 +508,8 @@ impl ApiClient {
                 let text = error_message(&response.text().await.unwrap_or_default());
                 Err(ApiError::NotFound(text))
             }
-            422 => {
+            // Too many of something (the switches' site limit): the server's message and code.
+            413 | 422 => {
                 let text = error_message(&response.text().await.unwrap_or_default());
                 Err(ApiError::Validation(text))
             }
@@ -539,6 +560,18 @@ mod profile_scope_tests {
         assert_eq!(
             scope_to_profile("/rules/site-exceptions/a.com", "3"),
             "/rules/site-exceptions/a.com?profile=3"
+        );
+        assert_eq!(
+            scope_to_profile("/my-rules/switches", "3"),
+            "/my-rules/switches?profile=3"
+        );
+        assert_eq!(
+            scope_to_profile("/my-rules/switches/site/%2A/no-popups", "3"),
+            "/my-rules/switches/site/%2A/no-popups?profile=3"
+        );
+        assert_eq!(
+            scope_to_profile("/my-rules/switches", "0"),
+            "/my-rules/switches"
         );
         assert_eq!(scope_to_profile("/userscripts", "0"), "/userscripts");
         assert_eq!(scope_to_profile("/lists", "3"), "/lists");

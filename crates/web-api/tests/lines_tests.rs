@@ -727,3 +727,93 @@ async fn url_test_names_the_list_only_for_lists_read_and_reports_protection_off(
         (false.into(), true.into())
     );
 }
+
+const SCRIPTLETS: &str = "! Title: scriptlets\n\
+    a.test##+js(trusted-set-cookie, a, b)\n\
+    b.test##+js(no-such-scriptlet-xyz)\n\
+    c.test##+js(set-constant, x, true)\n\
+    d.test##.banner\n";
+
+/// `##+js()` rules the build leaves out are reported, counted on the list row (folded into the
+/// "need Trusted" figure), and not shown as applied in the viewer; a trusted list applies what
+/// the library has.
+#[tokio::test]
+async fn scriptlet_rules_the_build_leaves_out_are_counted_and_shown_as_such() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    let lib = filter_engine::merge_resources_json(
+        filter_engine::BUNDLED_RESOURCES_JSON,
+        filter_engine::BUNDLED_REDIRECTS_JSON,
+    )
+    .unwrap();
+    ctx.state
+        .shared_engine
+        .set_resources_from_json(&lib)
+        .unwrap();
+    add(&ctx, "u", SCRIPTLETS, true).await;
+    // other hosts, so the second list is not a duplicate of the first
+    add(&ctx, "t", &SCRIPTLETS.replace(".test", ".example"), true).await;
+    ctx.state
+        .filter_store
+        .update_list("t", |l| l.trusted = true)
+        .unwrap();
+    ctx.state.list_service.reload_now().await;
+
+    // untrusted: one waits on Trusted, one is missing from the library
+    let rep: Value = admin.get("/api/v1/lists/u/report").await.json();
+    assert_eq!(rep["scriptlet_needs_trust"], 1, "{rep}");
+    assert_eq!(
+        rep["scriptlet_needs_trust_names"],
+        json!(["trusted-set-cookie"])
+    );
+    assert_eq!(rep["scriptlet_missing"], 1);
+    assert_eq!(
+        rep["scriptlet_missing_names"],
+        json!(["no-such-scriptlet-xyz"])
+    );
+    assert_eq!(rep["ext_needs_trust"], 0, "a different figure");
+    let row: Value = admin.get("/api/v1/lists/u").await.json();
+    assert_eq!(row["needs_trust_count"], 1, "folded into the row's figure");
+    assert_eq!(row["scriptlet_missing_count"], 1);
+    assert_eq!(
+        row["scriptlet_missing_names"],
+        json!(["no-such-scriptlet-xyz"])
+    );
+
+    let lines: Value = admin.get("/api/v1/lists/u/lines?limit=50").await.json();
+    let by_line = |n: u64| -> Value {
+        lines["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["line"] == n)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(by_line(2)["status"], "extended");
+    assert_eq!(by_line(2)["state"], "needs_trust");
+    assert_eq!(by_line(3)["state"], "unsupported");
+    assert_eq!(by_line(3)["reason"], "scriptlet not in the loaded library");
+    assert_eq!(by_line(4)["status"], "cosmetic");
+    assert_eq!(by_line(5)["status"], "cosmetic");
+    assert_eq!(
+        lines["counts"]["needs_trust"], 1,
+        "the viewer's waiting line"
+    );
+    assert_eq!(lines["counts"]["issues"], 2);
+    assert_eq!(lines["counts"]["applied"], 2);
+
+    // trusted: the same rule runs
+    let t: Value = admin.get("/api/v1/lists/t/lines?limit=50").await.json();
+    assert_eq!(t["counts"]["needs_trust"], 0);
+    let l2 = t["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["line"] == 2)
+        .unwrap();
+    assert_eq!(l2["status"], "cosmetic");
+    let row: Value = admin.get("/api/v1/lists/t").await.json();
+    assert_eq!(row["needs_trust_count"], 0);
+    assert_eq!(row["scriptlet_missing_count"], 1);
+}

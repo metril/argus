@@ -504,6 +504,7 @@ impl ListService {
         let store = ListStore::open(&cfg.data_dir)?;
         store.migrate_profiles()?;
         store.migrate_trust()?;
+        store.backfill_report_figures()?;
         let guard = Arc::new(
             NetPolicy::control_plane(&cfg.allowed_fetch_destinations)
                 .map_err(|e| Error::Other(e.to_string()))?,
@@ -987,10 +988,17 @@ impl ListService {
                 let (rc, dc) = list_counts(report);
                 let (attention, redundant) = (report.attention, report.redundant);
                 let invalid = report.error_count + report.rejected + report.ext_invalid;
-                let needs_trust = report.ext_needs_trust;
+                // Extended rules and scriptlet rules that wait on the list being Trusted.
+                let needs_trust = report.ext_needs_trust + report.scriptlet_needs_trust;
+                let (missing, missing_names) = (
+                    report.scriptlet_missing,
+                    report.scriptlet_missing_names.clone(),
+                );
                 let _ = self.store.update_list(id, |l| {
                     l.report_invalid = Some(invalid);
                     l.report_needs_trust = Some(needs_trust);
+                    l.report_scriptlet_missing = Some(missing);
+                    l.report_scriptlet_missing_names = missing_names;
                     l.rule_count = rc;
                     l.duplicate_count = Some(dc);
                     l.report_attention = attention;

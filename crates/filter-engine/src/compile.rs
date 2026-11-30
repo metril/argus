@@ -178,7 +178,7 @@ fn push_distinct(names: &mut Vec<String>, n: String) {
 /// The scriptlet an engine `##+js(name, ...)` rule names and what the policy says it can do in a
 /// list with `permissions`, when that is not "runs". Exceptions never inject, so they are not
 /// checked.
-fn scriptlet_verdict(
+pub(crate) fn scriptlet_verdict(
     f: &CosmeticFilter,
     policy: &ScriptletPolicy,
     permissions: PermissionMask,

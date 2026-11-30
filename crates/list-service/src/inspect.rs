@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use filter_engine::inspect::{classify_list, Classified, ExtState, ExtVerdict, Live};
-use filter_engine::{ExtRule, ListFormat, ListInput, Origin};
+use filter_engine::inspect::{classify_list_with, Classified, ExtState, ExtVerdict, Live};
+use filter_engine::{ExtRule, ListFormat, ListInput, Origin, ScriptletPolicy};
 use parking_lot::Mutex;
 
 use crate::persist;
@@ -64,9 +64,16 @@ pub fn judge_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
         .collect()
 }
 
-/// Classify `text` as a list of its own that is not part of any build.
-pub fn classify_text(text: &str, format: ListFormat, allowlist: bool, trusted: bool) -> Classified {
-    classify_list(
+/// Classify `text` as a list of its own that is not part of any build, under the scriptlet
+/// `policy` of the loaded library (none: every scriptlet rule counts as applied).
+pub fn classify_text(
+    text: &str,
+    format: ListFormat,
+    allowlist: bool,
+    trusted: bool,
+    policy: Option<&ScriptletPolicy>,
+) -> Classified {
+    classify_list_with(
         &ListInput {
             id: "text".into(),
             content: text.to_string(),
@@ -78,6 +85,7 @@ pub fn classify_text(text: &str, format: ListFormat, allowlist: bool, trusted: b
         },
         None,
         &judge_ext,
+        policy,
     )
 }
 
@@ -95,6 +103,8 @@ pub struct CacheKey {
     pub trusted: bool,
     /// Preprocessor origin of the list's URL.
     pub origin: Origin,
+    /// [`ScriptletPolicy::digest`] of the library the verdicts were judged under.
+    pub policy: u64,
 }
 
 struct Slot {
@@ -257,6 +267,9 @@ impl ListService {
             return Ok(None);
         };
         for _ in 0..3 {
+            // The library the scope's rules were compiled under decides which scriptlet rules
+            // act; a new library is a new judgement.
+            let policy = engine.scriptlet_policy();
             let generation = engine.generation();
             let installed_ok = match &set_key {
                 None => self.installed.lock().get(id).is_some_and(|i| {
@@ -278,6 +291,7 @@ impl ListService {
                 allowlist,
                 trusted,
                 origin,
+                policy: policy.digest(),
             };
             if let Some(hit) = self.class_cache.get(&key) {
                 return Ok(Some((hit, key.generation)));
@@ -299,12 +313,13 @@ impl ListService {
             };
             let pool = self.build_pool();
             let gen2 = generation.clone();
+            let policy2 = policy.clone();
             let done = tokio::task::spawn_blocking(move || {
                 let live = in_build.then(|| Live {
                     origins: &gen2.origins,
                     domains: &gen2.domains,
                 });
-                pool.install(|| classify_list(&input, live, &judge_ext))
+                pool.install(|| classify_list_with(&input, live, &judge_ext, Some(&policy2)))
             })
             .await
             .map_err(|e| crate::Error::Other(format!("classify task failed: {e}")))?;
@@ -329,6 +344,7 @@ impl ListService {
         rules: String,
     ) -> Result<(Arc<Classified>, u64)> {
         let digest = persist::content_digest(&rules, std::iter::empty());
+        let policy = self.engine.scriptlet_policy();
         let key = CacheKey {
             id: format!("\0rules:{}", &digest[..16]),
             digest: digest.clone(),
@@ -338,6 +354,7 @@ impl ListService {
             allowlist: false,
             trusted: true,
             origin: Origin::Ubo,
+            policy: policy.digest(),
         };
         if let Some(hit) = self.class_cache.get(&key) {
             return Ok((hit, 0));
@@ -355,7 +372,7 @@ impl ListService {
         };
         let pool = self.build_pool();
         let mut done = tokio::task::spawn_blocking(move || {
-            pool.install(|| classify_list(&input, None, &judge_ext))
+            pool.install(|| classify_list_with(&input, None, &judge_ext, Some(&policy)))
         })
         .await
         .map_err(|e| crate::Error::Other(format!("classify task failed: {e}")))?;
@@ -767,7 +784,13 @@ mod tests {
     }
 
     fn cached(bytes_of: &str) -> Arc<Classified> {
-        Arc::new(classify_text(bytes_of, ListFormat::Auto, false, false))
+        Arc::new(classify_text(
+            bytes_of,
+            ListFormat::Auto,
+            false,
+            false,
+            None,
+        ))
     }
 
     fn key(id: &str) -> CacheKey {
@@ -780,6 +803,7 @@ mod tests {
             allowlist: false,
             trusted: false,
             origin: Origin::Ubo,
+            policy: 0,
         }
     }
 

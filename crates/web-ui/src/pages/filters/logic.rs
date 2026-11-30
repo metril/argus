@@ -79,13 +79,18 @@ pub struct CountText {
     pub main: String,
     pub invalid: Option<String>,
     pub needs_trust: Option<String>,
+    /// "2 scriptlets missing (e.g. a, b)".
+    pub scriptlets: Option<String>,
 }
 
 impl CountText {
     #[cfg(test)]
     pub fn plain(&self) -> String {
         let mut s = self.main.clone();
-        for x in [&self.invalid, &self.needs_trust].into_iter().flatten() {
+        for x in [&self.invalid, &self.needs_trust, &self.scriptlets]
+            .into_iter()
+            .flatten()
+        {
             s.push_str(" \u{b7} ");
             s.push_str(x);
         }
@@ -121,7 +126,21 @@ pub fn count_text(f: &FilterList) -> CountText {
             .then(|| format!("{} invalid", format_number(f.invalid_count as u64))),
         needs_trust: (f.needs_trust_count > 0)
             .then(|| format!("{} need Trusted", format_number(f.needs_trust_count as u64))),
+        scriptlets: scriptlets_missing_text(f),
     }
+}
+
+/// "3 scriptlets missing (e.g. a, b)": `##+js()` rules naming a scriptlet the loaded library
+/// lacks, with the first few names.
+pub fn scriptlets_missing_text(f: &FilterList) -> Option<String> {
+    let n = f.scriptlet_missing_count;
+    (n > 0).then(|| {
+        let mut s = format!("{} missing", count_noun(n, "scriptlet", "scriptlets"));
+        if !f.scriptlet_missing_names.is_empty() {
+            s.push_str(&format!(" (e.g. {})", f.scriptlet_missing_names.join(", ")));
+        }
+        s
+    })
 }
 
 /// What removing a list stops, shown in the row while Remove is armed.
@@ -550,6 +569,9 @@ pub fn unsupported_text(rule: &str, reason: &str) -> String {
     }
     if low.contains("host-only exception") {
         return "An AdGuard host-only exception that Argus does not need.".into();
+    }
+    if low.contains("scriptlet not in the loaded library") {
+        return "The scriptlet is not in the loaded library, so nothing runs.".into();
     }
     if let Some(o) = option_in_reason(rule, r) {
         return format!("Argus does not support the {o} option.");
@@ -1257,6 +1279,8 @@ mod tests {
             redundant: false,
             invalid_count: 0,
             needs_trust_count: 0,
+            scriptlet_missing_count: 0,
+            scriptlet_missing_names: Vec::new(),
         }
     }
 
@@ -1300,6 +1324,25 @@ mod tests {
         assert_eq!(
             t.plain(),
             "61,204 applied \u{b7} 24 invalid \u{b7} 1 need Trusted"
+        );
+        // scriptlets the library lacks, with the first names; none, no text
+        let mut sc = list("s");
+        assert_eq!(count_text(&sc).scriptlets, None);
+        sc.scriptlet_missing_count = 1;
+        assert_eq!(
+            count_text(&sc).scriptlets.as_deref(),
+            Some("1 scriptlet missing")
+        );
+        sc.scriptlet_missing_count = 1204;
+        sc.scriptlet_missing_names = vec!["a".into(), "b".into()];
+        assert_eq!(
+            count_text(&sc).scriptlets.as_deref(),
+            Some("1,204 scriptlets missing (e.g. a, b)")
+        );
+        sc.needs_trust_count = 2;
+        assert_eq!(
+            count_text(&sc).plain(),
+            "61,204 applied \u{b7} 2 need Trusted \u{b7} 1,204 scriptlets missing (e.g. a, b)"
         );
         let mut off = list("c");
         off.enabled = false;
@@ -1493,6 +1536,44 @@ mod tests {
             reason: reason.map(str::to_string),
             ..rl("extended", rule)
         }
+    }
+
+    /// A `##+js()` rule the build leaves out reads as waiting on Trusted, or as unsupported with
+    /// the library as the reason; it never reads as applied.
+    #[test]
+    fn scriptlet_rules_left_out_are_not_shown_as_applied() {
+        let waits = verdict(
+            &ext(
+                "a.test##+js(trusted-set-cookie, a, b)",
+                "scriptlet",
+                "needs_trust",
+                Some("the list is not trusted"),
+            ),
+            false,
+            "",
+        );
+        assert_eq!(
+            (waits.pill, waits.text.as_str()),
+            ("Needs Trusted", "Turn on Trusted to apply this rule.")
+        );
+        assert_eq!(pill_kind(waits.pill), "warn");
+        let missing = verdict(
+            &ext(
+                "a.test##+js(nope)",
+                "scriptlet",
+                "unsupported",
+                Some("scriptlet not in the loaded library"),
+            ),
+            false,
+            "",
+        );
+        assert_eq!(
+            (missing.pill, missing.text.as_str()),
+            (
+                "Unsupported",
+                "The scriptlet is not in the loaded library, so nothing runs."
+            )
+        );
     }
 
     #[test]

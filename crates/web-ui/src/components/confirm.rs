@@ -164,7 +164,8 @@ pub fn ConfirmButton(
         });
     });
     let focus_out = move |ev: web_sys::FocusEvent| {
-        if armed.get_untracked() && !in_pair(ev.related_target()) {
+        // Removing the row that holds the button moves focus out of it after its signal is gone.
+        if armed.try_get_untracked().unwrap_or(false) && !in_pair(ev.related_target()) {
             apply(Ev::FocusLeft);
         }
     };

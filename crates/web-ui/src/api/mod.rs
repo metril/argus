@@ -9,6 +9,7 @@ pub mod logs;
 pub mod policy;
 pub mod profiles;
 pub mod proxy;
+pub mod switches;
 pub mod tokens;
 pub mod traffic;
 pub mod users;

@@ -98,6 +98,7 @@ pub fn api_router() -> OpenApiRouter<Arc<AppState>> {
             rules::delete_site_exception
         ))
         // per-site switches ("My rules")
+        .routes(routes!(switches::get_switch_table))
         .routes(routes!(switches::get_site_switches))
         .routes(routes!(
             switches::put_site_switch,

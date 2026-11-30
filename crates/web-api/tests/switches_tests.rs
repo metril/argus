@@ -521,3 +521,118 @@ async fn no_popups_reports_when_it_is_inert() {
     assert!(reason.contains("Close pop-ups"), "{reason}");
     assert!(state(&v, "no-scripting").get("inert").is_none());
 }
+
+const TABLE: &str = "/api/v1/my-rules/switches";
+
+/// The list endpoint: sorted (`*`, then host, then uBO's switch order), per profile, `rules:read`
+/// only, empty for a profile with no table, and the reserved scope is not listed.
+#[tokio::test]
+async fn list_endpoint_sorted_scoped_and_empty() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    // a profile that never had a switch: an empty table, not an error
+    let p1 = admin
+        .post("/api/v1/profiles")
+        .json(&json!({"name": "One"}))
+        .await
+        .json::<Value>()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v: Value = admin.get(&format!("{TABLE}?profile={p1}")).await.json();
+    assert_eq!(v["entries"], json!([]));
+    assert_eq!(v["large_media_kib"], 50);
+    assert_eq!(v["max_sites"], 4096);
+
+    let text = "no-scripting: b.test true\nno-popups: b.test false\nno-popups: * true\n\
+                no-remote-fonts: a.test true\nno-popups: behind-the-scene false\n\
+                no-scripting: 192.168 true\n";
+    admin
+        .put(&format!("{T}?profile={p1}"))
+        .json(&json!({"text": text, "mode": "replace"}))
+        .await
+        .assert_status_ok();
+    let v: Value = admin.get(&format!("{TABLE}?profile={p1}")).await.json();
+    let got: Vec<(String, String, bool)> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["host"].as_str().unwrap().into(),
+                e["switch"].as_str().unwrap().into(),
+                e["on"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    let want = [
+        ("*", "no-popups", true),
+        ("192.168", "no-scripting", true),
+        ("a.test", "no-remote-fonts", true),
+        ("b.test", "no-popups", false),
+        ("b.test", "no-scripting", true),
+    ]
+    .map(|(h, s, o)| (h.to_string(), s.to_string(), o));
+    assert_eq!(got, want, "{v}");
+    // the default profile is separate
+    assert_eq!(admin.get(TABLE).await.json::<Value>()["entries"], json!([]));
+
+    // the threshold travels with the table
+    admin
+        .put(&format!("{SET}?profile={p1}"))
+        .json(&json!({"large_media_kib": 7}))
+        .await
+        .assert_status_ok();
+    let v: Value = admin.get(&format!("{TABLE}?profile={p1}")).await.json();
+    assert_eq!(v["large_media_kib"], 7);
+
+    // scope: rules:read lists; rules:site alone does not; a token fenced to another profile gets 403
+    let ro = token(&admin, &["rules:read"], None).await;
+    ctx.bearer("GET", TABLE, &ro).await.assert_status_ok();
+    let site = token(&admin, &["rules:site"], None).await;
+    ctx.bearer("GET", TABLE, &site)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    let fenced = token(&admin, &["rules:read"], Some(&[p1.as_str()])).await;
+    ctx.bearer("GET", &format!("{TABLE}?profile={p1}"), &fenced)
+        .await
+        .assert_status_ok();
+    ctx.bearer("GET", TABLE, &fenced)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    admin
+        .get(&format!("{TABLE}?profile=424242"))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+}
+
+/// The dashboard writes `*` percent-encoded (`%2A`) in the path, as the other site paths are;
+/// it names the same entry as a literal `*`, and shows up first in the list.
+#[tokio::test]
+async fn star_entry_in_the_path_may_be_percent_encoded() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    admin
+        .put(&format!("{S}/b.test/no-scripting"))
+        .json(&json!({"on": true}))
+        .await
+        .assert_status_ok();
+    let r = admin
+        .put(&format!("{S}/%2A/no-popups"))
+        .json(&json!({"on": true}))
+        .await;
+    r.assert_status_ok();
+    assert_eq!(r.json::<Value>()["site"], "*");
+    let v: Value = admin.get(TABLE).await.json();
+    assert_eq!(
+        v["entries"][0],
+        json!({"host": "*", "switch": "no-popups", "on": true})
+    );
+    assert_eq!(v["entries"].as_array().unwrap().len(), 2);
+    admin
+        .delete(&format!("{S}/*/no-popups"))
+        .await
+        .assert_status_ok();
+    let v: Value = admin.get(TABLE).await.json();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 1);
+}

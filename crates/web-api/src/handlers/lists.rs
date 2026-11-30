@@ -26,7 +26,8 @@ use crate::state::{blocking, AppState};
 fn filter_list_response(state: &AppState, list: &filter_engine::FilterList) -> FilterListResponse {
     let status = state.filter_store.get_status(&list.id).unwrap_or_default();
     let attention = needs_attention(list, status.last_error.is_some()) || list.report_attention;
-    let (invalid_count, needs_trust_count) = report_figures(state, list);
+    let (invalid_count, needs_trust_count, scriptlet_missing_count, scriptlet_missing_names) =
+        report_figures(list);
     FilterListResponse {
         id: list.id.clone(),
         name: list.name.clone(),
@@ -44,25 +45,22 @@ fn filter_list_response(state: &AppState, list: &filter_engine::FilterList) -> F
         redundant: list.redundant,
         invalid_count,
         needs_trust_count,
+        scriptlet_missing_count,
+        scriptlet_missing_names,
     }
 }
 
-/// `(invalid, needs trust)` of a list from its last build: recorded on the list by the build, or
-/// (for a list last built before it was recorded) read once from the stored report.
-fn report_figures(state: &AppState, list: &filter_engine::FilterList) -> (usize, usize) {
-    if let (Some(i), Some(t)) = (list.report_invalid, list.report_needs_trust) {
-        return (i, t);
-    }
-    state
-        .list_service
-        .report(&list.id)
-        .map(|r| {
-            (
-                r.error_count + r.rejected + r.ext_invalid,
-                r.ext_needs_trust,
-            )
-        })
-        .unwrap_or((0, 0))
+/// What the last build made of a list: lines it could not use, rules waiting on the list being
+/// trusted (extended and scriptlet rules), scriptlet rules the library lacks and their names.
+/// Recorded on the list by the build; lists last built before that was recorded are backfilled
+/// from the stored report when the store opens, so a read never opens the report.
+fn report_figures(list: &filter_engine::FilterList) -> (usize, usize, usize, Vec<String>) {
+    (
+        list.report_invalid.unwrap_or_default(),
+        list.report_needs_trust.unwrap_or_default(),
+        list.report_scriptlet_missing.unwrap_or_default(),
+        list.report_scriptlet_missing_names.clone(),
+    )
 }
 
 /// A fetch error, or an enabled list that was never fetched / is over 7 days old. (The caller
@@ -558,6 +556,10 @@ pub(crate) fn report_dto(
         ext_unsupported: r.ext_unsupported,
         ext_invalid: r.ext_invalid,
         ext_needs_trust: r.ext_needs_trust,
+        scriptlet_missing: r.scriptlet_missing,
+        scriptlet_missing_names: r.scriptlet_missing_names.clone(),
+        scriptlet_needs_trust: r.scriptlet_needs_trust,
+        scriptlet_needs_trust_names: r.scriptlet_needs_trust_names.clone(),
         ext_states: r.ext_states.clone(),
         skipped: r.skipped,
         deduped: r.duplicates,

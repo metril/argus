@@ -35,7 +35,7 @@ const CATALOGUE_SEEDED_KEY: &str = "catalogue_seeded";
 /// META keys of the removed Strict / default blocking profiles.
 const OLD_PROFILE_KEYS: [&str; 2] = ["default_offered", "strict_profile"];
 /// Report key for the custom rules (not a list id: list ids cannot contain NUL).
-pub const CUSTOM_REPORT_ID: &str = "\0custom";
+pub const CUSTOM_REPORT_ID: &str = filter_engine::origins::CUSTOM_BUILD_ID;
 
 /// Fetch outcome of a list, surfaced through the filters API.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -105,6 +105,9 @@ impl ListStore {
             blobs,
             blob_lock: Mutex::new(()),
         };
+        if let Err(e) = store.drop_reserved_ids() {
+            warn!("dropping lists with a reserved id failed: {e}");
+        }
         if let Err(e) = store.gc_blobs() {
             warn!("blob garbage collection failed: {e}");
         }
@@ -117,6 +120,22 @@ impl ListStore {
 
     fn rtx<T>(&self, f: impl FnOnce(&ReadTransaction) -> Result<T>) -> Result<T> {
         self.db.read(f)
+    }
+
+    /// Remove stored lists whose id is one the build gives to the user's own rules (`\0custom`,
+    /// `\0overlay`; storable through a JSON `\u0000` before ids were validated): the build would
+    /// take such a list's text for the user's own. The list can be added again under a valid id.
+    fn drop_reserved_ids(&self) -> Result<()> {
+        for l in self.get_all()? {
+            if filter_engine::origins::is_user_source(&l.id) {
+                warn!(
+                    "Dropped the stored list {:?} ({}): its id is reserved for the user's own rules",
+                    l.name, l.url
+                );
+                self.remove(&l.id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Open the store in `data_dir`.
@@ -527,6 +546,33 @@ impl ListStore {
         Ok(removed)
     }
 
+    /// Copy the stored report's figures (invalid lines, rules waiting on trust, missing scriptlets)
+    /// onto every list that was last built before the build recorded them, so a list read never
+    /// has to open the report. Lists with no report stay as they are. Returns how many changed.
+    pub fn backfill_report_figures(&self) -> Result<usize> {
+        let mut n = 0;
+        for l in self.get_all()? {
+            if l.report_invalid.is_some()
+                && l.report_needs_trust.is_some()
+                && l.report_scriptlet_missing.is_some()
+            {
+                continue;
+            }
+            // A report that cannot be read is skipped: it must not stop the service opening.
+            let Some(r) = self.get_report(&l.id).ok().flatten() else {
+                continue;
+            };
+            let done = self.update_list(&l.id, |l| {
+                l.report_invalid = Some(r.error_count + r.rejected + r.ext_invalid);
+                l.report_needs_trust = Some(r.ext_needs_trust + r.scriptlet_needs_trust);
+                l.report_scriptlet_missing = Some(r.scriptlet_missing);
+                l.report_scriptlet_missing_names = r.scriptlet_missing_names.clone();
+            })?;
+            n += usize::from(done);
+        }
+        Ok(n)
+    }
+
     /// One-time migration: mark installed lists trusted when they are a known uBlock Origin or
     /// AdGuard Base list (by URL). Returns how many were changed; later runs are no-ops.
     pub fn migrate_trust(&self) -> Result<usize> {
@@ -632,6 +678,40 @@ mod tests {
     }
 
     #[test]
+    fn backfill_copies_report_figures_once() {
+        let (store, _d) = temp_store();
+        let list = FilterList::new("l1".into(), "L".into(), "https://e/x.txt".into());
+        store.upsert(&list).unwrap();
+        store
+            .upsert(&FilterList::new(
+                "l2".into(),
+                "M".into(),
+                "https://e/y.txt".into(),
+            ))
+            .unwrap();
+        let r = filter_engine::ListReport {
+            error_count: 1,
+            rejected: 2,
+            ext_invalid: 3,
+            ext_needs_trust: 4,
+            scriptlet_needs_trust: 5,
+            scriptlet_missing: 6,
+            scriptlet_missing_names: vec!["a".into()],
+            ..Default::default()
+        };
+        store.set_report("l1", &r).unwrap();
+        // l2 has no report: untouched.
+        assert_eq!(store.backfill_report_figures().unwrap(), 1);
+        let l = store.get("l1").unwrap().unwrap();
+        assert_eq!(l.report_invalid, Some(6));
+        assert_eq!(l.report_needs_trust, Some(9));
+        assert_eq!(l.report_scriptlet_missing, Some(6));
+        assert_eq!(l.report_scriptlet_missing_names, vec!["a".to_string()]);
+        assert_eq!(store.get("l2").unwrap().unwrap().report_invalid, None);
+        assert_eq!(store.backfill_report_figures().unwrap(), 0);
+    }
+
+    #[test]
     fn upsert_get_remove_roundtrip() {
         let (store, _d) = temp_store();
         let list = FilterList::new("l1".into(), "List One".into(), "https://e/x.txt".into());
@@ -644,6 +724,39 @@ mod tests {
         assert!(!store.exists("l1").unwrap());
         assert!(!store.remove("l1").unwrap());
         assert!(!store.set_enabled("l1", true).unwrap());
+    }
+
+    /// A list stored under an id the build gives to the user's own rules is dropped when the
+    /// store opens, so its text never counts as the user's; the custom rules and the other
+    /// lists stay.
+    #[test]
+    fn lists_with_a_reserved_id_are_dropped_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = ListStore::new(dir.path()).unwrap();
+            for id in ["\0custom", "\0overlay", "fine"] {
+                store
+                    .upsert(&FilterList::new(
+                        id.into(),
+                        id.into(),
+                        "https://e/x.txt".into(),
+                    ))
+                    .unwrap();
+                store.put_content(id, "||evil.test^\n").unwrap();
+            }
+            store.set_custom_rules("||mine.test^\n").unwrap();
+            assert_eq!(store.get_all().unwrap().len(), 3);
+        }
+        let store = ListStore::new(dir.path()).unwrap();
+        let ids: Vec<String> = store.get_all().unwrap().into_iter().map(|l| l.id).collect();
+        assert_eq!(ids, ["fine"]);
+        assert!(store.get_content("\0custom").unwrap().is_none());
+        assert!(!store.exists("\0overlay").unwrap());
+        assert_eq!(store.get_custom_rules().unwrap(), "||mine.test^\n");
+        // and nothing below the store treats what is left as a user source
+        assert!(ids
+            .iter()
+            .all(|i| !filter_engine::origins::is_user_source(i)));
     }
 
     #[test]
