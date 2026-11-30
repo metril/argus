@@ -1315,6 +1315,7 @@ pub async fn list_ext_rules(
         .map(|&i| {
             let r = &rules[i];
             let st = index.and_then(|x| x.state_of(i));
+            let engine = index.and_then(|x| x.regex_info(i));
             ExtRuleResponse {
                 index: i,
                 kind: r.kind.as_str().into(),
@@ -1323,6 +1324,8 @@ pub async fn list_ext_rules(
                 list: r.list.clone(),
                 state: st.map_or("unknown", |s| s.as_str()).into(),
                 reason: st.and_then(|s| s.reason()).map(str::to_string),
+                regex_engine: engine.map(|(e, _)| e.to_string()),
+                limit_trips: engine.map(|(_, n)| n),
             }
         })
         .collect();

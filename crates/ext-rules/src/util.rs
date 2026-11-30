@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{Budget, JsFlags, JsRegex};
 
 /// Fx-style hasher: fast for short strings and integer keys. Keys are rule-derived; request data
 /// is only ever probed, never inserted, so hash flooding is not a concern.
@@ -99,8 +99,8 @@ fn regex_end(b: &[u8], start: usize) -> Option<usize> {
 
 /// Compile a `/regex/flags` literal (flags: `i`, `s`). `force_ci` makes it case-insensitive
 /// (hostnames). Every failure message contains "unsupported" so callers report the rule as
-/// unsupported: the `regex` crate has no look-around or back-references.
-pub(crate) fn compile_slash_regex(lit: &str, force_ci: bool) -> Result<Regex, String> {
+/// unsupported.
+pub(crate) fn compile_slash_regex(lit: &str, force_ci: bool) -> Result<JsRegex, String> {
     let lit = lit.trim();
     let end = lit
         .starts_with('/')
@@ -115,23 +115,20 @@ pub(crate) fn compile_slash_regex(lit: &str, force_ci: bool) -> Result<Regex, St
     if !flags.bytes().all(|c| matches!(c, b'i' | b's')) {
         return Err(format!("unsupported regex flags `{flags}`"));
     }
-    RegexBuilder::new(src)
-        .case_insensitive(force_ci || flags.contains('i'))
-        .dot_matches_new_line(flags.contains('s'))
-        .size_limit(REGEX_SIZE_LIMIT)
-        .build()
-        .map_err(|e| {
-            let msg = e.to_string();
-            let first = msg.lines().last().unwrap_or("").trim().to_string();
-            let what = if msg.contains("look-around") || msg.contains("backreferences") {
-                "look-around and back-references are not supported"
-            } else if msg.contains("size limit") {
-                "pattern too large"
-            } else {
-                "pattern does not compile"
-            };
-            format!("unsupported regex ({what}): {first}")
-        })
+    JsRegex::new(
+        src,
+        JsFlags::new(REGEX_SIZE_LIMIT)
+            .icase(force_ci || flags.contains('i'))
+            .dotall(flags.contains('s')),
+    )
+    .map_err(|msg| {
+        let first = msg.lines().last().unwrap_or("").trim().to_string();
+        if msg.starts_with("Its regular expression") {
+            format!("unsupported regex: {first}")
+        } else {
+            format!("unsupported regex (pattern does not compile): {first}")
+        }
+    })
 }
 
 /// Split `list` on `sep`, keeping `/regex/flags` items (optionally `~`-prefixed) whole, so a
@@ -184,11 +181,17 @@ pub(crate) fn host_is_or_under(host: &str, d: &str) -> bool {
             && host.as_bytes()[host.len() - d.len() - 1] == b'.')
 }
 
+/// `None`: the regex gave up.
+#[inline(never)]
+fn regex_dom(r: &HostRe, host: &str) -> Option<bool> {
+    r.re.try_match(host, &mut Budget::new())
+}
+
 /// A `/regex/` hostname entry; compared by its source text.
 #[derive(Debug, Clone)]
 pub(crate) struct HostRe {
     src: Box<str>,
-    re: Regex,
+    re: JsRegex,
 }
 
 impl PartialEq for HostRe {
@@ -219,9 +222,10 @@ impl Dom {
             _ => Dom::Suffix(s.into()),
         })
     }
-    fn matches(&self, host: &str) -> bool {
+    #[inline(always)]
+    fn matches_plain(&self, host: &str) -> bool {
         match self {
-            Dom::Regex(r) => r.re.is_match(host),
+            Dom::Regex(r) => regex_dom(r, host).unwrap_or(false),
             Dom::Suffix(d) => host_is_or_under(host, d),
             Dom::Entity(base) => suffixes(host).any(|s| {
                 s.strip_prefix(&**base)
@@ -252,14 +256,55 @@ impl Dom {
 /// positive entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DomainSet {
-    pub include: Vec<Dom>,
-    pub exclude: Vec<Dom>,
+    pub include: Box<[Dom]>,
+    pub exclude: Box<[Dom]>,
+    /// Some entry is a `/regex/` (the only kind that can give up).
+    can_give_up: bool,
+    /// Hash form of a long include-only list, for the rules the budgeted path visits.
+    quick: Option<Box<Quick>>,
+}
+
+/// Longest `domain=` / `to=` list scanned linearly by a budgeted-path rule; longer include-only
+/// lists without a regex are looked up by label suffix instead.
+const QUICK_MIN: usize = 16;
+
+/// An include-only list of plain and `base.*` entries as hash sets: a host matches when one of its
+/// label suffixes is a plain entry, or splits at a dot into a `base` entry and one to three labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Quick {
+    suffix: FxMap<Box<str>, ()>,
+    entity: FxMap<Box<str>, ()>,
+}
+
+impl Quick {
+    fn new(include: &[Dom]) -> Self {
+        let mut q = Quick::default();
+        for d in include {
+            match d {
+                Dom::Suffix(s) => q.suffix.insert(s.clone(), ()),
+                Dom::Entity(b) => q.entity.insert(b.clone(), ()),
+                Dom::Regex(_) => None,
+            };
+        }
+        q
+    }
+
+    fn matches(&self, host: &str) -> bool {
+        suffixes(host).any(|s| {
+            self.suffix.contains_key(s)
+                || (!self.entity.is_empty()
+                    && s.match_indices('.').any(|(p, _)| {
+                        self.entity.contains_key(&s[..p]) && s[p + 1..].split('.').count() <= 3
+                    }))
+        })
+    }
 }
 
 impl DomainSet {
     /// Parse entries separated by `sep`; `Err` on a malformed entry.
     pub fn parse(list: &str, sep: char) -> Result<Self, String> {
         let mut out = DomainSet::default();
+        let (mut include, mut exclude) = (Vec::new(), Vec::new());
         for part in split_items(list, sep) {
             let part = part.trim();
             if part.is_empty() {
@@ -277,24 +322,50 @@ impl DomainSet {
             } else {
                 Dom::parse(name).ok_or_else(|| format!("bad domain `{part}`"))?
             };
+            out.can_give_up |= matches!(&d, Dom::Regex(r) if r.re.is_gated());
             if neg {
-                out.exclude.push(d)
+                exclude.push(d)
             } else {
-                out.include.push(d)
+                include.push(d)
             }
         }
+        if exclude.is_empty()
+            && include.len() >= QUICK_MIN
+            && include.iter().all(|d| !matches!(d, Dom::Regex(_)))
+        {
+            out.quick = Some(Box::new(Quick::new(&include)));
+        }
+        out.include = include.into_boxed_slice();
+        out.exclude = exclude.into_boxed_slice();
         Ok(out)
     }
     pub fn is_unrestricted(&self) -> bool {
         self.include.is_empty() && self.exclude.is_empty()
     }
+    /// Some entry is a regex that needs more than the plain engine (the only kind that can give
+    /// up).
+    pub fn can_give_up(&self) -> bool {
+        self.can_give_up
+    }
+    /// Does the set include `host`? A regex entry that gave up makes the whole set "no match"
+    /// (each call has its own allowance; a caller with a request-wide one uses
+    /// [`Self::matches_cell`]).
     pub fn matches(&self, host: &str) -> bool {
         let mut best: Option<(usize, bool)> = None;
         for (set, inc) in [(&self.include, true), (&self.exclude, false)] {
-            for d in set {
-                let w = d.weight(!inc);
-                if d.matches(host) && best.is_none_or(|(b, _)| w > b) {
-                    best = Some((w, inc));
+            for d in set.iter() {
+                let hit = match d {
+                    Dom::Regex(r) => match regex_dom(r, host) {
+                        Some(h) => h,
+                        None => return false,
+                    },
+                    _ => d.matches_plain(host),
+                };
+                if hit {
+                    let w = d.weight(!inc);
+                    if best.is_none_or(|(b, _)| w > b) {
+                        best = Some((w, inc));
+                    }
                 }
             }
         }
@@ -302,6 +373,65 @@ impl DomainSet {
             Some((_, inc)) => inc,
             None => self.include.is_empty(),
         }
+    }
+    /// [`Self::matches`] for a set that cannot give up (no gated regex entry).
+    #[inline]
+    pub fn matches_plain_set(&self, host: &str) -> bool {
+        let mut best: Option<(usize, bool)> = None;
+        for (set, inc) in [(&self.include, true), (&self.exclude, false)] {
+            for d in set.iter() {
+                if d.matches_plain(host) {
+                    let w = d.weight(!inc);
+                    if best.is_none_or(|(b, _)| w > b) {
+                        best = Some((w, inc));
+                    }
+                }
+            }
+        }
+        match best {
+            Some((_, inc)) => inc,
+            None => self.include.is_empty(),
+        }
+    }
+
+    /// [`Self::matches`] for a caller that keeps its budget in a cell (a give-up reads as "no
+    /// match", for an included regex and for an excluded one alike, because the rule that carries
+    /// the set then counts as absent); sets without a regex entry never touch it.
+    #[inline]
+    pub fn matches_cell(&self, host: &str, budget: &crate::re::SharedBudget) -> bool {
+        if !self.can_give_up {
+            return match &self.quick {
+                Some(q) => q.matches(host),
+                None => self.matches_plain_set(host),
+            };
+        }
+        self.matches_regex(host, &mut crate::re::lock(budget))
+            .unwrap_or(false)
+    }
+
+    #[inline(never)]
+    fn matches_regex(&self, host: &str, budget: &mut Budget) -> Option<bool> {
+        let mut best: Option<(usize, bool)> = None;
+        for (set, inc) in [(&self.include, true), (&self.exclude, false)] {
+            for d in set.iter() {
+                // Only a regex entry can give up; the plain entries (the long lists) take the
+                // same path as in a set without one.
+                let hit = match d {
+                    Dom::Regex(r) => r.re.try_match(host, budget)?,
+                    _ => d.matches_plain(host),
+                };
+                if hit {
+                    let w = d.weight(!inc);
+                    if best.is_none_or(|(b, _)| w > b) {
+                        best = Some((w, inc));
+                    }
+                }
+            }
+        }
+        Some(match best {
+            Some((_, inc)) => inc,
+            None => self.include.is_empty(),
+        })
     }
     /// Host-bucket plan for page-scoped rules: the plain-suffix keys, the entity bases
     /// (`example.*` -> `example`), and whether the rule must also be scanned for every page (it
@@ -348,6 +478,40 @@ mod tests {
     }
 
     #[test]
+    fn a_long_include_list_looks_up_like_the_linear_scan() {
+        let mut list: Vec<String> = (0..20).map(|i| format!("site{i}.example")).collect();
+        list.extend(["mixdrop.*".into(), "a.b.*".into(), "x.co.uk".into()]);
+        let d = DomainSet::parse(&list.join("|"), '|').unwrap();
+        assert!(d.quick.is_some());
+        let budget = std::sync::Mutex::new(Budget::new());
+        for h in [
+            "site3.example",
+            "www.site19.example",
+            "site20.example",
+            "mixdrop.to",
+            "www.mixdrop.co.uk",
+            "mixdrop.a.b.c.d",
+            "xmixdrop.to",
+            "a.b.org",
+            "q.a.b.co.uk",
+            "x.co.uk",
+            "y.x.co.uk",
+            "co.uk",
+            "example",
+            "",
+        ] {
+            assert_eq!(d.matches_cell(h, &budget), d.matches_plain_set(h), "{h}");
+        }
+        // a short list, or one with an exclusion, stays linear
+        assert!(DomainSet::parse("a.com|b.com", '|')
+            .unwrap()
+            .quick
+            .is_none());
+        let with_ex = format!("{}|~a.site0.example", list.join("|"));
+        assert!(DomainSet::parse(&with_ex, '|').unwrap().quick.is_none());
+    }
+
+    #[test]
     fn regex_domains() {
         let d = DomainSet::parse(r"b.com,~/^m\.b\.com$/", ',').unwrap();
         assert!(d.matches("b.com") && d.matches("www.b.com") && !d.matches("m.b.com"));
@@ -358,7 +522,7 @@ mod tests {
         assert!(d.bucket_keys().is_none());
         let d = DomainSet::parse(r"/^a\.(b|c)\.com$/|x.org", '|').unwrap();
         assert!(d.matches("a.c.com") && d.matches("x.org") && !d.matches("a.d.com"));
-        for bad in [r"/(?=x)/", r"/(a)\1/", "/(/", "/x"] {
+        for bad in [r"/(?<=x+)y/", r"/(a)\2/", "/(/", "/x"] {
             let e = DomainSet::parse(bad, ',').unwrap_err();
             assert!(e.contains("unsupported"), "{bad}: {e}");
         }

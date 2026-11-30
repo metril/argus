@@ -7,10 +7,17 @@ authors.workspace = true
 publish.workspace = true
 description = "Pure parser, index and evaluator for extended (uBO/AdGuard) filter rules the network engine cannot run"
 
+[features]
+# Counts regex executions (prefilter / plain / backtracking) for the benchmarks; off by default.
+regex-stats = []
+
 [dependencies]
 filter-engine = { path = "../filter-engine", default-features = false }
 adblock = { workspace = true }
 regex = { workspace = true }
+fancy-regex = { workspace = true }
+regex-syntax = { workspace = true }
+regex-automata = { workspace = true }
 serde = { workspace = true }
 rand = { workspace = true }
 

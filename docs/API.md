@@ -241,7 +241,10 @@ disabled or the password is wrong.
   `DELETE /lists/{id}` and is not added back.
 - `GET /rules/ext?kind=`: paginated read-only listing of handed-off rules, each with its source
   `list` and `state`: `active`, `dropped_untrusted`, `unsupported` (with `reason`), `invalid`,
-  `badfiltered`, `badfilter`, or `unknown` while a rebuild is being installed.
+  `badfiltered`, `badfilter`, or `unknown` while a rebuild is being installed. A rule with a
+  regular expression that uses look-around or a back-reference also carries `regex_engine`
+  (`backtracking`: it runs on a step-limited engine) and `limit_trips`: how often a match was given
+  up at the step limit since the build (each counts as "no match", so the rule does not act).
 - `POST /rules/validate`: `{rules, format?, allowlist?, trusted?}` runs the same classifier as
   `/lists/{id}/lines`, standalone, so each line gets the verdict a build would give it
   (`!#if` branches, duplicates among the lines and trust included): `translated`, `accepted`,

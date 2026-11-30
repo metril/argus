@@ -1307,6 +1307,7 @@ impl ProxyServer {
         });
 
         self.control.traffic.spawn_folder();
+        spawn_regex_trip_log(self.ctx.clone(), shutdown_tx.subscribe());
         let mut shutdown_rx = shutdown_tx.subscribe();
         let ctl = &self.control;
         ctl.live.store(Some(Arc::new(LiveParts {
@@ -1425,6 +1426,45 @@ where
         let _guard = guard;
         fut.await
     })
+}
+
+/// How often rules whose backtracking regex gave up a match are logged.
+const REGEX_TRIP_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Log, once a minute and at most one line per rule, the rules whose look-around / back-reference
+/// regex hit its step limit since the last line (that match counted as "no match"). The request
+/// path only counts; nothing is logged there.
+fn spawn_regex_trip_log(ctx: Arc<ProxyContext>, mut stop: broadcast::Receiver<()>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(REGEX_TRIP_LOG_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => log_regex_trips(&ctx),
+                _ = stop.recv() => break,
+            }
+        }
+    });
+}
+
+fn log_regex_trips(ctx: &ProxyContext) {
+    let table = ctx.profiles().table();
+    let mut seen: Vec<*const filter_engine::SharedEngine> = Vec::new();
+    for slot in table.slots() {
+        let p = slot.load();
+        for e in std::iter::once(&p.engine).chain(p.overlay.as_ref()) {
+            if seen.contains(&Arc::as_ptr(e)) {
+                continue;
+            }
+            seen.push(Arc::as_ptr(e));
+            if let Some(idx) = e.generation().aux::<ext_rules::ExtIndex>() {
+                for (rule, list, n) in idx.drain_regex_trips() {
+                    warn!(list, rule, n, "regex step limit reached; rule skipped");
+                }
+            }
+        }
+    }
 }
 
 async fn shutdown_signal_handler() {

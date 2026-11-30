@@ -833,6 +833,7 @@ impl ProxyContext {
         excepted: bool,
         headers: &HeaderMap,
         generation: Option<&Arc<filter_engine::Generation>>,
+        budget: &ext_rules::SharedBudget,
     ) -> Option<Result<Response<ProxyBody>>> {
         if excepted && self.cname.ignores_exceptions() {
             return None;
@@ -849,7 +850,8 @@ impl ProxyContext {
         // Extended `$cname` rules: an `@@...$cname` exception exempts the uncloaked request (even
         // from the network engine's own block); a `$cname` block rule judges the canonical name.
         if let Some(idx) = generation.and_then(|g| g.aux::<ext_rules::ExtIndex>()) {
-            let cd = ext::cname_decision(idx, url, method.as_str(), source, rtype, &cn);
+            let cd =
+                ext::cname_decision(idx, url, method.as_str(), source, rtype, &cn, Some(budget));
             if cd.exempt.is_some() {
                 return None;
             }
@@ -905,7 +907,8 @@ impl ProxyContext {
     /// A top-level navigation that a `$urlskip` rule matches is answered with a redirect straight
     /// to the destination the rule extracts (see [`ext::skip_target`]); logged as
     /// `skipped to <host>` with the rule and its list. `blocked`: something else blocks the
-    /// request (only `-blocked` rules then apply).
+    /// request (only `-blocked` rules then apply). `budget`: the request's regex allowance.
+    #[allow(clippy::too_many_arguments)]
     fn urlskip_answer(
         &self,
         rctx: &RequestCtx,
@@ -914,8 +917,9 @@ impl ProxyContext {
         method: &hyper::Method,
         url: &str,
         blocked: bool,
+        budget: &ext_rules::SharedBudget,
     ) -> Option<Response<ProxyBody>> {
-        let (target, id) = ext::skip_target(idx, url, method.as_str(), blocked)?;
+        let (target, id) = ext::skip_target(idx, url, method.as_str(), blocked, Some(budget))?;
         // Where filtering is off for the page (the per-site switch, or an `@@...$document`
         // exception) nothing is skipped.
         if urlskip_suppressed(profile, url) {
@@ -1533,6 +1537,9 @@ impl ProxyContext {
         let method = req.method().clone();
         let is_head = method == hyper::Method::HEAD;
         let uri = req.uri().clone();
+        // One allowance of regex work (time and attempts) for everything the extended rules do
+        // for this request; nothing is read or allocated until a rule uses it.
+        let ext_budget = ext_rules::SharedBudget::default();
 
         // Target host/port: absolute-form URI / `:authority`, else the `Host` header, else the
         // MITM fallback. Authorities are parsed properly (bracketed IPv6, userinfo rejected).
@@ -1812,9 +1819,15 @@ impl ProxyContext {
                         // A top-level navigation a `$urlskip` rule matches goes straight to its
                         // destination, blocked or not (`-blocked` rules only).
                         if skip_nav && idx.has_urlskip_rules() {
-                            if let Some(r) =
-                                self.urlskip_answer(rctx, &profile, idx, &method, &url, true)
-                            {
+                            if let Some(r) = self.urlskip_answer(
+                                rctx,
+                                &profile,
+                                idx,
+                                &method,
+                                &url,
+                                true,
+                                &ext_budget,
+                            ) {
                                 return Ok(r);
                             }
                         }
@@ -1828,7 +1841,10 @@ impl ProxyContext {
                                 src,
                                 rtype,
                                 &headers,
-                                ext::DecisionCtx::default(),
+                                ext::DecisionCtx {
+                                    budget: Some(&ext_budget),
+                                    ..Default::default()
+                                },
                             ) {
                                 if let Some((name, id)) = ext::best_redirect(idx, &d, true) {
                                     if let Some(uri) =
@@ -1926,6 +1942,7 @@ impl ProxyContext {
                             method.as_str(),
                             source,
                             rtype,
+                            Some(&ext_budget),
                         );
                     }
                     if new_url != url {
@@ -1964,6 +1981,7 @@ impl ProxyContext {
                             popup: popup_opener.as_deref(),
                             cookie_drops: rctx.ext.is_some()
                                 && self.cookie_provenance.load(Ordering::Relaxed),
+                            budget: Some(&ext_budget),
                         },
                     );
                     // `$urlskip`: a navigation goes to the URL the rule extracts, unless it is
@@ -1972,9 +1990,15 @@ impl ProxyContext {
                         let blocked = decision
                             .as_ref()
                             .is_some_and(|d| d.block.is_some() || d.redirect.is_some());
-                        if let Some(r) =
-                            self.urlskip_answer(rctx, &profile, idx, &method, &url, blocked)
-                        {
+                        if let Some(r) = self.urlskip_answer(
+                            rctx,
+                            &profile,
+                            idx,
+                            &method,
+                            &url,
+                            blocked,
+                            &ext_budget,
+                        ) {
                             return Ok(r);
                         }
                     }
@@ -2176,6 +2200,7 @@ impl ProxyContext {
                     excepted,
                     &headers,
                     generation.as_ref(),
+                    &ext_budget,
                 )
                 .await
             {
@@ -2241,7 +2266,7 @@ impl ProxyContext {
                 {
                     m = 0;
                 } else if let Some(idx) = profile.generation().aux::<ext_rules::ExtIndex>() {
-                    m &= !ext::stealth_off(idx, &url, &src, rtype);
+                    m &= !ext::stealth_off(idx, &url, &src, rtype, Some(&ext_budget));
                 }
             }
             if m & ext_rules::stealth::TRACKING_PARAMS != 0 {

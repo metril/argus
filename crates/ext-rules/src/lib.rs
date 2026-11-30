@@ -28,6 +28,7 @@ mod location;
 mod parse;
 mod pattern;
 mod permissions;
+mod re;
 /// Merge `Permissions-Policy` headers restrictively (never widening the site's own).
 pub use permissions::merge as merge_permissions_policy;
 mod removeparam;
@@ -40,23 +41,34 @@ mod util;
 mod xmlprune;
 
 pub use cookie::{
-    apply_set_cookie, apply_set_cookie_traced, filter_request_cookie, removed_request_cookies,
-    Applied, CookieName, CookieSpec, SameSite, SetCookie,
+    apply_set_cookie, apply_set_cookie_traced, apply_set_cookie_traced_with, filter_request_cookie,
+    filter_request_cookie_with, removed_request_cookies, removed_request_cookies_with, Applied,
+    CookieName, CookieSpec, SameSite, SetCookie,
 };
 pub use filter_engine::formats::{ExtKind, ExtRule};
 pub use headers::{is_removable_header, HeaderEdit};
-pub use hls::{apply_hls, HlsPrune, MAX_HLS_BYTES};
+pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};
+#[cfg(feature = "regex-stats")]
+pub use index::CAND;
 pub use index::{
-    set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats, KindStats, RuleIssue,
-    RuleState, IP_BLIND_WHY,
+    set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats, HeavyRegex, KindStats,
+    RuleIssue, RuleState, IP_BLIND_WHY,
 };
 pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 pub use parse::{
     parse_rule, target, Action, HeaderMatch, HtmlRemoval, Injection, ParsedRule, RuleError,
     TextPred, DEFAULT_MAX_ELEMENT_LEN,
 };
+pub use re::{
+    cache_cap, cache_stats, set_cache_cap, set_time_bound, time_bound, Budget, SharedBudget,
+    EAGER_BYTES,
+};
+#[cfg(feature = "regex-stats")]
+pub use re::{regex_stats, regex_stats_by_rule, reset_regex_stats};
 pub use removeparam::{apply as apply_removeparam, restore_exempt, RemoveParam};
-pub use replace::{apply_replace, is_textual_content_type, ReplaceSpec, MAX_REPLACE_BYTES};
+pub use replace::{
+    apply_replace, apply_replace_with, is_textual_content_type, ReplaceSpec, MAX_REPLACE_BYTES,
+};
 pub use style::{is_safe_media_query, is_safe_style};
 pub use types::{
     BodyTransform, CookieTouch, RequestDecision, RequestInfo, ResourceType, ResponseInfo,

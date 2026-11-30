@@ -79,6 +79,34 @@ e2e_test!(
 );
 
 e2e_test!(
+    fallback_replace_applied,
+    rules = [
+        r#"||ext.test^$replace=/\{"id":\d{9,11}(?:(?!"isTopads":false).)+?"isTopads":true.+?"__typename":"recommendationItem"\},//g"#,
+        r"||ext.test^$replace=/^(a|a)+\1b/X/",
+    ],
+    |env| {
+        // A look-ahead `$replace` (the tokopedia rule shape): the ad item goes, the organic stays.
+        let ad = r#"{"id":123456789,"isTopads":true,"x":1,"__typename":"recommendationItem"}"#;
+        let organic = r#"{"id":123456780,"isTopads":false,"__typename":"recommendationItem"}"#;
+        env.origin.route(
+            "/graphql/rec",
+            MockResponse::ok(format!("[{ad},{organic}]"))
+                .header("content-type", "application/json"),
+        );
+        // A pattern that would backtrack for ever is given up: the body arrives unchanged.
+        let evil = format!("{}cb", "a".repeat(30));
+        env.origin.route("/loop.js", js(&evil));
+        for v in VERSIONS {
+            assert_eq!(
+                text(get(&env, v, "/graphql/rec", "empty", &[])).await,
+                format!("[{organic}]")
+            );
+            assert_eq!(text(get(&env, v, "/loop.js", "script", &[])).await, evil);
+        }
+    }
+);
+
+e2e_test!(
     jsonprune_removes_a_key_from_an_api_response,
     rules = ["/api^$jsonprune=\\$.ads"],
     |env| {

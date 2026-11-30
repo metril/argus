@@ -68,7 +68,11 @@ pub use iplist::{IpRange, IpSet};
 /// 14: a `+js()` rule naming a resource uBO does not run as a scriptlet, or one that needs a trusted
 /// list the rule's list is not, is no longer given to the engine (the resource library carries uBO's
 /// `data: 'text'` and `requiresTrust` marks).
-pub const CONVERTER_VERSION: u32 = 14;
+///
+/// 15: regex rules with look-around, back-references or very large patterns are compiled (second
+/// and third tier) instead of being refused; `$replace` keeps the dialect's `g` flag meaning
+/// (`ExtRule.adguard`), so stored extended-rule states and replace output change.
+pub const CONVERTER_VERSION: u32 = 15;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

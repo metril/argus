@@ -103,6 +103,9 @@ pub struct DecisionCtx<'a> {
     /// Cookie provenance wants the names of cookies `$cookie` rules remove from the request
     /// (the setting is on and the connection is bound to an extension session).
     pub cookie_drops: bool,
+    /// The request's allowance of regex work, shared by every ext evaluation of it (see
+    /// [`ext_rules::RequestInfo::budget`]); `None`: this call gets its own.
+    pub budget: Option<&'a ext_rules::SharedBudget>,
 }
 
 /// Request-side verdict from the ext index. `None` (without building anything) when the index
@@ -120,6 +123,7 @@ pub fn request_decision(
         engine_exception,
         popup,
         cookie_drops,
+        budget,
     } = ctx;
     if !idx.has_request_rules() {
         return None;
@@ -145,6 +149,7 @@ pub fn request_decision(
     }
     info.headers = &pairs;
     info.want_cookie_drops = cookie_drops;
+    info.budget = budget;
     let mut d = idx.request_decision(&info);
     if engine_exception {
         // The engine's `@@` exception wins over an ext block (as uBO does for `$denyallow`,
@@ -272,10 +277,12 @@ pub fn skip_target(
     url: &str,
     method: &str,
     blocked: bool,
+    budget: Option<&ext_rules::SharedBudget>,
 ) -> Option<(String, RuleId)> {
     let hop = |u: &str, blocked: bool| {
         let u = rule_url(u);
-        let info = RequestInfo::new(&u, method, ResourceType::Document);
+        let mut info = RequestInfo::new(&u, method, ResourceType::Document);
+        info.budget = budget;
         idx.urlskip_target(&info, blocked)
     };
     let (mut cur, id) = hop(url, blocked)?;
@@ -303,6 +310,7 @@ pub fn cname_decision(
     source: &str,
     rtype: RequestType,
     cname: &str,
+    budget: Option<&ext_rules::SharedBudget>,
 ) -> ext_rules::CnameDecision {
     if !idx.has_cname_rules() {
         return Default::default();
@@ -310,6 +318,7 @@ pub fn cname_decision(
     let url = rule_url(url);
     let mut info = RequestInfo::new(&url, method, resource_type(rtype));
     info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
+    info.budget = budget;
     idx.cname_decision(&info, cname)
 }
 
@@ -373,10 +382,12 @@ pub fn exempt_engine_rewrite(
     method: &str,
     source: &str,
     rtype: RequestType,
+    budget: Option<&ext_rules::SharedBudget>,
 ) -> String {
     let orig = rule_url(original);
     let mut info = RequestInfo::new(&orig, method, resource_type(rtype));
     info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
+    info.budget = budget;
     match idx.removeparam_exemption(&info) {
         Some((all, names)) => ext_rules::restore_exempt(original, &rewritten, &names, all),
         None => rewritten,
@@ -384,10 +395,17 @@ pub fn exempt_engine_rewrite(
 }
 
 /// Stealth options a `$stealth` exception turns off for this request (0 without any).
-pub fn stealth_off(idx: &ExtIndex, url: &str, source: &str, rtype: RequestType) -> u32 {
+pub fn stealth_off(
+    idx: &ExtIndex,
+    url: &str,
+    source: &str,
+    rtype: RequestType,
+    budget: Option<&ext_rules::SharedBudget>,
+) -> u32 {
     let url = rule_url(url);
     let mut info = RequestInfo::new(&url, "GET", resource_type(rtype));
     info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
+    info.budget = budget;
     idx.stealth_off(&info)
 }
 
@@ -448,6 +466,8 @@ struct ExtBody {
     generation: Arc<filter_engine::Generation>,
     ids: Vec<RuleId>,
     cap: usize,
+    /// The response's allowance, the one its plan and its HTML filters draw on too.
+    budget: Arc<ext_rules::SharedBudget>,
 }
 
 impl crate::rewrite::BodyTransform for ExtBody {
@@ -461,11 +481,17 @@ impl crate::rewrite::BodyTransform for ExtBody {
         let idx = self.generation.aux::<ExtIndex>()?;
         let mut cur: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(body);
         let mut changed = false;
+        // One allowance of regex work for the whole response: its plan, every body rule and
+        // every HTML-filter text test draw on the same one.
         for t in idx.body_transforms_for(&self.ids) {
             if cur.len() > t.limit() {
                 continue;
             }
-            if let std::borrow::Cow::Owned(v) = t.apply(&cur) {
+            let applied = {
+                let mut b = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+                t.apply_with(&cur, &mut b)
+            };
+            if let std::borrow::Cow::Owned(v) = applied {
                 cur = std::borrow::Cow::Owned(v);
                 changed = true;
             }
@@ -499,6 +525,9 @@ impl TransformSource for ExtTransformSource {
             .iter()
             .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
             .collect();
+        // The response's one allowance (a clock read and an allocation only if a rule uses it).
+        let budget = ext_rules::SharedBudget::default();
+        req.budget = Some(&budget);
         let plan = idx.response_plan(
             &req,
             &ext_rules::ResponseInfo {
@@ -540,6 +569,7 @@ impl TransformSource for ExtTransformSource {
                 })
             })
             .collect();
+        let budget = Arc::new(budget);
         if plan.needs_body() {
             let ids: Vec<RuleId> = plan
                 .matched
@@ -551,18 +581,26 @@ impl TransformSource for ExtTransformSource {
                 generation: generation.clone(),
                 ids,
                 cap: plan.body_limit(),
+                budget: budget.clone(),
             }));
         }
+        // The same allowance serves every element of this response.
+        let text_budget = budget;
         for r in &plan.html_removals {
             if plain_selector(r) {
                 t.remove_selectors.push(r.css.clone());
             } else {
                 let r2 = (*r).clone();
+                let budget = text_budget.clone();
                 t.element_filters.push(ElementFilter {
                     selector: r.css.clone(),
                     min_len: r.min_len,
                     max_len: r.max_len,
-                    accept: Arc::new(move |s: &str| r2.text_matches(s)),
+                    accept: Arc::new(move |s: &str| {
+                        let mut b = budget.lock().unwrap_or_else(|e| e.into_inner());
+                        b.allow_bytes(s.len());
+                        r2.text_matches_with(s, &mut b)
+                    }),
                 });
             }
         }
@@ -828,15 +866,15 @@ mod enforce_tests {
         for _ in 0..3 {
             u = format!("https://r.test/s?u={}", enc(&u));
         }
-        let (t, _) = skip_target(&i, &u, "GET", false).unwrap();
+        let (t, _) = skip_target(&i, &u, "GET", false, None).unwrap();
         assert_eq!(t, "https://dest.example/end", "three hops, one redirect");
         let mut deep = "https://dest.example/end".to_string();
         for _ in 0..(MAX_SKIPS + 2) {
             deep = format!("https://r.test/s?u={}", enc(&deep));
         }
-        assert!(skip_target(&i, &deep, "GET", false).is_none(), "cap");
-        assert!(skip_target(&i, "https://r.test/s?u=ftp%3A%2F%2Fx", "GET", false).is_none());
-        assert!(skip_target(&i, "https://r.test/s?u=nothing", "GET", false).is_none());
+        assert!(skip_target(&i, &deep, "GET", false, None).is_none(), "cap");
+        assert!(skip_target(&i, "https://r.test/s?u=ftp%3A%2F%2Fx", "GET", false, None).is_none());
+        assert!(skip_target(&i, "https://r.test/s?u=nothing", "GET", false, None).is_none());
     }
 
     #[test]
@@ -846,7 +884,8 @@ mod enforce_tests {
             &i,
             "https://r.test/s?u=https%3A%2F%2Fd.example%2F",
             "GET",
-            false
+            false,
+            None
         )
         .is_none());
     }
@@ -948,6 +987,7 @@ mod cname_wiring_tests {
                 "https://site.example/",
                 RequestType::Script,
                 cn,
+                None,
             )
         };
         assert!(d("tracker.example").block.is_some());
@@ -964,7 +1004,8 @@ mod cname_wiring_tests {
                 "GET",
                 "",
                 RequestType::Other,
-                "x.example"
+                "x.example",
+                None
             ),
             Default::default()
         );
