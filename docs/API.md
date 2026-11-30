@@ -160,8 +160,21 @@ what they always did); other lists cap at 200.
 
 ## Rate limits and CORS
 
-Limits are per client IP, per user session / API token, and stricter per IP for login, register
-and refresh. `X-Forwarded-For` is honored only from `trusted_proxies`. CORS is same-origin only
+A request with valid credentials (session cookie, API token, extension token) counts only
+against its own bucket, whatever address it comes from: per API token for tokens, per user for
+sessions (default 1000 a minute each). A token used from another address is therefore limited by
+its own bucket, not the address's, and several signed-in clients behind one address do not slow
+each other down. Requests without valid credentials (public routes, a wrong or expired token or
+cookie, a bad CSRF token still counts as the principal's) count against the client IP's limit
+(default 100 a minute), with a stricter per-IP limit for login, register, refresh and
+extension-token. While an address's limit is exhausted, credentials that are not even shaped like
+ours are refused without being checked; well-formed ones still are, so valid clients keep working.
+The web UI's own files (`GET`/`HEAD` outside `/api/`) do not count against the IP limit. Every
+`429` carries `Retry-After` (seconds) and `X-RateLimit-Scope` (`global`, `ip`, `auth` or
+`principal`: the bucket that refused). The web UI and the extension send nothing until
+`Retry-After` has passed after a `principal`, `global` or unnamed `429`; an `ip` or `auth` one does
+not pause a signed-in client, and the web UI never holds `/auth/*` calls.
+`X-Forwarded-For` is honored only from `trusted_proxies`. CORS is same-origin only
 unless `cors_origins` lists allowed origins. Session cookies get `Secure` per `webui.cookie_secure`
 (`auto` by default: only when a trusted proxy reports `X-Forwarded-Proto: https`).
 

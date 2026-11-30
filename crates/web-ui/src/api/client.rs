@@ -199,6 +199,9 @@ thread_local! {
     /// `Date.now()` of the last failed refresh; a burst of requests that 401 right after
     /// reuses that verdict instead of each re-POSTing `/auth/refresh`.
     static REFRESH_FAILED_AT: Cell<f64> = const { Cell::new(0.0) };
+    /// Set by a `429`: nothing is sent until its `Retry-After` has passed.
+    static BACKOFF: std::cell::RefCell<super::backoff::Backoff> =
+        const { std::cell::RefCell::new(super::backoff::Backoff::new()) };
 }
 
 /// Forget a failed refresh (after a fresh login the cookies are valid again).
@@ -396,6 +399,11 @@ impl ApiClient {
         body: Option<&str>,
         if_match: Option<&str>,
     ) -> Result<gloo_net::http::Response, ApiError> {
+        if !super::backoff::is_exempt(path)
+            && BACKOFF.with(|b| b.borrow().wait_secs(js_sys::Date::now())) > 0
+        {
+            return Err(ApiError::RateLimited);
+        }
         let url = self.url(path);
         let builder = match method {
             HttpMethod::Get => Request::get(&url),
@@ -427,7 +435,17 @@ impl ApiClient {
             None => builder.send().await,
         };
 
-        result.map_err(|e| ApiError::Network(e.to_string()))
+        let response = result.map_err(|e| ApiError::Network(e.to_string()))?;
+        if response.status() == 429 {
+            let hint =
+                super::backoff::parse_retry_after(response.headers().get("retry-after").as_deref());
+            let scope = response.headers().get("x-ratelimit-scope");
+            BACKOFF.with(|b| {
+                b.borrow_mut()
+                    .hit(scope.as_deref(), hint, js_sys::Date::now())
+            });
+        }
+        Ok(response)
     }
 
     /// Ensure the access token has been refreshed, coordinating so that
