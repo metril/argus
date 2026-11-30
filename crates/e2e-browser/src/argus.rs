@@ -174,6 +174,27 @@ impl Argus {
         set(&mut cfg, "adblock", "auto_update", V::Boolean(false));
         set(&mut cfg, "webui", "host", V::String("127.0.0.1".into()));
         set(&mut cfg, "webui", "port", V::Integer(web as i64));
+        // The tests poll the API every 50 ms from the one address the extension's own calls come
+        // from: the default per-address limit (100 a minute) would answer the extension with 429
+        // too, and its switches (which wait for the profile) stay disabled.
+        set(
+            &mut cfg,
+            "webui",
+            "rate_limit_ip_rpm",
+            V::Integer(1_000_000),
+        );
+        set(
+            &mut cfg,
+            "webui",
+            "rate_limit_user_rpm",
+            V::Integer(1_000_000),
+        );
+        set(
+            &mut cfg,
+            "webui",
+            "rate_limit_global_rpm",
+            V::Integer(1_000_000),
+        );
         set(
             &mut cfg,
             "webui",

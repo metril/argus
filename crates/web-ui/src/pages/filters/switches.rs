@@ -4,8 +4,8 @@
 
 use super::switches_logic::{
     apply_if_current, check_rows, describe, error_text, host_groups, host_hint, matches, name,
-    not_enforced, parse_kib, plan_in, replaces, sort_rows, state_text, summary, Hint, Origin, Step,
-    EMPTY, KINDS,
+    parse_kib, plan_in, replaces, sort_rows, state_text, summary, Hint, Origin, Step, EMPTY, KINDS,
+    LARGE_MEDIA_NOTE,
 };
 use crate::api::client::current_profile;
 use crate::api::switches as sw;
@@ -28,13 +28,7 @@ fn kind_of(n: &str) -> SwitchKind {
 fn kind_options() -> Vec<SelectOption> {
     KINDS
         .iter()
-        .map(|k| {
-            let label = match not_enforced(*k) {
-                Some(n) => format!("{} {n}", name(*k)),
-                None => name(*k).to_string(),
-            };
-            SelectOption::new(name(*k), label)
-        })
+        .map(|k| SelectOption::new(name(*k), name(*k).to_string()))
         .collect()
 }
 
@@ -379,7 +373,6 @@ pub fn SwitchesTab() -> impl IntoView {
                             <code>{name(k)}</code>
                             <Pill kind=if on { "allowed" } else { "neutral" } text=state_text(on) />
                             <span class="dim">{from}</span>
-                            {not_enforced(k).map(|n| view! { <span class="dim">{n}</span> })}
                             {inert.map(|m| view! { <span class="swc-n">{m}</span> })}
                         </div>
                     }).collect_view()}
@@ -409,7 +402,6 @@ pub fn SwitchesTab() -> impl IntoView {
                                             <td class="k">{(i == 0).then(|| host.clone())}</td>
                                             <td title=describe(r.switch)>
                                                 <code>{name(r.switch)}</code>
-                                                {not_enforced(r.switch).map(|n| view! { " "<span class="dim">{n}</span> })}
                                             </td>
                                             <td><Pill kind=if r.on { "allowed" } else { "neutral" } text=state_text(r.on) /></td>
                                             <td class="r"><span class="acts">
@@ -428,7 +420,7 @@ pub fn SwitchesTab() -> impl IntoView {
         </div>
         <div class="vfoot" aria-live="polite"><span>{move || if rows.with(|v| v.is_empty()) { String::new() } else { rows.with(|v| summary(v)) }}</span></div>
         <div class="card tk-card">
-            <div class="row"><b>"Large media"</b><span class="muted">"Images and media at or above this size (KiB) are held back where no-large-media is on. 0 holds back all of them. Stored, not enforced yet."</span></div>
+            <div class="row"><b>"Large media"</b><span class="muted">{LARGE_MEDIA_NOTE}</span></div>
             <div class="field">
                 <label for="swKib">"Threshold in KiB"</label>
                 <input id="swKib" class="input mono" inputmode="numeric" autocomplete="off"

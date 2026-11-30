@@ -355,7 +355,7 @@ pub async fn get_my_rules_settings(
 }
 
 /// Set what "large media" means for the profile (KiB; 0 holds back every image and media
-/// element). The setting is stored; holding large media back is not enforced yet.
+/// element).
 #[utoipa::path(
     put, path = "/my-rules/settings", tag = "rules",
     security(("bearer_auth" = ["rules:write"])),

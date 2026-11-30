@@ -1166,6 +1166,8 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
             ])
             .expose_headers([
                 header::ETAG,
+                header::RETRY_AFTER,
+                header::HeaderName::from_static("x-ratelimit-scope"),
                 header::HeaderName::from_static("x-request-id"),
             ])
             .allow_credentials(true)

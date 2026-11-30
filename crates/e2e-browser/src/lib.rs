@@ -49,6 +49,7 @@ pub async fn run_known<F: std::future::Future<Output = ()> + Send + 'static>(nam
 
 pub mod argus;
 pub mod marionette;
+pub mod media;
 
 const BROWSER_NAMES: &[&str] = &[
     "chromium",

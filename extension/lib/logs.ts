@@ -2,9 +2,9 @@ import type { LogEntry } from './api';
 import type { Area } from './stats';
 
 /** A logged request joined to the tab that made it (`tabId` -1: no tab could be matched). */
-export interface LogRow extends LogEntry { tabId: number }
+export interface LogRow extends LogEntry { tabId: number; /** The frame that made the request, when the browser's own record of it was found. */ frameId?: number }
 /** A request as the browser saw it start (`webRequest.onBeforeRequest`). `used` marks it joined. */
-export interface ReqRec { tabId: number; url: string; at: number; used?: boolean }
+export interface ReqRec { tabId: number; frameId?: number; url: string; at: number; used?: boolean }
 
 export const MAX_ROWS_PER_TAB = 300;
 export const MAX_REQS = 1500;
@@ -29,7 +29,7 @@ export function joinEntries(entries: LogEntry[], reqs: ReqRec[], pages: Record<n
       if (!Number.isNaN(at) && Math.abs(r.at - at) > JOIN_WINDOW_MS) continue;
       if (!best || Math.abs(r.at - at) < Math.abs(best.at - at)) best = r;
     }
-    if (best) { best.used = true; return { ...e, tabId: best.tabId }; }
+    if (best) { best.used = true; return { ...e, tabId: best.tabId, frameId: best.frameId }; }
     const host = e.source_host.toLowerCase();
     const tabs = host ? Object.entries(pages).filter(([, h]) => h.toLowerCase() === host) : [];
     return { ...e, tabId: tabs.length === 1 ? Number(tabs[0]![0]) : -1 };
