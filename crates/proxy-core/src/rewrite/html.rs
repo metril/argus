@@ -328,8 +328,18 @@ impl RewriteStage {
         }
 
         let meta_csp = plan.meta_csp.clone();
-        if meta_csp.is_some() || transcode {
+        let meta_referrer = plan.meta_referrer.clone();
+        if meta_csp.is_some() || meta_referrer.is_some() || transcode {
             handlers.push(element!("meta", move |el| {
+                // AdGuard's `$referrerpolicy` also replaces `<meta name="referrer" content=...>`.
+                if let (Some(p), Some(n)) = (&meta_referrer, el.get_attribute("name")) {
+                    if decode_attr_entities(&n)
+                        .trim()
+                        .eq_ignore_ascii_case("referrer")
+                    {
+                        el.set_attribute("content", p)?;
+                    }
+                }
                 if let Some(he) = el.get_attribute("http-equiv") {
                     let he = decode_attr_entities(&he);
                     if he.eq_ignore_ascii_case("content-security-policy") {

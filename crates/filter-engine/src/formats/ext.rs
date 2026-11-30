@@ -25,6 +25,12 @@ pub enum ExtKind {
     Hls,
     /// `$permissions=` Permissions-Policy injection.
     Permissions,
+    /// `$csp=` (and uBO's `$inline-script` / `$inline-font`): a `Content-Security-Policy` header
+    /// on document and frame responses. The engine cannot judge them (it refuses `$csp` next to a
+    /// request type, ignores `$important` and `$document` exceptions), so every one is handed off.
+    Csp,
+    /// `$referrerpolicy=` (AdGuard): the response's `Referrer-Policy` is replaced.
+    ReferrerPolicy,
     /// `$urltransform=` URL rewriting.
     UrlTransform,
     /// `$method=` request-method restricted rule.
@@ -68,6 +74,8 @@ impl ExtKind {
             Self::RemoveHeader => "removeheader",
             Self::Hls => "hls",
             Self::Permissions => "permissions",
+            Self::Csp => "csp",
+            Self::ReferrerPolicy => "referrerpolicy",
             Self::UrlTransform => "urltransform",
             Self::Method => "method",
             Self::Popup => "popup",

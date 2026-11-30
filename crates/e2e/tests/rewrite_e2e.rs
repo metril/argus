@@ -668,6 +668,145 @@ e2e_test!(trusted_types_name_added, rules = AD, |env| {
     assert!(c.contains("trusted-types app adblock-proxy"), "{c}");
 });
 
+// ---- `$csp`, `$inline-*`, `$referrerpolicy` ----------------------------------------------------
+
+const HEADER_RULES: [&str; 15] = [
+    "rw.test##.ad",
+    // Plain, typed, excepted, value-excepted and important policies.
+    "/csp-a^$csp=script-src 'none'",
+    "/csp-doc^$doc,csp=img-src 'none'",
+    "/csp-frame^$frame,csp=object-src 'none'",
+    "/csp-exc^$csp=font-src 'none'",
+    "@@/csp-exc^$csp",
+    "/csp-val^$csp=media-src 'none'",
+    "/csp-val^$csp=base-uri 'none'",
+    "@@/csp-val^$csp=media-src 'none'",
+    "/csp-imp^$csp=worker-src 'none',important",
+    "@@/csp-imp^$csp",
+    // An `@@...$document` exception is held by the engine, not by the extended index.
+    "/csp-docexc^$csp=frame-src 'none'",
+    "@@/csp-docexc^$document",
+    "/csp-inline^$inline-script",
+    "/ref^$referrerpolicy=origin",
+];
+
+async fn headers_of(env: &TestEnv, path: &str, dest: &str) -> (reqwest::header::HeaderMap, String) {
+    let r = nav(env, path, dest).await;
+    let h = r.headers().clone();
+    (h, body_text(r).await)
+}
+
+fn csp_of(h: &reqwest::header::HeaderMap) -> Vec<String> {
+    h.get_all("content-security-policy")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect()
+}
+
+e2e_test!(
+    csp_rules_follow_type_exceptions_and_important,
+    rules = HEADER_RULES,
+    |env| {
+        for p in [
+            "csp-a",
+            "csp-doc",
+            "csp-frame",
+            "csp-exc",
+            "csp-val",
+            "csp-imp",
+            "csp-docexc",
+        ] {
+            env.origin.route(&format!("/{p}"), MockResponse::html(PAGE));
+        }
+        // A document and a frame, as the browser asks for them.
+        let doc = |p: &'static str| {
+            let env = &env;
+            async move { csp_of(&headers_of(env, p, "document").await.0) }
+        };
+        let frame = |p: &'static str| {
+            let env = &env;
+            async move { csp_of(&headers_of(env, p, "iframe").await.0) }
+        };
+        assert_eq!(doc("/csp-doc").await.len(), 1);
+        assert!(frame("/csp-doc").await.is_empty(), "$doc is not for frames");
+        assert!(
+            doc("/csp-frame").await.is_empty(),
+            "$frame is not for documents"
+        );
+        assert_eq!(frame("/csp-frame").await.len(), 1);
+        // `@@$csp` cancels every policy, a valued one only that policy.
+        assert!(doc("/csp-exc").await.is_empty());
+        assert_eq!(doc("/csp-val").await, ["base-uri 'none'"]);
+        // `$important` outlives a plain exception.
+        assert_eq!(doc("/csp-imp").await, ["worker-src 'none'"]);
+        // `@@...$document` (engine side) switches the policy off.
+        assert!(doc("/csp-docexc").await.is_empty());
+    }
+);
+
+e2e_test!(
+    csp_script_src_none_keeps_our_own_scripts_running,
+    rules = HEADER_RULES,
+    |env| {
+        // The site has a policy of its own; ours is added after it.
+        env.origin.route(
+            "/csp-a",
+            MockResponse::html(PAGE).header("content-security-policy", "default-src 'self'"),
+        );
+        let (h, html) = headers_of(&env, "/csp-a", "document").await;
+        let csp = csp_of(&h);
+        assert_eq!(csp.len(), 2, "{csp:?}");
+        assert!(csp[0].starts_with("default-src 'self'"), "{csp:?}");
+        let nonce = attr_after(&html, "<script src=\"/__adblock__/boot.", "nonce");
+        // `script-src 'none'` keeps its meaning for the page (workers, event handlers...) and
+        // script elements admit only Argus's tags: a narrower `script-src-elem` holds the nonce
+        // (`'none'` is never extended: that would make the browser ignore it).
+        assert_eq!(
+            csp[1],
+            format!("script-src 'none'; script-src-elem 'nonce-{nonce}'"),
+            "{csp:?}"
+        );
+    }
+);
+
+e2e_test!(
+    inline_script_adds_ubos_policy,
+    rules = HEADER_RULES,
+    |env| {
+        env.origin.route("/csp-inline", MockResponse::html(PAGE));
+        let (h, html) = headers_of(&env, "/csp-inline", "document").await;
+        let csp = csp_of(&h);
+        // `script-src 'unsafe-eval' * blob: data:` already lets our external script run.
+        assert_eq!(csp, ["script-src 'unsafe-eval' * blob: data:"]);
+        assert!(html.contains("/__adblock__/boot."));
+    }
+);
+
+e2e_test!(
+    referrerpolicy_replaces_the_header_and_the_meta_tag,
+    rules = HEADER_RULES,
+    |env| {
+        let page = "<!DOCTYPE html><html><head><meta name=\"Referrer\" content=\"always\"><title>t</title></head><body><div class=\"ad\">x</div></body></html>";
+        env.origin.route(
+            "/ref",
+            MockResponse::html(page)
+                .header("referrer-policy", "no-referrer")
+                .header("referrer-policy", "unsafe-url"),
+        );
+        let (h, html) = headers_of(&env, "/ref", "document").await;
+        let rp: Vec<_> = h.get_all("referrer-policy").iter().collect();
+        assert_eq!(rp.len(), 1, "{rp:?}");
+        assert_eq!(rp[0], "origin");
+        assert!(
+            html.contains("<meta name=\"Referrer\" content=\"origin\">"),
+            "{html}"
+        );
+        // A request type that is no document or frame is left alone.
+        let r = nav(&env, "/ref", "script").await;
+        assert_eq!(r.headers().get_all("referrer-policy").iter().count(), 2);
+    }
+);
+
 // ---- challenge pages and the per-site switch -----------------------------------------------
 
 /// A Cloudflare-style challenge: policy in a header and, with quotes as character references, in

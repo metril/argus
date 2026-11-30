@@ -521,6 +521,8 @@ fn ext_effect(kind: &str) -> &'static str {
         "removeheader" => "Removes a header from matching responses",
         "hls" => "Removes ads from matching video playlists",
         "permissions" => "Sets a permissions policy on matching pages",
+        "csp" => "Adds a content security policy to matching pages",
+        "referrerpolicy" => "Sets the referrer policy of matching pages",
         "urltransform" => "Rewrites the address of matching requests",
         "method" => "Applies to matching requests that use a given method",
         "header" => "Applies when a response header matches",

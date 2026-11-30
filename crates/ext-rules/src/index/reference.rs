@@ -537,6 +537,7 @@ impl ExtIndex {
             && (mime_raw.eq_ignore_ascii_case("text/html")
                 || mime_raw.eq_ignore_ascii_case("application/xhtml+xml"));
         let mut ids = self.ref_net_ids(rf, &rf.resp, &ctx);
+        self.rehome_inline_script(req, &mut ids, |c| self.ref_net_ids(rf, &rf.resp, c));
         plan.disabled = ids
             .iter()
             .map(|&i| &self.rules[i as usize])
@@ -560,6 +561,7 @@ impl ExtIndex {
         let mut set_cookie_ids: Vec<u32> = Vec::new();
         let (mut perm_restrict, mut perm_trusted): (Vec<&str>, Vec<&str>) =
             (Vec::new(), Vec::new());
+        let mut referrer: Option<(bool, String)> = None;
         for id in live {
             let r = &self.rules[id as usize];
             let mut used = true;
@@ -640,11 +642,21 @@ impl ExtIndex {
                         plan.injections.push(i)
                     }
                 }
+                Action::Csp(_) | Action::Inline { .. } | Action::ReferrerPolicy(_) if is_doc => {
+                    used = crate::index::collect_header_policy(r, &mut plan, &mut referrer)
+                }
                 _ => used = false,
             }
             if used {
                 plan.matched.push(id);
             }
+        }
+        if let Some((_, v)) = referrer {
+            plan.header_edits.push(HeaderEdit::SetAll(
+                "referrer-policy".into(),
+                vec![v.clone()],
+            ));
+            plan.referrer_policy = Some(v);
         }
         if !perm_restrict.is_empty() || !perm_trusted.is_empty() {
             let site: Vec<&str> = resp

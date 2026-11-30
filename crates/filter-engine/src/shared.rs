@@ -874,14 +874,6 @@ impl SharedEngine {
         f(&guard.engine)
     }
 
-    /// Extra `Content-Security-Policy` directives (`$csp`) for a document/subdocument response.
-    pub fn csp_for(&self, url: &str, source_url: &str, resource_type: &str) -> Option<String> {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.with_engine(|e| RequestMatcher::csp_directives(e, url, source_url, resource_type))
-    }
-
     /// Cosmetic resources (element-hiding CSS + scriptlet JS) for a page URL.
     ///
     /// Same engine as [`Self::check`]. `generichide` is true when the page
@@ -1978,16 +1970,6 @@ mod tests {
         );
         assert!(!r.blocked);
         assert_eq!(r.rewritten_url.as_deref(), Some("https://site.test/p?a=1"));
-    }
-
-    #[test]
-    fn csp_directives_returned_for_documents() {
-        let s = engine_with(&["||site.test^$csp=script-src 'none'"]);
-        let csp = s.csp_for("https://site.test/", "https://site.test/", "document");
-        assert_eq!(csp.as_deref(), Some("script-src 'none'"));
-        assert!(s
-            .csp_for("https://other.test/", "https://other.test/", "document")
-            .is_none());
     }
 
     #[test]

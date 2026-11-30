@@ -2159,7 +2159,6 @@ impl ProxyContext {
                     .ext()
                     .bound_document(s, &url, &rctx.profile, rctx.epoch)
             });
-        let mut csp: Option<String> = None;
         // Per-site switches that are on for the page of a document or frame request: their
         // effects land on the response (headers, `<noscript>`, cosmetics).
         let mut sw_on: u8 = 0;
@@ -2664,13 +2663,6 @@ impl ProxyContext {
                     // Behind an upstream proxy the connected address is the proxy's: the connect
                     // gate itself skips such connections (`UpstreamRequest::ip_gate`).
                     .map(Arc::new);
-                }
-                if rtype.is_frame() {
-                    csp = engine.csp_for(
-                        &url,
-                        source_url_hinted(&headers, &url, rtype, page_hint.as_deref()),
-                        rtype.as_str(),
-                    );
                 }
             }
             // Script policy network hints: one atomic load when the master switch is off.
@@ -3308,6 +3300,27 @@ impl ProxyContext {
             // (uBO does not gate them on this switch).
             transforms.disabled |= ext_rules::target::PCSS;
         }
+        // `@@...$document` (and `$urlblock`) exceptions the engine holds switch off every `$csp`
+        // and `$referrerpolicy` rule of the page (AdGuard KB "$document"); the ones the extended
+        // index holds were applied by its own plan. Looked up only when such a rule matched.
+        if !transforms.csp.is_empty() || transforms.referrer_policy.is_some() {
+            let off = {
+                let prof = rctx.profile.load();
+                document_excepted(&prof.engine, &url)
+                    || prof
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|ov| ov.is_enabled() && document_excepted(ov, &url))
+            };
+            if off {
+                transforms.csp.clear();
+                transforms.referrer_policy = None;
+                transforms.header_edits.retain(|e| {
+                    !matches!(e, HeaderEdit::Set(n, _) | HeaderEdit::Append(n, _) | HeaderEdit::Remove(n)
+                        if n.as_str() == "referrer-policy")
+                });
+            }
+        }
         if let Some(rule) = transforms.block.take() {
             // A `$header` rule matched the response: answer with the block response instead.
             debug!("Blocked {} by response rule {}", url, rule);
@@ -3384,6 +3397,7 @@ impl ProxyContext {
             // Redirects, 204s, `no-transform`, downloads...: header edits only.
             transforms = ResponseTransforms {
                 header_edits: std::mem::take(&mut transforms.header_edits),
+                csp: std::mem::take(&mut transforms.csp),
                 ..Default::default()
             };
         }
@@ -3400,6 +3414,9 @@ impl ProxyContext {
             .map(str::to_string);
 
         let mut csp_values: Vec<Option<String>> = Vec::new();
+        // How many of the entries of `csp_values` belong to the origin's own policies; the
+        // `$csp` ones follow.
+        let mut csp_origin = 0usize;
         let mut csp_ro_values: Vec<Option<String>> = Vec::new();
         let mut rewritten = false;
         let mut utf8_charset = false;
@@ -3423,11 +3440,15 @@ impl ProxyContext {
                 let nonce = policy_nonce
                     .clone()
                     .unwrap_or_else(crate::inject::new_nonce);
-                let csp_headers: Vec<&str> = resp_headers
+                let mut csp_headers: Vec<&str> = resp_headers
                     .get_all("content-security-policy")
                     .iter()
                     .filter_map(|v| v.to_str().ok())
                     .collect();
+                csp_origin = csp_headers.len();
+                // The `$csp` policies go through the same adaptation as the origin's: a
+                // `script-src 'none'` must not stop the scripts Argus puts in this document.
+                csp_headers.extend(transforms.csp.iter().map(String::as_str));
                 let (blocks_scripts, opaque) = csp::sandbox_facts(&csp_headers);
                 let mut cos = cosmetics.unwrap_or_default();
                 // `$elemhide` / `$specifichide` / `$jsinject` exceptions (seen by the ext index) and
@@ -3657,6 +3678,7 @@ impl ProxyContext {
                     replacements: transforms.text_replacements.clone(),
                     element_filters: transforms.element_filters.clone(),
                     meta_csp,
+                    meta_referrer: transforms.referrer_policy.clone(),
                     policy: spol.as_ref().and_then(|e| e.html.clone()),
                     unwrap_noscript: sw_on & common::switches::bits::SCRIPTING != 0,
                 };
@@ -3852,9 +3874,16 @@ impl ProxyContext {
         }
         // `$csp`: an additional policy header; the browser enforces the intersection with any
         // policy the origin sent.
-        if let Some(csp) = csp.filter(|_| !revalidated_doc) {
-            if let Ok(v) = HeaderValue::from_str(&csp) {
-                builder = builder.header("content-security-policy", v);
+        if !revalidated_doc {
+            for (k, raw) in transforms.csp.iter().enumerate() {
+                let adapted = if rewritten {
+                    csp_values.get(csp_origin + k).cloned().flatten()
+                } else {
+                    None
+                };
+                if let Ok(v) = HeaderValue::from_str(adapted.as_deref().unwrap_or(raw)) {
+                    builder = builder.header("content-security-policy", v);
+                }
             }
         }
         // Per-site switches (`no-scripting`, `no-remote-fonts`): one more policy header; the

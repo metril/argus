@@ -580,6 +580,47 @@ fn network_modifier_translations() {
     assert_eq!(c.ext[0].kind, ExtKind::Header);
 }
 
+/// Every `$csp` rule and exception, `$inline-*` and `$referrerpolicy` is handed to the extended
+/// index and none reaches the engine (it refuses a type, ignores `$important` and `$document`).
+#[test]
+fn csp_inline_and_referrerpolicy_are_handed_off_whole() {
+    for raw in [
+        "||a.example^$csp=script-src 'none'",
+        "@@||a.example^$csp",
+        "@@||a.example^$csp=script-src 'none'",
+        "*$doc,csp=worker-src 'none',domain=b.example",
+        "@@||google.com/recaptcha/$csp,subdocument",
+        "||a.example^$csp=x,important",
+        "||a.example^$csp=x,to=b.example",
+        "||a.example^$csp=x,denyallow=b.example",
+        "||a.example^$csp=x,method=get",
+        "||au.example^$inline-script",
+        "||au.example^$inline-font",
+    ] {
+        let c = one(raw);
+        assert!(c.rules.is_empty(), "{raw}: {:?}", c.rules);
+        assert_eq!(c.ext.len(), 1, "{raw}");
+        assert_eq!(c.ext[0].kind, ExtKind::Csp, "{raw}");
+        assert_eq!(c.ext[0].raw, raw);
+    }
+    // `inline-script` next to a request type: the type keeps blocking in the engine, the inline
+    // half (without the type) goes to the extended index (a real EasyList-style shape).
+    let c = one("*$1p,inline-script,script,domain=click.allkeyshop.com");
+    assert_eq!(lines(&c), ["*$1p,script,domain=click.allkeyshop.com"]);
+    assert_eq!(c.ext.len(), 1);
+    assert_eq!(c.ext[0].kind, ExtKind::Csp);
+    assert_eq!(
+        c.ext[0].raw,
+        "*$1p,inline-script,domain=click.allkeyshop.com"
+    );
+    let c = one("||a.example^$inline-font,~image");
+    assert!(c.rules.is_empty());
+    assert_eq!(c.ext[0].raw, "||a.example^$inline-font");
+    let c = one("||a.example^$referrerpolicy=origin");
+    assert!(c.rules.is_empty());
+    assert_eq!(c.ext[0].kind, ExtKind::ReferrerPolicy);
+}
+
 #[test]
 fn denyallow_never_changes_other_rules_decisions() {
     // The old translation emitted `@@||cdn.test^` for the deny list, which unblocked cdn.test for

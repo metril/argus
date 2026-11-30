@@ -915,6 +915,53 @@ dual_test!(
     }
 );
 
+// ---- `$csp` and Argus's own scripts ---------------------------------------------------------------
+
+// A `$csp=script-src 'none'` rule stops the page's scripts, not the scriptlet Argus injects (its
+// nonce is added to the policy), so the scriptlet still runs and the cosmetic rule still applies.
+dual_test!(
+    csp_rule_script_src_none_keeps_scriptlets_running,
+    [
+        "csp.test##+js(set-constant, foo, 42)",
+        "csp.test##.ad",
+        "/none^$csp=script-src 'none',domain=csp.test"
+    ],
+    |s, br| {
+        s.origin.route(
+            "/none",
+            MockResponse::html(
+                "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                 <script>window.__page='ran'</script></body></html>",
+            ),
+        );
+        s.goto(&s.url("csp.test", "/none")).await;
+        // `eval_any`: the page's own policy forbids `eval`, which `eval` would need in Firefox; there
+        // the page's globals are on `wrappedJSObject`.
+        assert_eq!(
+            s.eval_any(
+                "(w => String(typeof w.foo === 'undefined' ? 'undef' : w.foo))(window.wrappedJSObject || window)"
+            )
+            .await,
+            "42",
+            "{br}: the scriptlet must run under the rule's policy"
+        );
+        assert_eq!(
+            s.eval_any("(w => String(w.__page))(window.wrappedJSObject || window)")
+                .await,
+            "undefined",
+            "{br}: the page's own inline script must be stopped by the rule"
+        );
+        assert_eq!(
+            s.eval_any(
+                "(e => e ? window.getComputedStyle(e).display : 'missing')(window.document.querySelector('#a1'))"
+            )
+            .await,
+            "none",
+            "{br}: cosmetic rule applies"
+        );
+    }
+);
+
 // ---- scriptlet ordering -------------------------------------------------------------------------
 
 browser_test!(

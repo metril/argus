@@ -235,6 +235,13 @@ pub struct ResponsePlan<'a> {
     pub disabled: u32,
     /// Which `Set-Cookie` lines `$cookie` rules removed or changed, and by which rule.
     pub cookie_touches: Vec<CookieTouch>,
+    /// `$csp` and `$inline-*` policies to add, one `Content-Security-Policy` header each, after
+    /// the site's own. Not a [`HeaderEdit`]: the caller adapts them so that its own injected
+    /// scripts survive (a `script-src 'none'` would otherwise stop them too).
+    pub csp: Vec<String>,
+    /// `$referrerpolicy`: the one policy the response's `Referrer-Policy` becomes (also set in
+    /// [`Self::header_edits`]; kept apart for `<meta name="referrer">`).
+    pub referrer_policy: Option<String>,
 }
 
 /// One `Set-Cookie` header line a `$cookie` rule touched.
@@ -259,6 +266,8 @@ impl ResponsePlan<'_> {
             && self.body.is_empty()
             && self.html_removals.is_empty()
             && self.injections.is_empty()
+            && self.csp.is_empty()
+            && self.referrer_policy.is_none()
     }
     /// Must the body be buffered (and bounded by [`Self::body_limit`])?
     pub fn needs_body(&self) -> bool {

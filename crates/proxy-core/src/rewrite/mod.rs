@@ -137,6 +137,11 @@ pub struct ResponseTransforms {
     pub text_replacements: Vec<TextReplacement>,
     /// Header edits.
     pub header_edits: Vec<HeaderEdit>,
+    /// `$csp` / `$inline-*` policies to add as `Content-Security-Policy` headers (a document or
+    /// frame response). Not header edits: the caller adapts them to the nonce of its own tags.
+    pub csp: Vec<String>,
+    /// `$referrerpolicy`: also written into the document's `<meta name="referrer">`.
+    pub referrer_policy: Option<String>,
     /// Extra injections into HTML documents.
     pub injections: Vec<Injection>,
     /// Transform for non-HTML bodies.
@@ -237,6 +242,8 @@ pub struct HtmlPlan {
     pub element_filters: Vec<ElementFilter>,
     /// Adapts `<meta http-equiv="content-security-policy">` content; `None` return = unchanged.
     pub meta_csp: Option<MetaCsp>,
+    /// `$referrerpolicy`: the `content` of `<meta name="referrer">` becomes this.
+    pub meta_referrer: Option<String>,
     /// Script-policy element rules (`<noscript>` unwrapping, strip mode, `ping`, meta refresh).
     pub policy: Option<Arc<PolicyHtml>>,
     /// Unwrap every `<noscript>` so its content shows (the per-site `no-scripting` switch: the
@@ -252,6 +259,7 @@ impl HtmlPlan {
             && self.remove_selectors.is_empty()
             && self.replacements.is_empty()
             && self.element_filters.is_empty()
+            && self.meta_referrer.is_none()
             && !self.unwrap_noscript
             && self.policy.is_none()
     }

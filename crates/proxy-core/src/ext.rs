@@ -579,6 +579,8 @@ impl TransformSource for ExtTransformSource {
             ..Default::default()
         };
         response_edits(&plan.header_edits, &mut t.header_edits);
+        t.csp = plan.csp.clone();
+        t.referrer_policy = plan.referrer_policy.clone();
         t.cookie_touches = plan
             .cookie_touches
             .iter()

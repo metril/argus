@@ -1418,6 +1418,39 @@ impl ExtIndex {
         })
     }
 
+    /// uBO judges `$inline-script` on the frame itself, never on the page that embeds it (its
+    /// `fctxt2.setDocOriginFromURL(fctxt.url)`, uBlock-issues #422): for a sub-frame the rules
+    /// and exceptions of that type are looked up again as for a top-level document. `lookup`
+    /// finds the ids that match a context.
+    fn rehome_inline_script(
+        &self,
+        req: &RequestInfo<'_>,
+        ids: &mut Vec<u32>,
+        lookup: impl FnOnce(&Ctx<'_>) -> Vec<u32>,
+    ) {
+        if req.resource_type != ResourceType::Subdocument || self.present & target::INLINE == 0 {
+            return;
+        }
+        let own = std::cell::OnceCell::new();
+        let top = RequestInfo {
+            resource_type: ResourceType::Document,
+            source_url: None,
+            third_party: None,
+            ..*req
+        };
+        let Some(ctx) = Ctx::new(&top, &own) else {
+            return;
+        };
+        ids.retain(|&i| !inline_script_rule(&self.rules[i as usize]));
+        ids.extend(
+            lookup(&ctx)
+                .into_iter()
+                .filter(|&i| inline_script_rule(&self.rules[i as usize])),
+        );
+        ids.sort_unstable();
+        ids.dedup();
+    }
+
     /// Everything to do to a response. Compute once per response.
     pub fn response_plan<'a>(
         &'a self,
@@ -1448,6 +1481,7 @@ impl ExtIndex {
                 || mime_raw.eq_ignore_ascii_case("application/xhtml+xml"));
         let mut ids =
             self.net_ids_named(&self.resp, &ctx, |f| response_cookie_names(resp.headers, f));
+        self.rehome_inline_script(req, &mut ids, |c| self.net_ids_named(&self.resp, c, |_| {}));
         plan.disabled = ids
             .iter()
             .map(|&i| &self.rules[i as usize])
@@ -1471,6 +1505,7 @@ impl ExtIndex {
         let mut set_cookie_ids: Vec<u32> = Vec::new();
         let (mut perm_restrict, mut perm_trusted): (Vec<&str>, Vec<&str>) =
             (Vec::new(), Vec::new());
+        let mut referrer: Option<(bool, String)> = None;
         for id in live {
             let r = &self.rules[id as usize];
             let mut used = true;
@@ -1557,11 +1592,21 @@ impl ExtIndex {
                         plan.injections.push(i)
                     }
                 }
+                Action::Csp(_) | Action::Inline { .. } | Action::ReferrerPolicy(_) if is_doc => {
+                    used = crate::index::collect_header_policy(r, &mut plan, &mut referrer)
+                }
                 _ => used = false,
             }
             if used {
                 plan.matched.push(id);
             }
+        }
+        if let Some((_, v)) = referrer {
+            plan.header_edits.push(HeaderEdit::SetAll(
+                "referrer-policy".into(),
+                vec![v.clone()],
+            ));
+            plan.referrer_policy = Some(v);
         }
         if !perm_restrict.is_empty() || !perm_trusted.is_empty() {
             let site: Vec<&str> = resp
@@ -1680,6 +1725,47 @@ impl ExtIndex {
             .filter(|&i| self.rules[i as usize].applies_to_page(host, pq))
             .collect()
     }
+}
+
+/// A `$inline-script` rule or exception (told apart from `$inline-font` by its policy).
+fn inline_script_rule(r: &ParsedRule) -> bool {
+    r.target_mask() & target::INLINE != 0 && r.value.starts_with("script-src")
+}
+
+/// Record what a surviving `$csp`, `$inline-*` or `$referrerpolicy` rule asks of a document
+/// response. `referrer` is the `$referrerpolicy` chosen so far: AdGuard applies one of several
+/// matching rules and does not say which, so the first `$important` one wins, else the first in
+/// list order. Returns whether the rule acted.
+pub(crate) fn collect_header_policy(
+    r: &ParsedRule,
+    plan: &mut ResponsePlan<'_>,
+    referrer: &mut Option<(bool, String)>,
+) -> bool {
+    match &r.action {
+        // One header per policy: the browser enforces the intersection of them all.
+        Action::Csp(v) => {
+            if !plan.csp.contains(v) {
+                plan.csp.push(v.clone());
+            }
+        }
+        Action::Inline { script, font } => {
+            for (on, v) in [
+                (*script, crate::parse::INLINE_SCRIPT_CSP),
+                (*font, crate::parse::INLINE_FONT_CSP),
+            ] {
+                if on && !plan.csp.iter().any(|x| x == v) {
+                    plan.csp.push(v.to_string());
+                }
+            }
+        }
+        Action::ReferrerPolicy(v) => match referrer {
+            None => *referrer = Some((r.important, v.clone())),
+            Some((false, _)) if r.important => *referrer = Some((true, v.clone())),
+            _ => {}
+        },
+        _ => return false,
+    }
+    true
 }
 
 /// The names in the `Cookie` request headers of `headers`, as the cookie filters read them.
