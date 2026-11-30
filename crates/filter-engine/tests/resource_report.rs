@@ -95,7 +95,7 @@ mod redirects {
         let known = known_redirect_names(&e.resources());
         for r in &all {
             assert!(known.contains(&r.name), "{}", r.name);
-            for a in &r.aliases {
+            for a in r.aliases.iter().filter(|a| !a.starts_with("argus-flag:")) {
                 assert!(known.contains(a), "{a}");
             }
         }
@@ -307,7 +307,7 @@ mod redirects {
             "kind": {"mime": "application/javascript"}, "content": js }])
         .to_string();
         e.set_resources_from_json(&lib).unwrap();
-        let known = filter_engine::known_scriptlet_names(&e.resources());
+        let known = filter_engine::ScriptletPolicy::from_resources(&e.resources());
         let built = build_set_checked(
             &[ListInput {
                 id: "l".into(),

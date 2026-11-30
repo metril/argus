@@ -68,11 +68,12 @@ pub use scriptlet_resources::{
 pub use session_log::{session_log, SessionEntry, SessionKind, SessionLog};
 pub use shared::{
     build_engine, compile_engine, overlay_from_rules, overlay_from_rules_shared, try_build_engine,
-    Cosmetics, Generation, IpFilter, Query, ResourceReport, SharedEngine,
+    Cosmetics, ExtScriptlet, Generation, IpFilter, Query, ResourceReport, SharedEngine,
 };
 pub use stats::{BlockingStats, FilterStats};
 pub use ubo_redirects::{
-    convert_adguard_redirects, convert_ubo_redirects, known_redirect_names, known_scriptlet_names,
-    looks_like_scriptlet, merge_resources_json, parse_redirect_map, redirect_file_names,
-    ubo_redirects_to_json, with_adguard_redirects, RedirectEntry, ADGUARD_REDIRECT_ALIASES,
+    convert_adguard_redirects, convert_ubo_redirects, known_redirect_names, looks_like_scriptlet,
+    merge_resources_json, parse_redirect_map, redirect_file_names, restrict_library_flags,
+    ubo_redirects_to_json, with_adguard_redirects, RedirectEntry, ScriptletPolicy,
+    ScriptletVerdict, ADGUARD_REDIRECT_ALIASES,
 };

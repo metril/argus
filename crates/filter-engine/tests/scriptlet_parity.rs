@@ -140,6 +140,7 @@ fn scriptlet_script_resolves_from_the_resource_library() {
     let engine = SharedEngine::new();
     assert!(engine
         .scriptlet_script("aopr", &["a.b".into()], false)
+        .script()
         .is_none());
     let json = serde_json::json!([{
         "name": "abort-on-property-read.js", "aliases": ["aopr.js"],
@@ -150,10 +151,14 @@ fn scriptlet_script_resolves_from_the_resource_library() {
     for name in ["aopr", "abort-on-property-read", "aopr.js"] {
         let js = engine
             .scriptlet_script(name, &["a.b".into(), "x,y".into()], false)
+            .script()
             .unwrap_or_else(|| panic!("{name}"));
         assert!(js.contains("abortOnPropertyRead"), "{js}");
     }
-    assert!(engine.scriptlet_script("nope", &[], false).is_none());
+    assert!(engine
+        .scriptlet_script("nope", &[], false)
+        .script()
+        .is_none());
 }
 
 #[test]
@@ -180,12 +185,14 @@ fn trust_is_the_resources_not_the_spelling() {
         assert!(
             engine
                 .scriptlet_script(name, &["a".into()], false)
+                .script()
                 .is_none(),
             "{name} must not run for an untrusted rule"
         );
         assert!(
             engine
                 .scriptlet_script(name, &["a".into()], true)
+                .script()
                 .is_some_and(|j| j.contains("trustedReplaceNodeText")),
             "{name} trusted"
         );

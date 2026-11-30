@@ -73,6 +73,9 @@ pub struct RedirectEntry {
     /// non-default-permission resource as a `$redirect`, so the redirect body is registered with
     /// the default permission (a `$redirect` is not code injection into the page by a list).
     pub requires_trust: bool,
+    /// `data: 'text'`: uBO loads the file's text and imports it as a scriptlet too, so `+js(name)`
+    /// runs it.
+    pub inject: bool,
 }
 
 fn str_of(e: &Expression) -> Option<String> {
@@ -94,6 +97,7 @@ fn read_entry(e: &Expression) -> Option<RedirectEntry> {
         name,
         aliases: vec![],
         requires_trust: false,
+        inject: false,
     };
     for p in &o.properties {
         let ObjectPropertyKind::ObjectProperty(p) = p else {
@@ -113,6 +117,7 @@ fn read_entry(e: &Expression) -> Option<RedirectEntry> {
                     entry.requires_trust = b.value;
                 }
             }
+            Some("data") => entry.inject = str_of(&p.value).as_deref() == Some("text"),
             _ => {}
         }
     }
@@ -302,9 +307,11 @@ pub fn convert_ubo_redirects(
         }
         taken.extend(ids.into_iter().cloned());
         by_name.insert(&e.name, resources.len());
+        let mut aliases = e.aliases.clone();
+        aliases.extend(flag_aliases(&e.name, e.inject, e.requires_trust));
         resources.push(Resource {
             name: e.name.clone(),
-            aliases: e.aliases.clone(),
+            aliases,
             kind: ResourceType::Mime(mime_of(&e.name)),
             content: base64::engine::general_purpose::STANDARD.encode(bytes),
             dependencies: vec![],
@@ -318,6 +325,7 @@ pub fn convert_ubo_redirects(
             }
         }
     }
+    add_abp_resource_aliases(&mut resources);
     let v = validate_resources(resources);
     dropped.extend(v.dropped);
     Ok(ScriptletConversion {
@@ -457,6 +465,7 @@ pub fn ubo_redirects_to_json(
 pub fn merge_resources_json(base: &str, extra: &str) -> Result<String, serde_json::Error> {
     let mut all: Vec<Resource> = serde_json::from_str(base)?;
     if extra.trim().is_empty() {
+        add_abp_resource_aliases(&mut all);
         return serde_json::to_string(&all);
     }
     let more: Vec<Resource> = serde_json::from_str(extra)?;
@@ -472,8 +481,42 @@ pub fn merge_resources_json(base: &str, extra: &str) -> Result<String, serde_jso
         taken.extend(ids.into_iter().cloned());
         all.push(r);
     }
+    add_abp_resource_aliases(&mut all);
     serde_json::to_string(&all)
 }
+
+/// Adblock Plus names a resource `abp-resource:<name>` (`$rewrite=abp-resource:blank-js`); uBO
+/// lists those spellings as aliases of its own resources (`noop.js` is `abp-resource:blank-js`,
+/// `noop-1s.mp4` is `abp-resource:blank-mp4`, ...). The list converters read `rewrite=` as
+/// `redirect=` and drop the prefix (also `$rewrite` in extended rules), so the bare name must
+/// resolve too: each free `<name>` of a `abp-resource:<name>` alias is registered next to it.
+/// Derived from the library's own aliases, so a refreshed library keeps it. Idempotent.
+pub(crate) fn add_abp_resource_aliases(all: &mut [Resource]) {
+    let mut taken: HashSet<String> = all
+        .iter()
+        .flat_map(|r| std::iter::once(&r.name).chain(&r.aliases).cloned())
+        .collect();
+    for r in all.iter_mut() {
+        let mut out = Vec::with_capacity(r.aliases.len());
+        for a in std::mem::take(&mut r.aliases) {
+            let bare = a.strip_prefix(ABP_RESOURCE_PREFIX).map(str::to_string);
+            out.push(a);
+            if let Some(b) = bare.filter(|b| !b.is_empty() && taken.insert(b.clone())) {
+                out.push(b);
+            }
+        }
+        r.aliases = out;
+    }
+}
+
+/// Prefix of Adblock Plus resource names.
+const ABP_RESOURCE_PREFIX: &str = "abp-resource:";
+
+/// uBO's reserved redirect value: `$redirect=none` (or `redirect-rule=none`) names no resource;
+/// with a priority it overrules the lower-priority redirects of other rules, and the request is
+/// then blocked, or let through for `redirect-rule`, without a redirect. The engine resolves it
+/// to "no resource" on its own, which is exactly that.
+pub const REDIRECT_NONE: &str = "none";
 
 /// Does this body look like a scriptlet (`function name(...) {...}`, the form adblock-rust
 /// invokes with `+js(...)` arguments) rather than a redirect resource?
@@ -509,18 +552,199 @@ pub fn known_redirect_names(resources: &[Resource]) -> HashSet<String> {
         .filter(|r| !is_scriptlet(r) && r.permission.to_bits() == 0)
         .chain(&builtin)
         .flat_map(|r| std::iter::once(r.name.clone()).chain(r.aliases.iter().cloned()))
+        .filter(|n| !n.starts_with(FLAG_PREFIX))
+        .chain(std::iter::once(REDIRECT_NONE.to_string()))
         .collect()
 }
 
-/// Every scriptlet name and alias of the library (without `.js`, as the engine resolves them):
-/// what a `##+js(name)` rule can run. The built-in redirect resources are not scriptlets.
-pub fn known_scriptlet_names(resources: &[Resource]) -> HashSet<String> {
+/// Marks on a library resource that the resource's own `Resource` fields cannot carry, written as
+/// reserved aliases (`argus-flag:<kind>:<name>`, unique per resource so no merge sees a clash;
+/// never a redirect or scriptlet name). They are read from uBO's redirect map when the library is
+/// converted, so a refreshed library brings its own.
+const FLAG_PREFIX: &str = "argus-flag:";
+const FLAG_SCRIPTLET: &str = "argus-flag:scriptlet:";
+const FLAG_TRUST: &str = "argus-flag:trust:";
+
+fn flag_aliases(name: &str, inject: bool, trust: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if inject {
+        v.push(format!("{FLAG_SCRIPTLET}{name}"));
+    }
+    if trust {
+        v.push(format!("{FLAG_TRUST}{name}"));
+    }
+    v
+}
+
+fn has_flag(r: &Resource, prefix: &str) -> bool {
+    r.aliases.iter().any(|a| a.starts_with(prefix))
+}
+
+/// A resource of the library with the reserved marks left off its aliases: what the engine is
+/// given, so a mark is never a name `+js()` or `$redirect=` can resolve.
+pub(crate) fn without_flags(resources: &[Resource]) -> Vec<Resource> {
     resources
         .iter()
-        .filter(|r| is_scriptlet(r))
-        .flat_map(|r| std::iter::once(&r.name).chain(&r.aliases))
-        .map(|n| n.trim_end_matches(".js").to_string())
+        .map(|r| {
+            let mut r = r.clone();
+            r.aliases.retain(|a| !a.starts_with(FLAG_PREFIX));
+            r
+        })
         .collect()
+}
+
+fn bundled_library() -> Vec<Resource> {
+    serde_json::from_str(crate::bundled::BUNDLED_REDIRECTS_JSON).unwrap_or_default()
+}
+
+/// Trust fails closed. Marks are inherited per resource and per kind: a resource that lacks a mark
+/// the bundled uBO map holds for the same name gets it (a library converted before the marks
+/// existed, a refreshed map or a custom `.json` that dropped some). So a library can never make a
+/// resource the bundled map marks `requiresTrust` runnable from an untrusted list by leaving the
+/// mark out.
+pub(crate) fn inherit_flags(all: &mut [Resource]) {
+    let bundled = bundled_library();
+    for r in all.iter_mut() {
+        // Whichever bundled resource shares a name or alias with this one marks it.
+        let matches: Vec<&Resource> = bundled.iter().filter(|b| shares_id(b, r)).collect();
+        for kind in [FLAG_SCRIPTLET, FLAG_TRUST] {
+            if has_flag(r, kind) {
+                continue;
+            }
+            let marks: Vec<String> = matches
+                .iter()
+                .flat_map(|b| b.aliases.iter())
+                .filter(|a| a.starts_with(kind))
+                .cloned()
+                .collect();
+            r.aliases.extend(marks);
+        }
+    }
+}
+
+/// Do `a` and `b` have a name or alias (not a mark) in common? A library can reach a resource under
+/// any of its ids, so the bundled map's marks follow all of them.
+fn shares_id(a: &Resource, b: &Resource) -> bool {
+    let ids = |r: &Resource| -> HashSet<String> {
+        std::iter::once(&r.name)
+            .chain(&r.aliases)
+            .filter(|i| !i.starts_with(FLAG_PREFIX))
+            .cloned()
+            .collect()
+    };
+    !ids(a).is_disjoint(&ids(b))
+}
+
+/// A library nobody converted from uBO's map (a ready `.json` the user points the resource source
+/// at) is not an authority on which resources run as scriptlets: the scriptlet mark is kept only
+/// where the bundled uBO map holds it for a resource sharing a name or alias, and is removed elsewhere (so it cannot
+/// turn a JavaScript resource into an injectable scriptlet). The trust mark is never removed.
+///
+/// Authoritative sources: the bundled uBO snapshot (pinned, reviewed) and the library the
+/// converter builds from the configured upstream's own map (the marks come from that map, not
+/// from library text). This is for everything else.
+pub fn restrict_library_flags(json: &str) -> Result<String, serde_json::Error> {
+    let mut all: Vec<Resource> = serde_json::from_str(json)?;
+    let bundled = bundled_library();
+    for r in all.iter_mut() {
+        let granted = bundled
+            .iter()
+            .any(|b| has_flag(b, FLAG_SCRIPTLET) && shares_id(b, r));
+        if !granted {
+            r.aliases.retain(|a| !a.starts_with(FLAG_SCRIPTLET));
+        }
+    }
+    serde_json::to_string(&all)
+}
+
+/// What a `##+js(name)` rule can do, decided once for the build report and the rule itself (the
+/// compiler drops what this refuses, so nothing else injects). It follows uBO: the function
+/// scriptlets run, and so does each `$redirect` resource uBO imports as a scriptlet (its map's
+/// `data: 'text'`: `+js(nofab)`, `+js(noeval)`, `+js(popads.net)`, `+js(fingerprint2)`,
+/// `+js(google-ima)`); any other resource is not a scriptlet. Names that need `requiresTrust`
+/// (the function scriptlets with the trust permission, and map entries with `requiresTrust`) run
+/// from trusted lists only.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptletPolicy {
+    injectable: HashSet<String>,
+    trusted_only: HashSet<String>,
+}
+
+/// The outcome of [`ScriptletPolicy::verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptletVerdict {
+    Runs,
+    /// The library has no such scriptlet, or uBO does not run that resource as one.
+    Unsupported,
+    /// Needs a trusted list, and the rule's list is not.
+    NeedsTrust,
+}
+
+impl ScriptletPolicy {
+    /// The policy of a library. A name is `<id>` without `.js` for each id (name or alias) ending in
+    /// `.js`, as the engine resolves `+js(name)` by appending it.
+    pub fn from_resources(resources: &[Resource]) -> Self {
+        let mut p = Self::default();
+        for r in resources {
+            let function = is_scriptlet(r) && r.kind.supports_scriptlet_injection();
+            let text =
+                !function && r.kind.supports_scriptlet_injection() && has_flag(r, FLAG_SCRIPTLET);
+            if !function && !text {
+                continue;
+            }
+            let trust = r.permission.to_bits() != 0 || has_flag(r, FLAG_TRUST);
+            // The marks are not names: `argus-flag:scriptlet:x.js` is never a scriptlet.
+            for id in std::iter::once(&r.name)
+                .chain(&r.aliases)
+                .filter(|id| !id.starts_with(FLAG_PREFIX))
+            {
+                let Some(bare) = id.strip_suffix(".js") else {
+                    continue;
+                };
+                p.injectable.insert(bare.to_string());
+                if trust {
+                    p.trusted_only.insert(bare.to_string());
+                }
+            }
+        }
+        p
+    }
+
+    /// Verdict for a rule naming `name` (with or without `.js`) in a list that is `trusted` or not.
+    pub fn verdict(&self, name: &str, trusted: bool) -> ScriptletVerdict {
+        let bare = name.trim_end_matches(".js");
+        if !self.injectable.contains(bare) {
+            ScriptletVerdict::Unsupported
+        } else if !trusted && self.trusted_only.contains(bare) {
+            ScriptletVerdict::NeedsTrust
+        } else {
+            ScriptletVerdict::Runs
+        }
+    }
+
+    /// A fingerprint (SHA-256, so stable across Rust releases: it is part of the persisted engine key) of
+    /// what the policy lets lists run and which names need trust: a list engine
+    /// built under one policy is stale under another (the compiler drops what the policy refuses).
+    pub fn digest(&self) -> u64 {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for set in [&self.injectable, &self.trusted_only] {
+            let mut v: Vec<&String> = set.iter().collect();
+            v.sort();
+            for n in v {
+                h.update(n.as_bytes());
+                h.update([0]);
+            }
+            h.update([1]);
+        }
+        let d = h.finalize();
+        u64::from_be_bytes(d[..8].try_into().expect("sha256 has 32 bytes"))
+    }
+
+    /// Every name the policy lets some list run.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.injectable.iter()
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +862,178 @@ mod tests {
         let taken = HashSet::from(["x".to_string()]);
         let c = convert_adguard_redirects(&ag, &taken).unwrap();
         assert_eq!(c.resources[1].aliases, ["ym"]);
+    }
+
+    fn plain(n: &str, aliases: &[&str], mime: ResourceType, body: &str) -> Resource {
+        Resource {
+            name: n.into(),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            kind: mime,
+            content: base64::engine::general_purpose::STANDARD.encode(body),
+            dependencies: vec![],
+            permission: PermissionMask::default(),
+        }
+    }
+
+    #[test]
+    fn abp_resource_aliases_get_a_bare_twin_once_and_never_clobber() {
+        let js = || ResourceType::Mime(MimeType::ApplicationJavascript);
+        let mut all = vec![
+            plain("noop.js", &["noopjs", "abp-resource:blank-js"], js(), "x"),
+            plain(
+                "other.js",
+                &["abp-resource:blank-other", "taken"],
+                js(),
+                "x",
+            ),
+            plain("blank-other", &[], js(), "x"),
+        ];
+        add_abp_resource_aliases(&mut all);
+        assert_eq!(
+            all[0].aliases,
+            ["noopjs", "abp-resource:blank-js", "blank-js"]
+        );
+        // `blank-other` is another resource's name: left alone.
+        assert_eq!(all[1].aliases, ["abp-resource:blank-other", "taken"]);
+        let once = serde_json::to_string(&all).unwrap();
+        add_abp_resource_aliases(&mut all);
+        assert_eq!(serde_json::to_string(&all).unwrap(), once, "idempotent");
+        assert!(known_redirect_names(&all).contains("blank-js"));
+    }
+
+    #[test]
+    fn conversion_and_merge_register_the_bare_abp_names() {
+        let map =
+            "export default new Map([['noop.js',{alias:['noopjs','abp-resource:blank-js']}]]);";
+        let files = HashMap::from([("noop.js".to_string(), b"(function(){})();".to_vec())]);
+        let c = convert_ubo_redirects(map, &files).unwrap();
+        assert!(c.resources[0].aliases.contains(&"blank-js".to_string()));
+        // A library converted before this existed gets them when it is merged.
+        let old = r#"[{"name":"noop-1s.mp4","aliases":["abp-resource:blank-mp4"],"kind":{"mime":"video/mp4"},"content":""}]"#;
+        let m: Vec<Resource> =
+            serde_json::from_str(&merge_resources_json(old, "").unwrap()).unwrap();
+        assert!(m[0].aliases.contains(&"blank-mp4".to_string()));
+    }
+
+    #[test]
+    fn none_is_a_known_redirect_and_flags_are_not_names() {
+        let map =
+            "export default new Map([['nofab.js',{alias:'fuckadblock.js-3.2.0',data:'text'}]]);";
+        let files = HashMap::from([("nofab.js".to_string(), b"window.F = 1;".to_vec())]);
+        let c = convert_ubo_redirects(map, &files).unwrap();
+        let k = known_redirect_names(&c.resources);
+        assert!(k.contains("none") && k.contains("nofab.js"));
+        assert!(!k.iter().any(|n| n.starts_with("argus-flag:")), "{k:?}");
+    }
+
+    #[test]
+    fn the_map_decides_which_redirect_resources_are_scriptlets_and_which_need_trust() {
+        let map = "export default new Map([\
+            ['nofab.js',{data:'text'}],\
+            ['plain.js',{}],\
+            ['dai.js',{data:'text',requiresTrust:true}],\
+            ['noop.css',{data:'text'}]]);";
+        let b = |s: &str| s.as_bytes().to_vec();
+        let files = HashMap::from([
+            ("nofab.js".to_string(), b("window.F = 1;")),
+            ("plain.js".to_string(), b("window.P = 1;")),
+            ("dai.js".to_string(), b("window.D = 1;")),
+            ("noop.css".to_string(), b("")),
+        ]);
+        let c = convert_ubo_redirects(map, &files).unwrap();
+        let p = ScriptletPolicy::from_resources(&c.resources);
+        use ScriptletVerdict::*;
+        assert_eq!(p.verdict("nofab", false), Runs);
+        assert_eq!(p.verdict("nofab.js", false), Runs);
+        // uBO imports only `data: 'text'` resources as scriptlets.
+        assert_eq!(p.verdict("plain", true), Unsupported);
+        assert_eq!(p.verdict("no-such", true), Unsupported);
+        assert_eq!(p.verdict("dai", false), NeedsTrust);
+        assert_eq!(p.verdict("dai", true), Runs);
+        // A stylesheet cannot be injected as a script.
+        assert_eq!(p.verdict("noop", true), Unsupported);
+        // The redirect use of the same resources is untouched.
+        let k = known_redirect_names(&c.resources);
+        assert!(k.contains("dai.js") && k.contains("plain.js") && k.contains("nofab.js"));
+        assert_eq!(c.resources[2].permission.to_bits(), 0);
+    }
+
+    #[test]
+    fn function_scriptlets_follow_their_permission_and_helpers_are_not_scriptlets() {
+        let f = |n: &str, perm: PermissionMask, kind: ResourceType| Resource {
+            permission: perm,
+            ..plain(n, &[], kind, "function f() {}")
+        };
+        let js = || ResourceType::Mime(MimeType::ApplicationJavascript);
+        let lib = [
+            f("open.js", PermissionMask::default(), js()),
+            f("trusted-x.js", crate::TRUSTED_PERMISSION, js()),
+            f(
+                "helper.js",
+                PermissionMask::default(),
+                ResourceType::Mime(MimeType::FnJavascript),
+            ),
+        ];
+        let p = ScriptletPolicy::from_resources(&lib);
+        use ScriptletVerdict::*;
+        assert_eq!(p.verdict("open", false), Runs);
+        assert_eq!(p.verdict("trusted-x", false), NeedsTrust);
+        assert_eq!(p.verdict("trusted-x", true), Runs);
+        assert_eq!(p.verdict("helper", true), Unsupported);
+    }
+
+    #[test]
+    fn marks_are_inherited_per_resource_and_per_kind() {
+        let old = r#"[{"name":"nofab.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"d2luZG93LkY9MTs="},
+            {"name":"amazon_apstag.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"d2luZG93LkE9MTs="}]"#;
+        let mut v: Vec<Resource> = serde_json::from_str(old).unwrap();
+        inherit_flags(&mut v);
+        let p = ScriptletPolicy::from_resources(&v);
+        assert_eq!(p.verdict("nofab", false), ScriptletVerdict::Runs);
+        assert_eq!(
+            p.verdict("amazon_apstag", false),
+            ScriptletVerdict::Unsupported
+        );
+        // A library with some marks is not "current": each resource still gets the marks the
+        // bundled map holds for it and it lacks, and none it already has twice.
+        let mut some: Vec<Resource> = serde_json::from_str(old).unwrap();
+        some[0].aliases.push("argus-flag:scriptlet:nofab.js".into());
+        inherit_flags(&mut some);
+        assert_eq!(some[0].aliases, ["argus-flag:scriptlet:nofab.js"]);
+        let mut ima = vec![plain(
+            "google-ima-dai.js",
+            &["argus-flag:scriptlet:google-ima-dai.js"],
+            ResourceType::Mime(MimeType::ApplicationJavascript),
+            "x",
+        )];
+        inherit_flags(&mut ima);
+        let p = ScriptletPolicy::from_resources(&ima);
+        assert_eq!(
+            p.verdict("google-ima-dai", false),
+            ScriptletVerdict::NeedsTrust
+        );
+    }
+
+    #[test]
+    fn reserved_marks_are_not_names() {
+        let lib = vec![plain(
+            "nofab.js",
+            &["argus-flag:scriptlet:nofab.js", "argus-flag:trust:nofab.js"],
+            ResourceType::Mime(MimeType::ApplicationJavascript),
+            "x",
+        )];
+        let p = ScriptletPolicy::from_resources(&lib);
+        let names: Vec<&String> = p.names().collect();
+        assert_eq!(names, ["nofab"]);
+        assert_eq!(
+            p.verdict("argus-flag:scriptlet:nofab", true),
+            ScriptletVerdict::Unsupported
+        );
+        let served = without_flags(&lib);
+        assert!(served[0].aliases.is_empty());
+        assert!(!known_redirect_names(&served)
+            .iter()
+            .any(|n| n.starts_with(FLAG_PREFIX)));
     }
 
     #[test]
