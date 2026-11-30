@@ -504,6 +504,7 @@ impl ListService {
         let store = ListStore::open(&cfg.data_dir)?;
         store.migrate_profiles()?;
         store.migrate_trust()?;
+        store.backfill_report_figures()?;
         let guard = Arc::new(
             NetPolicy::control_plane(&cfg.allowed_fetch_destinations)
                 .map_err(|e| Error::Other(e.to_string()))?,

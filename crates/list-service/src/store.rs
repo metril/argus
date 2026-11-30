@@ -546,6 +546,32 @@ impl ListStore {
         Ok(removed)
     }
 
+    /// Copy the stored report's figures (invalid lines, rules waiting on trust, missing scriptlets)
+    /// onto every list that was last built before the build recorded them, so a list read never
+    /// has to open the report. Lists with no report stay as they are. Returns how many changed.
+    pub fn backfill_report_figures(&self) -> Result<usize> {
+        let mut n = 0;
+        for l in self.get_all()? {
+            if l.report_invalid.is_some()
+                && l.report_needs_trust.is_some()
+                && l.report_scriptlet_missing.is_some()
+            {
+                continue;
+            }
+            let Some(r) = self.get_report(&l.id)? else {
+                continue;
+            };
+            let done = self.update_list(&l.id, |l| {
+                l.report_invalid = Some(r.error_count + r.rejected + r.ext_invalid);
+                l.report_needs_trust = Some(r.ext_needs_trust + r.scriptlet_needs_trust);
+                l.report_scriptlet_missing = Some(r.scriptlet_missing);
+                l.report_scriptlet_missing_names = r.scriptlet_missing_names.clone();
+            })?;
+            n += usize::from(done);
+        }
+        Ok(n)
+    }
+
     /// One-time migration: mark installed lists trusted when they are a known uBlock Origin or
     /// AdGuard Base list (by URL). Returns how many were changed; later runs are no-ops.
     pub fn migrate_trust(&self) -> Result<usize> {
@@ -648,6 +674,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ListStore::new(dir.path()).unwrap();
         (store, dir)
+    }
+
+    #[test]
+    fn backfill_copies_report_figures_once() {
+        let (store, _d) = temp_store();
+        let list = FilterList::new("l1".into(), "L".into(), "https://e/x.txt".into());
+        store.upsert(&list).unwrap();
+        store
+            .upsert(&FilterList::new(
+                "l2".into(),
+                "M".into(),
+                "https://e/y.txt".into(),
+            ))
+            .unwrap();
+        let r = filter_engine::ListReport {
+            error_count: 1,
+            rejected: 2,
+            ext_invalid: 3,
+            ext_needs_trust: 4,
+            scriptlet_needs_trust: 5,
+            scriptlet_missing: 6,
+            scriptlet_missing_names: vec!["a".into()],
+            ..Default::default()
+        };
+        store.set_report("l1", &r).unwrap();
+        // l2 has no report: untouched.
+        assert_eq!(store.backfill_report_figures().unwrap(), 1);
+        let l = store.get("l1").unwrap().unwrap();
+        assert_eq!(l.report_invalid, Some(6));
+        assert_eq!(l.report_needs_trust, Some(9));
+        assert_eq!(l.report_scriptlet_missing, Some(6));
+        assert_eq!(l.report_scriptlet_missing_names, vec!["a".to_string()]);
+        assert_eq!(store.get("l2").unwrap().unwrap().report_invalid, None);
+        assert_eq!(store.backfill_report_figures().unwrap(), 0);
     }
 
     #[test]

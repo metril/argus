@@ -213,6 +213,8 @@ const REFRESH_FAIL_TTL_MS: f64 = 5000.0;
 #[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
+    /// A profile fixed at construction; none follows the navbar's selection.
+    profile: Option<String>,
 }
 
 impl Default for ApiClient {
@@ -226,21 +228,34 @@ impl ApiClient {
     pub fn new() -> Self {
         Self {
             base_url: api_base_url(),
+            profile: None,
+        }
+    }
+
+    /// A client whose profile-scoped calls all go to `profile`, whatever the navbar selects later.
+    pub fn for_profile(profile: &str) -> Self {
+        Self {
+            profile: Some(profile.to_string()),
+            ..Self::new()
         }
     }
 
     /// Create a client with a custom base URL
     pub fn with_base_url(base_url: String) -> Self {
-        Self { base_url }
+        Self {
+            base_url,
+            profile: None,
+        }
     }
 
     /// Build a full URL from a path
     fn url(&self, path: &str) -> String {
+        let profile = self.profile.clone().unwrap_or_else(current_profile);
         format!(
             "{}{}{}",
             self.base_url,
             API_PREFIX,
-            scope_to_profile(path, &current_profile())
+            scope_to_profile(path, &profile)
         )
     }
 

@@ -216,6 +216,66 @@ pub fn plan_edit(
     steps
 }
 
+/// Where an action started: the profile selected and the page's load sequence. Every request of
+/// the action goes to `profile`, and its result may touch the rows only while the page still shows
+/// that profile's load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub profile: String,
+    pub seq: u32,
+}
+
+impl Origin {
+    pub fn new(profile: impl Into<String>, seq: u32) -> Self {
+        Self {
+            profile: profile.into(),
+            seq,
+        }
+    }
+
+    /// Is the page still on the profile and load this action started on?
+    pub fn holds(&self, profile: &str, seq: u32) -> bool {
+        self.profile == profile && self.seq == seq
+    }
+}
+
+/// The requests of an edit, all aimed at the profile the edit started on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub origin: Origin,
+    pub steps: Vec<Step>,
+}
+
+/// [`plan_edit`] pinned to `origin`.
+pub fn plan_in(
+    origin: Origin,
+    old: Option<(&str, SwitchKind)>,
+    host: &str,
+    switch: SwitchKind,
+    on: bool,
+) -> Plan {
+    Plan {
+        origin,
+        steps: plan_edit(old, host, switch, on),
+    }
+}
+
+/// Apply what an action finished to the rows, unless the page moved on (another profile or a newer
+/// load): then the result belongs to rows that are gone. Returns whether the rows changed.
+pub fn apply_if_current(
+    rows: &mut Vec<SwitchEntry>,
+    origin: &Origin,
+    now_profile: &str,
+    now_seq: u32,
+    done: &[Step],
+) -> bool {
+    if !origin.holds(now_profile, now_seq) {
+        return false;
+    }
+    apply_steps(rows, done);
+    true
+}
+
 /// Does saving `host` / `switch` replace a different entry that exists already?
 pub fn replaces(
     rows: &[SwitchEntry],
@@ -329,6 +389,41 @@ mod tests {
             switch,
             on,
         }
+    }
+
+    #[test]
+    fn plan_carries_the_start_profile_for_every_step() {
+        let o = Origin::new("A", 3);
+        let p = plan_in(
+            o.clone(),
+            Some(("a.test", NoPopups)),
+            "b.test",
+            NoPopups,
+            true,
+        );
+        assert_eq!(p.origin, o);
+        assert_eq!(p.steps.len(), 2);
+        assert_eq!(p.origin.profile, "A");
+    }
+
+    #[test]
+    fn stale_result_is_dropped() {
+        let o = Origin::new("A", 3);
+        let done = [Step::Put {
+            host: "a.test".into(),
+            switch: NoPopups,
+            on: true,
+        }];
+        let mut rows = vec![e("x.test", NoScripting, true)];
+        // Profile switched to B (and B loaded: seq 4).
+        assert!(!apply_if_current(&mut rows, &o, "B", 4, &done));
+        // Same profile reloaded meanwhile.
+        assert!(!apply_if_current(&mut rows, &o, "A", 4, &done));
+        // Back on A but a different load.
+        assert!(!apply_if_current(&mut rows, &o, "B", 3, &done));
+        assert_eq!(rows, vec![e("x.test", NoScripting, true)]);
+        assert!(apply_if_current(&mut rows, &o, "A", 3, &done));
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]

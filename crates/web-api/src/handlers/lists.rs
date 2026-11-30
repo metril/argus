@@ -27,7 +27,7 @@ fn filter_list_response(state: &AppState, list: &filter_engine::FilterList) -> F
     let status = state.filter_store.get_status(&list.id).unwrap_or_default();
     let attention = needs_attention(list, status.last_error.is_some()) || list.report_attention;
     let (invalid_count, needs_trust_count, scriptlet_missing_count, scriptlet_missing_names) =
-        report_figures(state, list);
+        report_figures(list);
     FilterListResponse {
         id: list.id.clone(),
         name: list.name.clone(),
@@ -52,31 +52,15 @@ fn filter_list_response(state: &AppState, list: &filter_engine::FilterList) -> F
 
 /// What the last build made of a list: lines it could not use, rules waiting on the list being
 /// trusted (extended and scriptlet rules), scriptlet rules the library lacks and their names.
-/// Recorded on the list by the build; for a list last built before that was recorded, read once
-/// from the stored report.
-fn report_figures(
-    state: &AppState,
-    list: &filter_engine::FilterList,
-) -> (usize, usize, usize, Vec<String>) {
-    if let (Some(i), Some(t), Some(m)) = (
-        list.report_invalid,
-        list.report_needs_trust,
-        list.report_scriptlet_missing,
-    ) {
-        return (i, t, m, list.report_scriptlet_missing_names.clone());
-    }
-    state
-        .list_service
-        .report(&list.id)
-        .map(|r| {
-            (
-                r.error_count + r.rejected + r.ext_invalid,
-                r.ext_needs_trust + r.scriptlet_needs_trust,
-                r.scriptlet_missing,
-                r.scriptlet_missing_names.clone(),
-            )
-        })
-        .unwrap_or_default()
+/// Recorded on the list by the build; lists last built before that was recorded are backfilled
+/// from the stored report when the store opens, so a read never opens the report.
+fn report_figures(list: &filter_engine::FilterList) -> (usize, usize, usize, Vec<String>) {
+    (
+        list.report_invalid.unwrap_or_default(),
+        list.report_needs_trust.unwrap_or_default(),
+        list.report_scriptlet_missing.unwrap_or_default(),
+        list.report_scriptlet_missing_names.clone(),
+    )
 }
 
 /// A fetch error, or an enabled list that was never fetched / is over 7 days old. (The caller

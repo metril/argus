@@ -3,11 +3,12 @@
 //! says what is in force for one site, and the large-media threshold.
 
 use super::switches_logic::{
-    apply_steps, check_rows, describe, error_text, host_groups, host_hint, matches, name,
-    not_enforced, parse_kib, plan_edit, replaces, sort_rows, state_text, summary, Hint, Step,
+    apply_if_current, check_rows, describe, error_text, host_groups, host_hint, matches, name,
+    not_enforced, parse_kib, plan_in, replaces, sort_rows, state_text, summary, Hint, Origin, Step,
     EMPTY, KINDS,
 };
-use crate::api::ApiClient;
+use crate::api::client::current_profile;
+use crate::api::switches as sw;
 use crate::components::select::{Select, SelectOption};
 use crate::components::{ConfirmButton, Drawer, Icon, Pill, ProfileSelector, Segmented};
 use crate::state::use_app_state;
@@ -68,11 +69,16 @@ pub fn SwitchesTab() -> impl IntoView {
     let check_err = RwSignal::new(Option::<String>::None);
     let checking = RwSignal::new(false);
 
+    // Where an action starts: the selected profile and the current load.
+    let origin = move || Origin::new(current_profile(), seq.get_value());
+    let still = move |o: &Origin| o.holds(&current_profile(), seq.get_value());
+
     let load = move || {
         let n = seq.get_value() + 1;
         seq.set_value(n);
+        let profile = current_profile();
         wasm_bindgen_futures::spawn_local(async move {
-            let r = ApiClient::new().get_switch_table().await;
+            let r = sw::get_switch_table(&profile).await;
             // A later load (another profile) owns the page now.
             if seq.get_value() != n {
                 return;
@@ -120,10 +126,10 @@ pub fn SwitchesTab() -> impl IntoView {
             return;
         }
         checking.set(true);
-        let n = seq.get_value();
+        let o = origin();
         wasm_bindgen_futures::spawn_local(async move {
-            let r = ApiClient::new().get_site_switches(&s).await;
-            if seq.get_value() == n {
+            let r = sw::get_site_switches(&o.profile, &s).await;
+            if still(&o) {
                 match r {
                     Ok(v) => {
                         let _ = checked.try_set(Some(v));
@@ -143,10 +149,10 @@ pub fn SwitchesTab() -> impl IntoView {
     let recheck = move || {
         if checked.with_untracked(|c| c.is_some()) {
             if let Some(s) = checked.with_untracked(|c| c.as_ref().map(|c| c.site.clone())) {
-                let n = seq.get_value();
+                let o = origin();
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(v) = ApiClient::new().get_site_switches(&s).await {
-                        if seq.get_value() == n {
+                    if let Ok(v) = sw::get_site_switches(&o.profile, &s).await {
+                        if still(&o) {
                             let _ = checked.try_set(Some(v));
                         }
                     }
@@ -176,19 +182,22 @@ pub fn SwitchesTab() -> impl IntoView {
         let app = app.clone();
         Callback::new(move |r: SwitchEntry| {
             let app = app.clone();
+            let o = origin();
             wasm_bindgen_futures::spawn_local(async move {
-                match ApiClient::new().delete_site_switch(&r.host, r.switch).await {
+                match sw::delete_site_switch(&o.profile, &r.host, r.switch).await {
                     Ok(_) => {
-                        rows.update(|v| {
-                            apply_steps(
-                                v,
-                                &[Step::Delete {
-                                    host: r.host.clone(),
-                                    switch: r.switch,
-                                }],
-                            )
-                        });
-                        recheck();
+                        let step = [Step::Delete {
+                            host: r.host.clone(),
+                            switch: r.switch,
+                        }];
+                        let applied = rows
+                            .try_update(|v| {
+                                apply_if_current(v, &o, &current_profile(), seq.get_value(), &step)
+                            })
+                            .unwrap_or(false);
+                        if applied {
+                            recheck();
+                        }
                         app.success(format!("Removed {} for {}", name(r.switch), r.host));
                     }
                     Err(e) => app.error(error_text(e.code(), &e.text(), max_sites.get_untracked())),
@@ -209,7 +218,8 @@ pub fn SwitchesTab() -> impl IntoView {
                 f_on.get_untracked() == "on",
             );
             let old = editing.get_untracked();
-            let steps = plan_edit(
+            let plan = plan_in(
+                origin(),
                 old.as_ref().map(|(h, k)| (h.as_str(), *k)),
                 &host,
                 switch,
@@ -219,15 +229,17 @@ pub fn SwitchesTab() -> impl IntoView {
             f_err.set(None);
             let app = app.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let c = ApiClient::new();
+                let o = &plan.origin;
                 let mut done: Vec<Step> = Vec::new();
                 let mut failed = None;
-                for s in &steps {
+                for s in &plan.steps {
                     let r = match s {
                         Step::Put { host, switch, on } => {
-                            c.put_site_switch(host, *switch, *on).await
+                            sw::put_site_switch(&o.profile, host, *switch, *on).await
                         }
-                        Step::Delete { host, switch } => c.delete_site_switch(host, *switch).await,
+                        Step::Delete { host, switch } => {
+                            sw::delete_site_switch(&o.profile, host, *switch).await
+                        }
                     };
                     match r {
                         Ok(_) => done.push(s.clone()),
@@ -239,9 +251,22 @@ pub fn SwitchesTab() -> impl IntoView {
                     }
                 }
                 // What went through is on the page whatever came after it.
-                let _ = rows.try_update(|v| apply_steps(v, &done));
-                if !done.is_empty() {
-                    recheck();
+                let fresh = still(o);
+                if fresh {
+                    let _ = rows.try_update(|v| {
+                        apply_if_current(v, o, &current_profile(), seq.get_value(), &done)
+                    });
+                    if !done.is_empty() {
+                        recheck();
+                    }
+                }
+                if !fresh {
+                    // The page moved to another profile: its drawer and rows are not ours.
+                    if failed.is_none() {
+                        app.success("Switch saved");
+                    }
+                    let _ = saving.try_set(false);
+                    return;
                 }
                 match failed {
                     None => {
@@ -272,11 +297,14 @@ pub fn SwitchesTab() -> impl IntoView {
             };
             kib_busy.set(true);
             let app = app.clone();
+            let o = origin();
             wasm_bindgen_futures::spawn_local(async move {
-                match ApiClient::new().put_large_media_kib(n).await {
+                match sw::put_large_media_kib(&o.profile, n).await {
                     Ok(r) => {
-                        let _ = kib_saved.try_set(r.large_media_kib);
-                        let _ = kib.try_set(r.large_media_kib.to_string());
+                        if still(&o) {
+                            let _ = kib_saved.try_set(r.large_media_kib);
+                            let _ = kib.try_set(r.large_media_kib.to_string());
+                        }
                         app.success("Large media threshold saved");
                     }
                     Err(e) => app.error(e.text()),
