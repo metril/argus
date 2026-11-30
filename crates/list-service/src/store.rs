@@ -35,7 +35,7 @@ const CATALOGUE_SEEDED_KEY: &str = "catalogue_seeded";
 /// META keys of the removed Strict / default blocking profiles.
 const OLD_PROFILE_KEYS: [&str; 2] = ["default_offered", "strict_profile"];
 /// Report key for the custom rules (not a list id: list ids cannot contain NUL).
-pub const CUSTOM_REPORT_ID: &str = "\0custom";
+pub const CUSTOM_REPORT_ID: &str = filter_engine::origins::CUSTOM_BUILD_ID;
 
 /// Fetch outcome of a list, surfaced through the filters API.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -105,6 +105,9 @@ impl ListStore {
             blobs,
             blob_lock: Mutex::new(()),
         };
+        if let Err(e) = store.drop_reserved_ids() {
+            warn!("dropping lists with a reserved id failed: {e}");
+        }
         if let Err(e) = store.gc_blobs() {
             warn!("blob garbage collection failed: {e}");
         }
@@ -117,6 +120,22 @@ impl ListStore {
 
     fn rtx<T>(&self, f: impl FnOnce(&ReadTransaction) -> Result<T>) -> Result<T> {
         self.db.read(f)
+    }
+
+    /// Remove stored lists whose id is one the build gives to the user's own rules (`\0custom`,
+    /// `\0overlay`; storable through a JSON `\u0000` before ids were validated): the build would
+    /// take such a list's text for the user's own. The list can be added again under a valid id.
+    fn drop_reserved_ids(&self) -> Result<()> {
+        for l in self.get_all()? {
+            if filter_engine::origins::is_user_source(&l.id) {
+                warn!(
+                    "Dropped the stored list {:?} ({}): its id is reserved for the user's own rules",
+                    l.name, l.url
+                );
+                self.remove(&l.id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Open the store in `data_dir`.
@@ -644,6 +663,39 @@ mod tests {
         assert!(!store.exists("l1").unwrap());
         assert!(!store.remove("l1").unwrap());
         assert!(!store.set_enabled("l1", true).unwrap());
+    }
+
+    /// A list stored under an id the build gives to the user's own rules is dropped when the
+    /// store opens, so its text never counts as the user's; the custom rules and the other
+    /// lists stay.
+    #[test]
+    fn lists_with_a_reserved_id_are_dropped_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = ListStore::new(dir.path()).unwrap();
+            for id in ["\0custom", "\0overlay", "fine"] {
+                store
+                    .upsert(&FilterList::new(
+                        id.into(),
+                        id.into(),
+                        "https://e/x.txt".into(),
+                    ))
+                    .unwrap();
+                store.put_content(id, "||evil.test^\n").unwrap();
+            }
+            store.set_custom_rules("||mine.test^\n").unwrap();
+            assert_eq!(store.get_all().unwrap().len(), 3);
+        }
+        let store = ListStore::new(dir.path()).unwrap();
+        let ids: Vec<String> = store.get_all().unwrap().into_iter().map(|l| l.id).collect();
+        assert_eq!(ids, ["fine"]);
+        assert!(store.get_content("\0custom").unwrap().is_none());
+        assert!(!store.exists("\0overlay").unwrap());
+        assert_eq!(store.get_custom_rules().unwrap(), "||mine.test^\n");
+        // and nothing below the store treats what is left as a user source
+        assert!(ids
+            .iter()
+            .all(|i| !filter_engine::origins::is_user_source(i)));
     }
 
     #[test]

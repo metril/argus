@@ -3782,7 +3782,7 @@
             "type": "string"
           },
           "needs_trust_count": {
-            "description": "Extended rules the last build left off because the list is not trusted.",
+            "description": "Extended rules and `##+js()` scriptlet rules the last build left off because the list is\nnot trusted.",
             "minimum": 0,
             "type": "integer"
           },
@@ -3794,6 +3794,18 @@
             "description": "Rules of this list in effect: network, cosmetic and enforced extended rules (the list\npage's Applied count).",
             "minimum": 0,
             "type": "integer"
+          },
+          "scriptlet_missing_count": {
+            "description": "`##+js()` rules the last build left off because the loaded scriptlet library lacks the\nscriptlet.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scriptlet_missing_names": {
+            "description": "First few distinct names of those scriptlets.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "trusted": {
             "description": "Trusted lists may use the code-running extended rules (`$replace`, `$urltransform`,\n`#%#` scripts, snippets, unknown scriptlets); untrusted lists have those dropped.",
@@ -4418,6 +4430,30 @@
             "description": "Rules the engine's compiler rejected.",
             "minimum": 0,
             "type": "integer"
+          },
+          "scriptlet_missing": {
+            "description": "`##+js()` rules naming a scriptlet the loaded library lacks: nothing is injected. Also\ncounted in `cosmetic`.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scriptlet_missing_names": {
+            "description": "First few distinct names of those scriptlets.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scriptlet_needs_trust": {
+            "description": "`##+js()` rules of an untrusted list naming a scriptlet that needs a trusted list: nothing\nis injected until the list is Trusted. Also counted in `cosmetic`.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scriptlet_needs_trust_names": {
+            "description": "First few distinct names of those scriptlets.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "skipped": {
             "description": "Recognised but inexpressible lines (and AdGuard stubs dropped on purpose).",
@@ -7532,6 +7568,27 @@
         ],
         "type": "object"
       },
+      "SwitchEntry": {
+        "description": "One stored switch entry: `switch` is `on` or off at exactly `host`.",
+        "properties": {
+          "host": {
+            "description": "A host, a parent domain, an IPv4 prefix or `*` (every site), as stored.",
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          },
+          "switch": {
+            "$ref": "#/components/schemas/SwitchKind"
+          }
+        },
+        "required": [
+          "host",
+          "switch",
+          "on"
+        ],
+        "type": "object"
+      },
       "SwitchKind": {
         "description": "A per-site switch, named as in uBlock Origin.",
         "enum": [
@@ -7579,6 +7636,36 @@
         "required": [
           "switch",
           "on"
+        ],
+        "type": "object"
+      },
+      "SwitchTable": {
+        "description": "Every switch entry of a profile.",
+        "properties": {
+          "entries": {
+            "description": "Sorted: `*` first, then by host, then in uBlock Origin's switch order. The reserved\n`behind-the-scene` scope (kept from an import, never applied) is not listed.",
+            "items": {
+              "$ref": "#/components/schemas/SwitchEntry"
+            },
+            "type": "array"
+          },
+          "large_media_kib": {
+            "description": "What \"large media\" means, in KiB (see [`MyRulesSettings`]).",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_sites": {
+            "description": "How many sites (hosts with at least one entry) a profile may hold.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entries",
+          "large_media_kib",
+          "max_sites"
         ],
         "type": "object"
       },
@@ -17583,6 +17670,90 @@
           }
         ],
         "summary": "Set what \"large media\" means for the profile (KiB; 0 holds back every image and media\nelement). The setting is stored; holding large media back is not enforced yet.",
+        "tags": [
+          "rules"
+        ]
+      }
+    },
+    "/api/v1/my-rules/switches": {
+      "get": {
+        "operationId": "get_switch_table",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchTable"
+                }
+              }
+            },
+            "description": "The profile's switch entries"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:read"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:read"
+            ]
+          }
+        ],
+        "summary": "Every switch entry of the profile, `*` first, then by host, then in uBlock Origin's switch\norder, with the large-media threshold and the site limit. The dashboard lists and edits\nthese; reading them needs `rules:read`.",
         "tags": [
           "rules"
         ]

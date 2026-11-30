@@ -1506,3 +1506,9 @@ body:has(.cat-modal) .toasts{top:auto;bottom:var(--s4)}
 @media (max-width:760px){.devrow .rowacts .ra-tok{width:auto;height:auto}.devrow .ra-tok.armed>.menu-wrap{display:none}.devrow .ra-tok.armed>.cfm{position:static;transform:none;max-width:100%}}
 @media (max-width:400px){.trp .ph .acts .rstslot{flex:0 0 100%;justify-content:flex-start}}
 .btn.danger.solid,.btn.danger.solid:hover{background:var(--block);border-color:var(--block);color:var(--accent-ink)}
+
+/* site switches */
+.flp .swc{display:flex;flex-direction:column;gap:6px;padding:var(--s3);border:1px solid var(--line);border-radius:var(--r-ctl);background:var(--bg)}
+.flp .swc-r{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2)}
+.flp .swc-r code{min-width:21ch}
+.flp .swc-n{color:var(--text-2);font-size:var(--fs-12)}

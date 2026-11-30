@@ -48,10 +48,17 @@ pub struct FilterList {
     /// rules); `None` until a build has recorded it.
     #[serde(default)]
     pub report_invalid: Option<usize>,
-    /// Extended rules the last build left off because the list is not trusted; `None` until a
-    /// build has recorded it.
+    /// Extended rules and `##+js()` scriptlet rules the last build left off because the list is
+    /// not trusted; `None` until a build has recorded it.
     #[serde(default)]
     pub report_needs_trust: Option<usize>,
+    /// `##+js()` rules the last build left off because the loaded library lacks the scriptlet;
+    /// `None` until a build has recorded it.
+    #[serde(default)]
+    pub report_scriptlet_missing: Option<usize>,
+    /// First few distinct names of those scriptlets.
+    #[serde(default)]
+    pub report_scriptlet_missing_names: Vec<String>,
 }
 
 impl FilterList {
@@ -73,6 +80,8 @@ impl FilterList {
             redundant: false,
             report_invalid: None,
             report_needs_trust: None,
+            report_scriptlet_missing: None,
+            report_scriptlet_missing_names: Vec::new(),
         }
     }
 }

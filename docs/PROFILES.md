@@ -234,11 +234,23 @@ a full host name of at least two labels under a top-level name the public suffix
 know (`router.lan`, `foo.internal`), `localhost`, or a full IPv4 address. `*`, a public suffix
 (`com`, `co.uk`, `github.io`), a bare label such as `lan`, `internal` or `intranet`, and an IPv4
 prefix need `rules:write`. The audit entry names the site, the switch and its new state
-(`example.com no-scripting=on`, `=off`, `=inherit`). Also `GET`/`PUT /my-rules/text` (uBO
+(`example.com no-scripting=on`, `=off`, `=inherit`). `GET /my-rules/switches` (`rules:read`) lists
+every entry of the profile (`host`, `switch`, `on`; `*` first, then by host, then in the switches'
+order; the reserved `behind-the-scene` scope is left out) with `large_media_kib` and the site
+limit `max_sites`. Also `GET`/`PUT /my-rules/text` (uBO
 "My rules" text, import as merge or replace; dynamic filtering lines, URL rules and unsupported
 switches are reported as skipped; `behind-the-scene` lines are kept and never apply; at most
 256 KiB and 4096 sites) and `GET`/`PUT /my-rules/settings` (`large_media_kib`, default 50). Each
 takes `?profile=`.
+
+In the web UI, Filters > Site switches edits the switches of the profile chosen in the navbar: a
+table of the entries (site, switch, on or off) with a filter box, an Add / Edit drawer (a site, `*`
+for every site, a parent domain or an IPv4 prefix; the dashboard has `rules:write`), Remove in
+place, and "Check a site", which shows what is in force for one site and which entry decides each
+switch (and when `no-popups` does nothing because Settings has Close pop-ups off). Changing the
+site or the switch of an entry saves the new entry first and then removes the old one, so a failed
+save never loses a rule. The same tab sets the large-media threshold. An empty table reads "No
+switches yet. Sites follow your filters."
 
 ## Editing and rebuilding
 

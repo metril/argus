@@ -290,6 +290,7 @@ fn FilterRow(filter: FilterList, feed: Feed<FilterList>, ctx: RowCtx) -> impl In
                         <span>{t.main}</span>
                         {t.invalid.map(|x| view! { " \u{b7} "<span>{x}</span> })}
                         {t.needs_trust.map(|x| view! { " \u{b7} "<span class="flr-m">{x}</span> })}
+                        {t.scriptlets.map(|x| view! { " \u{b7} "<span class="flr-m">{x}</span> })}
                     }.into_any()
                 }}
             </div>

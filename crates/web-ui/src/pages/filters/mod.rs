@@ -1,4 +1,4 @@
-//! Filters: the lists (`/filters`), your own rules, a URL tester, and one page per list
+//! Filters: the lists (`/filters`), your own rules, per-site switches, a URL tester, and one page per list
 //! (`/filters/:id`). The page logic that needs no browser is in `logic`.
 
 mod build;
@@ -7,6 +7,8 @@ mod guard;
 mod lists;
 mod logic;
 mod my_rules;
+mod switches;
+mod switches_logic;
 mod test_url;
 mod viewer;
 mod window;
@@ -22,6 +24,7 @@ use build::watch_build;
 use guard::{LeaveGuard, NavGuard};
 use lists::ListsTab;
 use my_rules::MyRulesTab;
+use switches::SwitchesTab;
 use test_url::TestUrlTab;
 
 /// Seconds since an RFC 3339 timestamp (`None` when absent or unparsable).
@@ -51,7 +54,7 @@ pub(super) fn focus_soon(id: String) {
     .forget();
 }
 
-/// `/filters`: Lists, My rules and Test a URL, each with its own URL (`?tab=`).
+/// `/filters`: Lists, My rules, Site switches and Test a URL, each with its own URL (`?tab=`).
 #[component]
 pub fn FiltersPage() -> impl IntoView {
     let tab = RwSignal::new(String::new());
@@ -72,6 +75,7 @@ pub fn FiltersPage() -> impl IntoView {
                 },
                 None,
             ),
+            ("switches".to_string(), "Site switches".to_string(), None),
             ("test".to_string(), "Test a URL".to_string(), None),
         ]
     });
@@ -81,7 +85,7 @@ pub fn FiltersPage() -> impl IntoView {
             <div class="ph">
                 <div class="t">
                     <h1>"Filters"</h1>
-                    <p class="muted">"Block lists, your own rules and a way to test them."</p>
+                    <p class="muted">"Block lists, your own rules, per-site switches and a way to test them."</p>
                 </div>
             </div>
             <LeaveGuard guard=guard on_keep=Callback::new(move |()| {
@@ -100,6 +104,11 @@ pub fn FiltersPage() -> impl IntoView {
             // The editor stays mounted so switching tabs never loses unsaved edits.
             <div role="tabpanel" id="panel-rules" aria-labelledby="tab-rules" class="fl-panel" hidden=move || tab.get() != "rules">
                 <MyRulesTab dirty=dirty />
+            </div>
+            <div role="tabpanel" id="panel-switches" aria-labelledby="tab-switches" class="fl-panel" hidden=move || tab.get() != "switches">
+                <Show when=move || tab.get() == "switches">
+                    <SwitchesTab />
+                </Show>
             </div>
             <div role="tabpanel" id="panel-test" aria-labelledby="tab-test" class="fl-panel" hidden=move || tab.get() != "test">
                 <Show when=move || tab.get() == "test">

@@ -954,9 +954,17 @@ pub struct FilterListResponse {
     /// extended rules (from the stored report; 0 until a build has seen the list).
     #[serde(default)]
     pub invalid_count: usize,
-    /// Extended rules the last build left off because the list is not trusted.
+    /// Extended rules and `##+js()` scriptlet rules the last build left off because the list is
+    /// not trusted.
     #[serde(default)]
     pub needs_trust_count: usize,
+    /// `##+js()` rules the last build left off because the loaded scriptlet library lacks the
+    /// scriptlet.
+    #[serde(default)]
+    pub scriptlet_missing_count: usize,
+    /// First few distinct names of those scriptlets.
+    #[serde(default)]
+    pub scriptlet_missing_names: Vec<String>,
 }
 
 /// Filter lists per status, for the current search text.

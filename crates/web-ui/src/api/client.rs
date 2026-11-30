@@ -177,9 +177,14 @@ pub fn current_profile() -> String {
 /// Append `profile=<id>` to a path that operates on one profile. Other paths and the default
 /// profile (`0`) are left alone.
 pub fn scope_to_profile(path: &str, profile: &str) -> String {
-    let scoped = ["/userscripts", "/policy", "/rules/site-exceptions"]
-        .iter()
-        .any(|p| path.starts_with(p));
+    let scoped = [
+        "/userscripts",
+        "/policy",
+        "/rules/site-exceptions",
+        "/my-rules",
+    ]
+    .iter()
+    .any(|p| path.starts_with(p));
     if !scoped || profile == "0" || profile.is_empty() {
         return path.to_string();
     }
@@ -488,7 +493,8 @@ impl ApiClient {
                 let text = error_message(&response.text().await.unwrap_or_default());
                 Err(ApiError::NotFound(text))
             }
-            422 => {
+            // Too many of something (the switches' site limit): the server's message and code.
+            413 | 422 => {
                 let text = error_message(&response.text().await.unwrap_or_default());
                 Err(ApiError::Validation(text))
             }
@@ -539,6 +545,18 @@ mod profile_scope_tests {
         assert_eq!(
             scope_to_profile("/rules/site-exceptions/a.com", "3"),
             "/rules/site-exceptions/a.com?profile=3"
+        );
+        assert_eq!(
+            scope_to_profile("/my-rules/switches", "3"),
+            "/my-rules/switches?profile=3"
+        );
+        assert_eq!(
+            scope_to_profile("/my-rules/switches/site/%2A/no-popups", "3"),
+            "/my-rules/switches/site/%2A/no-popups?profile=3"
+        );
+        assert_eq!(
+            scope_to_profile("/my-rules/switches", "0"),
+            "/my-rules/switches"
         );
         assert_eq!(scope_to_profile("/userscripts", "0"), "/userscripts");
         assert_eq!(scope_to_profile("/lists", "3"), "/lists");

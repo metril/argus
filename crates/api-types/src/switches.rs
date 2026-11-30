@@ -52,6 +52,29 @@ pub struct SiteSwitches {
     pub switches: Vec<SwitchState>,
 }
 
+/// One stored switch entry: `switch` is `on` or off at exactly `host`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct SwitchEntry {
+    /// A host, a parent domain, an IPv4 prefix or `*` (every site), as stored.
+    pub host: String,
+    pub switch: SwitchKind,
+    pub on: bool,
+}
+
+/// Every switch entry of a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct SwitchTable {
+    /// Sorted: `*` first, then by host, then in uBlock Origin's switch order. The reserved
+    /// `behind-the-scene` scope (kept from an import, never applied) is not listed.
+    pub entries: Vec<SwitchEntry>,
+    /// What "large media" means, in KiB (see [`MyRulesSettings`]).
+    pub large_media_kib: u32,
+    /// How many sites (hosts with at least one entry) a profile may hold.
+    pub max_sites: u32,
+}
+
 /// Turn the switch named in the path on or off for a site (the site then sets it, whatever its
 /// parents say).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

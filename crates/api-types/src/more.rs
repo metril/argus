@@ -789,6 +789,20 @@ pub struct ListReport {
     /// Dropped because the list is not trusted.
     #[serde(default)]
     pub ext_needs_trust: usize,
+    /// `##+js()` rules naming a scriptlet the loaded library lacks: nothing is injected. Also
+    /// counted in `cosmetic`.
+    #[serde(default)]
+    pub scriptlet_missing: usize,
+    /// First few distinct names of those scriptlets.
+    #[serde(default)]
+    pub scriptlet_missing_names: Vec<String>,
+    /// `##+js()` rules of an untrusted list naming a scriptlet that needs a trusted list: nothing
+    /// is injected until the list is Trusted. Also counted in `cosmetic`.
+    #[serde(default)]
+    pub scriptlet_needs_trust: usize,
+    /// First few distinct names of those scriptlets.
+    #[serde(default)]
+    pub scriptlet_needs_trust_names: Vec<String>,
     /// Extended rules per state, every state included (`enforced`, `unsupported`, `invalid`,
     /// `needs_trust`, and any the extended-rule index adds). The four fields above are the same
     /// figures for the states listed first.
