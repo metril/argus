@@ -160,6 +160,17 @@ debug = "line-tables-only"
 # Hot byte-crunching dependencies stay optimised in dev/test builds so streaming tests are fast.
 [profile.dev.package.lol_html]
 opt-level = 3
+# The HTML parser and selector matcher of the parsed-document filters (hostile-document tests).
+[profile.dev.package.html5ever]
+opt-level = 3
+[profile.dev.package.markup5ever]
+opt-level = 3
+[profile.dev.package.selectors]
+opt-level = 3
+[profile.dev.package.scraper]
+opt-level = 3
+[profile.dev.package.ego-tree]
+opt-level = 3
 [profile.dev.package.encoding_rs]
 opt-level = 3
 [profile.dev.package.brotli]

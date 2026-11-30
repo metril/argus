@@ -25,16 +25,34 @@ pub enum Fault {
     UpstreamRetry,
     /// A handshake failed certificate verification with `trust_anchors` and was retried without.
     TrustAnchorRetry,
+    /// A document's parsed-document HTML filters were skipped: it was too large.
+    HtmlSkipTooLarge,
+    /// ... nested too deeply.
+    HtmlSkipTooDeep,
+    /// ... ran out of time, or no slot came free in time.
+    HtmlSkipTimedOut,
+    /// ... every slot was busy and the line was full.
+    HtmlSkipBusy,
+    /// ... in an encoding the filters cannot take.
+    HtmlSkipEncoding,
+    /// ... the filter job did not finish.
+    HtmlSkipFailed,
 }
 
 impl Fault {
-    const ALL: [Fault; 6] = [
+    const ALL: [Fault; 12] = [
         Fault::UpstreamTimeout,
         Fault::UpstreamError,
         Fault::DnsFailure,
         Fault::PolicyRefusal,
         Fault::UpstreamRetry,
         Fault::TrustAnchorRetry,
+        Fault::HtmlSkipTooLarge,
+        Fault::HtmlSkipTooDeep,
+        Fault::HtmlSkipTimedOut,
+        Fault::HtmlSkipBusy,
+        Fault::HtmlSkipEncoding,
+        Fault::HtmlSkipFailed,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -44,6 +62,12 @@ impl Fault {
             Fault::PolicyRefusal => "destination refusals",
             Fault::UpstreamRetry => "upstream retries",
             Fault::TrustAnchorRetry => "retries without trust anchors",
+            Fault::HtmlSkipTooLarge => "HTML filter skips (document too large)",
+            Fault::HtmlSkipTooDeep => "HTML filter skips (document nested too deeply)",
+            Fault::HtmlSkipTimedOut => "HTML filter skips (timed out)",
+            Fault::HtmlSkipBusy => "HTML filter skips (busy)",
+            Fault::HtmlSkipEncoding => "HTML filter skips (encoding)",
+            Fault::HtmlSkipFailed => "HTML filter skips (failed)",
         }
     }
 }
@@ -57,18 +81,21 @@ pub struct FaultSnapshot {
     pub policy_refusals: u64,
     pub upstream_retries: u64,
     pub trust_anchor_retries: u64,
+    /// Documents passed through without their parsed-document HTML filters, by reason: too
+    /// large, too deep, timed out, busy, encoding, failed.
+    pub html_filter_skips: [u64; 6],
 }
 
 #[derive(Default)]
 struct Window {
     last_summary: Option<Instant>,
     per_host: HashMap<(Fault, String), u64>,
-    counts: [u64; 6],
+    counts: [u64; 12],
 }
 
 pub struct FaultTracker {
     interval: Duration,
-    totals: [AtomicU64; 6],
+    totals: [AtomicU64; 12],
     window: Mutex<Window>,
 }
 
@@ -129,6 +156,14 @@ impl FaultTracker {
             policy_refusals: t(Fault::PolicyRefusal),
             upstream_retries: t(Fault::UpstreamRetry),
             trust_anchor_retries: t(Fault::TrustAnchorRetry),
+            html_filter_skips: [
+                t(Fault::HtmlSkipTooLarge),
+                t(Fault::HtmlSkipTooDeep),
+                t(Fault::HtmlSkipTimedOut),
+                t(Fault::HtmlSkipBusy),
+                t(Fault::HtmlSkipEncoding),
+                t(Fault::HtmlSkipFailed),
+            ],
         }
     }
 }

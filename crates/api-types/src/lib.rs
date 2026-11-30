@@ -818,6 +818,28 @@ pub struct FaultStats {
     /// were retried once without it.
     #[serde(default)]
     pub trust_anchor_retries: u64,
+    /// Documents served without the HTML filters (`##^` with operators, `$$`) that needed the
+    /// parsed page, since start. The log names the most frequent host of each interval.
+    #[serde(default)]
+    pub html_filter_skips: HtmlFilterSkips,
+}
+
+/// Why documents went through without their parsed-document HTML filters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct HtmlFilterSkips {
+    /// Larger than 3 MiB, or more nodes than the parser takes.
+    pub too_large: u64,
+    /// Elements nested deeper than 512 levels.
+    pub too_deep: u64,
+    /// The filters ran out of time, or no slot came free in time.
+    pub timed_out: u64,
+    /// Every slot was busy and the waiting line was full.
+    pub busy: u64,
+    /// Not in an encoding the filters can take, or bytes invalid in it.
+    pub encoding: u64,
+    /// The filter job did not finish.
+    pub failed: u64,
 }
 
 /// Proxy statistics response.

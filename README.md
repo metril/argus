@@ -605,13 +605,29 @@ the document is buffered, parsed the way a browser parses it, filtered, and writ
   markup, 8192 by default once a content condition is given), `:contains()`, `[attr="v"]` (a
   substring test, `[attr]` tests presence) and, from AdGuard's own extension, `parent-elements`
   (the nearest listed ancestor within `parent-search-level`, default 3, is removed instead) .
-- **Limits.** Only a document that a rule of the second kind matched is buffered: at most
-  3 MiB decoded, in an ASCII-compatible encoding, at most three such documents at a time (about
-  12 times the document in memory while it is processed, 20 times for the densest markup
-  there is: at most about 65 MiB each). A larger document, one in an
-  encoding the filter cannot take (UTF-16), or one with bytes that are invalid in its encoding is
-  passed through without those rules, a warning names the site and the reason, and the count is
-  kept (`dom_skipped_total`). Every other HTML document is rewritten as a stream, as before.
+- **Generic rules.** uBO rejects every generic `##^` filter (`html-filtering.js`: "Only exception
+  filters are allowed to be global"). AdGuard's `$$` allows an empty domain list. A generic rule a
+  stream can run (a plain selector with `:has-text()`) works as it always did; a generic rule that
+  needs the parsed document would make Argus parse every page of every site, so it is listed
+  `unsupported` and must name its sites.
+- **Limits.** Only a document that a rule of the second kind matched is buffered, and the work is
+  bounded so that no page can hurt the proxy (a panic or a stack overflow would end the process,
+  so neither is caught: the code cannot reach them):
+  at most 3 MiB decoded, in an ASCII-compatible encoding; at most 500 000 nodes and 512 levels of
+  nesting (the parser is fed 4 KiB at a time and stopped as soon as the tree passes either);
+  every loop over the document is metered, and one filtering gets 2 seconds and a fixed amount of
+  work (an element's text is read from one string built once per document; `:has()` and sibling
+  selectors are charged by the document's depth and fan-out before they run; `:xpath()` is an
+  XPath 1.0 evaluator of our own, with no recursion on the document, whose expression is capped
+  when the rule is compiled); at most three filterings run at once and the slot belongs to the
+  job, so a client that disconnects frees nothing early; at most eight documents wait for a slot,
+  for at most one second. When any bound is hit the document is passed through without those rules,
+  a warning names the site and the reason, and the skip is counted: `dom_skipped_total`, and in
+  the stats API `faults.html_filter_skips` by reason (`too_large`, `too_deep`, `timed_out`, `busy`,
+  `encoding`, `failed`); the log summary names the host with the most skips. Memory is about 13
+  times the document for a text-heavy page and 22 times for the densest markup (at most about
+  65 MiB each, about 200 MiB for the three). Every other HTML document is rewritten as a stream,
+  as before.
 
 Sources: uBlock Origin `src/js/html-filtering.js` and `static-filtering-parser.js`
 (`proceduralOperatorNames`, `normalizedOperators`); AdGuard Knowledge Base "HTML filtering rules"

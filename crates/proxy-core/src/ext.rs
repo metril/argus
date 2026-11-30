@@ -534,9 +534,10 @@ impl crate::rewrite::BodyTransform for ExtBody {
 
 /// Does the streaming rewriter decide this rule? Not when it needs ancestor, sibling or
 /// whole-document context, or CSS `lol_html` cannot parse (`:has()`, `:is()`, sibling
-/// combinators...): those take the parsed-document path instead of being silently dropped.
+/// combinators...): those take the parsed-document path instead of being silently dropped. The
+/// answer was fixed when the rule was parsed.
 fn streams(r: &ext_rules::HtmlRemoval) -> bool {
-    !r.needs_document && r.css.parse::<lol_html::Selector>().is_ok()
+    !r.needs_document
 }
 
 /// The built-in [`TransformSource`]: turns [`ExtIndex::response_plan`] into pipeline work.

@@ -3691,12 +3691,15 @@ impl ProxyContext {
                             dom,
                             ..
                         } => {
-                            if let Some(why) = &dom.skipped {
+                            if let Some(skip) = &dom.skipped {
                                 // Never silent: a rule that matched this page did not run.
                                 tracing::warn!(
                                     host = %host,
-                                    "HTML filter rules that need the parsed document were not applied: {why}"
+                                    reason = skip.kind.label(),
+                                    "HTML filter rules that need the parsed document were not applied: {}",
+                                    skip.why
                                 );
+                                crate::rewrite::pipeline::note_host_skip(&host, skip.kind);
                             } else if dom.removed > 0 {
                                 tracing::debug!(host = %host, removed = dom.removed, "HTML filters removed elements");
                             }

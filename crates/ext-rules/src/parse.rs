@@ -220,6 +220,14 @@ impl TextPred {
     }
 }
 
+/// Why a generic HTML filter that needs the parsed document is not enforced. uBO rejects every
+/// generic `##^` filter (`html-filtering.js`, `compile`: "Only exception filters are allowed to be
+/// global", and "Not allowed since it's equivalent to forbidden generic HTML filters" for a host
+/// list of only negations). AdGuard's `$$` takes an empty domain list (`[domains] "$$" selector`),
+/// but a rule like that needing the parsed document would make Argus buffer and parse every HTML
+/// page of every site, so such a rule must name the sites it is for.
+pub const GENERIC_DOCUMENT_FILTER_WHY: &str = "a generic HTML filter that needs the parsed document (an operator other than :has-text, ancestor or sibling context) would parse every page; uBO rejects generic ##^ filters and Argus does not take them either, name the sites";
+
 /// An HTML element-removal filter (`##^`, AdGuard `$$`) as data for a streaming rewriter: select
 /// candidate elements with `css`, buffer at most `max_len` bytes of the element, require every
 /// `text` predicate to match its inner text / markup and `min_len..=max_len` to hold, then drop it.
@@ -241,7 +249,8 @@ pub struct HtmlRemoval {
     /// [`crate::htmlfilter`]).
     pub program: std::sync::Arc<crate::htmlfilter::Program>,
     /// The streaming rewriter cannot decide this rule (ancestor, sibling or whole-document
-    /// context, or CSS it does not support): the document must be parsed.
+    /// context, or CSS `lol_html` does not parse): the document must be parsed. Fixed when the rule
+    /// is parsed, so nothing is decided per response.
     pub needs_document: bool,
 }
 
@@ -1210,6 +1219,12 @@ fn split_js_path(body: &str) -> Option<(&str, &str)> {
     (!arg.trim().is_empty()).then(|| (&body[..=i], arg))
 }
 
+/// Can the streaming rewriter (`lol_html`) run this selector? (`:has()`, `:is()` and sibling
+/// combinators it cannot.) Decided once, when the rule is parsed.
+fn streams_css(css: &str) -> bool {
+    css.parse::<lol_html::Selector>().is_ok()
+}
+
 /// Leading tag name of a selector (cheap pre-filter for the rewriter).
 fn leading_tag(css: &str) -> Option<String> {
     css.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
@@ -1230,7 +1245,7 @@ fn parse_html_selector(body: &str) -> Result<HtmlRemoval, RuleError> {
     let streamed = program.text_only();
     Ok(HtmlRemoval {
         tag: leading_tag(&css),
-        needs_document: streamed.is_none(),
+        needs_document: streamed.is_none() || !streams_css(&css),
         text: streamed.unwrap_or_default(),
         css,
         min_len: 0,
@@ -1397,8 +1412,10 @@ fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
     // markup), so only those, with no ancestor or sibling context, stay on the streaming path.
     let raw_text = matches!(tag.as_deref(), Some("script" | "style"))
         && !css.contains([' ', '>', '+', '~', ',', ':']);
-    let needs_document =
-        !parents.is_empty() || !program.only_content_tasks() || (bounded && !raw_text);
+    let needs_document = !parents.is_empty()
+        || !program.only_content_tasks()
+        || (bounded && !raw_text)
+        || !streams_css(&css);
     Ok(HtmlRemoval {
         tag,
         css,
@@ -1704,6 +1721,11 @@ fn parse_cosmetic(
         }
         other => return uns(format!("cosmetic separator `{other}`")),
     };
+    if let Action::HtmlRemove(h) = &action {
+        if h.needs_document && dom.include.is_empty() {
+            return uns(GENERIC_DOCUMENT_FILTER_WHY);
+        }
+    }
     let mut r = blank(raw, action, exception);
     r.value = value;
     r.stage = 0;

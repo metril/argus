@@ -74,6 +74,16 @@ A profile's own rules support network, cosmetic and exception rules. Rules that 
 responses (`$replace`, `$urltransform`, `#%#` scripts, snippets) are not applied from a profile's
 rules; keep those in the global lists or rules.
 
+## `$extension` exceptions: any list can switch userscripts off
+
+`@@...$extension` (AdGuard) is an exception that disables userscripts on the pages it matches:
+bare, all of them; `$extension="Name"|'Other'` only those `@name`s; `$extension=~"Name"` all but
+those. As in AdGuard it comes from any list: a subscription you added can therefore switch your own
+Argus userscripts off on the sites it names, and nothing marks the list as trusted for this. Check
+what a list carries before you subscribe (the rule viewer shows these exceptions), or remove the
+list. It affects userscripts only (not scripts, scriptlets or cosmetic rules), a `$document`
+exception does not do it, names match exactly, and a blocking `$extension` rule is invalid.
+
 ## Per-site "ad blocking off" from the panel
 
 The in-page panel writes the exception to the rules of the requesting device's profile only. For

@@ -13,12 +13,15 @@
 //! builds; the result is serialised back from that tree, as uBO does with `DOMParser`.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use ego_tree::NodeId;
 use scraper::{ElementRef, Html, Node, Selector};
 
+pub use crate::meter::{Limits, Meter, Skip};
 use crate::parse::{HtmlRemoval, RuleError, TextPred};
 use crate::re::Budget;
+use crate::xpath::XPath;
 
 /// Operators uBO's HTML filtering implements (`PSelector.prototype.operatorToTaskMap`).
 const SUPPORTED_OPS: &[&str] = &[
@@ -63,6 +66,35 @@ fn normalise(name: &str) -> &str {
     }
 }
 
+/// Deepest nesting of `:if()` / `:not()` / `:has()` in a rule.
+const MAX_NESTING: usize = 8;
+
+fn paren_depth(s: &str) -> usize {
+    let (mut d, mut m) = (0usize, 0usize);
+    for b in s.bytes() {
+        match b {
+            b'(' => {
+                d += 1;
+                m = m.max(d);
+            }
+            b')' => d = d.saturating_sub(1),
+            _ => {}
+        }
+    }
+    m
+}
+
+/// Selector text whose matching cost grows with the document's depth or fan-out.
+fn is_heavy(s: &str) -> bool {
+    s.contains(":has(")
+        || s.contains(":-abp-has(")
+        || s.contains('~')
+        || s.contains('+')
+        || s.contains(":nth-")
+        || s.contains(":last-")
+        || s.contains(":only-")
+}
+
 fn is_op(name: &str) -> bool {
     let n = normalise(name);
     SUPPORTED_OPS.contains(&n) && n != "has" && n != "not" || IGNORED_OPS.contains(&n)
@@ -103,7 +135,7 @@ enum Task {
     IfNot(Box<Program>),
     MinTextLength(usize),
     Upward(Upward),
-    Xpath(String),
+    Xpath(XPath),
     /// `:content(sel)`: the elements of a `<template>`'s content.
     Template(Selector),
     /// AdGuard `parent-elements`: the nearest listed ancestor within `level` levels replaces the
@@ -122,6 +154,9 @@ pub struct Program {
     /// `css` begins with a combinator (only in nested programs): relative to the tested node.
     rel: Option<(Selector, bool)>,
     tasks: Vec<Task>,
+    /// Some selector here costs more than a pass over the document (`:has()`, sibling
+    /// combinators, `:nth-*`): its work is charged by the document's depth and fan-out.
+    heavy: bool,
 }
 
 enum Piece {
@@ -253,6 +288,9 @@ fn split_pieces(raw: &str) -> Result<Vec<Piece>, RuleError> {
 }
 
 /// `/re/i` or a plain string, as uBO's `regexFromString` reads it (the plain one ignores case).
+///
+/// `fold_plain` is uBO's dialect: the regex takes the flag `i` only (`/^\/(.+)\/([i]?)$/`). The
+/// AdGuard dialect (`:contains()`) keeps the `i` and `s` flags it always took.
 pub(crate) fn text_needle(arg: &str, fold_plain: bool) -> Result<TextPred, RuleError> {
     let a = arg.trim();
     if a.is_empty() {
@@ -265,7 +303,11 @@ pub(crate) fn text_needle(arg: &str, fold_plain: bool) -> Result<TextPred, RuleE
     };
     if a.len() > 2 && a.starts_with('/') {
         if let Some(i) = a.rfind('/') {
-            if i > 0 && a[i + 1..].chars().all(|c| matches!(c, 'i' | 's')) {
+            if i > 0
+                && a[i + 1..]
+                    .chars()
+                    .all(|c| c == 'i' || (!fold_plain && c == 's'))
+            {
                 return crate::parse::re_from(&a)
                     .map(TextPred::Regex)
                     .map_err(crate::parse::unsupported_or_invalid);
@@ -312,10 +354,15 @@ fn css(s: &str) -> Result<Selector, RuleError> {
 impl Program {
     /// Compile a uBO HTML-filter selector (`##^…`).
     pub fn compile(raw: &str) -> Result<Self, RuleError> {
-        Self::compile_with(raw, false)
+        Self::compile_with(raw, false, 0)
     }
 
-    fn compile_with(raw: &str, nested: bool) -> Result<Self, RuleError> {
+    fn compile_with(raw: &str, nested: bool, level: usize) -> Result<Self, RuleError> {
+        // The compiler recurses into `:if()` / `:not()` / `:has()`: bound the nesting by what a
+        // rule can reasonably hold, so no rule text can exhaust the stack.
+        if level > MAX_NESTING || paren_depth(raw) > MAX_NESTING * 2 {
+            return bad("the selector nests too deeply");
+        }
         let raw = raw.trim();
         let lead = raw.trim_start();
         let relative = lead.starts_with(['>', '+', '~']);
@@ -332,6 +379,7 @@ impl Program {
             rel: None,
             css: first.clone(),
             tasks: Vec::new(),
+            heavy: is_heavy(raw),
         };
         if !first.is_empty() {
             if relative {
@@ -361,7 +409,7 @@ impl Program {
                         Spath::Descendants(css(t)?)
                     }));
                 }
-                Piece::Op(name, arg) => prog.tasks.push(compile_op(&name, &arg)?),
+                Piece::Op(name, arg) => prog.tasks.push(compile_op(&name, &arg, level)?),
             }
         }
         if prog.css.is_empty() && !nested {
@@ -397,7 +445,7 @@ impl Program {
         parents: Vec<String>,
         level: usize,
     ) -> Result<Self, RuleError> {
-        let mut prog = Self::compile_with(css_text, false)?;
+        let mut prog = Self::compile_with(css_text, false, 0)?;
         for p in content {
             prog.tasks.push(Task::Content(p));
         }
@@ -413,10 +461,11 @@ impl Program {
         Ok(prog)
     }
 
-    pub(crate) fn has_xpath(&self) -> bool {
+    /// Does evaluating this need the per-document [`Index`] (text of elements, document order)?
+    fn needs_index(&self) -> bool {
         self.tasks.iter().any(|t| match t {
-            Task::Xpath(_) => true,
-            Task::If(p) | Task::IfNot(p) => p.has_xpath(),
+            Task::Xpath(_) | Task::HasText(_) | Task::MinTextLength(_) => true,
+            Task::If(p) | Task::IfNot(p) => p.needs_index(),
             _ => false,
         })
     }
@@ -437,15 +486,15 @@ impl Program {
     }
 }
 
-fn compile_op(name: &str, arg: &str) -> Result<Task, RuleError> {
+fn compile_op(name: &str, arg: &str, level: usize) -> Result<Task, RuleError> {
     let a = arg.trim();
     Ok(match name {
         "has-text" => Task::HasText(text_needle(a, true)?),
         "if" | "has" => {
-            let p = Program::compile_with(a.trim_start_matches(":scope").trim_start(), true)?;
+            let p = Program::compile_with(a.trim_start_matches(":scope").trim_start(), true, level + 1)?;
             Task::If(Box::new(p))
         }
-        "if-not" | "not" => Task::IfNot(Box::new(Program::compile_with(a, true)?)),
+        "if-not" | "not" => Task::IfNot(Box::new(Program::compile_with(a, true, level + 1)?)),
         "min-text-length" => match a.parse::<usize>() {
             Ok(n) if a.bytes().all(|c| c.is_ascii_digit()) => Task::MinTextLength(n),
             _ => return bad(":min-text-length() takes a whole number"),
@@ -462,9 +511,8 @@ fn compile_op(name: &str, arg: &str) -> Result<Task, RuleError> {
         },
         "xpath" => {
             let x = unquote(a);
-            match sxd_xpath::Factory::new().build(&x) {
-                Ok(Some(_)) => Task::Xpath(x),
-                Ok(None) => return bad(":xpath() is empty"),
+            match XPath::compile(&x) {
+                Ok(p) => Task::Xpath(p),
                 Err(e) => return bad(format!("bad XPath `{x}`: {e}")),
             }
         }
@@ -478,22 +526,384 @@ fn compile_op(name: &str, arg: &str) -> Result<Task, RuleError> {
     })
 }
 
-// ---- evaluation --------------------------------------------------------------------------
+/// A hasher for node ids: they are small sequential integers made by the tree itself, so a
+/// multiplication spreads them well and nothing an attacker writes reaches it.
+#[derive(Default)]
+pub(crate) struct IdHasher(u64);
 
-struct Cx<'h, 'x, 'b> {
-    html: &'h Html,
-    budget: &'b mut Budget,
-    xp: Option<&'x XCx<'x>>,
-}
-
-impl<'h> Cx<'h, '_, '_> {
-    fn el(&self, id: NodeId) -> Option<ElementRef<'h>> {
-        self.html.tree.get(id).and_then(ElementRef::wrap)
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }
 
-fn text_of(e: ElementRef<'_>) -> String {
-    e.text().collect()
+pub(crate) type NodeMap<V> = HashMap<NodeId, V, BuildHasherDefault<IdHasher>>;
+pub(crate) type NodeSet = std::collections::HashSet<NodeId, BuildHasherDefault<IdHasher>>;
+
+// ---- the document --------------------------------------------------------------------------
+
+use std::cell::{Cell, RefCell};
+
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use html5ever::{Attribute, QualName};
+use scraper::html::HtmlTreeSink;
+
+/// Bytes handed to the HTML parser at a time. The parser cannot be interrupted inside a call, so
+/// this is the most it does between two looks at the clock and the tree's depth.
+const PARSE_CHUNK: usize = 4096;
+
+/// A tree sink that builds the usual tree and watches its shape: it notes when the nesting or the
+/// node count passes the limits, so the caller can stop feeding the parser. The depth it tracks is
+/// the depth at which a node was appended (a subtree moved later by the parser keeps its old
+/// estimate); the exact depth is measured on the finished tree.
+struct Guard {
+    inner: HtmlTreeSink,
+    depth: RefCell<NodeMap<u32>>,
+    nodes: Cell<usize>,
+    over: Cell<Option<Skip>>,
+    max_depth: u32,
+    max_nodes: usize,
+}
+
+impl Guard {
+    fn new(l: &Limits) -> Self {
+        Guard {
+            inner: HtmlTreeSink::new(Html::new_document()),
+            depth: RefCell::new(NodeMap::default()),
+            nodes: Cell::new(0),
+            over: Cell::new(None),
+            max_depth: l.max_depth.min(u32::MAX as usize) as u32,
+            max_nodes: l.max_nodes,
+        }
+    }
+
+    fn born(&self) {
+        let n = self.nodes.get() + 1;
+        self.nodes.set(n);
+        if n > self.max_nodes {
+            self.over.set(Some(Skip::TooLarge));
+        }
+    }
+
+    fn depth_of(&self, id: &NodeId) -> u32 {
+        self.depth.borrow().get(id).copied().unwrap_or(0)
+    }
+
+    fn placed(&self, child: &NodeOrText<NodeId>, d: u32) {
+        match child {
+            NodeOrText::AppendNode(id) => {
+                self.depth.borrow_mut().insert(*id, d);
+                if d > self.max_depth && self.over.get().is_none() {
+                    self.over.set(Some(Skip::TooDeep));
+                }
+            }
+            NodeOrText::AppendText(_) => self.born(),
+        }
+    }
+}
+
+impl TreeSink for Guard {
+    type Output = Html;
+    type Handle = NodeId;
+    type ElemName<'a> = std::cell::Ref<'a, QualName>;
+
+    fn finish(self) -> Html {
+        self.inner.finish()
+    }
+    fn parse_error(&self, msg: std::borrow::Cow<'static, str>) {
+        self.inner.parse_error(msg)
+    }
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.inner.set_quirks_mode(mode)
+    }
+    fn get_document(&self) -> NodeId {
+        self.inner.get_document()
+    }
+    fn same_node(&self, x: &NodeId, y: &NodeId) -> bool {
+        x == y
+    }
+    fn elem_name<'a>(&'a self, target: &'a NodeId) -> Self::ElemName<'a> {
+        self.inner.elem_name(target)
+    }
+    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
+        self.born();
+        self.inner.create_element(name, attrs, flags)
+    }
+    fn create_comment(&self, text: StrTendril) -> NodeId {
+        self.born();
+        self.inner.create_comment(text)
+    }
+    fn create_pi(&self, target: StrTendril, data: StrTendril) -> NodeId {
+        self.born();
+        self.inner.create_pi(target, data)
+    }
+    fn append_doctype_to_document(&self, n: StrTendril, p: StrTendril, s: StrTendril) {
+        self.inner.append_doctype_to_document(n, p, s)
+    }
+    fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
+        let d = self.depth_of(parent) + 1;
+        self.placed(&child, d);
+        self.inner.append(parent, child)
+    }
+    fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
+        let d = self.depth_of(sibling);
+        self.placed(&new_node, d);
+        self.inner.append_before_sibling(sibling, new_node)
+    }
+    fn append_based_on_parent_node(
+        &self,
+        element: &NodeId,
+        prev_element: &NodeId,
+        child: NodeOrText<NodeId>,
+    ) {
+        let has_parent = self
+            .inner
+            .0
+            .borrow()
+            .tree
+            .get(*element)
+            .is_some_and(|n| n.parent().is_some());
+        if has_parent {
+            self.append_before_sibling(element, child)
+        } else {
+            self.append(prev_element, child)
+        }
+    }
+    fn get_template_contents(&self, target: &NodeId) -> NodeId {
+        self.inner.get_template_contents(target)
+    }
+    fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
+        self.inner.add_attrs_if_missing(target, attrs)
+    }
+    fn remove_from_parent(&self, target: &NodeId) {
+        self.inner.remove_from_parent(target)
+    }
+    fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
+        self.inner.reparent_children(node, new_parent)
+    }
+    fn mark_script_already_started(&self, _node: &NodeId) {}
+}
+
+/// Parse `doc` in `PARSE_CHUNK` pieces, giving up between pieces when the tree has grown past the
+/// limits or the allowance is gone. The worst case is therefore bounded by one piece of input.
+fn parse(doc: &str, lim: &Limits, m: &mut Meter) -> Result<Html, Skip> {
+    let mut parser = html5ever::driver::parse_document(Guard::new(lim), Default::default());
+    let mut i = 0;
+    while i < doc.len() {
+        let mut j = (i + PARSE_CHUNK).min(doc.len());
+        while !doc.is_char_boundary(j) {
+            j += 1;
+        }
+        parser.process(StrTendril::from_slice(&doc[i..j]));
+        if let Some(s) = parser.tokenizer.sink.sink.over.get() {
+            return Err(s);
+        }
+        m.charge(((j - i) / 4) as u64);
+        if !m.poll() {
+            return m.check().map(|_| Html::new_document());
+        }
+        i = j;
+    }
+    Ok(parser.finish())
+}
+
+/// What the finished tree looks like (measured once; removals only make it smaller).
+#[derive(Debug, Default, Clone, Copy)]
+struct Shape {
+    nodes: usize,
+    max_depth: usize,
+    /// Sum of the depths of all elements: what a `:has()` pass over every element costs.
+    sum_depth: u64,
+    /// Sum over parents of the squared child count: what a sibling-combinator pass costs.
+    sum_fanout2: u64,
+    max_fanout: usize,
+}
+
+impl Shape {
+    fn measure(tree: &ego_tree::Tree<Node>, lim: &Limits, m: &mut Meter) -> Result<Shape, Skip> {
+        use ego_tree::iter::Edge;
+        let mut s = Shape::default();
+        let mut depth = 0usize;
+        for edge in tree.root().traverse() {
+            match edge {
+                Edge::Open(n) => {
+                    s.nodes += 1;
+                    depth += 1;
+                    if depth > lim.max_depth + 1 {
+                        return Err(Skip::TooDeep);
+                    }
+                    if n.value().is_element() {
+                        s.max_depth = s.max_depth.max(depth - 1);
+                        s.sum_depth += (depth - 1) as u64;
+                        let f = n.children().count();
+                        s.max_fanout = s.max_fanout.max(f);
+                        s.sum_fanout2 += (f as u64) * (f as u64);
+                    }
+                    if s.nodes.is_multiple_of(1024) && !m.charge(1024) {
+                        return Err(Skip::TimedOut);
+                    }
+                }
+                Edge::Close(_) => depth -= 1,
+            }
+        }
+        Ok(s)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Info {
+    ord: u32,
+    s: u32,
+    e: u32,
+}
+
+/// Per-document facts the operators read, built once (and again after a rule removed something):
+/// the text of every element (one string, each element a range of it, so an element's text is a
+/// slice and not a collection per candidate) and each node's place in document order.
+pub(crate) struct Index {
+    text: String,
+    info: NodeMap<Info>,
+}
+
+impl Index {
+    fn build(tree: &ego_tree::Tree<Node>, m: &mut Meter) -> Result<Index, Skip> {
+        use ego_tree::iter::Edge;
+        let mut text = String::new();
+        let mut info: NodeMap<Info> = NodeMap::default();
+        let mut starts: Vec<u32> = Vec::new();
+        let mut skip: Option<NodeId> = None;
+        let mut ord = 0u32;
+        for edge in tree.root().traverse() {
+            match edge {
+                Edge::Open(n) => {
+                    if skip.is_some() {
+                        continue;
+                    }
+                    if matches!(n.value(), Node::Fragment | Node::Doctype(_)) {
+                        skip = Some(n.id());
+                        continue;
+                    }
+                    ord += 1;
+                    if ord.is_multiple_of(1024) && !m.charge(1024) {
+                        return Err(Skip::TimedOut);
+                    }
+                    match n.value() {
+                        Node::Text(t) => {
+                            info.insert(n.id(), Info { ord, s: 0, e: 0 });
+                            text.push_str(t);
+                        }
+                        Node::Element(_) | Node::Document => starts.push(text.len() as u32),
+                        _ => {
+                            info.insert(n.id(), Info { ord, s: 0, e: 0 });
+                        }
+                    }
+                    if matches!(n.value(), Node::Element(_) | Node::Document) {
+                        info.insert(n.id(), Info { ord, s: 0, e: 0 });
+                    }
+                    if text.len() > u32::MAX as usize / 2 {
+                        return Err(Skip::TooLarge);
+                    }
+                }
+                Edge::Close(n) => {
+                    if skip == Some(n.id()) {
+                        skip = None;
+                        continue;
+                    }
+                    if skip.is_none() && matches!(n.value(), Node::Element(_) | Node::Document) {
+                        let s = starts.pop().unwrap_or(0);
+                        if let Some(i) = info.get_mut(&n.id()) {
+                            i.s = s;
+                            i.e = text.len() as u32;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Index { text, info })
+    }
+
+    /// The text of the element `id` (all text nodes below it, in order).
+    pub(crate) fn text_of(&self, id: NodeId) -> &str {
+        self.info
+            .get(&id)
+            .and_then(|i| self.text.get(i.s as usize..i.e as usize))
+            .unwrap_or("")
+    }
+
+    /// Position of `id` in document order.
+    pub(crate) fn ord(&self, id: NodeId) -> u32 {
+        self.info.get(&id).map_or(0, |i| i.ord)
+    }
+}
+
+struct Doc {
+    html: Html,
+    shape: Shape,
+    ix: Option<Index>,
+}
+
+// ---- evaluation --------------------------------------------------------------------------
+
+/// How many steps of work a unit of selector cost (`:has()`, sibling combinators) is charged as.
+const HEAVY_FACTOR: u64 = 8;
+
+struct Cx<'h, 'x> {
+    html: &'h Html,
+    shape: &'h Shape,
+    ix: Option<&'h Index>,
+    m: &'x mut Meter,
+    budget: &'x mut Budget,
+}
+
+impl<'h> Cx<'h, '_> {
+    fn el(&self, id: NodeId) -> Option<ElementRef<'h>> {
+        self.html.tree.get(id).and_then(ElementRef::wrap)
+    }
+
+    fn text(&self, e: ElementRef<'_>) -> &'h str {
+        self.ix.map_or("", |i| i.text_of(e.id()))
+    }
+
+    /// Charge a selector pass over the subtree of `node` (the whole document when `None`).
+    fn charge_pass(&mut self, node: Option<ElementRef<'_>>, heavy: bool) -> bool {
+        let size = match node {
+            Some(n) => n.descendants().count() as u64,
+            None => self.shape.nodes as u64,
+        };
+        // The selector matcher cannot be interrupted inside a match, so what it may cost is
+        // charged first, generously (a step of work is about 10 ns; such a match costs several).
+        let extra = if heavy {
+            HEAVY_FACTOR
+                * match node {
+                    None => self.shape.sum_depth.max(self.shape.sum_fanout2),
+                    Some(_) => size * (1 + self.shape.max_depth.max(self.shape.max_fanout) as u64),
+                }
+        } else {
+            0
+        };
+        self.m.charge(size + extra)
+    }
+}
+
+/// Is `s` at least `n` UTF-16 units long? (Never longer than its bytes, never shorter than a
+/// third of them.)
+fn utf16_at_least(s: &str, n: usize) -> bool {
+    if s.len() < n {
+        return false;
+    }
+    if s.len() / 3 >= n {
+        return true;
+    }
+    s.encode_utf16().take(n).count() >= n
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -504,64 +914,84 @@ fn parent_el<'a>(e: ElementRef<'a>) -> Option<ElementRef<'a>> {
     e.parent().and_then(ElementRef::wrap)
 }
 
-/// Every element of the document, `<html>` included, in document order.
-fn all_elements(html: &Html) -> impl Iterator<Item = ElementRef<'_>> {
-    html.tree.root().descendants().filter_map(ElementRef::wrap)
+/// The top-level elements of the document (`<html>`).
+fn top_elements(html: &Html) -> impl Iterator<Item = ElementRef<'_>> {
+    html.tree.root().children().filter_map(ElementRef::wrap)
 }
 
 impl Program {
     /// Candidate elements for `input` (`None`: the document).
-    fn prime<'h>(&self, input: Option<ElementRef<'h>>, cx: &Cx<'h, '_, '_>) -> Vec<ElementRef<'h>> {
+    fn prime<'h>(&self, input: Option<ElementRef<'h>>, cx: &mut Cx<'h, '_>) -> Vec<ElementRef<'h>> {
+        let html = cx.html;
         let Some(node) = input else {
-            return match &self.sel {
-                Some(s) => all_elements(cx.html).filter(|e| s.matches(e)).collect(),
-                None => Vec::new(),
+            let Some(s) = &self.sel else {
+                return Vec::new();
             };
+            if !cx.charge_pass(None, self.heavy) {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for top in top_elements(html) {
+                if s.matches(&top) {
+                    out.push(top);
+                }
+                out.extend(top.select(s));
+            }
+            return out;
         };
         if let Some((s, down)) = &self.rel {
-            return scoped(node, s, *down);
+            return scoped(node, s, *down, self.heavy, cx);
         }
         match &self.sel {
             None => vec![node],
-            Some(s) => node.select(s).collect(),
+            Some(s) => {
+                if !cx.charge_pass(Some(node), self.heavy) {
+                    return Vec::new();
+                }
+                node.select(s).collect()
+            }
         }
     }
 
     /// The nodes the program selects below `input`.
-    fn exec_from<'h>(&self, input: Option<ElementRef<'h>>, cx: &mut Cx<'h, '_, '_>) -> Vec<NodeId> {
+    fn exec_from<'h>(&self, input: Option<ElementRef<'h>>, cx: &mut Cx<'h, '_>) -> Vec<NodeId> {
         let mut nodes: Vec<NodeId> = self.prime(input, cx).into_iter().map(|e| e.id()).collect();
-        for t in &self.tasks {
-            if nodes.is_empty() {
-                break;
-            }
-            let mut out = Vec::new();
-            for id in nodes {
-                if let Some(e) = cx.el(id) {
-                    transpose(t, e, cx, &mut out);
-                }
-            }
-            nodes = out;
-        }
+        self.run_tasks(&mut nodes, cx);
         nodes
     }
 
-    fn test<'h>(&self, node: ElementRef<'h>, cx: &mut Cx<'h, '_, '_>) -> bool {
-        for cand in self.prime(Some(node), cx) {
-            let mut cur = vec![cand.id()];
-            for t in &self.tasks {
-                let mut out = Vec::new();
-                for id in cur {
-                    if let Some(e) = cx.el(id) {
-                        transpose(t, e, cx, &mut out);
-                    }
+    fn run_tasks<'h>(&self, nodes: &mut Vec<NodeId>, cx: &mut Cx<'h, '_>) {
+        for t in &self.tasks {
+            if nodes.is_empty() || cx.m.is_stopped() {
+                nodes.clear();
+                return;
+            }
+            let mut out = Vec::new();
+            for &id in nodes.iter() {
+                if !cx.m.charge(1) {
+                    nodes.clear();
+                    return;
                 }
-                cur = out;
-                if cur.is_empty() {
-                    break;
+                if let Some(e) = cx.el(id) {
+                    transpose(t, e, self.heavy, cx, &mut out);
                 }
             }
+            // A node reached twice is one node (chains of descendant steps would multiply).
+            let mut seen = NodeSet::with_capacity_and_hasher(out.len(), Default::default());
+            out.retain(|id| seen.insert(*id));
+            *nodes = out;
+        }
+    }
+
+    fn test<'h>(&self, node: ElementRef<'h>, cx: &mut Cx<'h, '_>) -> bool {
+        for cand in self.prime(Some(node), cx) {
+            let mut cur = vec![cand.id()];
+            self.run_tasks(&mut cur, cx);
             if !cur.is_empty() {
                 return true;
+            }
+            if cx.m.is_stopped() {
+                return false;
             }
         }
         false
@@ -569,17 +999,20 @@ impl Program {
 }
 
 /// `node`'s relative selector (leading combinator or pseudo-class) as uBO's `qsa` reads it.
-fn scoped<'h>(node: ElementRef<'h>, sel: &Selector, down: bool) -> Vec<ElementRef<'h>> {
+fn scoped<'h>(
+    node: ElementRef<'h>,
+    sel: &Selector,
+    down: bool,
+    heavy: bool,
+    cx: &mut Cx<'h, '_>,
+) -> Vec<ElementRef<'h>> {
     let scope = Some(node);
-    if down {
-        return node
-            .descendants()
-            .filter_map(ElementRef::wrap)
-            .filter(|e| sel.matches_with_scope(e, scope))
-            .collect();
+    let base = if down { Some(node) } else { parent_el(node) };
+    if !cx.charge_pass(base.or(Some(node)), heavy) {
+        return Vec::new();
     }
-    match parent_el(node) {
-        Some(p) => p
+    match base {
+        Some(b) => b
             .descendants()
             .filter_map(ElementRef::wrap)
             .filter(|e| sel.matches_with_scope(e, scope))
@@ -592,28 +1025,49 @@ fn scoped<'h>(node: ElementRef<'h>, sel: &Selector, down: bool) -> Vec<ElementRe
     }
 }
 
-fn transpose<'h>(t: &Task, node: ElementRef<'h>, cx: &mut Cx<'h, '_, '_>, out: &mut Vec<NodeId>) {
+fn transpose<'h>(
+    t: &Task,
+    node: ElementRef<'h>,
+    heavy: bool,
+    cx: &mut Cx<'h, '_>,
+    out: &mut Vec<NodeId>,
+) {
     match t {
-        Task::Spath(Spath::Descendants(s)) => out.extend(node.select(s).map(|e| e.id())),
-        Task::Spath(Spath::Scoped { sel, down }) => {
-            out.extend(scoped(node, sel, *down).into_iter().map(|e| e.id()))
-        }
-        Task::HasText(p) => {
-            if p.matches_with(&text_of(node), cx.budget).unwrap_or(false) {
-                out.push(node.id());
+        Task::Spath(Spath::Descendants(s)) => {
+            if cx.charge_pass(Some(node), heavy) {
+                out.extend(node.select(s).map(|e| e.id()));
             }
         }
-        Task::Content(p) => {
-            if p.matches_with(&node.inner_html(), cx.budget)
-                .unwrap_or(false)
+        Task::Spath(Spath::Scoped { sel, down }) => out.extend(
+            scoped(node, sel, *down, heavy, cx)
+                .into_iter()
+                .map(|e| e.id()),
+        ),
+        Task::HasText(p) => {
+            let text = cx.text(node);
+            if cx.m.charge(1 + text.len() as u64 / 64)
+                && p.matches_with(text, cx.budget).unwrap_or(false)
             {
                 out.push(node.id());
             }
         }
+        Task::Content(p) => {
+            if cx.charge_pass(Some(node), false) {
+                let html = node.inner_html();
+                if cx.m.charge(html.len() as u64 / 16)
+                    && p.matches_with(&html, cx.budget).unwrap_or(false)
+                {
+                    out.push(node.id());
+                }
+            }
+        }
         Task::Len { min, max } => {
-            let n = utf16_len(&node.inner_html());
-            if n >= *min && n <= *max {
-                out.push(node.id());
+            if cx.charge_pass(Some(node), false) {
+                let html = node.inner_html();
+                let n = utf16_len(&html);
+                if cx.m.charge(html.len() as u64 / 16) && n >= *min && n <= *max {
+                    out.push(node.id());
+                }
             }
         }
         Task::If(p) => {
@@ -622,12 +1076,13 @@ fn transpose<'h>(t: &Task, node: ElementRef<'h>, cx: &mut Cx<'h, '_, '_>, out: &
             }
         }
         Task::IfNot(p) => {
-            if !p.test(node, cx) {
+            if !p.test(node, cx) && !cx.m.is_stopped() {
                 out.push(node.id());
             }
         }
         Task::MinTextLength(n) => {
-            if utf16_len(&text_of(node)) >= *n {
+            let text = cx.text(node);
+            if cx.m.charge(1 + text.len() as u64 / 64) && utf16_at_least(text, *n) {
                 out.push(node.id());
             }
         }
@@ -644,6 +1099,9 @@ fn transpose<'h>(t: &Task, node: ElementRef<'h>, cx: &mut Cx<'h, '_, '_>, out: &
         Task::Upward(Upward::Closest(s)) => {
             let mut cur = parent_el(node);
             while let Some(e) = cur {
+                if !cx.m.charge(1) {
+                    return;
+                }
                 if s.matches(&e) {
                     out.push(e.id());
                     return;
@@ -652,12 +1110,12 @@ fn transpose<'h>(t: &Task, node: ElementRef<'h>, cx: &mut Cx<'h, '_, '_>, out: &
             }
         }
         Task::Xpath(x) => {
-            if let Some(xc) = cx.xp {
-                out.extend(xc.eval(x, node.id()));
+            if let Some(ix) = cx.ix {
+                out.extend(x.select_elements(&cx.html.tree, ix, node.id(), cx.m));
             }
         }
         Task::Template(s) => {
-            if node.value().name() == "template" {
+            if node.value().name() == "template" && cx.charge_pass(Some(node), false) {
                 out.extend(node.select(s).map(|e| e.id()));
             }
         }
@@ -665,100 +1123,15 @@ fn transpose<'h>(t: &Task, node: ElementRef<'h>, cx: &mut Cx<'h, '_, '_>, out: &
             let mut cur = parent_el(node);
             for _ in 0..*level {
                 let Some(p) = cur else { return };
+                if !cx.m.charge(1) {
+                    return;
+                }
                 if tags.iter().any(|t| t == p.value().name()) {
                     out.push(p.id());
                     return;
                 }
                 cur = parent_el(p);
             }
-        }
-    }
-}
-
-// ---- XPath over the parsed tree ----------------------------------------------------------
-
-/// The document as an XML tree `sxd_xpath` can query, with the mapping back to our nodes.
-struct XCx<'d> {
-    to_x: HashMap<NodeId, sxd_document::dom::Element<'d>>,
-    #[allow(clippy::mutable_key_type)]
-    from_x: HashMap<sxd_document::dom::Element<'d>, NodeId>,
-    compiled: std::cell::RefCell<HashMap<String, Option<sxd_xpath::XPath>>>,
-}
-
-impl<'d> XCx<'d> {
-    // `Element` hashes and compares by node identity (a pointer), never by what it holds.
-    #[allow(clippy::mutable_key_type)]
-    fn build(doc: sxd_document::dom::Document<'d>, html: &Html) -> Self {
-        use ego_tree::iter::Edge;
-        let mut to_x = HashMap::new();
-        let mut from_x = HashMap::new();
-        let mut stack: Vec<sxd_document::dom::Element<'d>> = Vec::new();
-        for edge in html.tree.root().traverse() {
-            match edge {
-                Edge::Open(n) => match n.value() {
-                    Node::Element(e) => {
-                        let x = doc.create_element(e.name());
-                        for (k, v) in e.attrs() {
-                            x.set_attribute_value(k, v);
-                        }
-                        match stack.last() {
-                            Some(p) => p.append_child(x),
-                            None => doc.root().append_child(x),
-                        }
-                        to_x.insert(n.id(), x);
-                        from_x.insert(x, n.id());
-                        stack.push(x);
-                    }
-                    Node::Text(t) => {
-                        if let Some(p) = stack.last() {
-                            p.append_child(doc.create_text(t));
-                        }
-                    }
-                    Node::Comment(c) => {
-                        if let Some(p) = stack.last() {
-                            p.append_child(doc.create_comment(c));
-                        }
-                    }
-                    _ => {}
-                },
-                Edge::Close(n) => {
-                    if n.value().is_element() {
-                        stack.pop();
-                    }
-                }
-            }
-        }
-        XCx {
-            to_x,
-            from_x,
-            compiled: Default::default(),
-        }
-    }
-
-    /// Elements `expr` selects with `node` as the context (non-elements are dropped, as uBO does).
-    fn eval(&self, expr: &str, node: NodeId) -> Vec<NodeId> {
-        let Some(&ctx) = self.to_x.get(&node) else {
-            return Vec::new();
-        };
-        let mut cache = self.compiled.borrow_mut();
-        let Some(xp) = cache
-            .entry(expr.to_string())
-            .or_insert_with(|| sxd_xpath::Factory::new().build(expr).ok().flatten())
-            .as_ref()
-        else {
-            return Vec::new();
-        };
-        let context = sxd_xpath::Context::new();
-        match xp.evaluate(&context, ctx) {
-            Ok(sxd_xpath::Value::Nodeset(ns)) => ns
-                .document_order()
-                .into_iter()
-                .filter_map(|n| match n {
-                    sxd_xpath::nodeset::Node::Element(e) => self.from_x.get(&e).copied(),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
         }
     }
 }
@@ -776,8 +1149,24 @@ pub struct Applied {
 
 /// Run `rules` over the document `doc` (UTF-8): plain selectors first, then the ones with
 /// operators, each rule on the tree as the earlier ones left it (uBO's order).
-pub fn apply(doc: &str, rules: &[&HtmlRemoval], budget: &mut Budget) -> Applied {
-    let mut html = Html::parse_document(doc);
+///
+/// Every step is metered against `lim`; when the allowance, the deadline, the tree depth or the
+/// node count is exceeded the document is left alone (`Err`) and nothing is returned. It never
+/// panics and never recurses on the document, so a hostile page cannot take the process down.
+pub fn apply(
+    doc: &str,
+    rules: &[&HtmlRemoval],
+    budget: &mut Budget,
+    lim: &Limits,
+) -> Result<Applied, Skip> {
+    let mut m = Meter::new(lim);
+    let html = parse(doc, lim, &mut m)?;
+    let shape = Shape::measure(&html.tree, lim, &mut m)?;
+    let mut d = Doc {
+        html,
+        shape,
+        ix: None,
+    };
     let mut removed = vec![0usize; rules.len()];
     let mut any = false;
     let order: Vec<usize> = (0..rules.len())
@@ -786,42 +1175,49 @@ pub fn apply(doc: &str, rules: &[&HtmlRemoval], budget: &mut Budget) -> Applied 
         .collect();
     for i in order {
         let prog = &rules[i].program;
+        if prog.needs_index() && d.ix.is_none() {
+            d.ix = Some(Index::build(&d.html.tree, &mut m)?);
+        }
         let ids = {
-            let pkg;
-            let xcx;
-            let xp = if prog.has_xpath() {
-                pkg = sxd_document::Package::new();
-                xcx = XCx::build(pkg.as_document(), &html);
-                Some(&xcx)
-            } else {
-                None
-            };
             let mut cx = Cx {
-                html: &html,
+                html: &d.html,
+                shape: &d.shape,
+                ix: d.ix.as_ref(),
+                m: &mut m,
                 budget,
-                xp,
             };
             prog.exec_from(None, &mut cx)
         };
+        m.check()?;
+        let root = d.html.tree.root().id();
         for id in ids {
             // A node already gone with an ancestor is not counted twice.
-            let root = html.tree.root().id();
-            let live = html.tree.get(id).is_some_and(|n| {
+            if !m.charge(d.shape.max_depth as u64 + 1) {
+                return Err(m.check().err().unwrap_or(Skip::TimedOut));
+            }
+            let live = d.html.tree.get(id).is_some_and(|n| {
                 n.value().is_element() && n.ancestors().last().is_some_and(|top| top.id() == root)
             });
             if live {
-                if let Some(mut n) = html.tree.get_mut(id) {
+                if let Some(mut n) = d.html.tree.get_mut(id) {
                     n.detach();
                     removed[i] += 1;
                     any = true;
+                    // What the index holds (text, order) is out of date.
+                    d.ix = None;
                 }
             }
         }
     }
-    Applied {
-        html: any.then(|| html.html()),
-        removed,
-    }
+    let html = if any {
+        m.charge(d.shape.nodes as u64 / 4);
+        m.check()?;
+        Some(d.html.html())
+    } else {
+        None
+    };
+    m.check()?;
+    Ok(Applied { html, removed })
 }
 
 #[cfg(test)]
@@ -842,9 +1238,15 @@ mod tests {
     fn run(doc: &str, raws: &[&str]) -> String {
         let rs: Vec<HtmlRemoval> = raws.iter().map(|r| rule(r)).collect();
         let refs: Vec<&HtmlRemoval> = rs.iter().collect();
-        apply(doc, &refs, &mut Budget::new())
-            .html
-            .unwrap_or_else(|| doc.to_string())
+        apply(
+            doc,
+            &refs,
+            &mut Budget::new(),
+            &Limits::within(std::time::Duration::from_secs(5)),
+        )
+        .unwrap()
+        .html
+        .unwrap_or_else(|| doc.to_string())
     }
 
     const PAGE: &str = "<!DOCTYPE html><html><head><title>t</title><script>var a='googletagmanager';</script><script>keep()</script></head><body class=\"x\"><div id=a><p>hello ad</p></div><div id=b><span>plain</span></div></body></html>";
@@ -989,7 +1391,13 @@ mod tests {
         assert!(r.exception && r.value == "script:min-text-length(20)");
         let rs = [rule("x.test##^div:if(.nope)")];
         let refs: Vec<&HtmlRemoval> = rs.iter().collect();
-        let a = apply(PAGE, &refs, &mut Budget::new());
+        let a = apply(
+            PAGE,
+            &refs,
+            &mut Budget::new(),
+            &Limits::within(std::time::Duration::from_secs(5)),
+        )
+        .unwrap();
         assert!(a.html.is_none() && a.removed == vec![0]);
     }
 
@@ -1004,5 +1412,128 @@ mod tests {
         assert!(matches!(e, Err(RuleError::Invalid(_))));
         let e = parse_rule(&ExtRule::new(ExtKind::Other, "x.test##^div:xpath(//[)"));
         assert!(matches!(e, Err(RuleError::Invalid(_))));
+    }
+
+    #[test]
+    fn generic_filters_that_need_the_document_are_unsupported() {
+        let un = |raw: &str| {
+            matches!(
+                parse_rule(&ExtRule::new(ExtKind::Other, raw)),
+                Err(RuleError::Unsupported(w)) if w.contains("generic")
+            )
+        };
+        // Needs the document and names no site: refused (uBO rejects generic `##^`).
+        assert!(un("##^div:upward(1)"));
+        assert!(un("~a.test##^div:has(> p)"));
+        assert!(un("$$div[min-length=\"3\"]"));
+        assert!(un("$$script[tag-content=\"x\"][parent-elements=\"td\"]"));
+        // The same with a site, and the generic rules a stream can run, are taken.
+        for ok in [
+            "a.test##^div:upward(1)",
+            "##^script:has-text(googletagmanager)",
+            "$$script[tag-content=\"banner\"]",
+            "a.test$$div[min-length=\"3\"]",
+        ] {
+            assert!(
+                parse_rule(&ExtRule::new(ExtKind::Other, ok)).is_ok(),
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn regex_flags_follow_each_dialect() {
+        // uBO: `/re/i` only; `/re/s` is the plain text "/re/s".
+        let doc = "<html><body><p>/q/s</p><p>Q</p></body></html>";
+        let out = run(doc, &["x.test##^p:has-text(/q/i)"]);
+        assert!(!out.contains("/q/s") && !out.contains(">Q<"), "{out}");
+        let out = run(doc, &["x.test##^p:has-text(/q/s)"]);
+        assert!(!out.contains("/q/s") && out.contains(">Q<"), "{out}");
+        // AdGuard `:contains()` keeps taking both.
+        assert!(text_needle("/ab/is", false).is_ok_and(|p| matches!(p, TextPred::Regex(_))));
+        assert!(text_needle("/ab/is", true).is_ok_and(|p| matches!(p, TextPred::ContainsFold(_))));
+    }
+
+    const XP: &str = "<html><body><div id=a class=ad-x><p>one</p><p>two</p><p>three</p></div><div id=b><span lang=en-US>x</span><a href=\"/go/now\">go</a><ul><li>1<li>2<li>3</ul></div><table><tr><td>cell</td></tr></table></body></html>";
+
+    fn xp(x: &str) -> String {
+        run(XP, &[&format!("x.test##^div:xpath({x})")])
+    }
+
+    #[test]
+    fn xpath_selects_as_xpath_1_0_does() {
+        // Each rule's context is every `div`; what the path selects is removed.
+        assert!(!xp("//p[2]").contains("two") && xp("//p[2]").contains("one"));
+        assert!(!xp("//p[last()]").contains("three") && xp("//p[last()]").contains("two"));
+        assert!(
+            !xp("//li[position()>1]").contains("<li>2")
+                && xp("//li[position()>1]").contains("<li>1")
+        );
+        assert!(!xp("//*[starts-with(@class,'ad')]").contains("one"));
+        assert!(!xp("//a[contains(@href,'/go/')]/..").contains("go"));
+        assert!(!xp("//td/ancestor::table").contains("cell"));
+        assert!(!xp("//span[@lang='en-US']/following-sibling::a").contains(">go<"));
+        assert!(!xp("//div[not(p)]").contains("go") && xp("//div[not(p)]").contains("one"));
+        assert!(!xp("//p[normalize-space(.)='two' or .='one']").contains("one"));
+        assert!(
+            !xp("//i | //table | //a").contains("cell") && !xp("//table | //a").contains(">go<")
+        );
+        assert!(!xp("//div[count(p)=3]").contains("one") && xp("//div[count(p)=3]").contains("go"));
+        assert!(
+            !xp("//DIV[@ID='b']").contains("go"),
+            "names fold case, as in an HTML document"
+        );
+        assert!(
+            !xp("//p[string-length()>3]").contains("three")
+                && xp("//p[string-length()>3]").contains("two")
+        );
+        assert!(!xp("//*[@id='b']/ul/li[3]/preceding::p[1]").contains("three"));
+        // Not elements, not node-sets, bad types: nothing is selected.
+        for none in ["//text()", "count(//p)", "'x'", "//p/@id", "count('x')"] {
+            assert_eq!(xp(none), XP, "{none}");
+        }
+        // Relative to the context node (each div).
+        assert!(!xp("p[2]").contains("two") && xp("./p[2]").contains("one"));
+    }
+
+    #[test]
+    fn xpath_that_is_not_valid_is_rejected_when_the_rule_is_read() {
+        for bad in [
+            "//[",
+            "//p[",
+            "ns:p",
+            "//p[unknown()]",
+            "count()",
+            "//p)",
+            "$v",
+            "//p[1",
+        ] {
+            let e = parse_rule(&ExtRule::new(
+                ExtKind::Other,
+                &format!("x.test##^div:xpath({bad})"),
+            ));
+            assert!(matches!(e, Err(RuleError::Invalid(_))), "{bad}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn element_text_is_a_slice_of_one_string_built_once() {
+        let html = Html::parse_document(
+            "<html><body><div id=o><div id=i>ab<b>cd</b></div>ef</div></body></html>",
+        );
+        let lim = Limits::within(std::time::Duration::from_secs(5));
+        let mut m = Meter::new(&lim);
+        let ix = Index::build(&html.tree, &mut m).unwrap();
+        let id = |q: &str| {
+            html.select(&Selector::parse(q).unwrap())
+                .next()
+                .unwrap()
+                .id()
+        };
+        let (outer, inner) = (ix.text_of(id("#o")), ix.text_of(id("#i")));
+        assert_eq!((outer, inner), ("abcdef", "abcd"));
+        // Both are windows on the same allocation: nothing is collected per element.
+        assert_eq!(outer.as_ptr(), inner.as_ptr());
+        assert!(ix.ord(id("#o")) < ix.ord(id("#i")));
     }
 }

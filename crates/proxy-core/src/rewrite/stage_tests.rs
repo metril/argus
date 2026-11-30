@@ -659,6 +659,6 @@ async fn parsed_document_filters_write_the_document_back_in_its_encoding() {
         dom_filters(&[RITEAID]),
     )
     .await;
-    assert!(res.unwrap_err().contains("not valid"));
+    assert!(res.unwrap_err().why.contains("not valid"));
     assert_eq!(back, b"<html><body>\xff\xfe</body></html>");
 }

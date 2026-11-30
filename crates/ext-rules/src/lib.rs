@@ -27,6 +27,7 @@ pub mod htmlfilter;
 mod index;
 mod jsonprune;
 mod location;
+mod meter;
 pub use location::APP_BLIND_WHY;
 mod parse;
 mod pattern;
@@ -42,6 +43,7 @@ mod types;
 mod urlskip;
 mod util;
 mod xmlprune;
+mod xpath;
 
 pub use cookie::{
     apply_set_cookie, apply_set_cookie_traced, apply_set_cookie_traced_with, filter_request_cookie,

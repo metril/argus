@@ -6,12 +6,15 @@
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use ext_rules::htmlfilter::apply;
+    use ext_rules::htmlfilter::{apply, Limits};
     use ext_rules::{parse_rule, Action, ExtKind, ExtRule};
 
     const CAP: usize = 3 * 1024 * 1024;
     const TEXT: &str = "<div class=\"post\"><p>Some ordinary paragraph of text, a <a href=\"/x\">link</a> and more words.</p></div>\n";
     const DENSE: &str = "<i></i>";
+    /// Many nodes per byte (three per eight bytes, nested by the formatting element: the parse is
+    /// abandoned at the node or the depth limit).
+    const NODES: &str = "<b>x<tr>";
 
     fn peak_kib() -> usize {
         let s = std::fs::read_to_string("/proc/self/status").unwrap();
@@ -25,7 +28,11 @@ mod linux {
         let Ok(kind) = std::env::var("HF_MEM") else {
             return;
         };
-        let body = if kind == "dense" { DENSE } else { TEXT };
+        let body = match kind.as_str() {
+            "dense" => DENSE,
+            "nodes" => NODES,
+            _ => TEXT,
+        };
         let rule = match parse_rule(&ExtRule::new(ExtKind::Other, "x.test##^b.ad:upward(1)"))
             .unwrap()
             .action
@@ -40,9 +47,21 @@ mod linux {
         // A removable element at the end forces the document to be written back.
         doc.push_str("<b class=\"ad\">x</b></body></html>");
         let before = peak_kib();
-        let out = apply(&doc, &[&rule], &mut ext_rules::Budget::new());
+        let out = apply(
+            &doc,
+            &[&rule],
+            &mut ext_rules::Budget::new(),
+            &Limits::within(std::time::Duration::from_secs(60)),
+        );
         let grown = peak_kib().saturating_sub(before) * 1024;
-        assert!(out.html.is_some_and(|h| !h.contains("class=\"ad\"")));
+        if kind == "nodes" {
+            assert!(out.is_err(), "the parse is abandoned at a limit");
+        } else {
+            assert!(out
+                .unwrap()
+                .html
+                .is_some_and(|h| !h.contains("class=\"ad\"")));
+        }
         println!("RATIO {:.2}", grown as f64 / doc.len() as f64);
     }
 
@@ -64,9 +83,11 @@ mod linux {
     fn parsing_a_document_at_the_cap_stays_within_the_documented_bound() {
         let text = ratio_of("text");
         let dense = ratio_of("dense");
-        eprintln!("text-heavy page: {text:.1}x the document, densest markup: {dense:.1}x");
+        let nodes = ratio_of("nodes");
+        eprintln!("text-heavy page: {text:.1}x the document, densest markup: {dense:.1}x, node-cap document: {nodes:.1}x");
         // The input text and the raw buffer are the caller's copies; this is the tree and the output.
         assert!(text < 16.0, "{text:.1}x");
         assert!(dense < 25.0, "{dense:.1}x");
+        assert!(nodes < 25.0, "{nodes:.1}x");
     }
 }

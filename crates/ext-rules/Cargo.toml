@@ -21,14 +21,13 @@ regex-automata = { workspace = true }
 serde = { workspace = true }
 rand = { workspace = true }
 scraper = { version = "0.29", default-features = false }
-sxd-document = "0.3.2"
-sxd-xpath = "0.4.2"
+html5ever = "0.40"
 ego-tree = "0.11"
+# Which `##^` selectors the streaming rewriter can run (decided once, when the rule is parsed).
+lol_html = "2"
 
 [dev-dependencies]
 criterion = { workspace = true }
-# The cosmetic report test asks the streaming rewriter's selector parser what it can take.
-lol_html = "2"
 serde_json = { workspace = true }
 
 [[bench]]
