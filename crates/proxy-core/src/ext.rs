@@ -44,7 +44,18 @@
 //!   lookup), only while CNAME uncloaking is on; `@@...$cname` exempts the request even from the
 //!   network engine's block of the uncloaked name.
 //! * `$generichide`: the engine's generic hides (and the class / id observer) are switched off
-//!   for the page. `$genericblock` is not enforced (uBO does not support it either).
+//!   for the page.
+//! * `$genericblock` (AdGuard; uBO does not know it): on a page a `$genericblock` exception covers
+//!   (a request's own URL for a navigation, else the page that issued it; `$domain=` is judged
+//!   against that page), the generic blocking rules (no permitted `$domain=`; `~domain` alone
+//!   still counts as generic) are left out: the request is judged again by the build's second
+//!   engine, which has every other rule (see `filter_engine::SharedEngine::check_gen_deferred_gb_q`),
+//!   and the index leaves out its own generic `Block` rules (`RequestInfo::generic_block_off`).
+//!   As in AdGuard's `MatchingResult`, only the basic blocking slot is affected: `$important`
+//!   blocks, `$redirect` / `$redirect-rule`, `$csp`, `$removeparam`, `$header`, `$popup`, the
+//!   exceptions and every modifier edit keep applying. The IP-range pre-check list is not a filter
+//!   rule and stays on. The exception may come from the lists, the custom rules or the profile's
+//!   own rules; it switches the generic rules of both engines off.
 
 use crate::request_type::RequestType;
 use crate::rewrite::{
@@ -106,6 +117,9 @@ pub struct DecisionCtx<'a> {
     /// The request's allowance of regex work, shared by every ext evaluation of it (see
     /// [`ext_rules::RequestInfo::budget`]); `None`: this call gets its own.
     pub budget: Option<&'a ext_rules::SharedBudget>,
+    /// A `$genericblock` exception covers the page that issued the request (and how far it
+    /// reaches): the index leaves its generic `Block` rules out.
+    pub generic_block_off: Option<filter_engine::GenericOff>,
 }
 
 /// Request-side verdict from the ext index. `None` (without building anything) when the index
@@ -124,6 +138,7 @@ pub fn request_decision(
         popup,
         cookie_drops,
         budget,
+        generic_block_off,
     } = ctx;
     if !idx.has_request_rules() {
         return None;
@@ -150,6 +165,7 @@ pub fn request_decision(
     info.headers = &pairs;
     info.want_cookie_drops = cookie_drops;
     info.budget = budget;
+    info.generic_block_off = generic_block_off;
     let mut d = idx.request_decision(&info);
     if engine_exception {
         // The engine's `@@` exception wins over an ext block (as uBO does for `$denyallow`,
@@ -170,6 +186,22 @@ pub fn request_decision(
         }
     }
     (!d.is_noop()).then_some(d)
+}
+
+/// Give a profile's own rules (the overlay engine, which is not run through the extended-rule
+/// index) an index of its `$genericblock` exceptions alone, so they cover the page like a list's
+/// do. Every other extended rule of the overlay stays unapplied, as documented in
+/// `docs/PROFILES.md`.
+pub fn index_overlay_genericblock(overlay: &filter_engine::SharedEngine) {
+    let rules: Vec<filter_engine::formats::ExtRule> = overlay
+        .ext_rules()
+        .iter()
+        .filter(|r| ext_rules::parse_rule(r).is_ok_and(|p| p.is_genericblock_exception()))
+        .cloned()
+        .collect();
+    if !rules.is_empty() {
+        overlay.set_aux(Some(Arc::new(ExtIndex::build(&rules))));
+    }
 }
 
 /// Which tab a `popcheck` is about (see `docs/USERSCRIPT-PROTOCOL.md`).
@@ -1009,5 +1041,52 @@ mod cname_wiring_tests {
             ),
             Default::default()
         );
+    }
+}
+
+/// Build the second engines (`$genericblock` pages) a profile's pair of engines can need, off the
+/// async workers: when either layer's index has a `$genericblock` exception, both layers' generic
+/// blocking rules are left out on a covered page, so both need theirs.
+pub async fn warm_genericblock(
+    base: &Arc<filter_engine::SharedEngine>,
+    overlay: Option<&Arc<filter_engine::SharedEngine>>,
+) {
+    let has = ext_rules::generation_has_genericblock;
+    if !(base.with_generation(has) || overlay.is_some_and(|o| o.with_generation(has))) {
+        return;
+    }
+    let engines: Vec<_> = std::iter::once(base).chain(overlay).cloned().collect();
+    // A failed task only leaves the engines to be built by the request that needs them.
+    let _ = tokio::task::spawn_blocking(move || {
+        for e in engines {
+            e.warm_specific(&|_| true);
+        }
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod overlay_index_tests {
+    use super::index_overlay_genericblock;
+    use ext_rules::ExtIndex;
+
+    fn index_of(rules: &str) -> bool {
+        let ov = filter_engine::overlay_from_rules(rules).unwrap().unwrap();
+        index_overlay_genericblock(&ov);
+        ov.generation().aux::<ExtIndex>().is_some()
+    }
+
+    /// The overlay gets an index for a `$genericblock` exception, and only for one: a rule that
+    /// merely has the word in its host or its `$domain=` does not make one.
+    #[test]
+    fn the_overlay_index_is_made_by_the_option_not_the_word() {
+        assert!(index_of("@@||site.test^$genericblock"));
+        assert!(index_of("@@||site.test^$genericblock,domain=a.test"));
+        assert!(!index_of("@@||genericblock.test^$denyallow=cdn.test"));
+        assert!(!index_of(
+            "||x.test^$denyallow=cdn.test,domain=genericblock.test"
+        ));
+        // Not an exception, or not the option.
+        assert!(!index_of("||site.test^$denyallow=a.test"));
     }
 }

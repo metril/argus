@@ -97,13 +97,18 @@ fn bench_real(c: &mut Criterion) {
     );
     let shared = SharedEngine::new();
     let stage_engine = try_build_engine(&built.blob, &[]).expect("engine");
-    shared.install_set(
+    let specific_kib = built.specific.len() / 1024;
+    shared.install_set_full(
         Arc::new(built.blob),
+        Arc::new(built.specific),
         engine,
+        None,
         Arc::default(),
         Arc::new(built.ip),
         Arc::new(built.domains),
+        Arc::default(),
     );
+    eprintln!("second engine for `$genericblock` pages: {specific_kib} KiB serialized");
     let cases = [
         ("blocked_host", "https://doubleclick.net/ads/show.js", "script"),
         ("blocked_path", "https://www.example.com/js/adframe.js", "script"),
@@ -127,6 +132,32 @@ fn bench_real(c: &mut Criterion) {
     for (name, url, ty) in cases {
         g.bench_function(name, |b| {
             b.iter(|| black_box(shared.check(black_box(url), "https://page.example.com/", ty)))
+        });
+    }
+    g.finish();
+
+    // What the `$genericblock` hook costs a build that has no such exception: the same verdict
+    // through the plain check and through the one that may ask the page's index (`|_| false`:
+    // asked only for a blocked request, never for an allowed one).
+    let source = "https://page.example.com/";
+    let mut g = c.benchmark_group("check_real_genericblock_hook");
+    for (name, url, ty) in cases {
+        g.bench_function(format!("{name}/plain"), |b| {
+            b.iter(|| {
+                black_box(shared.check_gen_deferred_q(&filter_engine::Query::new(
+                    black_box(url),
+                    source,
+                    ty,
+                )))
+            })
+        });
+        g.bench_function(format!("{name}/hooked"), |b| {
+            b.iter(|| {
+                black_box(shared.check_gen_deferred_gb_q(
+                    &filter_engine::Query::new(black_box(url), source, ty),
+                    &|_| None,
+                ))
+            })
         });
     }
     g.finish();

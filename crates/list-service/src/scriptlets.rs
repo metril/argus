@@ -221,11 +221,14 @@ impl ListService {
         })
         .await;
         match res {
-            Ok(Ok(Some(n))) => info!(
-                "Loaded {n} bundled scriptlet and redirect resources (uBlock Origin {}, AdGuard Scriptlets {})",
-                &filter_engine::BUNDLED_RESOURCES_COMMIT[..8],
-                filter_engine::bundled_adguard_snapshot().version
-            ),
+            Ok(Ok(Some(n))) => {
+                info!(
+                    "Loaded {n} bundled scriptlet and redirect resources (uBlock Origin {}, AdGuard Scriptlets {})",
+                    &filter_engine::BUNDLED_RESOURCES_COMMIT[..8],
+                    filter_engine::bundled_adguard_snapshot().version
+                );
+                crate::service::warm_genericblock(&self.engine).await;
+            }
             Ok(Ok(None)) => {}
             Ok(Err(e)) => warn!("Bundled scriptlet resources invalid: {e}"),
             Err(e) => warn!("Bundled resources task failed: {e}"),
@@ -236,16 +239,19 @@ impl ListService {
     async fn set_resources(&self, json: String) -> Result<usize, String> {
         let engine = self.engine.clone();
         let state = self.fetched_resources_handle();
-        tokio::task::spawn_blocking(move || {
+        let n = tokio::task::spawn_blocking(move || {
             let mut fetched = state.lock();
             let n = engine
                 .set_resources_from_json(&json)
                 .map_err(|e| e.to_string())?;
             *fetched = true;
-            Ok(n)
+            Ok::<_, String>(n)
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+        // The new generation has no second engine yet: build it before a request needs it.
+        crate::service::warm_genericblock(&self.engine).await;
+        Ok(n)
     }
 
     /// Apply `<data_dir>/resources.json` if it is there and valid; records whether it is complete.
@@ -450,5 +456,44 @@ mod tests {
         s.sort();
         s.dedup();
         assert_eq!(s, UBO_RESOURCE_FILES);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resource_load_warms_the_new_generations_second_engine() {
+        use crate::store::ListStore;
+        use crate::ListServiceConfig;
+        use filter_engine::FilterList;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ListStore::open(dir.path()).unwrap();
+        let mut l = FilterList::new(
+            "one".into(),
+            "One".into(),
+            "https://127.0.0.1:1/one.txt".into(),
+        );
+        l.enabled = true;
+        store.upsert(&l).unwrap();
+        store
+            .put_content(
+                "one",
+                "||gen.example/ad.js\n@@||page.example^$genericblock\n",
+            )
+            .unwrap();
+        let cfg = ListServiceConfig {
+            data_dir: dir.path().to_path_buf(),
+            persist_engine: false,
+            ..Default::default()
+        };
+        let engine = Arc::new(filter_engine::SharedEngine::new());
+        let svc = ListService::new(cfg, store, engine.clone(), reqwest::Client::new());
+        svc.reload_now().await;
+        let before = engine.generation();
+        assert!(before.specific_ready());
+        // A resource load swaps in a new generation with no second engine; it is built off the
+        // worker before the load returns.
+        svc.set_resources("[]".into()).await.unwrap();
+        let g = engine.generation();
+        assert!(!Arc::ptr_eq(&g, &before));
+        assert!(g.specific_ready());
+        assert_ne!(g.specific_built_by(), Some(std::thread::current().id()));
     }
 }

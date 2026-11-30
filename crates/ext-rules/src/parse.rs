@@ -535,6 +535,39 @@ impl ParsedRule {
             && self.loc.as_ref().is_none_or(|l| l.matches(host, pq))
     }
 
+    /// A plain blocking network rule with no permitted `$domain=` / `from=` (AdGuard's "generic
+    /// basic rule", the only kind `$genericblock` switches off): `~domain` entries do not
+    /// restrict it. An `$important` rule counts only for an `$important` exception (`level`); the
+    /// rules that have a behaviour of their own (`$redirect` goes to AdGuard's redirect slot,
+    /// `$popup`, `$ipaddress`, `$cname`) are not counted: they stay in force.
+    pub fn is_generic_block(&self, level: filter_engine::GenericOff) -> bool {
+        !self.exception
+            && (!self.important || level == filter_engine::GenericOff::Important)
+            && matches!(self.action, Action::Block)
+            && self.net.as_ref().is_some_and(|n| {
+                n.src.include.is_empty() && !n.popup && !n.popunder && n.ip.is_none() && !n.cname
+            })
+    }
+
+    /// Is this a `$genericblock` exception (`@@...$genericblock`, the form that disables a page's
+    /// generic blocking rules)?
+    pub fn is_genericblock_exception(&self) -> bool {
+        self.exception
+            && self.value.is_empty()
+            && self.target_mask() & target::GENERICBLOCK != 0
+            && matches!(self.action, Action::Disable { .. })
+    }
+
+    /// How far this `$genericblock` exception reaches: an `$important` one also covers the
+    /// generic `$important` blocks.
+    pub fn generic_off(&self) -> filter_engine::GenericOff {
+        if self.important {
+            filter_engine::GenericOff::Important
+        } else {
+            filter_engine::GenericOff::Normal
+        }
+    }
+
     /// A cosmetic / injection rule with no host or location restriction.
     pub(crate) fn is_generic_cosmetic(&self) -> bool {
         self.net.is_none()
@@ -821,7 +854,9 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             "all" => incl = T_ALL,
             "content" if exception => scope_mask |= REPLACE | HTML | HLS | JSONPRUNE | XMLPRUNE,
             "jsinject" if exception => scope_mask |= JS | SCRIPTLET | SNIPPET,
-            "elemhide" | "ehide" if exception => scope_mask |= PCSS | HTML | SPECIFICHIDE,
+            // Cosmetic rules only: `$elemhide` leaves HTML filtering (`##^`) on, as in AdGuard (only
+            // `$content` switches that off), and `$specifichide` never touched it either.
+            "elemhide" | "ehide" if exception => scope_mask |= PCSS | SPECIFICHIDE,
             "specifichide" | "shide" if exception => scope_mask |= SPECIFICHIDE,
             "urlblock" if exception => scope_mask |= BLOCK | URLTRANSFORM | REMOVEPARAM,
             "stealth" if exception && !neg => {

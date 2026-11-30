@@ -7,6 +7,10 @@
 //! * per-site switches a frame inherits: origin of a frame document -> the document switches that
 //!   were in force for it (one `u8`, only ever OR-ed), plus a per-device register for frames the
 //!   browser sent no `Referer` for. Bounded in bytes and expiring when idle.
+//! * frame origin -> the top page that framed it (only kept while a `$genericblock` exception
+//!   exists), so a request made inside a cross-origin frame can be judged by the page the tab
+//!   shows, as AdGuard does. Last writer wins per origin and device; a top-level navigation to
+//!   the origin forgets it.
 //! * which origins `Clear-Site-Data: "cache"` already went out for ([`Cleared`]): a fixed-size
 //!   bit set, saved to the state directory, so it survives a restart and cannot be evicted.
 
@@ -53,6 +57,8 @@ pub struct PageTracker {
     /// every device, bounded in bytes.
     frames: moka::sync::Cache<String, Entry>,
     cleared: Arc<Cleared>,
+    /// `dev\0frame origin` -> the top page URL that framed it (transitively).
+    tops: moka::sync::Cache<String, String>,
 }
 
 /// The origins `Clear-Site-Data: "cache"` already went out for, as a bit set indexed by a keyed
@@ -317,6 +323,10 @@ impl PageTracker {
                 .time_to_idle(ttl)
                 .build(),
             cleared: Arc::new(cleared),
+            tops: moka::sync::Cache::builder()
+                .max_capacity(16_384)
+                .time_to_idle(ttl)
+                .build(),
         }
     }
 
@@ -396,6 +406,34 @@ impl PageTracker {
         }
     }
 
+    /// A frame document of `frame_url` was requested by `parent` (its `Referer`): remember the top
+    /// page it sits under (the parent's own, when the parent is a frame we know). A frame of the
+    /// top page's own origin is not kept: its requests already name that origin.
+    pub fn note_frame_top(&self, dev: &str, frame_url: &str, parent: &str) {
+        let Some(fo) = origin_key(frame_url) else {
+            return;
+        };
+        let top = self
+            .top_of(dev, parent)
+            .unwrap_or_else(|| cut(parent).to_string());
+        if origin_key(&top).as_deref() == Some(fo.as_str()) {
+            return;
+        }
+        self.tops.insert(format!("{dev}\0{fo}"), top);
+    }
+
+    /// The top page a frame of `page_url`'s origin was last seen under (`None`: not a known frame).
+    pub fn top_of(&self, dev: &str, page_url: &str) -> Option<String> {
+        self.tops.get(&format!("{dev}\0{}", origin_key(page_url)?))
+    }
+
+    /// A top-level navigation to `url`: its origin is a top page now, not a frame.
+    pub fn forget_top(&self, dev: &str, url: &str) {
+        if let Some(o) = origin_key(url) {
+            self.tops.invalidate(&format!("{dev}\0{o}"));
+        }
+    }
+
     /// Record a stylesheet request and return the page a request resolves to when its
     /// `Referer` names a known stylesheet (`None`: the headers alone decide).
     pub fn hint(
@@ -428,6 +466,30 @@ impl PageTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame's top page: found by the frame's origin and device, through nested frames, never
+    /// for a frame of the top page's own origin, and forgotten by a navigation to the origin.
+    #[test]
+    fn a_frame_origin_resolves_to_its_top_page() {
+        let t = PageTracker::default();
+        t.note_frame_top("d", "https://f.test/x.html", "https://top.test/p");
+        assert_eq!(
+            t.top_of("d", "https://F.test/y?q=1").as_deref(),
+            Some("https://top.test/p")
+        );
+        assert_eq!(t.top_of("e", "https://f.test/"), None, "per device");
+        t.note_frame_top("d", "https://g.test/", "https://f.test/x.html");
+        assert_eq!(
+            t.top_of("d", "https://g.test/").as_deref(),
+            Some("https://top.test/p")
+        );
+        // A frame of the top page's own origin is no news.
+        t.note_frame_top("d", "https://top.test/frame", "https://top.test/p");
+        assert_eq!(t.top_of("d", "https://top.test/"), None);
+        t.forget_top("d", "https://f.test/other");
+        assert_eq!(t.top_of("d", "https://f.test/"), None);
+        assert!(t.top_of("d", "https://g.test/").is_some());
+    }
     use hyper::header::HeaderValue;
 
     fn hm(p: &[(&str, &str)]) -> HeaderMap {
