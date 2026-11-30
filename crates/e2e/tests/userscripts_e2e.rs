@@ -1644,3 +1644,62 @@ e2e_test!(
         assert_eq!(mgr.get_all_in("default")[0].execution_count, 0);
     }
 );
+
+/// A userscript whose `@name` is `name`, matching every `*.test` page; its bundle sets
+/// `window.__<marker>`.
+fn named_script(name: &str, marker: &str) -> String {
+    format!(
+        "// ==UserScript==\n// @name {name}\n// @namespace e2e\n// @version 1.0\n// @match *://*.test/*\n// @run-at document-start\n// @grant none\n// ==/UserScript==\nwindow.__{marker} = 1;\n"
+    )
+}
+
+/// The markers of the userscripts a page on `host` was given.
+async fn markers_on(env: &TestEnv, c: &TestClient, host: &str, path: &str) -> Vec<String> {
+    let html = load_page(env, c, host, path).await;
+    let mut out = Vec::new();
+    for s in srcs(&html) {
+        let js = fetch_bundle(env, c, host, &s).await.text().await.unwrap();
+        for m in ["Alpha", "Beta", "Gamma"] {
+            if js.contains(&format!("window.__{m} = 1")) {
+                out.push(m.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// AdGuard `$extension`: an exception switches userscripts off, all or by `@name`.
+e2e_test!(
+    extension_exceptions_switch_userscripts_off_by_name,
+    rules = [
+        "@@||all.test^$extension",
+        "@@||named.test^$extension=\"Beta One\"|Gamma",
+        "@@||except.test^$extension=~\"Alpha\"",
+        "@@||doc.test^$document",
+    ],
+    |env| {
+        env.proxy
+            .install_userscript(&named_script("Alpha", "Alpha"));
+        env.proxy
+            .install_userscript(&named_script("Beta One", "Beta"));
+        env.proxy
+            .install_userscript(&named_script("Gamma", "Gamma"));
+        for v in [HttpVersion::Http1, HttpVersion::Http2] {
+            let c = env.client_with(v);
+            let all = ["Alpha", "Beta", "Gamma"].map(String::from).to_vec();
+            assert_eq!(
+                markers_on(&env, &c, "plain.test", "/p").await,
+                all,
+                "control"
+            );
+            assert!(markers_on(&env, &c, "all.test", "/p").await.is_empty());
+            assert_eq!(markers_on(&env, &c, "named.test", "/p").await, ["Alpha"]);
+            assert_eq!(markers_on(&env, &c, "except.test", "/p").await, ["Alpha"]);
+            // A subdomain is covered by the exception on its parent, as for any network rule.
+            assert!(markers_on(&env, &c, "sub.all.test", "/p").await.is_empty());
+            // `$document` does not reach userscripts here (README: Rule support).
+            assert_eq!(markers_on(&env, &c, "doc.test", "/p").await, all);
+        }
+    }
+);

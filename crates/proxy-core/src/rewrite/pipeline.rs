@@ -30,6 +30,42 @@ const YIELD_EVERY: usize = 256 * 1024;
 /// Largest decoded document buffered for body transforms / content-dependent removals.
 const MAX_HTML_BUFFER: usize = 4 * 1024 * 1024;
 
+/// Largest decoded document the parsed-document HTML filters (`##^` with operators, `$$` with
+/// ancestor context) will take. Beyond it the document is passed on without them and the skip is
+/// logged and counted ([`dom_skipped_total`]). Memory per such document: the raw bytes and their
+/// UTF-8 text (two copies), the parsed tree and the serialised result. The tree and the result
+/// were measured at 12 times the document for a text-heavy page and 19 times for the densest
+/// markup there is (a seven-byte element per seven bytes; `ext-rules` test `htmlfilter_memory`):
+/// a 3 MiB document takes at most about 65 MiB, and [`DOM_SLOTS`] documents at a time bound the total at
+/// about 200 MiB.
+pub const MAX_DOM_DOCUMENT: usize = 3 * 1024 * 1024;
+/// Parsed-document filterings running at once; the next one waits.
+const DOM_SLOTS: usize = 3;
+static DOM_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(DOM_SLOTS);
+static DOM_DOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DOM_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Documents that went through the parsed-document HTML filters since start.
+pub fn dom_documents_total() -> u64 {
+    DOM_DOCS.load(Ordering::Relaxed)
+}
+
+/// Documents whose parsed-document HTML filters were skipped (too large, or in an encoding the
+/// filters cannot take) since start.
+pub fn dom_skipped_total() -> u64 {
+    DOM_SKIPPED.load(Ordering::Relaxed)
+}
+
+/// What the parsed-document HTML filters did to one response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomReport {
+    /// Elements removed.
+    pub removed: usize,
+    /// Why the filters were not applied to a document they matched (never silent: the caller
+    /// logs it).
+    pub skipped: Option<String>,
+}
+
 static PEAK_BUFFERED: AtomicUsize = AtomicUsize::new(0);
 static OVER_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -131,6 +167,8 @@ pub enum Outcome {
         utf8_charset: bool,
         /// A body transform or removal changed the document's own bytes (not just injections).
         body_changed: bool,
+        /// What the parsed-document HTML filters did (default when none matched).
+        dom: DomReport,
     },
     /// A rewritten whole-body (JSON/text) response.
     Text { body: ProxyBody },
@@ -209,10 +247,14 @@ pub async fn transform_html(
         return Outcome::Untouched(raw.replay());
     };
     let mut changed_body = false;
-    if pre.is_some() || !plan.element_filters.is_empty() {
-        let cap = pre
+    let mut dom = DomReport::default();
+    if pre.is_some() || !plan.element_filters.is_empty() || plan.dom_filters.is_some() {
+        let mut cap = pre
             .as_ref()
             .map_or(MAX_HTML_BUFFER, |p| p.max_body_bytes().min(MAX_HTML_BUFFER));
+        if plan.dom_filters.is_some() && pre.is_none() && plan.element_filters.is_empty() {
+            cap = MAX_DOM_DOCUMENT;
+        }
         let mut buf: Vec<u8> = Vec::new();
         let mut too_big = false;
         loop {
@@ -233,18 +275,47 @@ pub async fn transform_html(
         }
         if too_big {
             note_over_cap();
+            if plan.dom_filters.is_some() {
+                DOM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                dom.skipped = Some(format!(
+                    "the document is larger than {cap} bytes, the most the HTML filters that need the parsed document take"
+                ));
+            }
             reader = Box::pin(tokio::io::AsyncReadExt::chain(io::Cursor::new(buf), reader));
         } else {
             note_buffered(buf.len());
             let det = charset::detect(content_type.as_deref(), &buf[..buf.len().min(PEEK_LEN)]);
-            let eligible = !charset::is_unusable(det.encoding)
-                && !charset::needs_transcode(det.encoding)
-                && sniff_html(&buf[..buf.len().min(PEEK_LEN)]);
+            let html_like =
+                !charset::is_unusable(det.encoding) && sniff_html(&buf[..buf.len().min(PEEK_LEN)]);
+            let eligible = html_like && !charset::needs_transcode(det.encoding);
             if eligible {
                 if let Some(t) = &pre {
                     if let Some(new) = t.apply(&buf) {
                         buf = new;
                         changed_body = true;
+                    }
+                }
+                if let Some(d) = &plan.dom_filters {
+                    if buf.len() > MAX_DOM_DOCUMENT {
+                        DOM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        dom.skipped = Some(format!(
+                            "the document is larger than {MAX_DOM_DOCUMENT} bytes, the most the HTML filters that need the parsed document take"
+                        ));
+                    } else {
+                        let (back, res) = run_dom(buf, det.encoding, det.bom_len, d.clone()).await;
+                        buf = back;
+                        match res {
+                            Ok(Some((new, removed))) => {
+                                buf = new;
+                                changed_body = true;
+                                dom.removed = removed;
+                            }
+                            Ok(None) => {}
+                            Err(why) => {
+                                DOM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                                dom.skipped = Some(why);
+                            }
+                        }
                     }
                 }
                 if !plan.element_filters.is_empty() {
@@ -257,6 +328,12 @@ pub async fn transform_html(
                         buf = new;
                     }
                 }
+            } else if html_like && plan.dom_filters.is_some() {
+                DOM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                dom.skipped = Some(format!(
+                    "the document is in {}, which the HTML filters that need the parsed document cannot take",
+                    det.encoding.name()
+                ));
             }
             reader = Box::pin(io::Cursor::new(buf));
         }
@@ -302,6 +379,61 @@ pub async fn transform_html(
         body,
         utf8_charset: transcode,
         body_changed: changed_body,
+        dom,
+    }
+}
+
+/// Parse the buffered document, run the parsed-document filters, and write it back in its own
+/// encoding. Returns the buffer (unchanged on any failure) and, when elements were removed, the
+/// new bytes and how many.
+pub(crate) async fn run_dom(
+    buf: Vec<u8>,
+    encoding: &'static encoding_rs::Encoding,
+    bom_len: usize,
+    filters: super::DomFilters,
+) -> (Vec<u8>, Result<Option<(Vec<u8>, usize)>, String>) {
+    let Ok(_permit) = DOM_PERMITS.acquire().await else {
+        return (buf, Ok(None));
+    };
+    DOM_DOCS.fetch_add(1, Ordering::Relaxed);
+    let job = move || {
+        let bom = bom_len.min(buf.len());
+        let (text, had_errors) = encoding.decode_without_bom_handling(&buf[bom..]);
+        if had_errors {
+            let why = format!(
+                "the document has bytes that are not valid {}",
+                encoding.name()
+            );
+            return (buf, Err(why));
+        }
+        let rules: Vec<&ext_rules::HtmlRemoval> = filters.rules.iter().collect();
+        // A parser bug must not cost the page: the document goes on unfiltered, and says so.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut b = filters.budget.lock().unwrap_or_else(|e| e.into_inner());
+            ext_rules::htmlfilter::apply(&text, &rules, &mut b)
+        }));
+        let Ok(applied) = ran else {
+            return (buf, Err("the HTML filter failed on this document".into()));
+        };
+        let removed: usize = applied.removed.iter().sum();
+        match applied.html {
+            None => (buf, Ok(None)),
+            Some(html) => {
+                let (bytes, _, _) = encoding.encode(&html);
+                let mut out = Vec::with_capacity(bom + bytes.len());
+                out.extend_from_slice(&buf[..bom]);
+                out.extend_from_slice(&bytes);
+                (buf, Ok(Some((out, removed))))
+            }
+        }
+    };
+    match tokio::task::spawn_blocking(job).await {
+        Ok(r) => r,
+        // Only a cancelled runtime gets here (the closure does not panic).
+        Err(_) => (
+            Vec::new(),
+            Err("the HTML filter task did not finish".into()),
+        ),
     }
 }
 

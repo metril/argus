@@ -95,7 +95,7 @@ fn gen_rule(r: &mut StdRng) -> String {
     };
     let mut opts: Vec<String> = Vec::new();
     let mut exc = r.gen_bool(0.2);
-    match r.gen_range(0..26) {
+    match r.gen_range(0..29) {
         0..=7 => opts.push(format!("cookie={}", cookie_spec(r))),
         8 => opts.push("cookie".into()),
         9 => opts.push(format!(
@@ -150,6 +150,26 @@ fn gen_rule(r: &mut StdRng) -> String {
             exc = false;
             opts.push("script".into());
         }
+        26 => {
+            exc = true;
+            opts.push(
+                pick(
+                    r,
+                    &[
+                        "extension",
+                        "extension=\"A\"",
+                        "extension=~\"A\"|~B",
+                        "extension='A'|B",
+                    ],
+                )
+                .to_string(),
+            );
+        }
+        27 => opts.push(format!(
+            "app={}",
+            pick(r, &["a.exe", "~a.exe|~b.*", "org.x.*"])
+        )),
+        28 => opts.push("document,extension".into()),
         _ => opts.push("xmlprune=//a".into()),
     }
     if r.gen_bool(0.2) {
@@ -241,6 +261,8 @@ fn gen_dom_rule(r: &mut StdRng) -> String {
         r,
         &[
             "##^script:has-text(x)",
+            "##^script:upward(1)",
+            "##^div:has(> script):has-text(x)",
             "##^script",
             "#@#^script",
             "#%#//scriptlet('abort-on-property-read', 'x')",
@@ -250,7 +272,21 @@ fn gen_dom_rule(r: &mut StdRng) -> String {
             "$$script[tag-content=\"a\"]",
         ],
     );
-    format!("{doms}{body}")
+    let prefix = pick(
+        r,
+        &[
+            "",
+            "",
+            "",
+            "",
+            "[$url=||a.example^]",
+            "[$url=/^https:\\/\\/b\\./]",
+            "[$app=x.exe]",
+            "[$app=~x.exe]",
+            "[$path=/p,url=||a.example/p]",
+        ],
+    );
+    format!("{prefix}{doms}{body}")
 }
 
 /// Rules whose cookie rules are numerous, so the cookie map is exercised heavily.
@@ -641,6 +677,11 @@ impl Harness {
         );
         same!("disabled", new.disabled, old.disabled);
         same!("cookie_touches", &new.cookie_touches, &old.cookie_touches);
+        same!(
+            "userscripts_off",
+            &new.userscripts_off,
+            &old.userscripts_off
+        );
         if !new.cookie_touches.is_empty() || !new.header_edits.is_empty() || !new.matched.is_empty()
         {
             self.nontrivial += 1;

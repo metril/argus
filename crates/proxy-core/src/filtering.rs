@@ -3548,7 +3548,8 @@ impl ProxyContext {
                             .ext
                             .filter(|s| self.internal.gm.ext().allows(*s, &prof.name));
                         let store = rctx.ext_store.as_deref().unwrap_or("");
-                        self.internal.gm.plan_document_bound(
+                        // `@@...$extension` exceptions leave out all userscripts, or those named.
+                        self.internal.gm.plan_document_filtered(
                             &idx,
                             &prof.name,
                             &host,
@@ -3557,6 +3558,7 @@ impl ProxyContext {
                             rtype != RequestType::Subdocument,
                             session,
                             store,
+                            &transforms.userscripts_off,
                         )
                     })
                 };
@@ -3656,6 +3658,7 @@ impl ProxyContext {
                     remove_selectors: transforms.remove_selectors.clone(),
                     replacements: transforms.text_replacements.clone(),
                     element_filters: transforms.element_filters.clone(),
+                    dom_filters: transforms.dom_filters.clone(),
                     meta_csp,
                     policy: spol.as_ref().and_then(|e| e.html.clone()),
                     unwrap_noscript: sw_on & common::switches::bits::SCRIPTING != 0,
@@ -3685,8 +3688,18 @@ impl ProxyContext {
                         Outcome::Html {
                             body,
                             utf8_charset: u,
+                            dom,
                             ..
                         } => {
+                            if let Some(why) = &dom.skipped {
+                                // Never silent: a rule that matched this page did not run.
+                                tracing::warn!(
+                                    host = %host,
+                                    "HTML filter rules that need the parsed document were not applied: {why}"
+                                );
+                            } else if dom.removed > 0 {
+                                tracing::debug!(host = %host, removed = dom.removed, "HTML filters removed elements");
+                            }
                             rewritten = true;
                             utf8_charset = u;
                             if head_has_script {

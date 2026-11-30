@@ -1791,6 +1791,41 @@ dual_test!(
     }
 );
 
+// HTML filters that need the parsed document (the riteaid.com shape: out of `<body>`, up to
+// `<html>`, into the head's scripts) and AdGuard's `[$url=]`: what the page itself sees. The
+// removed script never runs; the scriptlet runs only on the URL its prefix names.
+dual_test!(
+    parsed_document_html_filter_and_url_scoped_scriptlet_in_the_page,
+    [
+        "csp.test##^html > body:not(.keep):upward(1) > head > script:has-text(adscript_marker)",
+        "csp.test##^script:is([src$=\"/nope.js\"], [data-ad]):upward(1) > script:has-text(second_marker)",
+        // The harness origin has a port: `^` stands for the `:` after the host.
+        "[$url=||csp.test^*/gated/*]#%#//scriptlet('set-constant', 'urlmark', '1')"
+    ],
+    |s, br| {
+        let page = "<!doctype html><html><head><title>t</title>\
+             <script>window.adscript_marker = 1;</script>\
+             <script data-ad>window.first_marker = 1;</script>\
+             <script>window.second_marker = 1;</script>\
+             <script>window.kept_marker = 1;</script></head><body><p id=p>x</p></body></html>";
+        s.origin.route("/", MockResponse::html(page));
+        s.origin.route("/gated/x", MockResponse::html(page));
+        s.goto(&s.url("csp.test", "/")).await;
+        let seen = s
+            .eval("[typeof adscript_marker, typeof first_marker, typeof second_marker, typeof kept_marker, typeof urlmark].join()")
+            .await;
+        assert_eq!(
+            // `adscript` (ancestor guard) and `second` (found from the `data-ad` script, via its
+            // parent) are removed; `first` only locates the second and stays.
+            seen, "undefined,number,undefined,number,undefined",
+            "{br}: filtered scripts never run, the scriptlet is not on this URL"
+        );
+        s.goto(&s.url("csp.test", "/gated/x")).await;
+        let seen = s.eval("typeof urlmark").await;
+        assert_eq!(seen, "number", "{br}: [$url=] scriptlet on its own URL");
+    }
+);
+
 // `google-ima-dai` is a redirect resource uBO marks `requiresTrust`. A generic `##+js()` reaches the
 // page through the extended-rule index, which applies the same scriptlet policy as the compiler
 // with the trust of the rule's own list.

@@ -240,6 +240,7 @@ fn iso_2022_jp_is_transcoded() {
 fn removal_replacement_and_extra_injections() {
     let p = HtmlPlan {
         element_filters: vec![],
+        dom_filters: None,
         head_html: MARK.into(),
         injections: vec![
             Injection {
@@ -294,6 +295,7 @@ fn removal_replacement_and_extra_injections() {
 fn meta_csp_with_character_references_is_decoded_and_encoded() {
     let p = HtmlPlan {
         element_filters: vec![],
+        dom_filters: None,
         head_html: String::new(),
         injections: vec![],
         remove_selectors: vec![],
@@ -329,6 +331,7 @@ fn meta_csp_with_character_references_is_decoded_and_encoded() {
 fn meta_csp_encoded_http_equiv_and_breakout_stay_inert() {
     let p = HtmlPlan {
         element_filters: vec![],
+        dom_filters: None,
         head_html: String::new(),
         injections: vec![],
         remove_selectors: vec![],
@@ -576,4 +579,86 @@ fn unwrap_noscript_keeps_content_and_nothing_else() {
         "<html><head><style>.a{}</style></head><body><p>x</p><img src=\"a.png\"><b>no js</b></body></html>"
     );
     assert!(HtmlPlan::default().is_empty());
+}
+
+fn dom_filters(raws: &[&str]) -> super::DomFilters {
+    use ext_rules::{parse_rule, Action, ExtKind, ExtRule};
+    super::DomFilters {
+        rules: raws
+            .iter()
+            .map(
+                |r| match parse_rule(&ExtRule::new(ExtKind::Other, r)).unwrap().action {
+                    Action::HtmlRemove(h) => h,
+                    a => panic!("{a:?}"),
+                },
+            )
+            .collect(),
+        budget: Arc::new(ext_rules::SharedBudget::default()),
+    }
+}
+
+const RITEAID: &str = "x.test##^html > body:not(.catalogsearch-result-index):upward(1) > head > script:has-text(googletagmanager)";
+
+#[tokio::test]
+async fn parsed_document_filters_write_the_document_back_in_its_encoding() {
+    use super::pipeline::run_dom;
+    let page = "<!DOCTYPE html><html><head><meta charset=\"windows-1252\"><script>googletagmanager()</script><script>keep()</script></head><body class=\"home\"><p>caf\u{e9} \u{20ac}</p></body></html>";
+    // windows-1252: `é` is one byte, the euro sign 0x80.
+    let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(page);
+    let (back, res) = run_dom(
+        bytes.to_vec(),
+        encoding_rs::WINDOWS_1252,
+        0,
+        dom_filters(&[RITEAID]),
+    )
+    .await;
+    assert_eq!(
+        back,
+        bytes.to_vec(),
+        "the buffer comes back for the caller to drop"
+    );
+    let (new, removed) = res.unwrap().expect("changed");
+    assert_eq!(removed, 1);
+    let (text, _, bad) = encoding_rs::WINDOWS_1252.decode(&new);
+    assert!(
+        !bad && !text.contains("googletagmanager") && text.contains("keep()"),
+        "{text}"
+    );
+    assert!(
+        text.contains("<p>caf\u{e9} \u{20ac}</p>") && text.starts_with("<!DOCTYPE html>"),
+        "{text}"
+    );
+    // A byte-order mark in front stays in front.
+    let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+    with_bom.extend_from_slice(
+        "<html><head><script>googletagmanager()</script></head><body>\u{e9}</body></html>"
+            .as_bytes(),
+    );
+    let (_, res) = run_dom(with_bom, encoding_rs::UTF_8, 3, dom_filters(&[RITEAID])).await;
+    let (new, _) = res.unwrap().expect("changed");
+    assert!(
+        new.starts_with(&[0xEF, 0xBB, 0xBF])
+            && String::from_utf8(new[3..].to_vec())
+                .unwrap()
+                .contains('\u{e9}')
+    );
+    // Nothing matched: no new bytes, no error.
+    let (_, res) = run_dom(
+        b"<html><head></head><body></body></html>".to_vec(),
+        encoding_rs::UTF_8,
+        0,
+        dom_filters(&[RITEAID]),
+    )
+    .await;
+    assert_eq!(res, Ok(None));
+    // Bytes that are not valid in the encoding: the filter declines, it does not guess.
+    let (back, res) = run_dom(
+        b"<html><body>\xff\xfe</body></html>".to_vec(),
+        encoding_rs::UTF_8,
+        0,
+        dom_filters(&[RITEAID]),
+    )
+    .await;
+    assert!(res.unwrap_err().contains("not valid"));
+    assert_eq!(back, b"<html><body>\xff\xfe</body></html>");
 }

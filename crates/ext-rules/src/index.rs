@@ -119,7 +119,7 @@ pub enum RuleState {
     Badfiltered,
     /// A `$badfilter` rule itself (no effect of its own).
     Badfilter,
-    /// Parsed and matched by this index, but the proxy has no hook that applies the verdict yet.
+    /// Understood, but cannot act here (no proxy hook, or a scope a proxy cannot see: `$app`); such a rule is not indexed.
     NotEnforced(String),
     /// Well-formed but meaningless for a proxy (not an error).
     NotApplicable(String),
@@ -192,13 +192,14 @@ fn needs_trust(r: &ParsedRule) -> bool {
 
 /// Why a parsed rule is matched here but not yet applied by the proxy (`None`: enforced). One
 /// place to flip when the proxy hook for a feature lands.
-fn not_enforced(_r: &ParsedRule) -> Option<&'static str> {
+fn not_enforced(r: &ParsedRule) -> Option<&'static str> {
     // Enforced by the proxy: `$redirect` / `$redirect-rule` (resource served), `$urlskip`
     // (navigation redirect), `$ipaddress` (checked on the connected address, see
     // `ExtIndex::state_of` for upstream-proxy mode), `$cname` (uncloaked name), `$generichide`
     // (the main engine's generic hides are masked) and `$genericblock` (the generic network
-    // rules are left out for the page). Nothing is left to refuse.
-    None
+    // rules are left out for the page). What is left is the rule scoped to an application
+    // (`$app=`, `[$app=]`): a proxy cannot tell which process sent a request.
+    r.not_enforced
 }
 
 /// Why `$ipaddress=` rules cannot be judged while an upstream proxy carries the traffic.
@@ -731,8 +732,10 @@ impl ExtIndex {
                 continue;
             }
             if let Some(why) = not_enforced(&p) {
+                // A rule that cannot be enforced must not act either: it is not indexed.
                 k.not_enforced += 1;
                 states[ri] = RuleState::NotEnforced(why.to_string());
+                continue;
             } else {
                 k.active += 1;
                 if matches!(p.action, Action::Block)
@@ -1019,14 +1022,14 @@ impl ExtIndex {
     }
 
     /// Page-scoped rules (cosmetics, scriptlets, HTML filters) that apply to the document at
-    /// `host` with `pq` as its path plus query.
-    fn dom_ids(&self, host: &str, pq: &str) -> Vec<u32> {
+    /// `url` (host `host`, `pq` its path plus query).
+    fn dom_ids(&self, url: &str, host: &str, pq: &str) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if self.dom.len == 0 {
             return out;
         }
         let mut check = |i: u32| {
-            if self.rules[i as usize].applies_to_page(host, pq) {
+            if self.rules[i as usize].applies_to_page(url, host, pq) {
                 out.push(i)
             }
         };
@@ -1454,9 +1457,10 @@ impl ExtIndex {
             .filter(|r| r.exception && r.value.is_empty())
             .filter(|r| matches!(r.action, Action::Disable { .. }))
             .fold(0, |m, r| m | r.target_mask());
+        plan.userscripts_off = userscripts_off(&self.rules, &ids);
         if is_html {
             let pq = crate::util::path_and_query(ctx.url);
-            ids.extend(self.dom_ids(&ctx.host, &pq));
+            ids.extend(self.dom_ids(ctx.url, &ctx.host, &pq));
         }
         if ids.is_empty() {
             return plan;
@@ -1673,13 +1677,43 @@ impl ExtIndex {
     /// Like [`Self::debug_dom_matches`] for a document whose path plus query is `pq`.
     #[doc(hidden)]
     pub fn debug_dom_matches_at(&self, host: &str, pq: &str, indexed: bool) -> Vec<RuleId> {
+        self.debug_dom_matches_url(&format!("https://{host}{pq}"), indexed)
+    }
+
+    /// Like [`Self::debug_dom_matches`] for the document at `url`.
+    #[doc(hidden)]
+    pub fn debug_dom_matches_url(&self, url: &str, indexed: bool) -> Vec<RuleId> {
+        let Some(hr) = host_range(url) else {
+            return Vec::new();
+        };
+        let host = url[hr.0..hr.1].to_ascii_lowercase();
+        let pq = crate::util::path_and_query(url);
         if indexed {
-            return self.dom_ids(host, pq);
+            return self.dom_ids(url, &host, &pq);
         }
         (0..self.rules.len() as u32)
-            .filter(|&i| self.rules[i as usize].applies_to_page(host, pq))
+            .filter(|&i| self.rules[i as usize].applies_to_page(url, &host, &pq))
             .collect()
     }
+}
+
+/// The userscripts the `$extension` exceptions among `ids` switch off.
+pub(crate) fn userscripts_off(
+    rules: &[ParsedRule],
+    ids: &[u32],
+) -> crate::extension::UserscriptOff {
+    let mut off = crate::extension::UserscriptOff::default();
+    for &i in ids {
+        let r = &rules[i as usize];
+        if r.exception
+            && matches!(&r.action, Action::Disable { mask } if mask & target::USERSCRIPT != 0)
+        {
+            if let Ok(spec) = crate::extension::UserscriptSpec::parse(Some(&r.value)) {
+                off.add(&spec);
+            }
+        }
+    }
+    off
 }
 
 /// The names in the `Cookie` request headers of `headers`, as the cookie filters read them.
