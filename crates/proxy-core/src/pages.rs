@@ -12,8 +12,9 @@
 
 use crate::request_type::RequestType;
 use hyper::header::{HeaderMap, REFERER};
+use std::hash::Hasher;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,15 +55,24 @@ pub struct PageTracker {
     cleared: Arc<Cleared>,
 }
 
-/// The origins `Clear-Site-Data: "cache"` already went out for, as a bit set indexed by a salted
-/// hash of `profile, epoch, device, origin, kind of document`. Nothing is ever evicted, so framing
-/// any number of other origins cannot make Argus clear a victim's cache again; the set is
-/// bounded (fixed size), saved to a file (the salt too, so what is marked stays marked across a
-/// restart, and an attacker who does not know the salt cannot aim at a bit). A collision means
-/// one origin that never gets its one clear: the residual of a copy stored before the profile
-/// had switches (see docs/PROFILES.md), at a rate of `marked / 4M` per origin.
+/// The origins `Clear-Site-Data: "cache"` already went out for, as a bit set indexed by a keyed
+/// hash (SipHash-1-3, a random 128-bit key) of `profile, epoch, device, origin, kind of
+/// document`. Nothing is evicted one by one, so framing any number of other origins cannot make
+/// Argus clear a victim's cache again, until the set is more than 1/8 full: it is then zeroed and
+/// re-keyed (an extra clear costs a few re-downloads, so over-clearing is the safe direction).
+/// The set is bounded (fixed size) and saved to a file together with its key, so what is marked
+/// stays marked across a restart, and an attacker who does not know the key cannot aim at a bit.
+/// A collision means one origin that never gets its one clear: the residual of a copy stored
+/// before the profile had switches (see docs/PROFILES.md), at a rate of at most 1/8 per origin
+/// only when the set is nearly full, and `marked / 4M` generally.
 struct Cleared {
-    salt: [u8; 8],
+    k0: AtomicU64,
+    k1: AtomicU64,
+    nbits: usize,
+    /// Bits set now.
+    count: AtomicUsize,
+    /// Serialises the zero-and-re-key step.
+    rekey: std::sync::Mutex<()>,
     bits: Box<[AtomicU64]>,
     path: Option<PathBuf>,
     dirty: AtomicBool,
@@ -72,25 +82,48 @@ struct Cleared {
     io: std::sync::Mutex<()>,
 }
 
-const CLEARED_MAGIC: &[u8; 8] = b"ARGUSCL1";
+const CLEARED_MAGIC: &[u8; 8] = b"ARGUSCL2";
+/// The set is zeroed and re-keyed when more than `1 / FULL_DIV` of its bits are set.
+const FULL_DIV: usize = 8;
+
+fn random_keys() -> (u64, u64) {
+    let mut k = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut k);
+    (
+        u64::from_le_bytes(k[..8].try_into().expect("8 bytes")),
+        u64::from_le_bytes(k[8..].try_into().expect("8 bytes")),
+    )
+}
 
 impl Cleared {
     fn new(path: Option<PathBuf>) -> Self {
-        let words = CLEARED_BITS / 64;
-        let mut salt = [0u8; 8];
+        Self::with_bits(path, CLEARED_BITS)
+    }
+
+    fn with_bits(path: Option<PathBuf>, nbits: usize) -> Self {
+        let words = nbits / 64;
+        let (mut k0, mut k1) = random_keys();
         let mut bits: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
         let stored = path.as_deref().and_then(|p| std::fs::read(p).ok());
-        match stored.filter(|b| b.len() == 8 + 8 + words * 8 && &b[..8] == CLEARED_MAGIC) {
-            Some(b) => {
-                salt.copy_from_slice(&b[8..16]);
-                for (w, c) in bits.iter_mut().zip(b[16..].chunks_exact(8)) {
-                    *w = AtomicU64::new(u64::from_le_bytes(c.try_into().expect("8 bytes")));
-                }
+        if let Some(b) =
+            stored.filter(|b| b.len() == 8 + 16 + words * 8 && &b[..8] == CLEARED_MAGIC)
+        {
+            k0 = u64::from_le_bytes(b[8..16].try_into().expect("8 bytes"));
+            k1 = u64::from_le_bytes(b[16..24].try_into().expect("8 bytes"));
+            for (w, c) in bits.iter_mut().zip(b[24..].chunks_exact(8)) {
+                *w = AtomicU64::new(u64::from_le_bytes(c.try_into().expect("8 bytes")));
             }
-            None => rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt),
         }
+        let count = bits
+            .iter()
+            .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
+            .sum();
         Self {
-            salt,
+            k0: AtomicU64::new(k0),
+            k1: AtomicU64::new(k1),
+            nbits,
+            count: AtomicUsize::new(count),
+            rekey: std::sync::Mutex::new(()),
             bits: bits.into_boxed_slice(),
             path,
             dirty: AtomicBool::new(false),
@@ -100,30 +133,65 @@ impl Cleared {
     }
 
     fn index(&self, key: &str) -> usize {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from_le_bytes(self.salt);
-        for b in key.bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        let mut h = siphasher::sip::SipHasher13::new_with_keys(
+            self.k0.load(Ordering::Relaxed),
+            self.k1.load(Ordering::Relaxed),
+        );
+        h.write(key.as_bytes());
+        (h.finish() as usize) & (self.nbits - 1)
+    }
+
+    /// More than 1/8 full: zero the set and draw a new key.
+    fn rekey_if_full(&self) {
+        if self.count.load(Ordering::Relaxed) * FULL_DIV <= self.nbits {
+            return;
         }
-        ((h ^ (h >> 29)) as usize) & (CLEARED_BITS - 1)
+        let _g = self.rekey.lock().unwrap_or_else(|e| e.into_inner());
+        if self.count.load(Ordering::Relaxed) * FULL_DIV <= self.nbits {
+            return;
+        }
+        for w in self.bits.iter() {
+            w.store(0, Ordering::Relaxed);
+        }
+        let (k0, k1) = random_keys();
+        self.k0.store(k0, Ordering::Relaxed);
+        self.k1.store(k1, Ordering::Relaxed);
+        self.count.store(0, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Forget `key`: its origin is cleared again the next time it is asked. (A collision with
+    /// another key only costs that one an extra clear.)
+    fn unmark(self: &Arc<Self>, key: &str) {
+        let i = self.index(key);
+        let bit = 1u64 << (i % 64);
+        if self.bits[i / 64].fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            self.dirty.store(true, Ordering::Release);
+            self.save_soon();
+        }
     }
 
     /// Mark `key`; true when it was not marked before.
     fn mark(self: &Arc<Self>, key: &str) -> bool {
+        self.rekey_if_full();
         let i = self.index(key);
         let bit = 1u64 << (i % 64);
         let was = self.bits[i / 64].fetch_or(bit, Ordering::Relaxed);
         if was & bit != 0 {
             return false;
         }
+        self.count.fetch_add(1, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Release);
         self.save_soon();
         true
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + self.bits.len() * 8);
+        let mut out = Vec::with_capacity(24 + self.bits.len() * 8);
         out.extend_from_slice(CLEARED_MAGIC);
-        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.k0.load(Ordering::Relaxed).to_le_bytes());
+        out.extend_from_slice(&self.k1.load(Ordering::Relaxed).to_le_bytes());
         for w in self.bits.iter() {
             out.extend_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
         }
@@ -189,6 +257,10 @@ impl PageTracker {
     pub fn persistent(path: PathBuf) -> Self {
         Self::with_parts(FRAMES_BUDGET, TTL, Cleared::new(Some(path)))
     }
+}
+
+fn clear_key(profile: u64, epoch: u64, dev: &str, origin: &str, top: bool) -> String {
+    format!("{profile}\0{epoch}\0{dev}\0{origin}\0{}", u8::from(top))
 }
 
 fn cut(s: &str) -> &str {
@@ -273,9 +345,14 @@ impl PageTracker {
     }
 
     pub fn note_register(&self, dev: &str, mask: u8, hosts: &[(String, u8)]) {
-        if mask != 0 {
-            self.or_into(format!("{dev}\0*"), mask, hosts);
+        if mask == 0 {
+            return;
         }
+        // Already there (this read also keeps the entry from going idle): nothing to write.
+        if hosts.is_empty() && self.register(dev).is_some_and(|(m, _)| m & mask == mask) {
+            return;
+        }
+        self.or_into(format!("{dev}\0*"), mask, hosts);
     }
 
     /// Is `Clear-Site-Data: "cache"` due on this document response (A6)? Call it only for a
@@ -288,10 +365,19 @@ impl PageTracker {
         let Some(o) = origin_key(url) else {
             return false;
         };
-        self.cleared.mark(&format!(
-            "{profile}\0{epoch}\0{dev}\0{o}\0{}",
-            u8::from(top)
-        ))
+        self.cleared.mark(&clear_key(profile, epoch, dev, &o, top))
+    }
+
+    /// The origin of `url` was served (or tunnelled) while shaping was suppressed, so a copy of
+    /// it may have been stored under its own max-age: forget that it was cleared, for documents
+    /// and frames alike, so its next shaped document response clears the cache again.
+    pub fn forget_cleared(&self, profile: u64, epoch: u64, dev: &str, url: &str) {
+        if let Some(o) = origin_key(url) {
+            for top in [true, false] {
+                self.cleared
+                    .unmark(&clear_key(profile, epoch, dev, &o, top));
+            }
+        }
     }
 
     /// Record a stylesheet request and return the page a request resolves to when its
@@ -455,7 +541,7 @@ mod tests {
         drop(t); // saves
         assert_eq!(
             std::fs::metadata(&path).unwrap().len() as usize,
-            16 + CLEARED_BITS / 8,
+            24 + CLEARED_BITS / 8,
             "fixed size"
         );
         let t = PageTracker::persistent(path.clone());
@@ -467,6 +553,101 @@ mod tests {
         std::fs::write(&path, b"junk").unwrap();
         let t = PageTracker::persistent(path);
         assert!(t.clear_due(0, 0, "d", "https://victim.test/", true));
+    }
+
+    /// N3: a forgotten origin is cleared again, once, for documents and frames, and nobody else is.
+    #[test]
+    fn a_forgotten_origin_is_cleared_again_once() {
+        let t = PageTracker::default();
+        let u = "https://a.test/p";
+        assert!(t.clear_due(0, 0, "d", u, true));
+        assert!(t.clear_due(0, 0, "d", u, false));
+        assert!(t.clear_due(0, 0, "d", "https://b.test/", true));
+        t.forget_cleared(0, 0, "d", "https://a.test/other");
+        t.forget_cleared(0, 0, "d", "not a url");
+        assert!(t.clear_due(0, 0, "d", u, true));
+        assert!(
+            !t.clear_due(0, 0, "d", u, true),
+            "once again, not every time"
+        );
+        assert!(t.clear_due(0, 0, "d", u, false));
+        assert!(
+            !t.clear_due(0, 0, "d", "https://b.test/", true),
+            "untouched"
+        );
+        // another device or epoch is not forgotten
+        assert!(t.clear_due(0, 0, "e", u, true));
+        t.forget_cleared(0, 0, "d", u);
+        assert!(!t.clear_due(0, 0, "e", u, true));
+    }
+
+    /// The record is zeroed and re-keyed once more than 1/8 of it is set (an over-clear is
+    /// cheap), and the new key is the one that is saved.
+    #[test]
+    fn the_clear_once_record_is_rekeyed_when_an_eighth_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.bits");
+        let c = Arc::new(Cleared::with_bits(Some(path.clone()), 1024));
+        let keys = (c.k0.load(Ordering::Relaxed), c.k1.load(Ordering::Relaxed));
+        let mut fresh = 0;
+        // 128 bits is 1/8 of 1024: stay at or below it and nothing is zeroed
+        for i in 0..100 {
+            fresh += usize::from(c.mark(&format!("k{i}")));
+        }
+        assert!(fresh >= 90, "{fresh}");
+        assert_eq!(
+            keys,
+            (c.k0.load(Ordering::Relaxed), c.k1.load(Ordering::Relaxed))
+        );
+        assert!(!c.mark("k0"), "still marked");
+        // push past 1/8
+        for i in 100..400 {
+            c.mark(&format!("k{i}"));
+        }
+        assert_ne!(
+            keys,
+            (c.k0.load(Ordering::Relaxed), c.k1.load(Ordering::Relaxed)),
+            "re-keyed"
+        );
+        assert!(
+            c.count.load(Ordering::Relaxed) * FULL_DIV <= 1024 + FULL_DIV,
+            "{}",
+            c.count.load(Ordering::Relaxed)
+        );
+        // an origin marked before the re-key is due again (the safe direction)
+        let mut due = 0;
+        for i in 0..100 {
+            due += usize::from(c.mark(&format!("k{i}")));
+        }
+        assert!(due >= 50, "{due}");
+        // what is saved is the new key and the new bits
+        c.save();
+        let again = Cleared::with_bits(Some(path), 1024);
+        assert_eq!(
+            (
+                again.k0.load(Ordering::Relaxed),
+                again.k1.load(Ordering::Relaxed)
+            ),
+            (c.k0.load(Ordering::Relaxed), c.k1.load(Ordering::Relaxed))
+        );
+        assert_eq!(
+            again.count.load(Ordering::Relaxed),
+            c.count.load(Ordering::Relaxed)
+        );
+    }
+
+    /// The hash is keyed: two records over the same marks with different keys disagree about
+    /// where a key lives (so a page that cannot read the key cannot aim at a bit).
+    #[test]
+    fn the_clear_once_hash_depends_on_a_secret_key() {
+        let (a, b) = (
+            Cleared::with_bits(None, 1 << 16),
+            Cleared::with_bits(None, 1 << 16),
+        );
+        let differ = (0..64)
+            .filter(|i| a.index(&format!("k{i}")) != b.index(&format!("k{i}")))
+            .count();
+        assert!(differ > 50, "{differ}");
     }
 
     #[test]

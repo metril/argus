@@ -413,7 +413,7 @@ e2e_test!(switch_flip_live_without_rebuild, rules = [], |env| {
 
 e2e_test!(
     site_exception_outranks_switches,
-    rules = ["@@||rw.test^$document"],
+    rules = ["||adblock.invalid^", "@@||adblock.invalid^$domain=rw.test"],
     |env| {
         let api = env.proxy.api().await;
         env.origin.route("/p", MockResponse::html(PAGE));
@@ -1207,24 +1207,6 @@ e2e_test!(
     }
 );
 
-e2e_test!(
-    a_page_that_sends_its_referer_registers_nothing,
-    rules = [],
-    |env| {
-        let api = env.proxy.api().await;
-        env.origin.route("/f", MockResponse::html(PAGE));
-        env.origin.route(
-        "/t",
-        MockResponse::html("<!doctype html><meta name=referrer content=origin><iframe referrerpolicy=origin src=\"/f\"></iframe>")
-            .header("referrer-policy", "strict-origin-when-cross-origin"),
-    );
-        flip(&api, "t.test", "no-scripting", true).await;
-        doc(&env, "t.test", "/t").await;
-        let r = frame(&env, "w.test", "/f", None, "cross-site", &[]).await;
-        assert!(csp(&r).is_empty(), "{:?}", csp(&r));
-    }
-);
-
 // B6, I8: a script or font request is blocked on the literal Referer host only (a subset of what
 // the page's own policy blocks); a font fetched by a CDN stylesheet is the CSP's to stop.
 e2e_test!(
@@ -1555,6 +1537,110 @@ e2e_test!(
     }
 );
 
+// N3: while shaping is suppressed for an origin (the engine off, a listener off, Argus off for the
+// site) its documents leave Argus with the origin's own caching and may be stored. The origin is
+// then no longer "cleared": the first shaped document response after shaping is back sends
+// `Clear-Site-Data: "cache"` again, once.
+async fn clears_again_after(
+    env: &TestEnv,
+    suppress: impl AsyncFn(&TestEnv),
+    resume: impl AsyncFn(&TestEnv),
+    host: &str,
+) {
+    let api = env.proxy.api().await;
+    env.origin.route(
+        "/p",
+        MockResponse::html(PAGE).header("cache-control", "max-age=3600"),
+    );
+    let csd = |r: &reqwest::Response| header(r, "clear-site-data");
+    flip(&api, host, "no-scripting", true).await;
+    assert_eq!(csd(&doc(env, host, "/p").await), "\"cache\"");
+    assert_eq!(csd(&doc(env, host, "/p").await), "", "once");
+    let parent = env.origin.https_url("t.test", "/p");
+    assert_eq!(
+        csd(&frame(env, host, "/p", Some(&parent), "cross-site", &[]).await),
+        "\"cache\""
+    );
+    assert_eq!(
+        csd(&frame(env, host, "/p", Some(&parent), "cross-site", &[]).await),
+        ""
+    );
+    suppress(env).await;
+    let r = doc(env, host, "/p").await;
+    assert_eq!(
+        header(&r, "cache-control"),
+        "max-age=3600",
+        "served as the origin sent it (the browser may now store it)"
+    );
+    assert!(csp(&r).is_empty() && csd(&r).is_empty());
+    let _ = frame(env, host, "/p", Some(&parent), "cross-site", &[]).await;
+    resume(env).await;
+    assert_eq!(
+        csd(&doc(env, host, "/p").await),
+        "\"cache\"",
+        "the stored copy is cleared again"
+    );
+    assert_eq!(csd(&doc(env, host, "/p").await), "", "and once");
+    // the frame record is forgotten the same way
+    assert_eq!(
+        csd(&frame(env, host, "/p", Some(&parent), "cross-site", &[]).await),
+        "\"cache\""
+    );
+}
+
+e2e_test!(
+    an_origin_is_cleared_again_after_the_engine_was_off,
+    rules = [],
+    |env| {
+        clears_again_after(
+            &env,
+            async |e| e.proxy.engine.set_enabled(false),
+            async |e| e.proxy.engine.set_enabled(true),
+            H,
+        )
+        .await;
+    }
+);
+
+e2e_test!(
+    an_origin_is_cleared_again_after_argus_was_off_for_the_site,
+    rules = ["||adblock.invalid^", "@@||adblock.invalid^$domain=rw.test"],
+    |env| {
+        // (the rule text decides: replace it to turn Argus off for the site, then on again)
+        let off = ["||adblock.invalid^", "@@||adblock.invalid^$domain=rw.test"];
+        let on = ["||adblock.invalid^"];
+        env.proxy.install_rules(&on);
+        clears_again_after(
+            &env,
+            async |e| e.proxy.install_rules(&off),
+            async |e| e.proxy.install_rules(&on),
+            H,
+        )
+        .await;
+    }
+);
+
+// A listener with ad blocking off shapes nothing (no policy, no Cache-Control, no clear), and
+// leaves its origins "not cleared" like the other suppressions.
+#[tokio::test]
+async fn a_listener_with_blocking_off_is_never_shaped() {
+    use e2e::EntryMode;
+    let env = TestEnv::start_tweaked(EntryMode::Explicit, &[], &|c| {
+        c.proxy.explicit.enable_adblock = Some(false);
+    })
+    .await;
+    let api = env.proxy.api().await;
+    env.origin.route(
+        "/p",
+        MockResponse::html(PAGE).header("cache-control", "max-age=3600"),
+    );
+    flip(&api, H, "no-scripting", true).await;
+    let r = doc(&env, H, "/p").await;
+    assert_eq!(header(&r, "cache-control"), "max-age=3600");
+    assert!(csp(&r).is_empty());
+    assert!(!has_header(&r, "clear-site-data"));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Scope: only `no-scripting` is a security boundary; the master switch outranks every switch.
 // ---------------------------------------------------------------------------------------------
@@ -1712,145 +1798,192 @@ e2e_test!(
     }
 );
 
-// F2: a page that sends more than one `Referrer-Policy` line is judged as the browser judges it:
-// the lines are joined and the last token it recognises wins.
-e2e_test!(every_referrer_policy_line_counts, rules = [], |env| {
+// B4 by construction: a document served under `no-scripting` puts the device in the no-referrer
+// register whatever its headers, markup or redirects say, and a cross-site frame request that
+// carries no `Referer` is shaped while the register is set. Nothing about the page is consulted,
+// so no way of making frames lose the `Referer` (policy header, meta tag, attribute, `data:`
+// frame, entity encoding, meta refresh, redirect, a body Argus cannot read) can lift the switch.
+// One test per way, each its own environment (the register is per device).
+async fn registers_after(env: &TestEnv, page: MockResponse) -> bool {
     let api = env.proxy.api().await;
     env.origin.route("/f", MockResponse::html(PAGE));
-    flip(&api, "t.test", "no-scripting", true).await;
-    let body = "<!doctype html><title>t</title><iframe src=\"/f\"></iframe>";
-    // "origin" last: the page sends its Referer; nothing registers
-    env.origin.route(
-        "/o",
-        MockResponse::html(body)
-            .header("referrer-policy", "no-referrer")
-            .header("referrer-policy", "origin"),
-    );
-    doc(&env, "t.test", "/o").await;
-    assert!(
-        !referless_frame_is_shaped(&env).await,
-        "the last line (origin) wins"
-    );
-    // an unknown last line does not lift the earlier no-referrer
-    env.origin.route(
-        "/x",
-        MockResponse::html(body)
-            .header("referrer-policy", "no-referrer")
-            .header("referrer-policy", "bogus"),
-    );
-    doc(&env, "t.test", "/x").await;
-    assert!(
-        referless_frame_is_shaped(&env).await,
-        "no-referrer then an unknown line"
-    );
-});
-
-// F3(a): a cross-origin frame inside a `data:` frame is requested with no `Referer` (measured in
-// Chromium and Firefox), so a page that has one registers; one with only a `srcdoc` frame does not
-// (its children carry the page's origin, measured the same way).
-e2e_test!(
-    a_data_frame_registers_the_page_a_srcdoc_frame_does_not,
-    rules = [],
-    |env| {
-        let api = env.proxy.api().await;
-        env.origin.route("/f", MockResponse::html(PAGE));
-        flip(&api, "t.test", "no-scripting", true).await;
-        let w = env.origin.https_url("w.test", "/f");
-        env.origin.route(
-            "/sd",
-            MockResponse::html(format!(
-                "<!doctype html><iframe srcdoc=\"<iframe src='{w}'></iframe>\"></iframe>"
-            )),
-        );
-        doc(&env, "t.test", "/sd").await;
-        assert!(
-            !referless_frame_is_shaped(&env).await,
-            "srcdoc frames carry the Referer"
-        );
-        env.origin.route(
-            "/dt",
-            MockResponse::html(format!(
-                "<!doctype html><iframe src=\"data:text/html,<iframe src='{w}'></iframe>\"></iframe>"
-            )),
-        );
-        doc(&env, "t.test", "/dt").await;
-        assert!(
-            referless_frame_is_shaped(&env).await,
-            "a data: frame sends none"
-        );
-    }
-);
-
-// F3(b): a switched page whose body Argus does not scan registers whatever it says: its static
-// `iframe[referrerpolicy]` is not seen (`no-transform` with the setting on; a coding it cannot
-// read). The register's reach is observable only on a device with nothing else registered: one
-// test per way, each its own environment.
-async fn registers_after(env: &TestEnv, path: &str, extra: &[(&str, &str)], respect: bool) -> bool {
-    let api = env.proxy.api().await;
-    env.proxy.ctx.set_respect_no_transform(respect);
-    env.origin.route("/f", MockResponse::html(PAGE));
-    let body = "<!doctype html><title>t</title><iframe referrerpolicy=\"no-referrer\" src=\"/f\"></iframe>";
-    let mut r = MockResponse::html(body);
-    for (k, v) in extra {
-        r = r.header(k, v);
-    }
-    env.origin.route(path, r);
+    env.origin.route("/t", page);
     flip(&api, "t.test", "no-scripting", true).await;
     assert!(
         !referless_frame_is_shaped(env).await,
         "control: nothing registered yet"
     );
-    let page = doc(env, "t.test", path).await;
+    let page = doc(env, "t.test", "/t").await;
     assert!(!csp(&page).is_empty());
     referless_frame_is_shaped(env).await
 }
 
 e2e_test!(
-    a_no_transform_switched_page_with_a_no_referrer_frame_registers,
+    a_page_that_sends_its_referer_registers_too,
     rules = [],
     |env| {
-        assert!(
-            registers_after(&env, "/nt", &[("cache-control", "no-transform")], true).await,
-            "its iframe[referrerpolicy] was never scanned"
-        );
+        let page = MockResponse::html("<!doctype html><meta name=referrer content=origin><iframe referrerpolicy=origin src=\"/f\"></iframe>")
+            .header("referrer-policy", "strict-origin-when-cross-origin");
+        assert!(registers_after(&env, page).await);
     }
 );
+
+e2e_test!(a_page_with_no_frames_registers_too, rules = [], |env| {
+    assert!(registers_after(&env, MockResponse::html("<!doctype html><title>t</title>")).await);
+});
+
+e2e_test!(
+    an_entity_encoded_data_frame_registers_the_page,
+    rules = [],
+    |env| {
+        let w = env.origin.https_url("w.test", "/f");
+        let page = MockResponse::html(format!(
+            "<!doctype html><iframe src=\"&#100;ata:text/html,&lt;iframe src='{w}'&gt;&lt;/iframe&gt;\"></iframe>"
+        ));
+        assert!(registers_after(&env, page).await);
+    }
+);
+
+e2e_test!(
+    an_entity_encoded_referrer_meta_registers_the_page,
+    rules = [],
+    |env| {
+        let page = MockResponse::html(
+            "<!doctype html><meta name=\"referrer\" content=\"no&#45;referrer\"><iframe src=\"/f\"></iframe>",
+        );
+        assert!(registers_after(&env, page).await);
+    }
+);
+
+e2e_test!(
+    a_meta_refresh_to_data_registers_the_page,
+    rules = [],
+    |env| {
+        let w = env.origin.https_url("w.test", "/f");
+        let page = MockResponse::html(format!(
+        "<!doctype html><meta http-equiv=refresh content=\"0;url=data:text/html,<iframe src='{w}'></iframe>\">"
+    ));
+        assert!(registers_after(&env, page).await);
+    }
+);
+
+e2e_test!(a_srcdoc_frame_registers_the_page, rules = [], |env| {
+    let w = env.origin.https_url("w.test", "/f");
+    let page = MockResponse::html(format!(
+        "<!doctype html><iframe srcdoc=\"<iframe src='{w}'></iframe>\"></iframe>"
+    ));
+    assert!(registers_after(&env, page).await);
+});
+
+e2e_test!(a_no_transform_switched_page_registers, rules = [], |env| {
+    env.proxy.ctx.set_respect_no_transform(true);
+    let page = MockResponse::html("<!doctype html><iframe src=\"/f\"></iframe>")
+        .header("cache-control", "no-transform");
+    assert!(registers_after(&env, page).await);
+});
 
 e2e_test!(
     a_switched_page_in_a_coding_argus_cannot_read_registers,
     rules = [],
     |env| {
-        assert!(registers_after(&env, "/enc", &[("content-encoding", "x-weird")], false).await);
+        let page = MockResponse::html("<!doctype html><iframe src=\"/f\"></iframe>")
+            .header("content-encoding", "x-weird");
+        assert!(registers_after(&env, page).await);
     }
 );
 
+// N1: a frame of a switched page answers with a redirect that carries `Referrer-Policy:
+// no-referrer`: whatever the browser then sends to the next hop (no `Referer`, cross-site), it is
+// switched.
 e2e_test!(
-    a_scanned_page_with_the_attribute_registers_and_one_without_does_not,
+    a_no_referrer_redirect_from_a_frame_of_a_switched_page_is_followed_by_a_switched_frame,
     rules = [],
     |env| {
-        assert!(registers_after(&env, "/ok", &[], false).await);
+        let api = env.proxy.api().await;
+        env.origin.route("/f", MockResponse::html(PAGE));
+        env.origin.route(
+            "/r",
+            MockResponse::new(302, "")
+                .header("location", &env.origin.https_url("ad2.test", "/f"))
+                .header("referrer-policy", "no-referrer"),
+        );
+        env.origin.route(
+            "/t",
+            MockResponse::html("<iframe src=\"https://ad.test/r\"></iframe>"),
+        );
+        flip(&api, "t.test", "no-scripting", true).await;
+        let t = env.origin.https_url("t.test", "/t");
+        doc(&env, "t.test", "/t").await;
+        let hop1 = frame(&env, "ad.test", "/r", Some(&t), "cross-site", &[]).await;
+        assert_eq!(hop1.status().as_u16(), 302);
+        let hop2 = frame(&env, "ad2.test", "/f", None, "cross-site", &[]).await;
+        assert!(nonce_only(&csp(&hop2)), "{:?}", csp(&hop2));
     }
 );
 
-e2e_test!(a_clean_scanned_page_registers_nothing, rules = [], |env| {
+// Only a document under `no-scripting` registers: a fonts-only or cosmetic-only page, an
+// unswitched page and a subresource do not.
+e2e_test!(only_a_scripting_document_registers, rules = [], |env| {
     let api = env.proxy.api().await;
     env.origin.route("/f", MockResponse::html(PAGE));
-    env.origin.route(
-        "/clean",
-        MockResponse::html("<!doctype html><title>t</title><iframe src=\"/f\"></iframe>"),
-    );
+    env.origin.route("/t", MockResponse::html(PAGE));
+    flip(&api, "fonts.test", "no-remote-fonts", true).await;
+    flip(&api, "cosm.test", "no-cosmetic-filtering", true).await;
     flip(&api, "t.test", "no-scripting", true).await;
-    doc(&env, "t.test", "/clean").await;
-    let r = frame(&env, "w.test", "/f", None, "cross-site", &[]).await;
-    assert!(csp(&r).is_empty(), "{:?}", csp(&r));
+    for h in ["fonts.test", "cosm.test", "free.test"] {
+        doc(&env, h, "/t").await;
+    }
+    let _ = get(&env, "t.test", "/t", "empty", &[]).await;
+    let _ = get(&env, "t.test", "/t", "image", &[]).await;
+    assert!(
+        !referless_frame_is_shaped(&env).await,
+        "none of them is a document under no-scripting"
+    );
+    doc(&env, "t.test", "/t").await;
+    assert!(referless_frame_is_shaped(&env).await);
 });
 
-// F6: Argus switched off for a site (`@@...$document`) or a host forwarded as-is: nothing of the
+// Item 4: uBO's `no-scripting` ignores a static `@@||x^$document` exception (`injectCSP` asks
+// `filterScripting`, which looks at the trusted-sites list and the switches only), so a list's
+// exception does not lift it; Argus off for the site (uBO's power button) still does.
+e2e_test!(
+    a_static_document_exception_does_not_lift_no_scripting,
+    rules = [
+        "@@||doc.test^$document",
+        "||adblock.invalid^",
+        "@@||adblock.invalid^$domain=off.test"
+    ],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/p", MockResponse::html(PAGE));
+        env.origin.route("/app.js", js("1"));
+        flip(&api, "*", "no-scripting", true).await;
+        let r = doc(&env, "doc.test", "/p").await;
+        // (the exception keeps Argus's own tags out, so the policy has no nonce)
+        assert_eq!(
+            csp(&r),
+            vec!["script-src 'none'; object-src 'none'".to_string()]
+        );
+        assert_eq!(header(&r, "cache-control"), "no-store");
+        assert!(!text(r).await.contains("<noscript>"));
+        assert!(was_blocked(
+            &sub(&env, "doc.test", "/app.js", "script", "doc.test").await
+        ));
+        // Argus off for the site outranks the switch
+        let r = doc(&env, "off.test", "/p").await;
+        assert!(csp(&r).is_empty(), "{:?}", csp(&r));
+        assert!(!was_blocked(
+            &sub(&env, "off.test", "/app.js", "script", "off.test").await
+        ));
+    }
+);
+
+// F6: Argus switched off for a site (the per-site switch) or a host forwarded as-is: nothing of the
 // switches touches the response (no Cache-Control, no Clear-Site-Data, no 502, no stripped lines,
 // no stripped validators, no neutral worker), whatever `no-scripting: *` says.
 e2e_test!(
     argus_off_or_a_bypassed_host_is_never_shaped,
-    rules = ["@@||doc.test^$document"],
+    rules = ["||adblock.invalid^", "@@||adblock.invalid^$domain=doc.test"],
     |env| {
         let api = env.proxy.api().await;
         env.proxy.ctx.set_guard_service_workers(false);

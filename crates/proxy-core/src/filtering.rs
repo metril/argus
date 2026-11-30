@@ -286,6 +286,17 @@ pub(crate) fn urlskip_suppressed(profile: &Profile, url: &str) -> bool {
         })
 }
 
+/// Is Argus switched off for the page at `url` (the per-site switch, in either engine)? That, and
+/// not an `@@...$document` exception, is what outranks a per-site switch (see `switches`).
+pub(crate) fn site_off(profile: &Profile, url: &str) -> bool {
+    let probe = SharedEngine::site_probe(url);
+    profile.engine.site_off_with(&probe)
+        || profile
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.site_off_with(&probe))
+}
+
 /// Can the request be shown to be a top-level navigation? Only Fetch Metadata says so reliably
 /// (`Sec-Fetch-Dest: document`): `Upgrade-Insecure-Requests` and `Accept` are sent for frames
 /// too. Clients without Fetch Metadata (non-browsers, very old browsers) are never skipped.
@@ -1218,6 +1229,24 @@ impl ProxyContext {
         &self.engine
     }
 
+    /// A connection to `host:port` is tunnelled (bypassed, undecrypted, Argus off for the
+    /// listener, fail-safe): only the host is visible and no response will be shaped, so a copy
+    /// of it may be stored. If `no-scripting` is on for the host, its origin is no longer
+    /// "cleared" (N3).
+    pub(crate) fn note_tunnel(&self, rctx: &RequestCtx, host: &str, port: u16) {
+        let url = if port == 443 {
+            format!("https://{}/", authority::url_host(host))
+        } else {
+            format!("https://{}:{port}/", authority::url_host(host))
+        };
+        crate::switches::forget_cleared(
+            &self.internal.pages,
+            &rctx.profile.load(),
+            &device_key(rctx),
+            &url,
+        );
+    }
+
     /// The bypass engine (built-in defaults until [`Self::set_bypass`] installs the persisted one).
     pub fn bypass(&self) -> &Arc<common::bypass::BypassEngine> {
         self.bypass.get_or_init(Default::default)
@@ -1871,7 +1900,9 @@ impl ProxyContext {
         // bypass, the listener's master switch and the per-site "Argus on this site" switch
         // outrank every per-site switch, as uBO's power button does: nothing here touches the
         // response then (no Cache-Control, no Clear-Site-Data, no 502, no header stripping).
-        let sw_shape: bool;
+        // (An `@@$document` exception does not: uBO's `no-scripting` ignores it.) Asked lazily,
+        // through `sw_shape!()`, only where a frame, a document-like response or a `304` needs it.
+        let mut sw_shape_memo: Option<bool> = None;
         // A document the user switched ad blocking off for (see `SharedEngine::site_off`): no
         // cosmetics, scriptlets or extended rules for it.
         let mut page_off = false;
@@ -1898,7 +1929,6 @@ impl ProxyContext {
                 && engine.is_enabled()
                 && rctx.adblock_on()
                 && !bypass_full;
-            sw_shape = sw_gate && !urlskip_suppressed(&profile, &url);
             if engine.is_enabled() && rctx.adblock_on() && !bypass_full {
                 let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
                 // Per-site switches come before the filters (uBO: a switch outranks static
@@ -2410,7 +2440,21 @@ impl ProxyContext {
         // itself, never a `304` or a part of it. A fonts-only or cosmetic-only page keeps its
         // validators and is judged by A2 alone.
         let mut stripped_validators = false;
-        if sw_shape && rtype.is_frame() && boundary {
+        macro_rules! sw_shape {
+            () => {
+                *sw_shape_memo
+                    .get_or_insert_with(|| sw_gate && !site_off(&rctx.profile.load(), &url))
+            };
+        }
+        if boundary && rtype.is_frame() && sw_shape!() {
+            // B4, by construction: a document served under `no-scripting` puts the device in the
+            // no-referrer register, whatever its headers, markup or redirects say. A frame
+            // request that arrives with no `Referer` (a policy or a `data:` parent withheld it)
+            // is then shaped too. Nothing about the page is consulted, so no variant of
+            // "the page makes its frames lose the Referer" can lift the switch.
+            self.internal
+                .pages
+                .note_register(&dev, crate::switches::BOUNDARY, &[]);
             // When Argus took validators off, a `304` is the origin answering a question nobody
             // asked it (I5): never passed on (the browser would merge it into the copy it asked
             // about), never answered with a second request.
@@ -3242,7 +3286,7 @@ impl ProxyContext {
                                 .blocks_service_workers_in(&ix.load(), &host)
                         }))
                         || sw_guard
-                        || (sw_shape && boundary));
+                        || (boundary && sw_shape!()));
                 let generic: Vec<_> = {
                     let prof = rctx.profile.load();
                     std::iter::once(Arc::new(ext_generic))
@@ -3304,16 +3348,6 @@ impl ProxyContext {
                 } else {
                     None
                 };
-                // B4: a switched page that withholds the `Referer` from its frames cannot be named
-                // by them; while it is served its switches go to the device's register, which
-                // such frames then inherit. (Argus does not override the policy: that would
-                // leak the page's origin to third parties.)
-                let referer_register: Option<Arc<dyn Fn() + Send + Sync>> = (sw_shape && boundary)
-                    .then(|| {
-                        let (internal, dev, mask) = (self.internal.clone(), dev.clone(), sw_mask);
-                        Arc::new(move || internal.pages.note_register(&dev, mask, &[]))
-                            as Arc<dyn Fn() + Send + Sync>
-                    });
                 let plan = HtmlPlan {
                     head_html: head.html,
                     injections: transforms.injections.clone(),
@@ -3323,7 +3357,6 @@ impl ProxyContext {
                     meta_csp,
                     policy: spol.as_ref().and_then(|e| e.html.clone()),
                     unwrap_noscript: sw_on & common::switches::bits::SCRIPTING != 0,
-                    referer_lost: referer_register.clone(),
                 };
                 // `$replace` & co. on a document run on the decoded text first; the HTML stages
                 // (removals, injections, cosmetics) then see the result.
@@ -3392,25 +3425,6 @@ impl ProxyContext {
             server_timing = None;
         }
 
-        // B4, failing closed: a `no-scripting` page whose frames may go out with no `Referer`
-        // (its policy says so, over every `Referrer-Policy` line) or whose body Argus did not
-        // scan for that (no-transform, a coding it cannot read, too large, not HTML) registers
-        // its switches for the device. The scan itself registers on `<meta name=referrer>`, an
-        // `<iframe referrerpolicy>` and `data:`/`blob:`/`about:` and `srcdoc` frames.
-        if sw_shape
-            && boundary
-            && crate::switches::renders_body(status, &resp_headers)
-            && crate::switches::document_like(content_type.as_deref())
-            && (!rewritten
-                || crate::switches::withholds_referer_in(
-                    resp_headers
-                        .get_all("referrer-policy")
-                        .iter()
-                        .filter_map(|v| v.to_str().ok()),
-                ))
-        {
-            self.internal.pages.note_register(&dev, sw_mask, &[]);
-        }
         let listed_resp = connection_listed(&resp_headers);
         // A `304`: the browser merges its headers into the stored response (Cache-Control,
         // Content-Disposition and the like; measured), so on a profile with switches none that
@@ -3431,7 +3445,7 @@ impl ProxyContext {
                 None
             };
         let revalidated_doc =
-            status == StatusCode::NOT_MODIFIED && (sw_shape || doc_policy.is_some());
+            status == StatusCode::NOT_MODIFIED && (sw_shape!() || doc_policy.is_some());
         let mut builder = Response::builder().status(status);
         let mut csp_idx = 0usize;
         let mut csp_ro_idx = 0usize;
@@ -3446,7 +3460,7 @@ impl ProxyContext {
             }
             if revalidated_doc {
                 let n = name.as_str();
-                if sw_shape {
+                if sw_shape!() {
                     if crate::switches::strips_on_304(name) {
                         continue;
                     }
@@ -3547,12 +3561,13 @@ impl ProxyContext {
         // service worker's `fetch(event.request)` navigation as `Sec-Fetch-Dest: empty`) gets
         // the host's own policy too: it has no effect on a response that is never rendered as a
         // document, and the right one on one that is.
-        let own_csp: Option<String> = (sw_shape
+        let own_csp: Option<String> = (sw_gate
             && !rtype.is_frame()
             && status != StatusCode::NOT_MODIFIED
             && crate::switches::scripting_in_use(&rctx.profile.load())
             && crate::switches::renders_body(status, &resp_headers)
-            && crate::switches::document_like(content_type.as_deref()))
+            && crate::switches::document_like(content_type.as_deref())
+            && sw_shape!())
         .then(|| {
             crate::switches::lookup(
                 &rctx.profile.load(),
@@ -3625,7 +3640,22 @@ impl ProxyContext {
                 &host,
             );
         }
-        if sw_shape && status != StatusCode::NOT_MODIFIED {
+        // What shaping must see: a frame, a document-like response or a worker script. Anything
+        // else (scripts, styles, images, JSON) is never looked at, so a table profile pays
+        // nothing for it.
+        let sw_relevant = rtype.is_frame()
+            || crate::switches::document_like(content_type.as_deref())
+            || is_service_worker_fetch(&headers);
+        let shaped = sw_gate && sw_relevant && sw_shape!();
+        // N3: a document-like response that is not shaped (the engine or the listener is off, the
+        // host is bypassed, Argus is off for the site) may be stored under the origin's own
+        // max-age when `no-scripting` is on for the host. The origin is no longer "cleared", so
+        // its next shaped response clears the cache again. (A tunnelled CONNECT does the same in
+        // `connection.rs`: only the host is visible there.)
+        if sw_relevant && !shaped {
+            crate::switches::forget_cleared(&self.internal.pages, &rctx.profile.load(), &dev, &url);
+        }
+        if shaped && status != StatusCode::NOT_MODIFIED {
             let profile = rctx.profile.load();
             let kind = if rtype == RequestType::Document {
                 SwFrame::Top
@@ -3811,7 +3841,7 @@ impl ProxyContext {
 }
 
 /// The key a device's page state is kept under (see `crate::pages`).
-fn device_key(rctx: &RequestCtx) -> String {
+pub(crate) fn device_key(rctx: &RequestCtx) -> String {
     rctx.device
         .as_deref()
         .map_or_else(|| rctx.client_addr.ip().to_string(), str::to_string)

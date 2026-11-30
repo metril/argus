@@ -243,10 +243,6 @@ pub struct HtmlPlan {
     /// page runs no script, so the browser must not hide what a no-script visitor is meant to
     /// see). Independent of the script policy.
     pub unwrap_noscript: bool,
-    /// Called when the markup can make a frame request go out with no `Referer` of the page:
-    /// a `<meta name=referrer>` or `<iframe referrerpolicy>` that withholds it, or a `data:` frame
-    /// (see `html.rs`). Called before the markup that carries it reaches the browser.
-    pub referer_lost: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl HtmlPlan {
@@ -257,7 +253,6 @@ impl HtmlPlan {
             && self.replacements.is_empty()
             && self.element_filters.is_empty()
             && !self.unwrap_noscript
-            && self.referer_lost.is_none()
             && self.policy.is_none()
     }
 }

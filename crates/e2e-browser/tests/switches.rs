@@ -573,8 +573,8 @@ dual_test!(
 );
 
 // (m) what a cross-origin frame nested in a `data:` frame and in a `srcdoc` frame sends (measured
-// in both browsers; the rule for the device's no-referrer register rests on it), and that a page
-// with a `data:` frame cannot carry a grandchild around `no-scripting`.
+// in both browsers), and that a page with such frames cannot carry a grandchild around
+// `no-scripting` (the device's no-referrer register is set by every switched document).
 dual_test!(a_data_frame_hides_its_page_from_its_children, |s| {
     beacon_route(&s.origin);
     let w = |k: &str| s.url("frame.test", &format!("/{k}"));
@@ -628,6 +628,160 @@ dual_test!(a_data_frame_hides_its_page_from_its_children, |s| {
         !s.origin.requests_for("/d").is_empty() && !s.origin.requests_for("/sd").is_empty(),
         "both grandchildren were requested"
     );
+});
+
+// (n) N1: a frame of a switched page answers with a redirect carrying `Referrer-Policy:
+// no-referrer`; what the next hop of the frame navigation sends is measured (printed with
+// `--nocapture`: the register does not depend on the answer), and its script never runs.
+dual_test!(
+    a_no_referrer_redirect_from_a_frame_cannot_carry_a_grandchild_around_a_switch,
+    |s| {
+        beacon_route(&s.origin);
+        flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+        let next = s.url("cdn.test", "/w");
+        s.origin.route("/w", MockResponse::html(reporting("w", "")));
+        s.origin.route(
+            "/rr",
+            MockResponse::new(302, "")
+                .header("location", &next)
+                .header("referrer-policy", "no-referrer"),
+        );
+        s.origin.route(
+            "/t",
+            MockResponse::html(format!(
+                "<!doctype html><title>t</title><iframe src=\"{}\"></iframe>",
+                s.url("frame.test", "/rr")
+            )),
+        );
+        s.goto(&s.url("top.test", "/t")).await;
+        settle(1800).await;
+        let sent = |name: &str| {
+            s.origin.requests_for("/w").first().map(|r| {
+                r.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            })
+        };
+        eprintln!(
+            "MEASURED redirect hop: referer={:?} sec-fetch-site={:?}",
+            sent("referer"),
+            sent("sec-fetch-site")
+        );
+        assert!(
+            sent("referer").is_some(),
+            "the next hop was requested: {:?}",
+            s.origin
+                .requests()
+                .iter()
+                .map(|r| format!("{}{}", r.host, r.path_and_query))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(count(&s.origin, "w"), 0, "the next hop ran its script");
+    }
+);
+
+// (o) N2: entity-encoded markup and a meta refresh cannot make a frame lose its page either.
+dual_test!(
+    encoded_markup_and_a_meta_refresh_cannot_carry_a_grandchild_around_a_switch,
+    |s| {
+        beacon_route(&s.origin);
+        flip(&s.proxy, "top.test", Switch::Scripting, Some(true));
+        for k in ["e", "m", "r"] {
+            s.origin
+                .route(&format!("/{k}"), MockResponse::html(reporting(k, "")));
+        }
+        let w = |k: &str| s.url("frame.test", &format!("/{k}"));
+        // an entity-encoded `data:` frame
+        s.origin.route(
+            "/enc",
+            MockResponse::html(format!(
+                "<!doctype html><iframe src=\"&#100;ata:text/html,&lt;iframe src='{}'&gt;&lt;/iframe&gt;\"></iframe>",
+                w("e")
+            )),
+        );
+        // an entity-encoded referrer meta
+        s.origin.route(
+            "/meta",
+            MockResponse::html(format!(
+                "<!doctype html><meta name=\"referrer\" content=\"no&#45;referrer\"><iframe src=\"{}\"></iframe>",
+                w("m")
+            )),
+        );
+        // a frame that meta-refreshes itself to a `data:` document with a frame
+        s.origin.route(
+            "/refresh",
+            MockResponse::html(format!(
+                "<!doctype html><meta http-equiv=refresh content=\"0;url=data:text/html,<iframe src='{}'></iframe>\">",
+                w("r")
+            )),
+        );
+        s.origin.route(
+            "/t",
+            MockResponse::html(format!(
+                "<!doctype html><title>t</title><iframe src=\"{}\"></iframe><iframe src=\"{}\"></iframe><iframe src=\"{}\"></iframe>",
+                s.url("top.test", "/enc"),
+                s.url("top.test", "/meta"),
+                s.url("frame.test", "/refresh"),
+            )),
+        );
+        s.goto(&s.url("top.test", "/t")).await;
+        settle(2500).await;
+        for k in ["e", "m", "r"] {
+            assert_eq!(count(&s.origin, k), 0, "the grandchild {k} ran its script");
+        }
+        assert!(
+            !s.origin.requests_for("/e").is_empty() && !s.origin.requests_for("/m").is_empty(),
+            "the grandchildren were requested"
+        );
+    }
+);
+
+// (p) N3: a copy stored while Argus is off for the site (with `no-scripting` on and the origin
+// already cleared once) is cleared again by the first Argus response afterwards, so it cannot
+// run script from the cache.
+dual_test!(a_copy_stored_while_argus_was_off_never_runs_script, |s| {
+    beacon_route(&s.origin);
+    s.origin.route(
+        "/a",
+        MockResponse::html(reporting("a", "")).header("cache-control", "max-age=3600"),
+    );
+    s.origin.route(
+        "/other",
+        MockResponse::html("<!doctype html><title>o</title>").header("cache-control", "no-cache"),
+    );
+    flip(&s.proxy, "evil.test", Switch::Scripting, Some(true));
+    // shaped once: the origin is cleared and recorded as such
+    s.goto(&s.url("evil.test", "/other")).await;
+    settle(500).await;
+    // Argus off for the site: the copy is stored with the origin's max-age
+    s.proxy.install_rules(&[
+        "||adblock.invalid^",
+        "@@||adblock.invalid^$domain=evil.test",
+    ]);
+    s.goto(&s.url("evil.test", "/a")).await;
+    until_n(&s.origin, "a", 1).await;
+    s.goto(&s.url("evil.test", "/other")).await;
+    s.goto(&s.url("evil.test", "/a")).await;
+    settle(500).await;
+    assert_eq!(
+        s.origin.requests_for("/a").len(),
+        1,
+        "stored and fresh: the control"
+    );
+    let ran = count(&s.origin, "a");
+    // Argus on again
+    s.proxy.install_rules(&[]);
+    s.goto(&s.url("evil.test", "/other")).await;
+    settle(500).await;
+    s.goto(&s.url("evil.test", "/a")).await;
+    settle(800).await;
+    assert_eq!(
+        s.origin.requests_for("/a").len(),
+        2,
+        "the stale copy was used"
+    );
+    assert_eq!(count(&s.origin, "a"), ran, "the copy ran its script");
 });
 
 // (h) Argus's own scripts keep running under `no-scripting`, across reloads (the earlier test in

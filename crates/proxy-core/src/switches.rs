@@ -95,20 +95,51 @@ fn eval_host(
     trust_url: &str,
 ) -> Option<(String, u8)> {
     cell.note_walk();
-    let raw = filter_engine::RequestMatcher::host_of(eval_url);
-    if raw.is_empty() {
-        return None;
-    }
-    // `example.com.` is the same site as `example.com`: the walk never reaches it otherwise.
-    let host = raw.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
+    let host = table_host(eval_url)?;
     let on = table.eval(&host, want);
-    if on == 0 || crate::filtering::urlskip_suppressed(profile, trust_url) {
+    // Only Argus being off for the page outranks a switch (uBO: the power button). A static
+    // `@@||x^$document` exception does not: uBO's `injectCSP` asks `filterScripting`, which
+    // checks the trusted-sites list and its own switches, never a `$document` filter
+    // (`traffic.js` `injectCSP`, `pagestore.js` `filterScripting`).
+    if on == 0 || crate::filtering::site_off(profile, trust_url) {
         return None;
     }
     Some((host, on))
+}
+
+/// The host a switch table is asked about: lower case, no trailing dot (`example.com.` is the
+/// same site as `example.com`: the walk never reaches it otherwise).
+fn table_host(url: &str) -> Option<String> {
+    let raw = filter_engine::RequestMatcher::host_of(url);
+    let host = raw.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// A response of `url`'s origin leaves while shaping is suppressed (the engine or the listener is
+/// off, the host is bypassed or tunnelled, Argus is off for the site) or the request is only
+/// tunnelled: when `no-scripting` is on for the host itself, a copy of one of its documents may
+/// now be stored under the origin's own max-age, so the origin is no longer "cleared" and its
+/// next shaped document response sends `Clear-Site-Data: "cache"` again (N3). A profile with no
+/// switch table pays one atomic load; one with no `no-scripting` on, a second check.
+pub(crate) fn forget_cleared(
+    pages: &crate::pages::PageTracker,
+    profile: &Profile,
+    dev: &str,
+    url: &str,
+) {
+    let Some(cell) = profile.switches.as_ref() else {
+        return;
+    };
+    let guard = cell.load();
+    let Some(table) = guard.as_ref() else {
+        return;
+    };
+    if table.any_on() & BOUNDARY == 0 {
+        return;
+    }
+    if table_host(url).is_some_and(|h| table.eval(&h, BOUNDARY) != 0) {
+        pages.forget_cleared(profile.id, epoch(profile), dev, url);
+    }
 }
 
 /// The document switches in force for a frame document (B2): its own host's, its parent's own
@@ -207,16 +238,6 @@ pub(crate) fn renders_body(status: hyper::StatusCode, headers: &HeaderMap) -> bo
     !matches!((it.next(), it.next()), (Some(v), None) if !v.as_bytes().trim_ascii().is_empty())
 }
 
-/// Does a `src` attribute name a `data:` document? A cross-origin frame nested in one is
-/// requested with no `Referer` and `Sec-Fetch-Site: cross-site` (measured in Chromium and
-/// Firefox), so it cannot be tied to its page. (A `srcdoc` frame is not like that: its children
-/// carry the page's origin as `Referer`, measured the same way. `blob:`, `about:` and
-/// `javascript:` frames need a script to have any child.)
-pub(crate) fn data_frame_src(src: &str) -> bool {
-    let s = src.trim_start_matches(|c: char| c.is_ascii_whitespace() || c.is_ascii_control());
-    s.len() >= 5 && s.as_bytes()[..5].eq_ignore_ascii_case(b"data:")
-}
-
 /// Take every validator and range off a request for a document that is about to be shaped by
 /// switches (A1): the origin must send the page itself, never a `304` or a part of it, so no
 /// stored or partial copy can ever stand in for a shaped one.
@@ -254,36 +275,6 @@ pub(crate) fn strips_on_304(name: &hyper::header::HeaderName) -> bool {
             | "content-security-policy-report-only"
             | "permissions-policy"
     )
-}
-
-/// The `Referrer-Policy` of a response, every header line (browsers join them) or a
-/// `<meta name=referrer>` content: does it stop a cross-origin frame request from carrying a
-/// `Referer`? The last token the browser recognises wins, across lines.
-pub(crate) fn withholds_referer_in<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
-    withholds_referer(&lines.into_iter().collect::<Vec<_>>().join(","))
-}
-
-/// One policy value (see [`withholds_referer_in`]).
-pub(crate) fn withholds_referer(value: &str) -> bool {
-    const KNOWN: &[&str] = &[
-        "no-referrer",
-        "no-referrer-when-downgrade",
-        "same-origin",
-        "origin",
-        "strict-origin",
-        "origin-when-cross-origin",
-        "strict-origin-when-cross-origin",
-        "unsafe-url",
-        "never",
-        "default",
-        "always",
-        "origin-when-crossorigin",
-    ];
-    value
-        .split(',')
-        .map(|t| t.trim().to_ascii_lowercase())
-        .rfind(|t| KNOWN.contains(&t.as_str()))
-        .is_some_and(|t| matches!(t.as_str(), "no-referrer" | "same-origin" | "never"))
 }
 
 /// What a document-like response's caching becomes on a profile with switches.
@@ -536,6 +527,27 @@ mod tests {
             );
         }
         time("switches on, walk and hit", &on);
+        // an unswitched site on a profile with a table: what a frame or document-like response
+        // pays (the N3 forget: table walk, no hit), and a tableless one (one load)
+        let elsewhere = profile("no-scripting: a.test true\n");
+        let pages = crate::pages::PageTracker::default();
+        for (name, p) in [("no cell", &none), ("table, unswitched site", &elsewhere)] {
+            let t = Instant::now();
+            for _ in 0..n {
+                forget_cleared(
+                    black_box(&pages),
+                    black_box(p),
+                    "d",
+                    black_box("https://www.example.com/page"),
+                );
+            }
+            println!(
+                "GATE forget_cleared, {name}: {:.1} ns/response",
+                t.elapsed().as_nanos() as f64 / n as f64
+            );
+        }
+        // the unswitched subresource on a table profile: the lookup alone (sw_shape is not asked)
+        time("table, unswitched site (lookup)", &elsewhere);
     }
 
     fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -652,19 +664,6 @@ mod tests {
         }
     }
 
-    /// The browser joins every `Referrer-Policy` line and takes the last token it knows.
-    #[test]
-    fn every_referrer_policy_line_counts() {
-        assert!(withholds_referer_in(["no-referrer"]));
-        assert!(
-            withholds_referer_in(["no-referrer", "x"]),
-            "an unknown later line does not lift it"
-        );
-        assert!(withholds_referer_in(["origin", "no-referrer"]));
-        assert!(!withholds_referer_in(["no-referrer", "origin"]));
-        assert!(!withholds_referer_in([]));
-    }
-
     /// The gate every worker script, prefetch and shaping decision starts from: one atomic load,
     /// false unless `no-scripting` is on for some site.
     #[test]
@@ -680,24 +679,6 @@ mod tests {
         )));
         assert!(scripting_in_use(&profile("no-scripting: a.test true\n")));
         assert_eq!(epoch(&profile("no-scripting: a.test true\n")), 0);
-    }
-
-    #[test]
-    fn data_frame_sources() {
-        for s in ["data:text/html,x", " DATA:text/html,x", "\n\tdata:,"] {
-            assert!(data_frame_src(s), "{s}");
-        }
-        for s in [
-            "https://a.test/data:",
-            "/data:x",
-            "",
-            "dat",
-            "http://a.test/",
-            "about:srcdoc",
-            "blob:https://a/1",
-        ] {
-            assert!(!data_frame_src(s), "{s}");
-        }
     }
 
     #[test]
@@ -726,31 +707,82 @@ mod tests {
         );
     }
 
+    fn engine_with(rules: &str) -> Arc<filter_engine::SharedEngine> {
+        let built = filter_engine::pipeline::build_set(&[filter_engine::pipeline::ListInput {
+            id: "L".into(),
+            content: rules.into(),
+            trusted: true,
+            ..Default::default()
+        }]);
+        let engine = filter_engine::SharedEngine::new();
+        engine.set_enabled(true);
+        let live = filter_engine::build_engine(&built.blob, &engine.resources());
+        engine.install_set_with(
+            Arc::new(built.blob),
+            live,
+            None,
+            Arc::new(Vec::new()),
+            Arc::new(built.ip),
+            Arc::new(built.domains),
+            Arc::new(built.origins),
+        );
+        Arc::new(engine)
+    }
+
+    /// Item 4 (uBO: `traffic.js` `injectCSP` -> `pagestore.js` `filterScripting`, which looks only
+    /// at the trusted-sites list and the switches): a static `@@||x^$document` exception does not
+    /// lift a switch; Argus off for the site does.
     #[test]
-    fn referrer_policies_that_withhold_the_referer() {
-        for v in [
-            "no-referrer",
-            "same-origin",
-            "NO-REFERRER",
-            " same-origin ",
-            "origin, no-referrer",
-            "never",
-        ] {
-            assert!(withholds_referer(v), "{v}");
+    fn a_document_exception_does_not_lift_a_switch_but_argus_off_does() {
+        let url = "https://a.test/p";
+        let with = |rules: &str| {
+            profile("no-scripting: a.test true\n").with(|p| p.engine = engine_with(rules))
+        };
+        let excepted = with("@@||a.test^$document\n");
+        assert!(lookup(&excepted, BOUNDARY, url, url).is_some());
+        assert!(!crate::filtering::site_off(&excepted, url));
+        let off = with("||adblock.invalid^\n@@||adblock.invalid^$domain=a.test\n");
+        assert!(crate::filtering::site_off(&off, url));
+        assert!(lookup(&off, BOUNDARY, url, url).is_none());
+        assert!(lookup(&off, BOUNDARY, url, "https://b.test/").is_some());
+    }
+
+    /// N3: only a host with `no-scripting` of its own is forgotten; the record moves with the
+    /// epoch; a profile with no table, or none with `no-scripting` on, does nothing.
+    #[test]
+    fn forget_cleared_only_for_a_host_with_no_scripting_of_its_own() {
+        let pages = crate::pages::PageTracker::default();
+        let p = profile("no-scripting: a.test true\nno-remote-fonts: b.test true\n");
+        let id = p.id;
+        let ep = epoch(&p);
+        for h in ["a.test", "b.test", "c.test"] {
+            assert!(
+                pages.clear_due(id, ep, "d", &format!("https://{h}/"), true),
+                "{h}"
+            );
         }
-        for v in [
-            "origin",
-            "strict-origin-when-cross-origin",
-            "unsafe-url",
-            "no-referrer, origin",
-            "bogus",
-            "",
-            "no-referrer, bogus origin",
-        ] {
-            // the last token the browser knows wins: a later known one overrides, an unknown one does not
-            let want = v == "no-referrer, bogus origin";
-            assert_eq!(withholds_referer(v), want, "{v}");
+        for h in ["A.test", "b.test", "c.test", "sub.a.test"] {
+            forget_cleared(&pages, &p, "d", &format!("https://{h}/x"));
         }
+        // `a.test` (also spelt `A.test`) is due again, once; a font-only
+        // host and an unswitched one are not
+        assert!(pages.clear_due(id, ep, "d", "https://a.test/", true));
+        assert!(!pages.clear_due(id, ep, "d", "https://a.test/", true));
+        assert!(!pages.clear_due(id, ep, "d", "https://b.test/", true));
+        assert!(!pages.clear_due(id, ep, "d", "https://c.test/", true));
+        // another device is left alone
+        assert!(pages.clear_due(id, ep, "e", "https://a.test/", true));
+        forget_cleared(&pages, &p, "d", "https://a.test/");
+        assert!(!pages.clear_due(id, ep, "e", "https://a.test/", true));
+        // no table
+        let none = Profile::new(0, 0, Arc::new(filter_engine::SharedEngine::new()));
+        assert!(pages.clear_due(id, ep, "z", "https://a.test/", true));
+        forget_cleared(&pages, &none, "z", "https://a.test/");
+        assert!(!pages.clear_due(id, ep, "z", "https://a.test/", true));
+        // a table with no `no-scripting` on
+        let fonts = profile("no-remote-fonts: a.test true\n");
+        forget_cleared(&pages, &fonts, "z", "https://a.test/");
+        assert!(!pages.clear_due(id, ep, "z", "https://a.test/", true));
     }
 
     /// B2: a frame document answers to its own host, its parent's own switches and what was

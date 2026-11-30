@@ -942,6 +942,14 @@ impl ConnectionHandler {
         let t = **self.shared.timeouts.load();
         let bypass = self.shared.ctx.bypass();
         let mode = bypass.mode_of(&target.host);
+        self.shared.ctx.note_tunnel(
+            &self.conn.current(
+                self.shared.ctx.profiles(),
+                self.shared.ctx.require_device_token(),
+            ),
+            &target.host,
+            target.port,
+        );
         if mode == Some(common::bypass::BypassMode::Full) {
             bypass.note_bypassed();
         }

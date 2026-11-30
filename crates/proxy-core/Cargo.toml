@@ -129,6 +129,7 @@ list-service = { path = "../list-service", default-features = false }
 lol_html = "2"
 encoding_rs = "0.8"
 sha2 = { workspace = true }
+siphasher = "1"
 base64 = "0.22"
 regex = { workspace = true }
 hickory-resolver = { version = "0.26", features = ["tokio", "system-config", "tls-ring", "https-ring", "quic-ring", "h3-ring", "dnssec-ring", "webpki-roots"] }

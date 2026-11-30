@@ -1112,6 +1112,59 @@ mod tests {
             .clear_due(0, 0, "d", "https://a.test/", true));
     }
 
+    /// The switch epoch and the clear-once record are both stored: after a restart a cleared
+    /// origin that is reused (the same epoch) is not cleared again, and it is once the epoch has
+    /// moved (the last switch went off and a copy may have been stored).
+    #[test]
+    fn the_epoch_survives_a_restart_while_a_cleared_origin_is_reused() {
+        use common::switches::{Switch, SwitchStore};
+        let d = tempfile::tempdir().unwrap();
+        let db = common::db::Db::open(d.path()).unwrap();
+        let store = SwitchStore::open(&db);
+        store
+            .set_site(0, "a.test", Switch::Scripting, Some(true))
+            .unwrap();
+        store
+            .set_site(0, "a.test", Switch::Scripting, None)
+            .unwrap();
+        let epoch = store.cell(0).epoch();
+        assert_eq!(epoch, 1);
+        store
+            .set_site(0, "a.test", Switch::Scripting, Some(true))
+            .unwrap();
+        let first = Internal::with_state_dir(d.path());
+        assert!(first
+            .pages
+            .clear_due(0, epoch, "d", "https://a.test/", true));
+        drop(first);
+        drop(store);
+        // restart: both are read back
+        let store = SwitchStore::open(&db);
+        assert_eq!(store.cell(0).epoch(), epoch, "the epoch is stored");
+        let second = Internal::with_state_dir(d.path());
+        assert!(
+            !second
+                .pages
+                .clear_due(0, store.cell(0).epoch(), "d", "https://a.test/", true),
+            "reused after a restart: not cleared again"
+        );
+        // the last switch goes off: the epoch moves, and the origin is cleared once more
+        store
+            .set_site(0, "a.test", Switch::Scripting, None)
+            .unwrap();
+        store
+            .set_site(0, "a.test", Switch::Scripting, Some(true))
+            .unwrap();
+        let moved = store.cell(0).epoch();
+        assert_eq!(moved, epoch + 1);
+        assert!(second
+            .pages
+            .clear_due(0, moved, "d", "https://a.test/", true));
+        assert!(!second
+            .pages
+            .clear_due(0, moved, "d", "https://a.test/", true));
+    }
+
     #[test]
     fn stored_bundles_are_checked_before_serving() {
         let d = tempfile::tempdir().unwrap();

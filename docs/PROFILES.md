@@ -120,16 +120,16 @@ answers to what it can know:
   to everything recorded for its parent's origin: the document switches that were in force for any
   frame document of that origin on that device in the last 30 minutes. Switches only add up, so a
   frame, a navigation or a flood from another page cannot lift one. A frame the browser sent no
-  `Referer` for inherits what the device's register holds: pages served under `no-scripting`
-  that withhold it (`Referrer-Policy: no-referrer` or `same-origin`, all header lines joined and
-  the last token the browser knows counting, `<meta name=referrer>`, `<iframe referrerpolicy>`),
-  that have a `data:` frame (a frame nested in a `data:` document is requested with no `Referer`
-  and `Sec-Fetch-Site: cross-site`, measured in Chromium and Firefox; the children of a `srcdoc`
-  frame carry the page's origin as `Referer`, so `srcdoc` needs nothing), or whose body Argus did
-  not read (`no-transform` with that setting on, a coding it cannot decode, too large, not HTML),
-  because it cannot tell what they contain. That fails closed: while such a page was served in the
-  last 30 minutes, every other cross-site frame the device loads with no `Referer` is switched too
-  (an over-block of unrelated Referer-less frames, not of the pages themselves). The record is origin-keyed and bounded in memory (32 MiB, all devices together); when
+  `Referer` for inherits what the device's register holds, and the register is set by
+  construction: every document (top-level or frame) Argus serves with `no-scripting` in force
+  puts the device in it for 30 minutes (idle), whatever its headers, markup or redirects say.
+  Nothing about the page is looked at, because a page has too many ways to make its frames lose
+  the `Referer` (a `Referrer-Policy` header on the page or on a redirect, a meta tag, an
+  attribute, a `data:` frame, entity-encoded markup, a meta refresh, a body Argus cannot read).
+  The price is an over-block: while the device has loaded a page under `no-scripting` in the last
+  30 minutes, every cross-site frame that sends no `Referer` (on any site, a page that withholds
+  it or an `http:` frame of an `https:` page) is loaded with scripts blocked, and it keeps the
+  register alive while such frames load. The record is origin-keyed and bounded in memory (32 MiB, all devices together); when
   an entry is evicted only inheritance two or more levels up is lost, never a direct parent's own
   switch. The same origin framed in a switched tab and open in another tab is switched in both for
   its own frames, for up to 30 minutes.
@@ -161,10 +161,16 @@ origin's. The first document or frame response of an origin served under `no-scr
 origin's own switch, or one a frame inherits) adds `Clear-Site-Data: "cache"` (never `storage` or
 `cookies`), once per origin and kind of document (top-level or frame, as a browser may keep
 separate caches). The record is a fixed-size bit set (512 KiB, `cleared.bits` in the data
-directory, salted), so it survives a restart, nothing is evicted and framing any number of other
-origins cannot make a victim's cache be cleared again; it starts afresh only when the profile has
-had no switch on at all (pages were then served as without the feature and may have been stored
-fresh). A collision costs one origin its one clear (rate: marked origins / 4M). A service worker
+directory) indexed by a keyed hash (SipHash with a random key saved beside it), so it survives a
+restart, a flood of other origins cannot make a victim's cache be cleared again, and a page that
+does not know the key cannot aim at a bit. When it is more than 1/8 full it is zeroed and re-keyed
+(every origin is then cleared once more: cheap). It starts afresh also when the profile has had no
+switch on at all (pages were then served as without the feature and may have been stored fresh),
+and an origin is forgotten, so that its next shaped document response clears again, whenever
+Argus serves or tunnels a document-like response of a host `no-scripting` is on for while shaping
+is suppressed (the engine or the listener is off, Argus is off for the site, the host is bypassed
+or tunnelled): the browser may have stored it with the origin's own max-age. A collision costs one
+origin its one clear (rate: marked origins / 4M). A service worker
 script of a site `no-scripting` applies to (the script's own host, or the host of its `Referer`,
 which is the registering page; nothing recorded from other pages, so a top-level site's worker is
 never touched because another page framed it) is replaced by a worker that unregisters itself,
@@ -189,10 +195,16 @@ framed in a switched tab and open elsewhere is switched for its own frames for u
 Inheritance two or more levels up is lost when the 32 MiB frame record evicts it, after 30 idle
 minutes, or when a parent was answered by a service worker; a dynamically created `Referer`-less
 frame on a page whose switches exclude `no-scripting` is not tied to it. `<object>` and `<embed>`
-content does not load on a `no-scripting` page. The register's over-block is stated above.
+content does not load on a `no-scripting` page. The register's over-block is stated above. A
+copy of a document stored while shaping was suppressed is cleared by the first shaped document
+response of its origin afterwards; until a document of that origin reaches Argus again (a copy
+served from the cache needs no request), it is served as stored.
 
-A site Argus is switched off for (the per-site "ad blocking off", or an `@@...$document`
-exception) is left alone by every switch. A flip is saved and live on the next request: the
+A site Argus is switched off for (the per-site "ad blocking off") is left alone by every switch,
+as uBlock Origin's power button is. A static `@@||x^$document` exception from a list is not
+Argus being off: as in uBO (`traffic.js` `injectCSP` and `pagestore.js` `filterScripting` look at
+the trusted-sites list and the switches, never at a `$document` filter), a switch still applies
+there. A flip is saved and live on the next request: the
 switches live in their own table, so no engine or profile is rebuilt, and a profile without
 switches costs one atomic read per request. Deleting a profile deletes its switches.
 
