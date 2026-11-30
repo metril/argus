@@ -332,6 +332,19 @@ impl crate::ext_bridge::PopJudge for ProxyPopJudge {
             .unwrap_or_default()
     }
 
+    fn resolve(&self, pinned: Option<u64>) -> Option<ProfileSlot> {
+        let c = self.0.upgrade()?;
+        let t = c.profiles().table();
+        match pinned {
+            Some(p) => t.slot(p).cloned(),
+            // `slots()` lists the default once more than the table's by-id map does.
+            None => t
+                .slots()
+                .all(|s| Arc::ptr_eq(s, t.default_slot()))
+                .then(|| t.default_slot().clone()),
+        }
+    }
+
     fn closed(
         &self,
         session: u64,

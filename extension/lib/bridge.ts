@@ -17,6 +17,8 @@ export interface BridgeDeps {
   storeRelay?: StoreRelay;
   /** Content script for about:blank / srcdoc / blob: frames, present while connected. */
   frames?: { sync(connected: boolean): Promise<void> };
+  /** The proxy now knows the session's profile: pop-up checks it answered "not yet" are asked again. */
+  onPopRetry?: () => void;
 }
 
 const MAX_JOBS = 8;
@@ -87,6 +89,9 @@ export class Bridge {
   async connect(): Promise<void> {
     this.stopped = false;
     if (this.ws) return;
+    // A fresh worker has not read its stored session yet: connecting before that would not resume
+    // it, and the browser's open connections would stay bound to the abandoned session.
+    await this.d.proxy?.initialised?.();
     const s = await this.d.getSettings();
     if (this.ws || this.stopped) return;
     if (!s.argusUrl || !s.token) { await this.d.proxy?.release(); return; }
@@ -180,7 +185,7 @@ export class Bridge {
    * Ask the proxy whether a new tab is a blocked pop-up / pop-under. Resolves `null` (do nothing)
    * when not connected, on an oversize or non-http(s) URL, after 1.5 s, or when the socket drops.
    */
-  popcheck(m: PopCheck): Promise<{ id: number; close: boolean } | null> {
+  popcheck(m: PopCheck): Promise<{ id: number; close: boolean; unknown?: boolean } | null> {
     if (!this.popsOn) return Promise.resolve(null);
     // No fragment ever leaves the browser.
     m = { ...m, target: noFrag(m.target), opener: noFrag(m.opener), ...(m.opener_was ? { opener_was: noFrag(m.opener_was) } : {}) };
@@ -240,7 +245,9 @@ export class Bridge {
         this.popsOn = m.on !== false;
       } else if (m?.t === 'popverdict' && this.sid) {
         const p = typeof m.id === 'number' ? this.pops.get(m.id) : undefined;
-        if (p) { clearTimeout(p.timer); this.pops.delete(m.id); p.resolve({ id: m.id, close: m.close === true }); }
+        if (p) { clearTimeout(p.timer); this.pops.delete(m.id); p.resolve({ id: m.id, close: m.close === true, ...(m.unknown === true ? { unknown: true } : {}) }); }
+      } else if (m?.t === 'popretry' && this.sid) {
+        this.d.onPopRetry?.();
       } else if (m?.t === 'mediaallowed' && this.sid) {
         const p = typeof m.id === 'number' ? this.media.get(m.id) : undefined;
         if (p) { clearTimeout(p.timer); this.media.delete(m.id); p.resolve({ ok: true, bound: m.bound === true }); }

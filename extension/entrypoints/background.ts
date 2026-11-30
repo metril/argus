@@ -108,7 +108,7 @@ export default defineBackground(() => {
   const guard = new ClickGuard();
   // Disconnected: the guard script is gone, so what the guard knew is stale; connecting injects (and re-greets) again.
   const frameScripts = { sync: async (c: boolean) => { if (!c) guard.reset(); await Promise.all([friendly.sync(c), guardScript.sync(c)]); } };
-  const bridge = new Bridge({ WebSocketCtor: WebSocket, browser, getSettings, proxy, storeRelay: new StoreRelay(browser), frames: frameScripts });
+  const bridge = new Bridge({ WebSocketCtor: WebSocket, browser, getSettings, proxy, storeRelay: new StoreRelay(browser), frames: frameScripts, onPopRetry: () => void watch.retry() });
   const watch = new PopupWatch({ browser, bridge, guard, onClosed: (tabId) => void stats.dispatch({ t: 'popclose', tabId }) });
   // Click-to-load for `no-large-media`: the in-page script is injected once something was held back.
   const largeMedia = new LargeMedia({
@@ -262,7 +262,9 @@ export default defineBackground(() => {
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   /** History for tabs without a logger page open: poll shortly after activity. */
   function schedulePoll() {
-    if (pollTimer) return;
+    // The open logger page already polls every second; a second poller would double the calls
+    // against the API's per-address budget (100 a minute by default).
+    if (pollTimer || liveTimer) return;
     pollTimer = setTimeout(() => { pollTimer = undefined; void pollLog(); }, 2000);
   }
   let liveTimer: ReturnType<typeof setInterval> | undefined;

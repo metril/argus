@@ -296,6 +296,9 @@ struct Session {
     /// Pop-up / pop-under checks answered with a rule that matched, waiting for the extension's
     /// `popclosed`. Bounded by [`MAX_PENDING_CLOSES`], valid for [`PENDING_CLOSE_TTL`].
     pending_closes: VecDeque<PendingClose>,
+    /// A `popcheck` was answered "profile not known yet": the extension is told to ask again
+    /// (`popretry`) as soon as the profile becomes known.
+    pop_waiting: bool,
 }
 
 /// The profile a session's bound documents resolved to. A session is one browser install, but
@@ -373,7 +376,7 @@ pub enum PopOutcome {
 
 /// The proxy side of the pop-up check, installed by the server (the hub does not hold the proxy).
 pub trait PopJudge: Send + Sync {
-    /// `slot`: the session's one profile (`None`: unknown or ambiguous, so fail open).
+    /// `slot`: the session's one profile (`None`: unknown or ambiguous, so no close).
     fn judge(
         &self,
         session: u64,
@@ -382,6 +385,12 @@ pub trait PopJudge: Send + Sync {
     ) -> PopJudged;
     /// The extension reported what it did with a check this proxy answered with a rule.
     fn closed(&self, session: u64, p: &PendingClose, outcome: PopOutcome, why: Option<&str>);
+    /// The profile the profile table alone settles for a session, whatever documents it has
+    /// seen: the profile its bound connections are pinned to (`pinned`), else the only profile
+    /// of an Argus that has just one. `None`: the table does not say.
+    fn resolve(&self, _pinned: Option<u64>) -> Option<crate::request_ctx::ProfileSlot> {
+        None
+    }
 }
 
 /// Longest URL accepted in a `popcheck`.
@@ -468,6 +477,16 @@ impl Session {
             ProfileNote::One(id, _) if id == pid => ProfileNote::One(pid, slot.clone()),
             _ => ProfileNote::Many,
         };
+        if matches!(self.profile, ProfileNote::One(..)) {
+            self.pop_retry();
+        }
+    }
+
+    /// Tell the extension to ask its waiting `popcheck`s again (the profile is known now).
+    fn pop_retry(&mut self) {
+        if std::mem::take(&mut self.pop_waiting) {
+            let _ = self.tx.try_send(ExtOut::Text(r#"{"t":"popretry"}"#.into()));
+        }
     }
 }
 
@@ -854,6 +873,7 @@ impl ExtHub {
                 profile: ProfileNote::None,
                 profile_epoch: 0,
                 pending_closes: VecDeque::new(),
+                pop_waiting: false,
             },
         );
         id
@@ -1187,6 +1207,9 @@ impl ExtHub {
         let mut g = self.inner.lock();
         let s = g.sessions.get_mut(&session)?;
         s.bound = true;
+        if s.pinned.is_some() {
+            s.pop_retry();
+        }
         s.pinned
     }
 
@@ -1396,15 +1419,40 @@ impl ExtHub {
     /// extension did not flag the target as a clicked link) and remembers a matched rule for the
     /// `popclosed` that follows.
     fn on_popcheck(&self, id: u64, chk: PopCheck) {
-        let slot = {
+        enum Known {
+            Slot(crate::request_ctx::ProfileSlot),
+            /// Two profiles in one session: never judged.
+            Ambiguous,
+            Unknown,
+        }
+        let known = {
             let g = self.inner.lock();
             let Some(s) = g.sessions.get(&id) else {
                 return;
             };
-            match &s.profile {
-                ProfileNote::One(_, slot) => Some(slot.clone()),
-                _ => None,
+            let stale = self.epoch_src.get().is_some_and(|f| f() != s.profile_epoch);
+            // The pin only filters traffic of connections bound to the session; it outranks
+            // what documents resolved to (as in `session_profile`).
+            let pin = s.pinned.filter(|_| s.bound);
+            match (&s.profile, stale, pin) {
+                (_, _, Some(p)) => self
+                    .pop_judge
+                    .get()
+                    .and_then(|j| j.resolve(Some(p)))
+                    .map_or(Known::Unknown, Known::Slot),
+                (ProfileNote::Many, false, _) => Known::Ambiguous,
+                (ProfileNote::One(_, slot), false, _) => Known::Slot(slot.clone()),
+                _ => self
+                    .pop_judge
+                    .get()
+                    .and_then(|j| j.resolve(None))
+                    .map_or(Known::Unknown, Known::Slot),
             }
+        };
+        let (slot, unknown) = match known {
+            Known::Slot(slot) => (Some(slot), false),
+            Known::Ambiguous => (None, false),
+            Known::Unknown => (None, true),
         };
         let judged = match self.pop_judge.get() {
             Some(j) => j.judge(id, slot.as_ref(), &chk),
@@ -1440,7 +1488,13 @@ impl ExtHub {
                 });
             }
         }
-        let msg = serde_json::json!({"t": "popverdict", "id": chk.id, "close": close});
+        // "Not known yet" is not "do not close": the extension asks again on `popretry`.
+        s.pop_waiting |= unknown;
+        let msg = if unknown {
+            serde_json::json!({"t": "popverdict", "id": chk.id, "close": false, "unknown": true})
+        } else {
+            serde_json::json!({"t": "popverdict", "id": chk.id, "close": close})
+        };
         let _ = s.tx.try_send(ExtOut::Text(msg.to_string()));
     }
 

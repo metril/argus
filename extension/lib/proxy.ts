@@ -102,6 +102,9 @@ export class ProxyController {
   /** Settles once the stored state is read: a 407 that wakes a fresh worker must wait for it. */
   private ready: Promise<void> = Promise.resolve();
 
+  /** Settles once the stored state (including the session to resume) is read. */
+  initialised(): Promise<void> { return this.ready; }
+
   init(): Promise<void> {
     this.ready = (async () => {
       this.state = await loadProxyState(this.d.browser);

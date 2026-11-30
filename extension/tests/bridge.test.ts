@@ -116,6 +116,23 @@ describe('Bridge', () => {
     expect(proxy.release).toHaveBeenCalled();
   });
 
+  it('connect waits for the proxy to read its stored session, so the hello resumes it', async () => {
+    let last: string | null = null;
+    let release!: () => void;
+    const ready = new Promise<void>((r) => { release = r; });
+    const proxy = { setSid: vi.fn(async () => {}), setServer: vi.fn(async () => {}), release: vi.fn(async () => {}), resumeSid: () => last, initialised: () => ready };
+    const { b } = setup({ proxy });
+    const c = b.connect();
+    await tick();
+    expect(FakeWS.last === undefined || FakeWS.last.texts().length === 0).toBe(true);
+    last = 'old'.repeat(10); // the stored session arrives
+    release();
+    await c;
+    FakeWS.last.open();
+    expect(FakeWS.last.texts()[0]).toMatchObject({ t: 'hello', resume: 'old'.repeat(10) });
+    await b.stop();
+  });
+
   it('job without host permission yields error frame', async () => {
     const { b } = setup({ perm: false });
     const ws = await welcome(b);

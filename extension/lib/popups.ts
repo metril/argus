@@ -24,7 +24,7 @@ export function navKind(transitionType?: string, qualifiers?: string[]): PopNav 
 export interface PopBridge {
   status(): { connected: boolean };
   reportPopup(target: string, sourceTabId: number, clicked?: boolean): Promise<void>;
-  popcheck(m: PopCheck): Promise<{ id: number; close: boolean } | null>;
+  popcheck(m: PopCheck): Promise<{ id: number; close: boolean; unknown?: boolean } | null>;
   popclosed(id: number, outcome: PopOutcome, why?: PopWhy): void;
 }
 
@@ -55,6 +55,8 @@ interface Candidate {
   closed: boolean;
   /** URLs already sent for a verdict (kind + target + opener). */
   asked: Set<string>;
+  /** Kinds the proxy could not judge yet (its profile for this browser was not known): asked again on `retry()`. */
+  waiting: Set<'popup' | 'popunder'>;
 }
 
 const http = (u: unknown): u is string => typeof u === 'string' && /^https?:/i.test(u);
@@ -91,7 +93,7 @@ export class PopupWatch {
       if ((o?.cookieStoreId ?? '') !== (t?.cookieStoreId ?? '') || !!o?.incognito !== !!t?.incognito) return;
       this.cands.set(d.tabId, {
         id: d.tabId, openerId: d.sourceTabId, openerWas: openerUrl, openedUrl: d.url ?? '', created: this.now(), touched: this.now(), tUrl: '', oUrl: openerUrl, guardedAtCreate: this.d.guard.has(d.sourceTabId), guardEpoch: this.d.guard.epoch, nav: 'other',
-        cookieStoreId: t?.cookieStoreId, incognito: !!t?.incognito, popunder: false, closed: false, asked: new Set(),
+        cookieStoreId: t?.cookieStoreId, incognito: !!t?.incognito, popunder: false, closed: false, asked: new Set(), waiting: new Set(),
       });
     } catch { /* tab gone */ }
   }
@@ -126,6 +128,14 @@ export class PopupWatch {
       c.popunder = true;
       c.nav = kind;
       await this.check(c, 'popunder');
+    }
+  }
+
+  /** The proxy knows the session's profile now: ask again what it could not judge before. */
+  async retry(): Promise<void> {
+    for (const c of [...this.cands.values()]) {
+      if (c.closed) continue;
+      for (const kind of [...c.waiting]) await this.check(c, kind);
     }
   }
 
@@ -183,7 +193,13 @@ export class PopupWatch {
     const nav = c.nav;
     const msg: PopCheck = { kind, target: noFrag(target), opener: noFrag(opener), ...(kind === 'popunder' ? { opener_was: noFrag(c.openerWas), nav } : {}), ...(clicked ? { clicked: true } : {}), guarded };
     const v = await this.d.bridge.popcheck(msg);
-    if (!v) return;
+    // No answer, or "not known yet": the question is not answered, so it may be asked again.
+    if (!v || v.unknown) {
+      c.asked.delete(key);
+      if (v) c.waiting.add(kind);
+      return;
+    }
+    c.waiting.delete(kind);
     // A local refusal is reported whatever the verdict was; the proxy logs it only for a rule it matched.
     const why = this.refusal(kind, { clicked, guarded, nav });
     if (why) { this.d.bridge.popclosed(v.id, 'kept', why); return; }
