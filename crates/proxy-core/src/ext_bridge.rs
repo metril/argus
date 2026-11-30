@@ -267,9 +267,10 @@ struct Session {
     /// Profile id the session's proxy connections are pinned to (token restricted to profiles).
     /// Never `Some(0)`: pin 0 means "no pin" on a connection.
     pinned: Option<u64>,
-    /// Live proxy connections (extension listener or SOCKS `ext` credentials) bound to this
-    /// session: while there is one, `pinned` is really applied to the browser's traffic.
-    bound: u32,
+    /// A proxy connection (extension listener or SOCKS `ext` credentials) was bound to this
+    /// session, so `pinned` is really applied to the browser's traffic. Stays set for the life
+    /// of the session: keep-alive connections come and go, and the next one gets the same pin.
+    bound: bool,
     /// What the extension let through for `no-large-media` (see [`crate::large_media`]), by page
     /// host. Runtime only: never persisted.
     media: crate::large_media::Allow,
@@ -467,23 +468,6 @@ impl Session {
             ProfileNote::One(id, _) if id == pid => ProfileNote::One(pid, slot.clone()),
             _ => ProfileNote::Many,
         };
-    }
-}
-
-/// A proxy connection bound to an extension session (see [`ExtHub::bind`]). Dropping it (the
-/// connection closed) takes the connection off the session's count.
-pub struct Binding {
-    hub: Weak<ExtHub>,
-    session: u64,
-    /// The profile the session pins its connections to, if any.
-    pub pin: Option<u64>,
-}
-
-impl Drop for Binding {
-    fn drop(&mut self) {
-        if let Some(h) = self.hub.upgrade() {
-            h.unbind(self.session);
-        }
     }
 }
 
@@ -856,7 +840,7 @@ impl ExtHub {
                 user: ident.user,
                 profiles,
                 pinned,
-                bound: 0,
+                bound: false,
                 media: crate::large_media::Allow::default(),
                 tx,
                 perms: Perms::default(),
@@ -1198,33 +1182,12 @@ impl ExtHub {
     }
 
     /// A proxy connection is being bound to `session`: records it (the pin is then really applied
-    /// to the browser's traffic) and returns the binding, which carries the pin for the
-    /// connection. The session counts as bound until every binding is dropped (the connection
-    /// closed).
-    pub fn bind(&self, session: u64) -> Option<Binding> {
+    /// to the browser's traffic) and returns the pin for the connection.
+    pub fn bind_pin(&self, session: u64) -> Option<u64> {
         let mut g = self.inner.lock();
         let s = g.sessions.get_mut(&session)?;
-        s.bound += 1;
-        Some(Binding {
-            hub: self.me.clone(),
-            session,
-            pin: s.pinned,
-        })
-    }
-
-    fn unbind(&self, session: u64) {
-        if let Some(s) = self.inner.lock().sessions.get_mut(&session) {
-            s.bound = s.bound.saturating_sub(1);
-        }
-    }
-
-    /// Connections bound to `session` right now.
-    pub fn bound_connections(&self, session: u64) -> u32 {
-        self.inner
-            .lock()
-            .sessions
-            .get(&session)
-            .map_or(0, |s| s.bound)
+        s.bound = true;
+        s.pinned
     }
 
     /// Where the current profile-table epoch is read from (a note from an older epoch is stale).
@@ -1242,8 +1205,8 @@ impl ExtHub {
         let Some(s) = g.sessions.get(&session) else {
             return (None, How::Unknown);
         };
-        // The pin only filters traffic of connections bound to the session (while one is open).
-        if let (true, Some(p)) = (s.bound > 0, s.pinned) {
+        // The pin only filters traffic of connections bound to the session .
+        if let (true, Some(p)) = (s.bound, s.pinned) {
             return (Some(p), How::Pinned);
         }
         let stale = self.epoch_src.get().is_some_and(|f| f() != s.profile_epoch);
@@ -1388,7 +1351,7 @@ impl ExtHub {
         let reply = serde_json::json!({
             "t": "mediaallowed",
             "id": v.get("id").cloned().unwrap_or(serde_json::Value::Null),
-            "bound": s.bound > 0,
+            "bound": s.bound,
         });
         let _ = s.tx.try_send(ExtOut::Text(reply.to_string()));
     }

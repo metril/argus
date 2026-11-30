@@ -1429,43 +1429,36 @@ async fn a_pin_is_reported_only_once_a_connection_is_bound_to_the_session() {
     hub.bound_document(p, "https://a.test/", &profile_slot(5), 0);
     assert_eq!(hub.session_profile(p), (Some(5), ExtProfileHow::Seen));
     // a connection binds: the pin applies from then on, whatever the documents say
-    let bp = hub.bind(p).unwrap();
-    assert_eq!(bp.pin, Some(3));
+    assert_eq!(hub.bind_pin(p), Some(3));
     assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
     hub.bound_document(p, "https://b.test/", &profile_slot(9), 0);
     assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
     // pin 0 is "no pin" on a connection, so it is never reported as one
     let (z, _sid, _rx) = hub.open(restricted_ident("t0", &["0"]));
-    let bz = hub.bind(z).unwrap();
-    assert_eq!(bz.pin, None);
+    assert_eq!(hub.bind_pin(z), None);
     assert_eq!(hub.session_profile(z), (None, ExtProfileHow::Unknown));
     hub.bound_document(z, "https://a.test/", &profile_slot(7), 0);
     assert_eq!(hub.session_profile(z), (Some(7), ExtProfileHow::Seen));
 }
 
 #[tokio::test]
-async fn the_pin_ends_with_the_last_bound_connection() {
+async fn the_pin_outlives_every_connection_and_a_profile_table_change() {
+    use std::sync::atomic::{AtomicU64, Ordering};
     let f = fx(true);
     let hub = f.gm.ext();
+    let epoch = Arc::new(AtomicU64::new(1));
+    let e = epoch.clone();
+    hub.set_epoch_source(Arc::new(move || e.load(Ordering::Relaxed)));
     let (p, _sid, _rx) = hub.open(restricted_ident("t3", &["3"]));
-    hub.bound_document(p, "https://a.test/", &profile_slot(5), 0);
-    assert_eq!(hub.bound_connections(p), 0);
-    let a = hub.bind(p).unwrap();
-    let b = hub.bind(p).unwrap();
-    assert_eq!(hub.bound_connections(p), 2);
+    assert_eq!(hub.bind_pin(p), Some(3));
+    // the keep-alive connections all close and the profile table changes: still pinned, the
+    // next connection gets the same pin
+    epoch.store(2, Ordering::Relaxed);
     assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
-    // one connection closes: the other still carries the pin
-    drop(a);
-    assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
-    // the last one closes: the browser's traffic is resolved by address again, so nothing is pinned
-    drop(b);
-    assert_eq!(hub.bound_connections(p), 0);
-    assert_eq!(hub.session_profile(p), (Some(5), ExtProfileHow::Seen));
-    // a binding that outlives its session does not panic or count
-    let c = hub.bind(p).unwrap();
+    assert_eq!(hub.bind_pin(p), Some(3));
+    // only the end of the session ends it
     hub.close(p);
-    drop(c);
-    assert_eq!(hub.bound_connections(p), 0);
+    assert_eq!(hub.session_profile(p), (None, ExtProfileHow::Unknown));
 }
 
 async fn ack(rx: &mut tokio::sync::mpsc::Receiver<ExtOut>) -> Option<serde_json::Value> {
@@ -1511,7 +1504,7 @@ async fn large_media_allowances_belong_to_the_session_and_the_page_host() {
         r#"{"t":"allowmedia","id":5,"page":"https://a.test/","all":true}"#,
     )
     .await;
-    let _bound = hub.bind(s).unwrap();
+    hub.bind_pin(s);
     hub.on_text(
         s,
         r#"{"t":"allowmedia","id":6,"page":"https://a.test/","all":true}"#,

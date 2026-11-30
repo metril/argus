@@ -4,8 +4,6 @@ import { switchHost } from './switches';
 
 /** The proxy's rule text of a held-back request: `no-large-media: <site> true`. */
 export const LM_RULE = 'no-large-media:';
-/** `x-adblock` of the answer to a held-back request. */
-export const LM_TAG = 'large-media';
 
 export interface MediaBridge {
   /** Let the page's large media through (`all`: until revoked). null: not connected, or no answer. */
@@ -15,19 +13,27 @@ export interface MediaBridge {
 
 interface Tabs {
   get(id: number): Promise<{ url?: string }>;
-  sendMessage(id: number, msg: unknown): Promise<unknown>;
+  sendMessage(id: number, msg: unknown, opts?: { frameId: number }): Promise<unknown>;
 }
-interface Scripting { executeScript(o: { target: { tabId: number; allFrames?: boolean }; files: string[] }): Promise<unknown> }
+interface Scripting { executeScript(o: { target: { tabId: number; allFrames?: boolean; frameIds?: number[] }; files: string[] }): Promise<unknown> }
 interface Sender { id?: string; url?: string; tab?: { id?: number } }
 
 /** URLs remembered per tab for the content script (the newest). */
 export const MAX_URLS = 200;
 
-interface TabState {
-  /** The URLs held back on this page (as the proxy logs them: no query). */
+/** Frame key of a held-back request whose frame is not known: the script goes into every frame. */
+const ANY = -1;
+
+interface FrameState {
+  /** The URLs held back in this frame (as the proxy logs them: no query). */
   urls: string[];
-  /** The script was injected into this page. */
+  /** The script was injected into this frame. */
   injected: boolean;
+}
+
+interface TabState {
+  /** The frames something was held back in, by frame id. */
+  frames: Map<number, FrameState>;
   /** "Load all on this page": the pages (frame URLs) allowed, and the host the tab was on. */
   all?: { host: string; pages: string[] };
 }
@@ -51,32 +57,52 @@ export class LargeMedia {
   }) {}
 
   private tab(id: number): TabState {
-    const t = this.tabs.get(id) ?? { urls: [], injected: false };
+    const t = this.tabs.get(id) ?? { frames: new Map() };
     this.tabs.set(id, t);
     return t;
   }
 
-  /** Argus held these URLs back in the tab: inject the script (once per page) and tell it. */
-  async onHeld(tabId: number, urls: string[]): Promise<void> {
+  /**
+   * The proxy held these URLs back in a frame of the tab (said by its log, which a page cannot
+   * forge): inject the script into that frame (once per document) and tell it. `frameId` unknown:
+   * every frame of the tab.
+   */
+  async onHeld(tabId: number, urls: string[], frameId?: number): Promise<void> {
     if (tabId < 0 || urls.length === 0) return;
+    const key = typeof frameId === 'number' && frameId >= 0 ? frameId : ANY;
     const t = this.tab(tabId);
-    const fresh = urls.map(bare).filter((u) => !t.urls.includes(u));
-    if (fresh.length === 0 && t.injected) return;
-    t.urls = [...t.urls, ...fresh].slice(-MAX_URLS);
+    const f = t.frames.get(key) ?? { urls: [], injected: false };
+    t.frames.set(key, f);
+    const fresh = urls.map(bare).filter((u) => !f.urls.includes(u));
+    if (fresh.length === 0 && f.injected) return;
+    f.urls = [...f.urls, ...fresh].slice(-MAX_URLS);
     try {
-      if (!t.injected) {
-        await this.d.scripting.executeScript({ target: { tabId, allFrames: true }, files: [LM_SCRIPT_FILE] });
-        t.injected = true;
+      if (!f.injected) {
+        const target = key === ANY ? { tabId, allFrames: true } : { tabId, frameIds: [key] };
+        await this.d.scripting.executeScript({ target, files: [LM_SCRIPT_FILE] });
+        f.injected = true;
       }
-      await this.d.tabs.sendMessage(tabId, { [LM_MSG]: 'urls', urls: t.urls });
+      const msg = { [LM_MSG]: 'urls', urls: f.urls };
+      if (key === ANY) await this.d.tabs.sendMessage(tabId, msg);
+      else await this.d.tabs.sendMessage(tabId, msg, { frameId: key });
     } catch { /* restricted page or the tab is gone */ }
+  }
+
+  /** Rows of the proxy's log (`/ext/log`): the ones it held back for `no-large-media` start the script in their frame. */
+  async onRows(rows: { tabId: number; frameId?: number; url: string; rule: string | null }[]): Promise<void> {
+    await Promise.all(rows.filter((r) => r.tabId >= 0 && r.rule?.startsWith(LM_RULE)).map((r) => this.onHeld(r.tabId, [r.url], r.frameId)));
+  }
+
+  /** A frame below the top one loaded a new document: the script is gone from it. */
+  onFrameCommitted(tabId: number, frameId: number): void {
+    this.tabs.get(tabId)?.frames.delete(frameId);
   }
 
   /** A document of the tab's top frame committed: what was held back on the old page is gone; "Load all" ends with the site. */
   async onCommitted(tabId: number, url: string): Promise<void> {
     const t = this.tabs.get(tabId);
     if (!t) return;
-    t.urls = []; t.injected = false;
+    t.frames.clear();
     await this.leaveIfAway(tabId, url);
   }
 
@@ -125,19 +151,19 @@ export class LargeMedia {
     return { ok: true, bound };
   }
 
-  /** The in-page button was pressed in a frame whose document is `page`: one click's window for that page. */
-  private async allowOne(tabId: number, page: string): Promise<{ ok: boolean }> {
+  /** The in-page button was pressed in a frame whose document is `page` (the sender's own URL, never what the message says). */
+  private async allowOne(page: string): Promise<{ ok: boolean }> {
     if (switchHost(page) === '') return { ok: false };
     const r = await this.d.bridge.allowMedia(page.replace(/#.*$/, ''), false);
     return { ok: !!r?.ok };
   }
 
   /** Messages of the in-page script and the popup; undefined when the message is not ours. */
-  handle(msg: { type?: string; tabId?: number; url?: string } & Record<string, unknown>, sender: Sender | undefined): Promise<unknown> | undefined {
+  handle(msg: { type?: string; tabId?: number } & Record<string, unknown>, sender: Sender | undefined): Promise<unknown> | undefined {
     if (msg?.[LM_MSG] === 'allow') {
       const id = sender?.tab?.id;
-      if (sender?.id !== this.d.ownId || typeof id !== 'number' || typeof msg.url !== 'string') return undefined;
-      return this.allowOne(id, msg.url);
+      if (sender?.id !== this.d.ownId || typeof id !== 'number' || typeof sender.url !== 'string') return undefined;
+      return this.allowOne(sender.url);
     }
     if (msg?.type === 'lm-all') {
       if (!fromExtensionPage(sender, this.d.ownId, this.d.base) || typeof msg.tabId !== 'number') return undefined;
@@ -146,10 +172,6 @@ export class LargeMedia {
     return undefined;
   }
 }
-
-/** Held-back URLs among a response's headers (the proxy tags its answer `x-adblock: large-media`). */
-export const isHeld = (headers: { name: string; value?: string }[] | undefined): boolean =>
-  !!headers?.some((h) => h.name.toLowerCase() === 'x-adblock' && (h.value ?? '').toLowerCase() === LM_TAG);
 
 /** How many files Argus held back on the page: the log rows of the switch after `floor` (the log position when the page started), one per URL without its query (a browser may ask for the same file more than once). */
 export const heldCount = (rows: { seq: number; url: string; rule: string | null }[], floor: number): number =>

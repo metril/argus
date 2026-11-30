@@ -23,6 +23,10 @@ pub trait Drv {
     async fn open(&mut self, url: &str);
     /// A trusted click on `sel` in the tab whose URL contains `needle`.
     async fn click(&mut self, needle: &str, sel: &str);
+    /// Evaluate a JS expression in the page of the tab whose URL contains `needle`; the result must be JSON.
+    async fn page_eval(&mut self, needle: &str, expr: &str) -> Value;
+    /// A real (trusted) mouse click at viewport point (`x`, `y`) of the tab whose URL contains `needle`.
+    async fn click_at(&mut self, needle: &str, x: f64, y: f64);
     /// Whether the tab whose URL contains `needle` shows a document whose markup contains `text`.
     async fn page_has(&mut self, needle: &str, text: &str) -> bool;
     /// Whether `goto` produces a `typed` transition in this browser.
@@ -243,7 +247,8 @@ document.getElementById('go').onclick = () => {
 }
 
 async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
-    for _ in 0..200 {
+    // (several browsers start at once on a loaded machine: the first waits take well over 20 s)
+    for _ in 0..600 {
         if f().await {
             return;
         }
@@ -763,7 +768,8 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
     }
     // (popclosed follows the removal, so the event can lag it)
     let mut ev: Vec<Value> = vec![];
-    for _ in 0..100 {
+    // (the extension reports a kept or closed tab after the proxy's verdict: on a loaded machine that takes seconds)
+    for _ in 0..400 {
         // (the log keeps no query string: the events of this case are the ones added since the click)
         let all = argus.tab_events().await;
         ev = all[..all.len().saturating_sub(n0)].to_vec();
@@ -1510,7 +1516,42 @@ const LM_OK: &str = "data-st=\"big=ok small=ok v=ok\"";
 const LM_HELD: &str = "data-st=\"big=fail small=ok v=fail\"";
 
 /// Wait for the page's reported state to contain `want`; on a timeout say what it showed instead.
+/// Is Argus's overlay on top of the element `id` of the tab (its centre hits the overlay's host
+/// element, which a closed shadow root retargets to), and where is the centre (viewport pixels)?
+async fn lm_over<D: Drv>(d: &mut D, needle: &str, id: &str) -> Option<(bool, f64, f64)> {
+    let r = d
+        .page_eval(
+            needle,
+            &format!(
+                "(() => {{ const e = document.getElementById({id:?}); if (!e) return null; const b = e.getBoundingClientRect(); const x = b.left + b.width / 2, y = b.top + b.height / 2; const h = document.elementFromPoint(x, y); return {{ over: !!h && h.localName === 'div' && (h.getAttribute('style') || '').includes('pointer-events'), x, y }}; }})()"
+            ),
+        )
+        .await;
+    Some((
+        r.get("over")?.as_bool()?,
+        r.get("x")?.as_f64()?,
+        r.get("y")?.as_f64()?,
+    ))
+}
+
+/// The element's centre once the tab answers (it may not, for a moment, while a popup closes).
+async fn lm_centre<D: Drv>(d: &mut D, needle: &str, id: &str) -> (f64, f64) {
+    for _ in 0..100 {
+        if let Some((_, x, y)) = lm_over(d, needle, id).await {
+            return (x, y);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no centre of `{id}` in the tab with `{needle}`");
+}
+
 async fn lm_wait<D: Drv>(d: &mut D, what: &str, needle: &str, want: &str) {
+    // A browser defers the media of a tab that is not in front (with several browsers running at
+    // once the page of this one may not be): bring it forward, as `navigate` does.
+    d.ext_eval(&format!(
+        "const t = (await api.tabs.query(J({{}}))).find(t => (t.url||'').includes({needle:?})); if (t) {{ await api.tabs.update(t.id, J({{ active: true }})); try {{ await api.windows.update(t.windowId, J({{ focused: true }})); }} catch (e) {{}} }} return true;"
+    ))
+    .await;
     for _ in 0..200 {
         if d.page_has(needle, want).await {
             return;
@@ -1530,7 +1571,7 @@ async fn lm_wait<D: Drv>(d: &mut D, what: &str, needle: &str, want: &str) {
     }
     let raw = d
         .ext_eval(&format!(
-            "const t = (await api.tabs.query(J({{}}))).find(t => (t.url||'').includes({needle:?})); if (!t) return 'no tab'; const r = await api.scripting.executeScript(J({{ target: {{ tabId: t.id }}, func: () => document.body ? document.body.getAttribute('data-st') + ' | ' + document.querySelectorAll('[data-argus-lm]').length + ' buttons' : 'no body' }})); return r[0].result;"
+            "const t = (await api.tabs.query(J({{}}))).find(t => (t.url||'').includes({needle:?})); if (!t) return 'no tab'; const r = await api.scripting.executeScript(J({{ target: {{ tabId: t.id }}, func: () => document.body ? document.body.getAttribute('data-st') + ' | ' + ''  : 'no body' }})); return r[0].result;"
         ))
         .await;
     panic!("timed out waiting for {what}: wanted {want}, the page shows {seen:?} / {raw}");
@@ -1593,10 +1634,15 @@ pub async fn large_media_click_to_load<D: Drv>(d: &mut D, argus: &Argus, origin:
         LM_HELD,
     )
     .await;
-    until("Click to load on the held-back elements", async || {
-        d.page_has(&format!("c={tag}"), "data-argus-lm").await
-    })
-    .await;
+    // the buttons are in a closed shadow root: the page sees one host element on top of each failed element
+    for id in ["big", "v"] {
+        until("Click to load over the held-back element", async || {
+            lm_over(d, &format!("c={tag}"), id)
+                .await
+                .is_some_and(|o| o.0)
+        })
+        .await;
+    }
     // the popup says how many
     d.open_popup(&format!("c={tag}")).await;
     let mut shown = Value::Null;
@@ -1616,8 +1662,8 @@ pub async fn large_media_click_to_load<D: Drv>(d: &mut D, argus: &Argus, origin:
     d.close_popup().await;
 
     // a click loads that element (a trusted click on its button), then the other
-    let button = "#argus-lm-overlay button";
-    d.click(&format!("c={tag}"), button).await;
+    let (x, y) = lm_centre(d, &format!("c={tag}"), "big").await;
+    d.click_at(&format!("c={tag}"), x, y).await;
     lm_wait(
         d,
         "the clicked image to load",
@@ -1625,7 +1671,8 @@ pub async fn large_media_click_to_load<D: Drv>(d: &mut D, argus: &Argus, origin:
         "data-st=\"big=ok small=ok v=fail\"",
     )
     .await;
-    d.click(&format!("c={tag}"), button).await;
+    let (x, y) = lm_centre(d, &format!("c={tag}"), "v").await;
+    d.click_at(&format!("c={tag}"), x, y).await;
     lm_wait(d, "the video to load", &format!("c={tag}"), LM_OK).await;
 
     // (one click let the page through for 5 seconds: wait for the window to end)

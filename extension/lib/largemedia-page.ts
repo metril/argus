@@ -11,7 +11,6 @@
 export const LM_MSG = 'argusLm';
 /** Where WXT emits `entrypoints/largemedia.ts` (an unlisted script, like the picker). */
 export const LM_SCRIPT_FILE = '/largemedia.js';
-const HOST_ID = 'argus-lm-overlay';
 
 /** The URL as the proxy logs it: no query, no fragment. */
 export const bare = (u: string): string => u.split(/[?#]/)[0]!;
@@ -63,26 +62,38 @@ function reload(el: Element): void {
   }
 }
 
-export interface LmPage { stop(): void; marked(): number }
+export interface LmPage {
+  stop(): void;
+  marked(): number;
+  /** The closed shadow root the buttons live in (for tests: nothing of the page can reach it). */
+  root(): ShadowRoot | undefined;
+}
 
 export function runLargeMedia(env: LmEnv, win: Window & typeof globalThis = globalThis as never): LmPage {
   const { doc } = env;
   const held = new Set<string>();
   const overlays = new Map<Element, HTMLElement>();
   let host: HTMLElement | undefined;
+  let root: ShadowRoot | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
 
-  // The buttons are plain elements of the page (a closed shadow root cannot be driven by a test or an assistive tool);
-  // only a click the user made counts, so a script of the page cannot press them.
+  // The buttons live in a closed shadow root: the page's CSS and scripts can reach neither them
+  // nor their styles. The host element itself is styled inline with `!important` (which beats any
+  // `!important` of a stylesheet) and has no id or class to select. Only a click the user made
+  // counts, so a script of the page cannot press the buttons.
   const BTN = 'all:initial;position:absolute;display:flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:72px;min-height:28px;border:1px dashed #888;background:rgba(32,32,32,.82);color:#fff;font:600 13px system-ui,sans-serif;cursor:pointer;z-index:2147483647;';
-  const ensureHost = (): HTMLElement => {
-    if (host?.isConnected) return host;
+  const HOST_STYLE: [string, string][] = [
+    ['all', 'initial'], ['position', 'absolute'], ['top', '0'], ['left', '0'], ['width', '0'], ['height', '0'],
+    ['display', 'block'], ['visibility', 'visible'], ['opacity', '1'], ['overflow', 'visible'], ['pointer-events', 'auto'],
+  ];
+  const ensureRoot = (): ShadowRoot => {
+    if (host?.isConnected && root) return root;
     host = doc.createElement('div');
-    host.id = HOST_ID;
-    host.style.cssText = 'all:initial;position:absolute;top:0;left:0;width:0;height:0;';
+    for (const [k, v] of HOST_STYLE) host.style.setProperty(k, v, 'important');
+    root = host.attachShadow({ mode: 'closed' });
     (doc.documentElement ?? doc.body).append(host);
-    return host;
+    return root;
   };
 
   const place = (el: Element, ov: HTMLElement) => {
@@ -110,11 +121,11 @@ export function runLargeMedia(env: LmEnv, win: Window & typeof globalThis = glob
       ev.preventDefault(); ev.stopPropagation();
       if (!(env.trusted ?? ((e: Event) => e.isTrusted === true))(ev)) return;
       ov.disabled = true;
-      void env.send({ [LM_MSG]: 'allow', url: win.location.href }).then((r) => {
+      void env.send({ [LM_MSG]: 'allow' }).then((r) => {
         if (r?.ok) { drop(el); reload(el); } else { ov.disabled = false; ov.textContent = "Can't load"; }
       });
     });
-    ensureHost().append(ov);
+    ensureRoot().append(ov);
     overlays.set(el, ov);
     place(el, ov);
     if (!timer) timer = setInterval(tidy, 500);
@@ -159,5 +170,6 @@ export function runLargeMedia(env: LmEnv, win: Window & typeof globalThis = glob
   return {
     stop() { stopped = true; if (timer) clearInterval(timer); doc.removeEventListener('error', onError, true); for (const el of [...overlays.keys()]) drop(el); host?.remove(); },
     marked: () => overlays.size,
+    root: () => root,
   };
 }

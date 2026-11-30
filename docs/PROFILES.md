@@ -135,8 +135,14 @@ An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `
   response being let through. The allowance belongs to the extension's session (the browser, i.e.
   the device) and the page's host, never to other devices or other sites, and it only applies to traffic
   that arrives on the extension's own proxy route (so the proxy can tell the browser); it is kept in memory
-  only, so a restart of Argus or the end of the session clears it. Without the extension, held-back
-  media stays held back.
+  only, so a restart of Argus or the end of the session clears it. "Load all" stays alive as long as
+  the page keeps loading large media (each let-through response extends the 30 minutes), so it lasts
+  until the tab leaves the site or the page goes quiet. Click-to-load needs the extension route:
+  without the extension, held-back media stays held back and there is no button.
+
+  Without the extension the switch is judged per frame, by the `Referer` of each request (the
+  frame's own URL), where uBO judges per tab; with the extension a click or "Load all" is scoped the
+  same way, to the page host of the frame the request belongs to.
 * `no-csp-reports`: CSP violation reports (a `POST` with `application/csp-report` or
   `application/reports+json`) are blocked. As in uBO the switch is looked up by the report's own
   host, not the page's.

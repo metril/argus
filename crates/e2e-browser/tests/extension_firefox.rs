@@ -558,6 +558,36 @@ impl popfix::Drv for FirefoxDrv {
         self.switch_to_ext().await;
         src
     }
+    async fn page_eval(&mut self, needle: &str, expr: &str) -> Value {
+        let v = if self.switch_to_tab(needle).await {
+            unwrap_value(
+                self.m
+                    .call(
+                        "WebDriver:ExecuteScript",
+                        json!({"script": format!("return {expr};"), "args": []}),
+                    )
+                    .await
+                    .unwrap_or(Value::Null),
+            )
+        } else {
+            Value::Null
+        };
+        self.switch_to_ext().await;
+        v
+    }
+    async fn click_at(&mut self, needle: &str, x: f64, y: f64) {
+        assert!(self.switch_to_tab(needle).await, "no tab with `{needle}`");
+        let mv = json!({"type": "pointerMove", "x": x.round() as i64, "y": y.round() as i64, "origin": "viewport", "duration": 0});
+        self.m
+            .call(
+                "WebDriver:PerformActions",
+                json!({"actions": [{"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+                    "actions": [mv, {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]}]}),
+            )
+            .await
+            .expect("trusted click");
+        self.switch_to_ext().await;
+    }
     async fn click(&mut self, needle: &str, sel: &str) {
         for _ in 0..50 {
             if self.switch_to_tab(needle).await {

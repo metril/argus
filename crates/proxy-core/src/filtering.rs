@@ -3595,6 +3595,11 @@ impl ProxyContext {
             if is_hop_by_hop(name) || listed_resp.contains(name) {
                 continue;
             }
+            // The proxy's own tags (`x-adblock`, `x-adblock-note`) are never an origin's: the
+            // extension acts on them (like `x-argus`, which is removed so an origin cannot fake it).
+            if name.as_str().starts_with("x-adblock") {
+                continue;
+            }
             // Never advertise HTTP/3 (QUIC bypasses the proxy): clients keep using TCP.
             if name == hyper::header::ALT_SVC {
                 continue;

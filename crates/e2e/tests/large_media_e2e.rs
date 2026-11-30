@@ -220,6 +220,22 @@ e2e_test!(
     }
 );
 
+e2e_test!(an_origin_cannot_fake_the_proxys_tags, rules = [], |env| {
+    // a small image that claims to be held back (and carries a note): without the switch
+    // nothing was held, so the extension must never see the tag
+    env.origin.route(
+        "/fake.png",
+        png(10 * KIB)
+            .header("x-adblock", "large-media")
+            .header("x-adblock-note", "relayed request refused"),
+    );
+    let c = env.client();
+    let r = load(&c, &env, H, "/fake.png", "image", H).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-adblock").is_none());
+    assert!(r.headers().get("x-adblock-note").is_none());
+});
+
 e2e_test!(a_206_is_judged_by_the_whole_file, rules = [], |env| {
     let api = env.proxy.api().await;
     let part = |total: &'static str| {

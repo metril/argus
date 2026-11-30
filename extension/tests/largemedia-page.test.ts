@@ -14,7 +14,7 @@ const env = (): LmEnv => ({
 });
 const tell = (...urls: string[]) => listener({ [LM_MSG]: 'urls', urls });
 const tick = () => new Promise((r) => setTimeout(r, 0));
-const buttons = () => [...document.querySelectorAll<HTMLButtonElement>('#argus-lm-overlay button')];
+const buttons = () => [...(page?.root()?.querySelectorAll<HTMLButtonElement>('button') ?? [])];
 
 function img(src: string, failed = true): HTMLImageElement {
   const i = document.createElement('img');
@@ -39,7 +39,7 @@ beforeEach(() => {
   document.body.innerHTML = '';
   sends = []; answer = { ok: true };
 });
-afterEach(() => { page?.stop(); page = undefined; vi.restoreAllMocks(); document.getElementById('argus-lm-overlay')?.remove(); });
+afterEach(() => { page?.stop(); page = undefined; vi.restoreAllMocks() });
 
 describe('in-page click-to-load', () => {
   it('puts a button over a failed image the proxy held back, matched without its query', async () => {
@@ -80,7 +80,7 @@ describe('in-page click-to-load', () => {
     tell('https://cdn.test/big.png', 'https://cdn.test/big2.png');
     buttons()[0]!.click();
     await tick();
-    expect(sends).toEqual([{ [LM_MSG]: 'allow', url: location.href }]);
+    expect(sends).toEqual([{ [LM_MSG]: 'allow' }]);
     // the attribute was set again: the browser loads it again; the other element is left alone
     expect(set).toHaveBeenCalledWith('src', 'https://cdn.test/big.png');
     expect(setOther).not.toHaveBeenCalled();
@@ -131,7 +131,8 @@ describe('in-page click-to-load', () => {
     tell('https://cdn.test/big.png');
     expect(buttons()).toHaveLength(1);
     page.stop();
-    expect(document.getElementById('argus-lm-overlay')).toBeNull();
+    expect(document.querySelectorAll('button')).toHaveLength(0);
+    expect(document.documentElement.querySelector('div[style*="pointer-events"]')).toBeNull();
   });
   it('a click a script of the page makes is not the user\'s', async () => {
     const v = video('https://cdn.test/a.mp4');
@@ -141,6 +142,25 @@ describe('in-page click-to-load', () => {
     await tick();
     expect(sends).toEqual([]);
     expect(v.load).not.toHaveBeenCalled();
+  });
+  it('the buttons are in a closed shadow root: the page cannot find them, and its CSS cannot hide the host', () => {
+    video('https://cdn.test/a.mp4');
+    const style = document.createElement('style');
+    style.textContent = 'button, div { display: none !important; opacity: 0 !important; } * { visibility: hidden !important; }';
+    document.head.append(style);
+    page = runLargeMedia(env());
+    tell('https://cdn.test/a.mp4');
+    expect(document.querySelectorAll('button')).toHaveLength(0);
+    const host = [...document.documentElement.children].find((e) => e.localName === 'div' && e.getAttribute('style')?.includes('pointer-events')) as HTMLElement;
+    expect(host).toBeDefined();
+    expect(host.shadowRoot).toBeNull();
+    expect(host.id).toBe('');
+    expect(host.className).toBe('');
+    // inline !important declarations: a stylesheet's !important does not win over them
+    for (const k of ['display', 'visibility', 'opacity']) expect(host.style.getPropertyPriority(k)).toBe('important');
+    expect(host.style.getPropertyValue('display')).toBe('block');
+    expect(buttons()).toHaveLength(1);
+    style.remove();
   });
   it('bare() drops the query and the fragment', () => {
     expect(bare('https://a.test/x.png?y=1#z')).toBe('https://a.test/x.png');

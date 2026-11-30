@@ -5,6 +5,7 @@
 use super::switches_logic::{
     apply_if_current, check_rows, describe, error_text, host_groups, host_hint, matches, name,
     parse_kib, plan_in, replaces, sort_rows, state_text, summary, Hint, Origin, Step, EMPTY, KINDS,
+    LARGE_MEDIA_NOTE,
 };
 use crate::api::client::current_profile;
 use crate::api::switches as sw;
@@ -419,7 +420,7 @@ pub fn SwitchesTab() -> impl IntoView {
         </div>
         <div class="vfoot" aria-live="polite"><span>{move || if rows.with(|v| v.is_empty()) { String::new() } else { rows.with(|v| summary(v)) }}</span></div>
         <div class="card tk-card">
-            <div class="row"><b>"Large media"</b><span class="muted">"Images and media at or above this size (KiB) are held back where no-large-media is on. 0 holds back all of them."</span></div>
+            <div class="row"><b>"Large media"</b><span class="muted">{LARGE_MEDIA_NOTE}</span></div>
             <div class="field">
                 <label for="swKib">"Threshold in KiB"</label>
                 <input id="swKib" class="input mono" inputmode="numeric" autocomplete="off"

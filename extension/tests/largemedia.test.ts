@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { LargeMedia, heldCount, isHeld, type MediaBridge } from '../lib/largemedia';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { LargeMedia, heldCount, type MediaBridge } from '../lib/largemedia';
 import { LM_MSG, LM_SCRIPT_FILE } from '../lib/largemedia-page';
 import { classify } from '../lib/stats';
 import { POPUP_SWITCHES } from '../lib/switches';
@@ -8,7 +10,7 @@ const OWN = 'ext-id';
 const BASE = 'chrome-extension://ext-id/';
 
 function make(opts: { frames?: string[]; allow?: { ok: boolean; bound: boolean } | null; tabUrl?: string } = {}) {
-  const sent: { id: number; msg: any }[] = [];
+  const sent: { id: number; msg: any; frameId?: number }[] = [];
   const bridge = {
     allowMedia: vi.fn(async () => (opts.allow === undefined ? { ok: true, bound: true } : opts.allow)),
     revokeMedia: vi.fn(),
@@ -16,7 +18,7 @@ function make(opts: { frames?: string[]; allow?: { ok: boolean; bound: boolean }
   const scripting = { executeScript: vi.fn(async () => []) };
   const tabs = {
     get: vi.fn(async () => ({ url: opts.tabUrl ?? 'https://a.test/page' })),
-    sendMessage: vi.fn(async (id: number, msg: unknown) => { sent.push({ id, msg }); }),
+    sendMessage: vi.fn(async (id: number, msg: unknown, o?: { frameId: number }) => { sent.push({ id, msg, frameId: o?.frameId } as never); }),
   };
   const lm = new LargeMedia({ tabs, scripting, bridge, ownId: OWN, base: BASE, frames: async () => opts.frames ?? [] });
   return { lm, bridge, scripting, tabs, sent };
@@ -25,20 +27,20 @@ function make(opts: { frames?: string[]; allow?: { ok: boolean; bound: boolean }
 describe('LargeMedia (background)', () => {
   it('injects the script once per page and tells it the held-back URLs without their query', async () => {
     const { lm, scripting, sent } = make();
-    await lm.onHeld(4, ['https://cdn.test/a.mp4?x=1#f']);
-    await lm.onHeld(4, ['https://cdn.test/b.png']);
+    await lm.onHeld(4, ['https://cdn.test/a.mp4?x=1#f'], 0);
+    await lm.onHeld(4, ['https://cdn.test/b.png'], 0);
     expect(scripting.executeScript).toHaveBeenCalledTimes(1);
-    expect(scripting.executeScript).toHaveBeenCalledWith({ target: { tabId: 4, allFrames: true }, files: [LM_SCRIPT_FILE] });
+    expect(scripting.executeScript).toHaveBeenCalledWith({ target: { tabId: 4, frameIds: [0] }, files: [LM_SCRIPT_FILE] });
     expect(sent.map((s) => s.msg.urls)).toEqual([['https://cdn.test/a.mp4'], ['https://cdn.test/a.mp4', 'https://cdn.test/b.png']]);
     // the same URL again says nothing new
-    await lm.onHeld(4, ['https://cdn.test/b.png?y=2']);
+    await lm.onHeld(4, ['https://cdn.test/b.png?y=2'], 0);
     expect(sent).toHaveLength(2);
   });
   it('injects again after the tab loads a new page, and forgets what was held back', async () => {
     const { lm, scripting, sent } = make();
-    await lm.onHeld(4, ['https://cdn.test/a.mp4']);
+    await lm.onHeld(4, ['https://cdn.test/a.mp4'], 0);
     await lm.onCommitted(4, 'https://a.test/next');
-    await lm.onHeld(4, ['https://cdn.test/c.mp4']);
+    await lm.onHeld(4, ['https://cdn.test/c.mp4'], 0);
     expect(scripting.executeScript).toHaveBeenCalledTimes(2);
     expect(sent.at(-1)!.msg.urls).toEqual(['https://cdn.test/c.mp4']);
   });
@@ -50,17 +52,52 @@ describe('LargeMedia (background)', () => {
     scripting.executeScript.mockRejectedValueOnce(new Error('restricted'));
     await expect(lm.onHeld(4, ['https://x/y.png'])).resolves.toBeUndefined();
   });
+  it('injects only into the frame that held media back, and again when that frame loads a new document', async () => {
+    const { lm, scripting, sent } = make();
+    await lm.onHeld(4, ['https://cdn.test/a.mp4'], 7);
+    await lm.onHeld(4, ['https://cdn.test/b.mp4'], 9);
+    expect((scripting.executeScript.mock.calls as any[][]).map((c) => c[0].target)).toEqual([{ tabId: 4, frameIds: [7] }, { tabId: 4, frameIds: [9] }]);
+    expect(sent.map((s) => [s.frameId, s.msg.urls])).toEqual([[7, ['https://cdn.test/a.mp4']], [9, ['https://cdn.test/b.mp4']]]);
+    lm.onFrameCommitted(4, 7);
+    await lm.onHeld(4, ['https://cdn.test/c.mp4'], 7);
+    expect(scripting.executeScript).toHaveBeenCalledTimes(3);
+    // a frame that is not known: every frame
+    await lm.onHeld(4, ['https://cdn.test/d.mp4']);
+    expect((scripting.executeScript.mock.calls as any[][]).at(-1)![0].target).toEqual({ tabId: 4, allFrames: true });
+  });
+  it('only a row of the proxy\'s log starts the script, and only one of this switch: a forged x-adblock header has no way in', async () => {
+    const { lm, scripting } = make();
+    await lm.onRows([
+      { tabId: 4, frameId: 0, url: 'https://cdn.test/a.png', rule: '||cdn.test^' },
+      { tabId: 4, frameId: 0, url: 'https://cdn.test/b.png', rule: null },
+      { tabId: -1, url: 'https://cdn.test/c.png', rule: 'no-large-media: a.test true' },
+    ]);
+    expect(scripting.executeScript).not.toHaveBeenCalled();
+    await lm.onRows([{ tabId: 4, frameId: 3, url: 'https://cdn.test/d.png', rule: 'no-large-media: a.test true' }]);
+    expect(scripting.executeScript).toHaveBeenCalledTimes(1);
+    // the background starts it from log rows only, never from a response header the page's server sent
+    const bg = readFileSync(resolve(process.cwd(), 'entrypoints/background.ts'), 'utf8');
+    expect(bg).not.toMatch(/largeMedia\.onHeld/);
+    expect(bg).not.toMatch(/isHeld/);
+  });
   it('an in-page click lets the frame\'s page through for one window; only from this extension\'s content script in a tab', async () => {
     const { lm, bridge } = make();
-    expect(await lm.handle({ [LM_MSG]: 'allow', url: 'https://a.test/page#x' }, { id: OWN, tab: { id: 4 } })).toEqual({ ok: true });
+    expect(await lm.handle({ [LM_MSG]: 'allow' }, { id: OWN, url: 'https://a.test/page#x', tab: { id: 4 } })).toEqual({ ok: true });
     expect(bridge.allowMedia).toHaveBeenCalledWith('https://a.test/page', false);
-    expect(lm.handle({ [LM_MSG]: 'allow', url: 'https://a.test/' }, { id: 'other', tab: { id: 4 } })).toBeUndefined();
-    expect(lm.handle({ [LM_MSG]: 'allow', url: 'https://a.test/' }, { id: OWN })).toBeUndefined();
-    expect(await lm.handle({ [LM_MSG]: 'allow', url: 'about:blank' }, { id: OWN, tab: { id: 4 } })).toEqual({ ok: false });
+    expect(lm.handle({ [LM_MSG]: 'allow' }, { id: 'other', url: 'https://a.test/', tab: { id: 4 } })).toBeUndefined();
+    expect(lm.handle({ [LM_MSG]: 'allow' }, { id: OWN, url: 'https://a.test/' })).toBeUndefined();
+    expect(lm.handle({ [LM_MSG]: 'allow' }, { id: OWN, tab: { id: 4 } })).toBeUndefined();
+    expect(await lm.handle({ [LM_MSG]: 'allow' }, { id: OWN, url: 'about:blank', tab: { id: 4 } })).toEqual({ ok: false });
+  });
+  it('the click is judged by the sender\'s real URL, not the one the message names', async () => {
+    const { lm, bridge } = make();
+    await lm.handle({ [LM_MSG]: 'allow', url: 'https://victim.test/' }, { id: OWN, url: 'https://evil.test/p', tab: { id: 4 } });
+    expect(bridge.allowMedia).toHaveBeenCalledTimes(1);
+    expect(bridge.allowMedia).toHaveBeenCalledWith('https://evil.test/p', false);
   });
   it('a refused or unanswered click is not ok', async () => {
     const { lm } = make({ allow: null });
-    expect(await lm.handle({ [LM_MSG]: 'allow', url: 'https://a.test/' }, { id: OWN, tab: { id: 4 } })).toEqual({ ok: false });
+    expect(await lm.handle({ [LM_MSG]: 'allow' }, { id: OWN, url: 'https://a.test/', tab: { id: 4 } })).toEqual({ ok: false });
   });
   it('"Load all" allows the tab\'s page and every frame, tells the page to load, and lasts until the tab leaves the site', async () => {
     const { lm, bridge, sent } = make({ frames: ['https://a.test/page', 'https://ads.test/f', 'about:blank'] });
@@ -108,13 +145,9 @@ describe('LargeMedia (background)', () => {
   });
 });
 
-describe('what marks a held-back answer', () => {
-  it('is the proxy\'s x-adblock: large-media tag, which also counts as a block in the page stats', () => {
-    const h = [{ name: 'X-Adblock', value: 'large-media' }];
-    expect(isHeld(h)).toBe(true);
-    expect(isHeld([{ name: 'x-adblock', value: 'blocked' }])).toBe(false);
-    expect(isHeld(undefined)).toBe(false);
-    expect(classify(h)).toBe('blocked');
+describe('the popup and the page stats', () => {
+  it('an x-adblock: large-media answer counts as a block in the page stats', () => {
+    expect(classify([{ name: 'X-Adblock', value: 'large-media' }])).toBe('blocked');
   });
   it('the popup offers no-large-media second, in uBO\'s order', () => {
     expect(POPUP_SWITCHES.map((s) => s.kind)).toEqual(['no-popups', 'no-large-media', 'no-cosmetic-filtering', 'no-remote-fonts', 'no-scripting']);

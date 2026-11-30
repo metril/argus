@@ -201,7 +201,7 @@ impl ConnectionHandler {
             self.shared.ctx.profiles(),
             session,
             store,
-            hub.bind(session),
+            hub.bind_pin(session),
         );
         true
     }
@@ -223,7 +223,7 @@ impl ConnectionHandler {
             self.shared.ctx.profiles(),
             session,
             &store,
-            hub.bind(session),
+            hub.bind_pin(session),
         );
         true
     }
@@ -1133,7 +1133,7 @@ async fn handle_request(
                 .get(hyper::header::PROXY_AUTHORIZATION)
                 .and_then(|v| ext_creds_from_proxy_auth(v.as_bytes()))
                 .and_then(|(sid, store)| hub.authenticate(&sid).map(|s| (s, store)))
-                .map(|(s, store)| conn.set_ext(profiles, s, &store, hub.bind(s)))
+                .map(|(s, store)| conn.set_ext(profiles, s, &store, hub.bind_pin(s)))
                 .is_some(),
         };
         if !ok {

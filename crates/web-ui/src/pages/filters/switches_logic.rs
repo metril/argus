@@ -316,6 +316,9 @@ pub fn state_text(on: bool) -> &'static str {
     }
 }
 
+/// The note of the threshold card.
+pub const LARGE_MEDIA_NOTE: &str = "Images and media at or above this size (KiB) are held back where no-large-media is on. 0 holds back all of them.";
+
 /// Shown when there is nothing to list.
 pub const EMPTY: &str = "No switches yet. Sites follow your filters.";
 
@@ -615,10 +618,16 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].3.as_deref(), Some("Close pop-ups is off"));
-        // every switch is enforced: nothing says otherwise
-        assert!(KINDS
-            .iter()
-            .all(|k| !describe(*k).to_lowercase().contains("not enforced")));
+        // no-large-media is shown by its uBO name and what it does, with no "not enforced" note
+        assert_eq!(name(NoLargeMedia), "no-large-media");
+        assert_eq!(describe(NoLargeMedia), "Hold back large images and media");
+        let note = LARGE_MEDIA_NOTE.to_lowercase();
+        assert!(!note.contains("not enforced") && !note.contains("stored"));
+        assert!(
+            note.contains("no-large-media")
+                && note.contains("kib")
+                && note.contains("0 holds back all")
+        );
     }
 
     #[test]

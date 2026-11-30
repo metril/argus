@@ -20,7 +20,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-/// How long one click lets large media of the page through (uBO: five seconds).
+/// How long one click lets large media of the page through. uBO's `temporarilyAllowLargeMediaElement`
+/// (src/js/messaging.js, gorhill/uBlock master) sets `pageStore.allowLargeMediaElementsUntil =
+/// Date.now() + 5000`: five seconds, verified against its source.
 pub const ONE_CLICK_WINDOW: Duration = Duration::from_secs(5);
 /// "Load all on this page" ends when the tab leaves the site or after this long without use.
 pub const ALL_IDLE_TTL: Duration = Duration::from_secs(30 * 60);

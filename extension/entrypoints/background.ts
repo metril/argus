@@ -15,7 +15,7 @@ import { StoreRelay } from '../lib/storerelay';
 import { Arming, type PickerMode } from '../lib/arming';
 import { handlePickerMessage } from '../lib/pickerbg';
 import { SwitchReload, sessionPendingStore } from '../lib/switchreload';
-import { LargeMedia, LM_RULE, heldCount, isHeld } from '../lib/largemedia';
+import { LargeMedia, heldCount } from '../lib/largemedia';
 import { LM_MSG } from '../lib/largemedia-page';
 import { createCookieService, registerCookieListeners, servePort } from '../lib/cookiejar/service';
 
@@ -166,6 +166,7 @@ export default defineBackground(() => {
     ev?.addListener((d: { tabId: number; frameId: number; url: string }) => { if (d.frameId === 0) watch.onUpdated(d.tabId, d.url); });
   }
   b.webNavigation?.onCommitted?.addListener((d: { tabId: number; frameId: number; url: string; documentId?: string; transitionType?: string; transitionQualifiers?: string[] }) => {
+    if (d.frameId !== 0) largeMedia.onFrameCommitted(d.tabId, d.frameId);
     if (d.frameId === 0) { guard.onNavigated(d.tabId, { id: d.documentId, url: d.url }); lmFloor.set(d.tabId, feed.cursor); void largeMedia.onCommitted(d.tabId, d.url); }
     void watch.onCommitted(d);
   });
@@ -195,7 +196,6 @@ export default defineBackground(() => {
   wr?.onHeadersReceived?.addListener(
     (d: { tabId: number; requestId: string; url: string; type: string; statusCode?: number; responseHeaders?: { name: string; value?: string }[] }) => {
       if (d.tabId < 0) return;
-      if (isHeld(d.responseHeaders)) void largeMedia.onHeld(d.tabId, [d.url]);
       remember(d.requestId);
       // Each redirect hop reports its own response; only the final one is a request of the page.
       if (d.statusCode !== undefined && d.statusCode >= 300 && d.statusCode <= 399) return;
@@ -226,7 +226,7 @@ export default defineBackground(() => {
   const logs = new LogStore((browser.storage as any).session);
   const reqs = new ReqLog();
   wr?.onBeforeRequest?.addListener(
-    (d: { tabId: number; url: string }) => { if (d.tabId >= 0) reqs.add({ tabId: d.tabId, url: d.url, at: Date.now() }); },
+    (d: { tabId: number; frameId?: number; url: string }) => { if (d.tabId >= 0) reqs.add({ tabId: d.tabId, frameId: d.frameId, url: d.url, at: Date.now() }); },
     { urls: ['<all_urls>'] },
   );
   const feed = new LogFeed((browser.storage as any).session);
@@ -254,8 +254,8 @@ export default defineBackground(() => {
     } catch { /* no tab hints */ }
     const rows = joinEntries(entries, reqs.all(), pages);
     await logs.add(rows);
-    // A body Argus cut off at the threshold has no tagged answer: the log names it.
-    for (const r of rows) if (r.tabId >= 0 && r.rule?.startsWith(LM_RULE)) void largeMedia.onHeld(r.tabId, [r.url]);
+    // The proxy's own log says what it held back (a page cannot forge a row); the script goes into the frame that asked.
+    void largeMedia.onRows(rows);
     for (const p of ports) { try { p.postMessage({ t: 'rows', rows }); } catch { /* port gone */ } }
     return true;
   }
