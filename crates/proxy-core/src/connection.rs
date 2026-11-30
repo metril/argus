@@ -1075,14 +1075,44 @@ impl ConnectionHandler {
         // address (DNS rebinding cannot swap it afterwards).
         let ctx = &self.shared.ctx;
         let dial = async {
-            crate::upstream_proxy::dial(
-                ctx.policy(),
-                ctx.proxy_handle().load().as_deref(),
-                &target.host,
-                target.port,
-                ctx.resolve_all_to(),
-            )
-            .await
+            if target.via_network {
+                // An `@@...$network` exception is why this connection stays undecrypted, and it
+                // was judged on the address resolved at the entry: judge the address dialled
+                // now, and dial exactly that one. Any other address is refused (never silently
+                // tunnelled unfiltered). No upstream proxy is in play: `$network` is not judged
+                // behind one.
+                let addr = ctx
+                    .policy()
+                    .resolve(&target.host, target.port, ctx.resolve_all_to())
+                    .await?;
+                match self
+                    .network_check(&target.host, target.port, Some(addr.ip()))
+                    .await
+                {
+                    Some(hit) if !hit.block => crate::upstream_proxy::connect_vetted(None, addr).await,
+                    Some(hit) => {
+                        self.log_network_block(&target.host, target.port, &hit);
+                        Err(Error::Connection(format!(
+                            "{}:{} is blocked ($network rule)",
+                            target.host, target.port
+                        )))
+                    }
+                    None => Err(Error::Connection(format!(
+                        "{} now resolves to {}, which no $network exception covers: refusing to tunnel it undecrypted",
+                        target.host,
+                        addr.ip()
+                    ))),
+                }
+            } else {
+                crate::upstream_proxy::dial(
+                    ctx.policy(),
+                    ctx.proxy_handle().load().as_deref(),
+                    &target.host,
+                    target.port,
+                    ctx.resolve_all_to(),
+                )
+                .await
+            }
         };
         let mut server = match tokio::time::timeout(t.handshake, dial).await {
             Ok(Ok(s)) => s,
@@ -1127,7 +1157,8 @@ impl ConnectionHandler {
         let _ = server.set_nodelay(true);
         // The name may resolve differently here than where `$network` was judged: judge the
         // address actually connected.
-        if let Ok(peer) = server.peer_addr() {
+        // (A `$network`-bypassed target was judged on the dialled address above.)
+        if let Some(peer) = server.peer_addr().ok().filter(|_| !target.via_network) {
             if let Some(hit) = self
                 .network_check(&target.host, target.port, Some(peer.ip()))
                 .await

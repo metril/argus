@@ -170,11 +170,18 @@ impl Default for BuildOptions {
 }
 
 /// Rules that run code in pages or rewrite content arbitrarily; honoured only from trusted
-/// sources (uBO "trusted-only" modifiers). Exceptions never need trust: they only disable.
+/// sources (uBO "trusted-only" modifiers). Exceptions never need trust, except `@@$network`
+/// (it switches decryption off).
 fn needs_trust(r: &ParsedRule) -> bool {
     // `$permissions` is honoured from any list only while it can merely restrict.
     if let Action::Permissions(v) = &r.action {
         return !r.exception && !crate::permissions::is_restrictive(v);
+    }
+    // An exception that turns decryption off for an endpoint (`@@...$network`) takes every
+    // engine block, the user's `$important` rules, switches, scriptlets and the bridge off for it:
+    // the same reach as a bypass list, so only a trusted list may carry one (blocks are fine).
+    if r.exception && matches!(r.action, Action::Network(_)) {
+        return true;
     }
     // Scriptlets are gated where they are resolved, by the resource's own trust requirement
     // (the rule's `trusted` flag travels with the injection); never by name, aliases exist.
@@ -206,6 +213,23 @@ pub const IP_BLIND_WHY: &str = "ipaddress cannot be enforced while an upstream p
 
 /// Why `$network` rules cannot be judged while an upstream proxy carries the traffic.
 pub const NETWORK_BLIND_WHY: &str = "network cannot be enforced while an upstream proxy is configured: the remote endpoint's address is unknown to Argus (the proxy resolves and connects)";
+
+/// Why `top=`, `requestheader=` and `$network` rules written in a profile's own rules do nothing:
+/// the extended-rule index is built from the lists (and the default profile's custom rules, which
+/// join them) alone; a profile's own rules run as a small overlay engine that the index does not
+/// see, apart from its `$genericblock` exceptions.
+pub const OWN_RULES_BLIND_WHY: &str = "top=, requestheader= and $network are applied from lists and the default profile's custom rules only; a profile's own rules do not carry them yet";
+
+/// `Some(why)` when `rule`, written in a profile's own rules, uses a request-context feature
+/// (`top=`, `requestheader=`, `$network`) that only the lists' index evaluates: it parses, but
+/// nothing would act on it. See [`OWN_RULES_BLIND_WHY`].
+pub fn own_rule_not_enforced(rule: &crate::ExtRule) -> Option<&'static str> {
+    let p = parse_rule(rule).ok()?;
+    let top = p.net.as_ref().is_some_and(|n| !n.top.is_unrestricted());
+    let request_header = matches!(&p.action, Action::Header(h) if h.request)
+        || (p.exception && is_header_exception(&p) && p.stage & crate::parse::STAGE_REQ != 0);
+    (top || request_header || matches!(p.action, Action::Network(_))).then_some(OWN_RULES_BLIND_WHY)
+}
 
 static ORIGIN_IP_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1158,7 +1182,18 @@ impl ExtIndex {
     }
 
     /// Positive rules in `ids` covered by `mask` and not disabled by an exception in `ids`.
-    fn survivors(&self, ids: &[u32], mask: u32) -> Vec<u32> {
+    ///
+    /// `hdrs`: the headers of the stage being judged (the request's for `$requestheader`, the
+    /// response's for `$header`) and the request's budget. A uBO `@@...$header=` exception then
+    /// cancels a header rule when the exception's own condition holds on them, whatever the
+    /// rule's value (uBO `matchHeaders`: the allow-realm `FilterOnHeaders` filters are run on
+    /// the same header list as the block ones); an AdGuard one pairs by value text.
+    fn survivors(
+        &self,
+        ids: &[u32],
+        mask: u32,
+        hdrs: Option<(&[(&str, &str)], &Ctx<'_>)>,
+    ) -> Vec<u32> {
         // Exceptions are few: collect them once and test each positive only against those.
         let n_exc = ids
             .iter()
@@ -1179,7 +1214,12 @@ impl ExtIndex {
             let t = r.target_mask();
             let off = excs.iter().any(|e| {
                 e.target_mask() & t != 0
-                    && (e.value.is_empty() || same_value(e, r))
+                    && match (&e.exc_header, hdrs) {
+                        (Some(h), Some((headers, ctx))) => {
+                            h.matches_with(headers, &mut crate::re::lock(ctx.budget()))
+                        }
+                        _ => e.value.is_empty() || same_value(e, r),
+                    }
                     && (!r.important || e.important)
             });
             if !off {
@@ -1254,6 +1294,7 @@ impl ExtIndex {
                 | target::REMOVEPARAM
                 | target::REDIRECT
                 | target::HEADER,
+            Some((req.headers, &ctx)),
         );
         let mut cur: Cow<'_, str> = Cow::Borrowed(req.url);
         // `$removeparam` first (so `$urltransform` sees the cleaned URL); all rules in one pass.
@@ -1388,7 +1429,7 @@ impl ExtIndex {
         let own = std::cell::OnceCell::new();
         let ctx = Ctx::new(req, &own)?;
         let ids = self.net_ids(&self.req, &ctx);
-        self.survivors(&ids, target::URLSKIP)
+        self.survivors(&ids, target::URLSKIP, None)
             .into_iter()
             .find_map(|id| match &self.rules[id as usize].action {
                 Action::UrlSkip(u) if !blocked || u.allow_blocked => {
@@ -1408,10 +1449,12 @@ impl ExtIndex {
         let mut ctx = Ctx::new(req, &own)?;
         ctx.ip = Some(ip);
         let ids = self.net_ids(&self.req, &ctx);
-        self.survivors(&ids, target::BLOCK).into_iter().find(|&i| {
-            let r = &self.rules[i as usize];
-            matches!(r.action, Action::Block) && r.net.as_ref().is_some_and(|n| n.ip.is_some())
-        })
+        self.survivors(&ids, target::BLOCK, None)
+            .into_iter()
+            .find(|&i| {
+                let r = &self.rules[i as usize];
+                matches!(r.action, Action::Block) && r.net.as_ref().is_some_and(|n| n.ip.is_some())
+            })
     }
 
     /// `$cname` verdict for a request whose host CNAME-resolves to `cname_host`: the pattern is
@@ -1438,7 +1481,7 @@ impl ExtIndex {
             let r = &self.rules[i as usize];
             r.exception && r.value.is_empty() && r.target_mask() & target::BLOCK != 0
         });
-        out.block = self.survivors(&ids, target::BLOCK).into_iter().next();
+        out.block = self.survivors(&ids, target::BLOCK, None).into_iter().next();
         out
     }
 
@@ -1573,7 +1616,7 @@ impl ExtIndex {
             return plan;
         }
         let mime = mime_raw.to_ascii_lowercase();
-        let mut live = self.survivors(&ids, target::ALL);
+        let mut live = self.survivors(&ids, target::ALL, Some((resp.headers, &ctx)));
         if plan.disabled & target::GENERICHIDE != 0 {
             live.retain(|&i| !self.rules[i as usize].is_generic_cosmetic());
         }

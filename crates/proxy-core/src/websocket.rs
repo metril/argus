@@ -455,7 +455,7 @@ pub async fn proxy_upgrade(
     let verdict = if bypass_full {
         Default::default()
     } else {
-        ctx.judge_upgrade(rctx, &check_url, &origin, "websocket")
+        ctx.judge_upgrade(rctx, &check_url, &origin, "websocket", req.headers())
             .await
     };
     if verdict.blocked {

@@ -257,6 +257,16 @@ fn endpoint_ip(env: &TestEnv) -> &'static str {
     }
 }
 
+/// A subject covering the address a connection is judged on and the one it is dialled to. They
+/// are one in production; the harness dials every name to the local origin, so a transparent
+/// connection (judged on its original destination) differs and the rule names both.
+fn endpoint_both(env: &TestEnv) -> &'static str {
+    match env.mode {
+        EntryMode::Explicit => "127.0.0.1",
+        EntryMode::Transparent => r"/^(203\.0\.113\.7|127\.0\.0\.1):\d+$/",
+    }
+}
+
 e2e_test!(
     network_blocks_the_connection_to_an_address,
     rules = Vec::<&str>::new(),
@@ -326,7 +336,7 @@ e2e_test!(
     |env| {
         rules_now(
             &env,
-            &format!("||secret.test^\n@@{}$network", endpoint_ip(&env)),
+            &format!("||secret.test^\n@@{}$network", endpoint_both(&env)),
         );
         env.origin.route("/p", MockResponse::ok("direct"));
         let resp = origin_only_client(&env)
@@ -348,10 +358,31 @@ e2e_test!(
 );
 
 e2e_test!(
+    only_a_trusted_list_may_turn_decryption_off_with_a_network_exception,
+    rules = Vec::<&str>::new(),
+    |env| {
+        env.origin.route("/p", MockResponse::ok("direct"));
+        let text = "||secret.test^\n@@/.*/$network\n";
+        // An untrusted list: the exception is dropped, the host is still decrypted and blocked.
+        e2e::install_rules_text(&env.proxy.engine, text.into(), false);
+        let c = env.client();
+        assert!(blocked(&env, &c, "secret.test", "/p", None, "document").await);
+        assert!(env.proxy.mitm.as_ref().unwrap().generation_count() > 0);
+        // The same list, trusted: the endpoint is tunnelled undecrypted.
+        e2e::install_rules_text(&env.proxy.engine, text.into(), true);
+        let r = origin_only_client(&env)
+            .get(&env.origin.https_url("secret.test", "/p"))
+            .await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.text().await.unwrap(), "direct");
+    }
+);
+
+e2e_test!(
     a_network_exception_beats_a_block_unless_the_block_is_important,
     rules = Vec::<&str>::new(),
     |env| {
-        let ip = endpoint_ip(&env);
+        let ip = endpoint_both(&env);
         env.origin.route("/p", MockResponse::ok("direct"));
         rules_now(&env, &format!("{ip}$network\n@@{ip}$network"));
         let r = origin_only_client(&env)
@@ -363,6 +394,32 @@ e2e_test!(
         assert!(fetch(&env, &c, "x.test", "/p", None, "document")
             .await
             .is_err());
+    }
+);
+
+e2e_test!(
+    a_bypass_is_judged_on_the_address_dialled_not_the_one_resolved_before,
+    rules = Vec::<&str>::new(),
+    |env| {
+        env.origin.route("/p", MockResponse::ok("direct"));
+        // The exception covers the address the connection was judged on at the entry, not the
+        // one dialled (the harness dials the local origin): the tunnel must not stay up
+        // undecrypted, and nothing may reach the origin.
+        rules_now(&env, "@@203.0.113.7$network");
+        let host = match env.mode {
+            EntryMode::Explicit => "203.0.113.7",
+            EntryMode::Transparent => "x.test",
+        };
+        let r = origin_only_client(&env)
+            .try_get(&env.origin.https_url(host, "/p"))
+            .await;
+        assert!(r.is_err(), "refused, not tunnelled");
+        assert!(env.origin.requests_for("/p").is_empty());
+        let events = env.proxy.engine.recent_requests(20);
+        assert!(
+            !events.iter().any(|e| e.action == EventAction::Passthrough),
+            "{events:?}"
+        );
     }
 );
 
@@ -393,7 +450,10 @@ e2e_test!(
         assert!(get("other.test").await.is_err());
         assert!(env.origin.requests_for("/p").is_empty());
         // The exception forwards it unfiltered, whatever the host rule says.
-        rules_now(&env, &format!("||plain.test^\n@@{ip}$network"));
+        rules_now(
+            &env,
+            &format!("||plain.test^\n@@{}$network", endpoint_both(&env)),
+        );
         let r = get("plain.test").await.unwrap();
         assert_eq!(r.text().await.unwrap(), "plain");
     }
@@ -416,5 +476,68 @@ e2e_test!(
         assert_eq!(ok.text().await.unwrap(), "hi");
         // filtering still happens (decrypted, so the host rule applies)
         assert!(blocked(&env, &c, "blk.test", "/p", None, "document").await);
+    }
+);
+
+// ---- WebSocket handshakes ----------------------------------------------------------------------
+
+/// A WebSocket handshake to `host` through the proxy, with extra request headers. `Ok` carries the
+/// status the origin answered (101); `Err` a refused one (the proxy blocked it).
+async fn ws_handshake(env: &TestEnv, host: &str, headers: &[(&str, &str)]) -> Result<u16, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let tcp = tokio::net::TcpStream::connect(env.proxy.entry_addr())
+        .await
+        .unwrap();
+    let mut req = format!("ws://{host}:{}/ws", env.origin.http_port())
+        .into_client_request()
+        .unwrap();
+    for (n, v) in headers {
+        req.headers_mut().insert(
+            hyper::header::HeaderName::from_bytes(n.as_bytes()).unwrap(),
+            v.parse().unwrap(),
+        );
+    }
+    match tokio_tungstenite::client_async(req, tcp).await {
+        Ok((mut ws, r)) => {
+            let _ = ws.close(None).await;
+            Ok(r.status().as_u16())
+        }
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+e2e_test!(
+    top_and_requestheader_judge_a_websocket_handshake,
+    rules = [
+        "||wst.test^$websocket,top=top.test",
+        "||wsh.test^$websocket,requestheader=x-flag:yes",
+    ],
+    |env| {
+        // `top=`: the page that opened the socket (its Origin) is the top page here.
+        assert!(
+            ws_handshake(&env, "wst.test", &[("origin", "http://top.test")])
+                .await
+                .is_err()
+        );
+        assert!(
+            ws_handshake(&env, "wst.test", &[("origin", "http://other.test")])
+                .await
+                .is_ok()
+        );
+        // `requestheader=`: the handshake's own headers.
+        assert!(ws_handshake(&env, "wsh.test", &[("x-flag", "Yes please")])
+            .await
+            .is_err());
+        assert!(ws_handshake(&env, "wsh.test", &[("x-flag", "no")])
+            .await
+            .is_ok());
+        assert!(ws_handshake(&env, "wsh.test", &[]).await.is_ok());
+        // refused handshakes were counted and logged with the extended rule
+        let events = env.proxy.engine.recent_requests(20);
+        assert!(
+            events.iter().any(|e| e.action == EventAction::Blocked
+                && e.rule.as_deref() == Some("||wsh.test^$websocket,requestheader=x-flag:yes")),
+            "{events:?}"
+        );
     }
 );

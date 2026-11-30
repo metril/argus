@@ -363,7 +363,7 @@ Rules the network engine cannot express are handed to the extended-rule index (`
 built in the same off-thread compile step as the engine, persisted with it (same cache key) and
 swapped in together with it, so a request never pairs one build's engine with another build's
 extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 forward path
-(plain and MITM); WebSocket handshakes see the network engine and the `$ipaddress` / `$network` checks only
+(plain and MITM); WebSocket handshakes see the network engine, the extended blocks (`top=`, `requestheader=` on the handshake's own headers, and the like) and the `$ipaddress` / `$network` checks; `$redirect`, `$removeparam`, `$urltransform`, `$cookie` and `$removeheader` do not apply to them (there is no resource to serve or request to rewrite)
 (Argus never speaks HTTP/3 upstream and strips `Alt-Svc`, so there is no QUIC path).
 
 | Modifier / syntax | Status | Needs a trusted list |
@@ -383,9 +383,9 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 | `$generichide` combined with other options, `$specifichide`, `$elemhide` | enforced (`$generichide` + `$specifichide` hides nothing, as `$elemhide`; none of them switches HTML filtering `##^` off, only `$content` does, as in AdGuard; uBlock Origin agrees: its `elemhide` is `specifichide` plus `generichide`, which only gate its CSS cosmetic filtering) | no |
 | `$genericblock` (AdGuard; uBO does not know it) | enforced: on a page an `@@...$genericblock` exception covers, rules with no permitted `$domain=` (a `~domain`-only rule counts as generic) do not block; `$redirect`, `$csp`, `$removeparam`, `$header`, `$popup` and `@@` rules keep applying, and so do `$important` rules unless the exception is `$important` too, as in AdGuard. A frame's requests are judged by the page that framed it when the proxy saw that navigation (AdGuard uses the tab's top frame). The exception may come from a list, the custom rules or a profile's own rules. See `docs/PROFILES.md` | no |
 | `$header` (blocks a response whose header matches) | enforced. In uBlock Origin lists the value is a case-insensitive substring with `*` / `?` globs, `/re/` or `/re/i`, `~` to negate (absent header: only a negated condition holds); in AdGuard lists the whole value, as its KB says (see "Request context" below) | no |
-| `top=` (uBO: the hostname of the tab's top page; `\|` lists, `~`, `entity.*`, `/regex/`) | enforced: a navigation is its own top page, a request of the top document is judged by its `Referer`, a frame's requests by the page that framed it when the proxy saw that navigation; an unknown top reads as uBO's empty `$topHostname` (positive entries miss, `~` entries pass) | no |
-| `requestheader=` (uBO; same value forms as `$header`) | enforced before the request is sent upstream, on the headers the browser sent; request headers are collected only while such a rule exists | no |
-| `$network` (AdGuard: `IP`, `IP:port`, `[v6]:port`, `/regex/` on `IP:port`; `@@` is "bypass data") | enforced on the connection's real address: a block drops the connection (explicit CONNECT and SOCKS, transparent, plain HTTP and the upstream connect of every decrypted request, WebSocket handshakes included); `@@` tunnels the endpoint without decryption (plain HTTP to it is forwarded unfiltered). Not judged, and shown as not enforced, while an upstream proxy is set | no |
+| `top=` (uBO: the hostname of the tab's top page; `\|` lists, `~`, `entity.*`, `/regex/`) | enforced: a navigation is its own top page, a request of the top document is judged by its `Referer`, a frame's requests by the page that framed it when the proxy saw that navigation; an unknown top reads as uBO's empty `$topHostname` (positive entries miss, `~` entries pass); a WebSocket handshake's page is its `Origin`. Not applied from a profile's own rules (shown as not enforced there) | no |
+| `requestheader=` (uBO; same value forms as `$header`) | enforced before the request is sent upstream, on the headers the browser sent (a WebSocket handshake's too); request headers are collected only while such a rule exists. Not applied from a profile's own rules (shown as not enforced there) | no |
+| `$network` (AdGuard: `IP`, `IP:port`, `[v6]:port`, `/regex/` on `IP:port`; `@@` is "bypass data") | enforced on the connection's real address: a block drops the connection (explicit CONNECT and SOCKS, transparent, plain HTTP and the upstream connect of every decrypted request, WebSocket handshakes included); `@@` tunnels the endpoint without decryption (plain HTTP to it is forwarded unfiltered). Not judged, and shown as not enforced, while an upstream proxy is set. Not applied from a profile's own rules (shown as not enforced there) | `@@` exceptions only: they switch filtering off for the endpoint, so an untrusted list's is dropped (blocks are fine from any list) |
 | HTML filters `##^`, `$$` (`:has-text`, `tag-content`, `min/max-length`) | enforced (`parent-elements` ignored: partial) | no |
 | `#%#` JavaScript | enforced (runs before page scripts, after the boot runtime) | yes |
 | AdGuard scriptlets (all 101 documented, with every alias; AdGuard Scriptlets 2.6.0 bundled) | enforced: the ones uBO also has run uBO's code unless a rule's arguments are ones only AdGuard's code reads as documented, the rest AdGuard's own (`+js(ag:<name>)`); `trusted-*` need a trusted list | yes |
@@ -407,16 +407,29 @@ captures request headers after the request has gone out and blocks the response,
 before it is sent; uBO looks a header up in the response headers and then the request headers for
 both options, Argus uses the response's for `$header` and the request's for `requestheader`; uBO
 tests only the first header of a name, Argus any of them (a `~` condition holds when none matches).
-`@@...$header=` and `@@...$requestheader=` exceptions with the same value cancel both kinds, as do
-exceptions that carry an extended option and no value (`@@||host^$script,method=get`); an
+In uBO lists an `@@...$header=` or `@@...$requestheader=` exception is judged on its own
+condition (`FilterOnHeaders` in the allow realm, run by `matchHeaders` on the same headers as the
+blocks): it cancels any header block of the matching URLs when the response (`$header`) or request
+(`$requestheader`) carries what it asks for, whatever the block's value; a `$header` exception also
+cancels `requestheader` blocks, judged on the request's headers, because the response does not
+exist yet. In AdGuard lists an exception cancels the rule with the same value text. Exceptions that
+carry an extended option and no value (`@@||host^$script,method=get`) cancel both kinds. An
 `$important` block beats a non-`$important` exception. A plain `@@||host^` is held by the network
 engine, which reports an exception only against a block of its own, so it cancels an extended block
 (`$header`, `requestheader` and the other extended blocks alike) only for a request the engine blocks
 too.
+The value glob is translated as uBO's `parseHeaderValue` does: the text is split at `*` / `?` not
+preceded by a backslash, and each part is escaped with `escapeForRegex`, backslash included, so `\*`
+is a backslash and a star.
 A `$network` rule names an address and, optionally, a port (the port must be equal: `:3478` does not
 cover `:34788`); the regex is searched in `IP:port` (an IPv6 address in brackets). A matching
 exception beats a block unless the block is `$important` and the exception is not. `$network` never
-matches a host name; rules that name one are invalid.
+matches a host name; rules that name one are invalid. An `@@` exception turns decryption and filtering
+off for the endpoint, so only a trusted list (or the user's own rules) may carry one. The tunnel is
+judged on the address it dials: Argus resolves the name once more at the tunnel, judges that address,
+and connects to exactly it; when the exception no longer covers it (the name resolves differently
+than at the CONNECT) the connection is refused, never tunnelled unfiltered. A plain HTTP request
+resolves its host once, judges that address, and is sent to it.
 
 **Redirect rules split across the engines.** A `$redirect-rule` the network engine holds is asked
 for when an extended rule blocks the request (the engine cannot see that block), and answers it with

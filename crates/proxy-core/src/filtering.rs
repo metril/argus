@@ -1509,38 +1509,65 @@ impl ProxyContext {
         known: Option<IpAddr>,
         limit: std::time::Duration,
     ) -> Option<NetworkHit> {
+        self.network_verdict_at(rctx, host, port, known, limit)
+            .await
+            .0
+    }
+
+    /// [`Self::network_verdict`], and the address it judged (the one the host resolved to here,
+    /// for a caller that then connects to exactly that address).
+    pub(crate) async fn network_verdict_at(
+        &self,
+        rctx: &RequestCtx,
+        host: &str,
+        port: u16,
+        known: Option<IpAddr>,
+        limit: std::time::Duration,
+    ) -> (Option<NetworkHit>, Option<IpAddr>) {
         let profile = rctx.profile.load();
         if !profile.engine.is_enabled() || !rctx.adblock_on() {
-            return None;
+            return (None, None);
         }
         let generation = profile.engine.generation();
-        let idx = generation
+        let Some(idx) = generation
             .aux::<ext_rules::ExtIndex>()
-            .filter(|i| i.has_network_rules())?;
+            .filter(|i| i.has_network_rules())
+        else {
+            return (None, None);
+        };
         if self.proxy.load().is_some() {
-            return None;
+            return (None, None);
         }
         let ip = match known.or_else(|| host.trim_matches(['[', ']']).parse().ok()) {
             Some(ip) => ip,
             None => {
-                tokio::time::timeout(limit, self.policy.resolve(host, port, self.resolve_all_to))
-                    .await
-                    .ok()?
-                    .ok()?
-                    .ip()
+                match tokio::time::timeout(
+                    limit,
+                    self.policy.resolve(host, port, self.resolve_all_to),
+                )
+                .await
+                {
+                    Ok(Ok(a)) => a.ip(),
+                    _ => return (None, None),
+                }
             }
         };
         let verdict = idx.network_decision(ip, port);
         let id = match verdict {
-            ext_rules::NetworkVerdict::None => return None,
+            ext_rules::NetworkVerdict::None => return (None, Some(ip)),
             ext_rules::NetworkVerdict::Block(i) | ext_rules::NetworkVerdict::Bypass(i) => i,
         };
-        let r = idx.rule(id)?;
-        Some(NetworkHit {
-            block: matches!(verdict, ext_rules::NetworkVerdict::Block(_)),
-            rule: r.raw.clone(),
-            list: (!r.list.is_empty()).then(|| r.list.clone()),
-        })
+        let Some(r) = idx.rule(id) else {
+            return (None, Some(ip));
+        };
+        (
+            Some(NetworkHit {
+                block: matches!(verdict, ext_rules::NetworkVerdict::Block(_)),
+                rule: r.raw.clone(),
+                list: (!r.list.is_empty()).then(|| r.list.clone()),
+            }),
+            Some(ip),
+        )
     }
 
     /// Shared handle to the request timeout in milliseconds (for live settings updates).
@@ -1793,20 +1820,32 @@ impl ProxyContext {
         source_url: &str,
         resource_type: &str,
     ) -> bool {
-        self.judge_upgrade(rctx, url, source_url, resource_type)
-            .await
-            .blocked
+        self.judge_upgrade(
+            rctx,
+            url,
+            source_url,
+            resource_type,
+            &hyper::HeaderMap::new(),
+        )
+        .await
+        .blocked
     }
 
     /// [`Self::should_block_with`] for a request that goes on to a connection of its own (a
     /// WebSocket handshake): besides the verdict, the connect-time `$ipaddress` check to run on
     /// the address the handshake connects to (before any byte is sent), when a rule can apply.
+    ///
+    /// The extended rules that make sense for a handshake judge it too: blocks (including
+    /// `top=` and `$requestheader` ones, on the handshake's own headers). Those that edit or
+    /// replace the request (`$redirect`, `$removeparam`, `$urltransform`, `$cookie`,
+    /// `$removeheader`) are not applied to upgrades.
     pub async fn judge_upgrade(
         &self,
         rctx: &RequestCtx,
         url: &str,
         source_url: &str,
         resource_type: &str,
+        headers: &hyper::HeaderMap,
     ) -> UpgradeVerdict {
         let profile = rctx.profile.load();
         if !(profile.engine.is_enabled() && rctx.adblock_on()) {
@@ -1840,6 +1879,51 @@ impl ProxyContext {
                 None,
             )
             .blocked;
+        // An extended block the network engine cannot hold (`top=`, `$requestheader`, ...).
+        let ext_block = if blocked {
+            None
+        } else {
+            generation
+                .aux::<ext_rules::ExtIndex>()
+                .filter(|i| i.has_request_rules())
+                .and_then(|idx| {
+                    ext::request_decision(
+                        idx,
+                        url,
+                        "GET",
+                        source_url,
+                        RequestType::Websocket,
+                        headers,
+                        ext::DecisionCtx {
+                            engine_exception: excepted,
+                            top: Some(gb.url()).filter(|_| idx.has_top_rules()),
+                            generic_block_off: gb.level(&profile),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .and_then(|d| d.block)
+        };
+        if let Some(id) = ext_block {
+            let host = url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            self.record_ext_block(
+                rctx,
+                &generation,
+                id,
+                "GET",
+                url,
+                &host,
+                RequestType::Websocket,
+                source_url,
+            );
+            return UpgradeVerdict {
+                blocked: true,
+                ip_check: None,
+            };
+        }
         let ip_check = (!blocked)
             .then(|| {
                 ext::IpCheck::arm(
@@ -1902,13 +1986,38 @@ impl ProxyContext {
         rtype: RequestType,
         source: &str,
     ) -> String {
+        self.record_ext_block(
+            rctx,
+            &check.generation,
+            id,
+            method,
+            url,
+            host,
+            rtype,
+            source,
+        )
+    }
+
+    /// Count and log a request an extended rule of `generation`'s index refused. Returns the
+    /// rule's text.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_ext_block(
+        &self,
+        rctx: &RequestCtx,
+        generation: &filter_engine::Generation,
+        id: ext_rules::RuleId,
+        method: &str,
+        url: &str,
+        host: &str,
+        rtype: RequestType,
+        source: &str,
+    ) -> String {
         let profile = rctx.profile.load();
-        let parsed = check
-            .generation
+        let parsed = generation
             .aux::<ext_rules::ExtIndex>()
             .and_then(|i| i.rule(id));
         let rule = parsed.map(|r| r.raw.clone()).unwrap_or_default();
-        debug!("Blocked {url} by extended rule {rule} (connected address)");
+        debug!("Blocked {url} by extended rule {rule}");
         if let Some(sc) = &profile.script_control {
             count_page_block(sc, source);
         }
@@ -2208,16 +2317,22 @@ impl ProxyContext {
         }
         // An `@@...$network` exception covers plain HTTP to its endpoint too (a TLS connection
         // was judged when it was accepted): forwarded as-is, like a `full` bypass. A transparent
-        // connection was judged on its original destination.
-        if !bypass_full
-            && scheme == "http"
-            && !rctx.transparent
-            && self
-                .network_verdict(rctx, &host, port, None, Duration::from_secs(5))
-                .await
-                .is_some_and(|h| !h.block)
-        {
-            bypass_full = true;
+        // connection was judged on its original destination. The name is resolved once, here,
+        // and the request is sent to exactly that address (`pinned`): the address judged is the
+        // address dialled, and no second lookup is made.
+        let mut pinned: Option<IpAddr> = None;
+        if !bypass_full && scheme == "http" && !rctx.transparent {
+            let limit = match self.request_timeout_ms.load(Ordering::Relaxed) {
+                0 => Duration::from_millis(u64::MAX / 4),
+                ms => Duration::from_millis(ms),
+            };
+            let (hit, ip) = self
+                .network_verdict_at(rctx, &host, port, None, limit)
+                .await;
+            if hit.is_some_and(|h| !h.block) {
+                bypass_full = true;
+            }
+            pinned = ip.filter(|_| host.parse::<IpAddr>().is_err());
         }
 
         // Filter decision. The profile guard is dropped before any `.await`.
@@ -2975,7 +3090,11 @@ impl ProxyContext {
         // original authority in `Host`.
         let mut dial_url = url.clone();
         let mut host_override = None;
-        if let (Some(over), Ok(_)) = (self.resolve_all_to, host.parse::<IpAddr>()) {
+        let aim = self
+            .resolve_all_to
+            .filter(|_| host.parse::<IpAddr>().is_ok())
+            .or(pinned);
+        if let Some(over) = aim {
             if let Ok(mut u) = url::Url::parse(&url) {
                 if u.set_ip_host(over).is_ok() {
                     dial_url = u.to_string();

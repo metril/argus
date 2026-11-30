@@ -377,3 +377,149 @@ fn network_rules_are_not_enforced_behind_an_upstream_proxy() {
     assert_eq!(s.1, Some(RuleState::NotEnforced(NETWORK_BLIND_WHY.into())));
     assert_ne!(s.2, Some(RuleState::NotEnforced(NETWORK_BLIND_WHY.into())));
 }
+
+#[test]
+fn a_network_exception_needs_a_trusted_list_but_a_block_does_not() {
+    let mk = |raw: &str, trusted: bool| {
+        let mut r = rule(raw, true);
+        r.trusted = trusted;
+        r
+    };
+    let untrusted = ExtIndex::build(&[
+        mk("@@/.*/$network", false),
+        mk("1.2.3.4$network", false),
+        mk("@@5.6.7.8$network,important", false),
+    ]);
+    assert_eq!(untrusted.state_of(0), Some(&RuleState::DroppedUntrusted));
+    assert_eq!(untrusted.state_of(1), Some(&RuleState::Active));
+    assert_eq!(untrusted.state_of(2), Some(&RuleState::DroppedUntrusted));
+    assert!(matches!(
+        untrusted.network_decision(ip("1.2.3.4"), 443),
+        NetworkVerdict::Block(_)
+    ));
+    assert!(matches!(
+        untrusted.network_decision(ip("9.9.9.9"), 443),
+        NetworkVerdict::None
+    ));
+    let trusted = ExtIndex::build(&[mk("@@/.*/$network", true)]);
+    assert_eq!(trusted.state_of(0), Some(&RuleState::Active));
+    assert!(matches!(
+        trusted.network_decision(ip("9.9.9.9"), 443),
+        NetworkVerdict::Bypass(_)
+    ));
+}
+
+// ---- header exceptions: uBO judges the exception's own condition -------------------------------
+
+fn resp_blocked(i: &ExtIndex, headers: &[(&str, &str)]) -> bool {
+    let req = with_headers("https://a.example/s.js", &[]);
+    i.response_plan(
+        &req,
+        &ResponseInfo {
+            status: 200,
+            headers,
+        },
+    )
+    .block
+    .is_some()
+}
+
+#[test]
+fn a_ubo_header_exception_is_judged_on_its_own_condition() {
+    // uBO `matchHeaders`: the exception is a `FilterOnHeaders` of its own, run on the same header
+    // list; whatever the block's value says. Here the block asks for `x-a` and the exception for
+    // `x-b`: it holds when the response carries `x-b`, and not otherwise.
+    let rules = ["||a.example^$header=x-a", "@@||a.example^$header=x-b"];
+    let i = idx(&rules);
+    assert!(resp_blocked(&i, &[("x-a", "1")]), "no x-b: not cancelled");
+    assert!(!resp_blocked(&i, &[("x-a", "1"), ("x-b", "2")]));
+    // the exception's value dialect applies (substring, glob, negation)
+    let i = idx(&[
+        "||a.example^$header=x-a",
+        "@@||a.example^$header=server:NGINX*",
+    ]);
+    assert!(!resp_blocked(&i, &[("x-a", "1"), ("server", "nginx/1.2")]));
+    assert!(resp_blocked(&i, &[("x-a", "1"), ("server", "apache")]));
+    let i = idx(&["||a.example^$header=x-a", "@@||a.example^$header=x-b:~1"]);
+    assert!(!resp_blocked(&i, &[("x-a", "1")]), "absent header: ~ holds");
+    assert!(resp_blocked(&i, &[("x-a", "1"), ("x-b", "1")]));
+    // AdGuard lists keep their pairing: an exception cancels the rule it names
+    let i = ag_idx(&rules);
+    assert!(resp_blocked(&i, &[("x-a", "1"), ("x-b", "2")]));
+    let i = ag_idx(&["||a.example^$header=x-a", "@@||a.example^$header=x-a"]);
+    assert!(!resp_blocked(&i, &[("x-a", "1")]));
+}
+
+#[test]
+fn a_ubo_requestheader_exception_is_judged_on_the_request_headers() {
+    let block = "||a.example^$requestheader=x-a";
+    let i = idx(&[block, "@@||a.example^$requestheader=x-b"]);
+    assert!(blocked(
+        &i,
+        &with_headers("https://a.example/s.js", &[("x-a", "1")])
+    ));
+    assert!(!blocked(
+        &i,
+        &with_headers("https://a.example/s.js", &[("x-a", "1"), ("x-b", "2")])
+    ));
+}
+
+#[test]
+fn ubo_globs_treat_a_backslash_before_a_wildcard_like_parse_header_value() {
+    // Expected values come from running uBO's `parseHeaderValue` (static-filtering-parser.js:
+    // the split is `/(?<!\\)[*?]/g` on the raw text, every part goes through `escapeForRegex`,
+    // `\` included) on each header value: a wildcard right after a backslash is literal, the
+    // backslash is literal too, and so is a wildcard after two (the lookbehind sees one).
+    let cases: &[(&str, &[(&str, bool)])] = &[
+        (
+            r"a\*b",
+            &[
+                (r"a\*b", true),
+                ("a*b", false),
+                (r"a\xxb", false),
+                (r"xa\*by", true),
+            ],
+        ),
+        (
+            r"a\?b",
+            &[
+                (r"a\?b", true),
+                ("a?b", false),
+                (r"a\b", false),
+                (r"a\xb", false),
+            ],
+        ),
+        (
+            r"a\\*b",
+            &[
+                (r"a\\b", false),
+                (r"a\\xxb", false),
+                (r"a\*b", false),
+                (r"a\b", false),
+            ],
+        ),
+        ("*a", &[("a", true), ("xxa", true), ("b", false)]),
+        (r"\*", &[(r"\*", true), ("*", false), (r"\", false)]),
+        (
+            r"a*\*",
+            &[
+                (r"a\*", true),
+                (r"axx\*", true),
+                ("a*", false),
+                ("axx*", false),
+            ],
+        ),
+        (r"\a*b", &[(r"\ab", true), (r"\axxb", true), ("ab", false)]),
+        ("É*", &[("é1", true), ("É1", true)]),
+        ("É", &[("é1", true), ("É1", true)]),
+    ];
+    for (val, headers) in cases {
+        for (h, want) in *headers {
+            assert_eq!(
+                hm(&format!("x:{val}"), false, &[("x", h)]),
+                *want,
+                "x:{val} on {h:?}"
+            );
+        }
+    }
+}

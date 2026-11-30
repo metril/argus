@@ -144,7 +144,9 @@ fn glob_to_regex(s: &str) -> String {
         }
         o
     };
-    // uBO's `(?<!\\)[*?]`: a wildcard preceded by a backslash is not one.
+    // uBO `parseHeaderValue` (static-filtering-parser.js): split at `(?<!\\)[*?]` on the raw text,
+    // then `escapeForRegex` (backslash included) on every part: a wildcard right after a
+    // backslash is literal.
     let (mut out, mut beg, b) = (String::new(), 0, s.as_bytes());
     for (i, &c) in b.iter().enumerate() {
         if matches!(c, b'*' | b'?') && (i == 0 || b[i - 1] != b'\\') {
@@ -212,7 +214,9 @@ impl HeaderMatch {
                     JsRegex::new(re, JsFlags::new(1 << 20).icase(fl))
                         .map_err(|e| format!("unsupported regex: {e}"))?,
                 )
-            } else if x.contains(['*', '?']) {
+            } else if x.contains(['*', '?']) || !x.is_ascii() {
+                // (A non-ASCII plain value goes through the regex too: JavaScript's `i` flag
+                // folds more than ASCII case.)
                 HeaderCond::Regex(
                     JsRegex::new(&glob_to_regex(x), JsFlags::new(1 << 20).icase(true))
                         .map_err(|e| format!("unsupported regex: {e}"))?,
@@ -681,6 +685,10 @@ pub struct ParsedRule {
     pub(crate) dom: Option<DomainSet>,
     /// AdGuard `[$path=…]` / `[$domain=…]` prefix conditions of cosmetic rules (ANDed with `dom`).
     pub(crate) loc: Option<Location>,
+    /// uBO: the header condition of an `@@...$header=` / `$requestheader=` exception, judged on
+    /// the headers of the request or response it is paired with (see `ExtIndex::survivors`).
+    /// `None` for every other rule and for AdGuard's, whose exception pairs by value text.
+    pub(crate) exc_header: Option<HeaderMatch>,
 }
 
 impl ParsedRule {
@@ -836,6 +844,19 @@ pub fn parse_rule(r: &ExtRule) -> Result<ParsedRule, RuleError> {
             _ => {}
         }
     }
+    // uBO evaluates an exception's own header condition (`FilterOnHeaders` in the allow realm,
+    // `matchHeaders`), not the text of the block it pairs with. A `$requestheader` exception is
+    // the one that also joins the response stage.
+    if !r.adguard
+        && rule.exception
+        && !rule.value.is_empty()
+        && matches!(rule.action, Action::Disable { mask } if mask == target::HEADER)
+    {
+        if let Ok(mut h) = HeaderMatch::parse_dialect(&rule.value, false) {
+            h.request = rule.stage & STAGE_REQ != 0;
+            rule.exc_header = Some(h);
+        }
+    }
     rule.src_kind = r.kind;
     rule.list = r.list.clone();
     rule.trusted = r.trusted;
@@ -861,6 +882,7 @@ fn blank(raw: &str, action: Action, exception: bool) -> ParsedRule {
         net: None,
         dom: None,
         loc: None,
+        exc_header: None,
     }
 }
 

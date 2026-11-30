@@ -70,9 +70,12 @@ connections at their next request.
 
 ## Rule limits
 
-A profile's own rules support network, cosmetic and exception rules. Rules that rewrite pages or
-responses (`$replace`, `$urltransform`, `#%#` scripts, snippets) are not applied from a profile's
-rules; keep those in the global lists or rules.
+A profile's own rules support network, cosmetic and exception rules, and `$genericblock`
+exceptions. Rules that rewrite pages or responses (`$replace`, `$urltransform`, `#%#` scripts,
+snippets) are not applied from a profile's rules; keep those in the global lists or rules. The same
+holds for the request-context rules `top=`, `requestheader=` and `$network` (the extended-rule index
+is built from the lists and the default profile's custom rules, and a profile's own rules run as an
+overlay engine it does not see): the rule viewer shows them as not enforced.
 
 ## Per-site "ad blocking off" from the panel
 

@@ -46,7 +46,10 @@
 //!   destination, on the address a tunnel dialled, and through the same connect gate as
 //!   `$ipaddress` for every upstream connection of a decrypted or plain request and WebSocket
 //!   handshake. An `@@` exception ("bypass data") tunnels the connection without decrypting it
-//!   (plain HTTP to it is forwarded unfiltered like a `full` bypass). With an upstream proxy set
+//!   (plain HTTP to it is forwarded unfiltered like a `full` bypass); only a trusted list may
+//!   carry one. The tunnel resolves the name, judges that address and dials exactly it (an
+//!   address the exception does not cover is refused); plain HTTP resolves once, judges, and is
+//!   sent to that address. With an upstream proxy set
 //!   the endpoint is the proxy's, so nothing is judged and the rules report `not_enforced`.
 //! * `top=` (uBO): the rule sees the tab's top page: a navigation is its own, a request of the top
 //!   document is judged by its `Referer`, a frame's requests by the page that framed it (the
@@ -55,7 +58,13 @@
 //!   `$topHostname`.
 //! * `requestheader=` (uBO): judged on the browser's request headers before the request goes
 //!   upstream; the headers are collected only while such a rule (or `$cookie`, request
-//!   `$removeheader`) exists.
+//!   `$removeheader`) exists. WebSocket handshakes are judged by the extended blocks (`top=` by
+//!   the `Origin`, `requestheader=` by the handshake's headers); `$redirect`, `$removeparam`,
+//!   `$urltransform`, `$cookie` and request `$removeheader` do not apply to them.
+//! * A profile's own rules (the overlay) carry none of `top=`, `requestheader=` or `$network`:
+//!   the index is built from the lists and the default profile's custom rules, and the overlay
+//!   holds only its `$genericblock` exceptions (`index_overlay_genericblock`). The rule viewer
+//!   reports them as not enforced (`ext_rules::own_rule_not_enforced`).
 //! * `$cname`: judged on the canonical name the resolver already returned for the dial (no extra
 //!   lookup), only while CNAME uncloaking is on; `@@...$cname` exempts the request even from the
 //!   network engine's block of the uncloaked name.
