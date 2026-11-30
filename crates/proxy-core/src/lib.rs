@@ -29,6 +29,7 @@ pub mod gm;
 pub mod http2;
 pub mod inject;
 pub mod internal;
+pub mod large_media;
 pub mod listener_flags;
 pub mod load_manager;
 pub mod memory_monitor;

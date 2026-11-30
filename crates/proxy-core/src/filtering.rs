@@ -1566,6 +1566,63 @@ impl ProxyContext {
         block_outcome(mode, rtype, &verdict, url).into_result()
     }
 
+    /// Answer an image or media request `no-large-media` holds back (its headers say it is large):
+    /// logged and counted like a switch block, with the switch's `name: scope true` as the rule.
+    fn large_media_block(
+        &self,
+        rctx: &RequestCtx,
+        method: &str,
+        url: &str,
+        source: &str,
+        rtype: RequestType,
+        rule: &str,
+    ) -> Response<ProxyBody> {
+        debug!("Held back {url} ({}) by {rule}", rtype.as_str());
+        let profile = rctx.profile.load();
+        profile.engine.record_verdict_meta(
+            filter_engine::MatchResult::blocked(rule.to_string()),
+            url,
+            source,
+            rtype.as_str(),
+            &profile.label,
+            method,
+            event_mode(rctx),
+            Some(filter_engine::EventOutcome::Synthetic),
+            rctx.ext,
+        );
+        if let Some(sc) = &profile.script_control {
+            count_page_block(sc, source);
+        }
+        crate::redirect::large_media_response()
+    }
+
+    /// A body of unknown length reached the threshold and was cut off: the request is logged as
+    /// held back by the switch (its headers were already sent), like [`Self::large_media_block`].
+    fn record_large_media_cut(
+        rctx: &RequestCtx,
+        method: &str,
+        url: &str,
+        source: &str,
+        rtype: RequestType,
+        rule: &str,
+    ) {
+        let profile = rctx.profile.load();
+        profile.engine.record_verdict_meta(
+            filter_engine::MatchResult::blocked(rule.to_string()),
+            url,
+            source,
+            rtype.as_str(),
+            &profile.label,
+            method,
+            event_mode(rctx),
+            Some(filter_engine::EventOutcome::Aborted),
+            rctx.ext,
+        );
+        if let Some(sc) = &profile.script_control {
+            count_page_block(sc, source);
+        }
+    }
+
     /// Count and log a request an `$ipaddress` rule refused on its connected address (nothing was
     /// sent). Returns the rule's text.
     #[allow(clippy::too_many_arguments)]
@@ -1907,6 +1964,9 @@ impl ProxyContext {
         let mut sw_on: u8 = 0;
         // The part of `sw_on` that comes from the request URL's own host (`H`).
         let mut sw_own: u8 = 0;
+        // `no-large-media` is on for the page of this image or media request: the response is
+        // judged by its size (see `large_media`). Only set where the switch is on.
+        let mut lm: Option<crate::switches::LargeMedia> = None;
         // The profile has a switch table (some switch is on) and Argus is on for this request:
         // documents are never fresh, and never stored under `no-scripting`. A profile without a
         // table is served exactly as without the feature.
@@ -1951,6 +2011,9 @@ impl ProxyContext {
                 // a switch on that can affect this request.
                 if sw_gate {
                     use common::switches::{bits, Switch};
+                    if !is_head {
+                        lm = crate::switches::large_media(&profile, rtype, source);
+                    }
                     // The pop-up's own document, reported by the extension as opened by a page
                     // whose site has `no-popups`: blocked like a closed pop-up (never a clicked
                     // link, which the extension does not report).
@@ -2880,6 +2943,42 @@ impl ProxyContext {
         let status = resp.status();
         // A bot-protection challenge document: relayed as it came (see `CHALLENGE_MARKERS`).
         let challenge = is_challenge_response(rtype, status, resp.headers());
+        // `no-large-media`: a large image or media response is held back (answered at once), or,
+        // with no length to judge, forwarded and cut off once the threshold is reached.
+        let mut lm_watch: Option<(u64, String)> = None;
+        if let Some(l) = lm
+            .as_ref()
+            .filter(|_| crate::large_media::judged(status, is_head))
+        {
+            let verdict = crate::large_media::verdict(status, resp.headers(), l.kib);
+            let allowed = verdict != crate::large_media::Verdict::Pass
+                && rctx.ext.is_some_and(|session| {
+                    self.internal.gm.ext().large_media_allowed(
+                        session,
+                        &l.page,
+                        &url,
+                        rtype == RequestType::Media,
+                    )
+                });
+            match verdict {
+                crate::large_media::Verdict::Block if !allowed => {
+                    return Ok(self.large_media_block(
+                        rctx,
+                        method.as_str(),
+                        &url,
+                        src_of(&orig_referer, &headers, &url, rtype, page_hint.as_deref()),
+                        rtype,
+                        &l.rule,
+                    ));
+                }
+                crate::large_media::Verdict::Watch(n) if !allowed => {
+                    lm_watch = Some((n, l.rule.clone()));
+                }
+                _ => {}
+            }
+        }
+        // The log line of a watched body waits for how it ends (whole, or cut off).
+        let mut deferred_log: Option<Option<String>> = None;
         if !bypass_full {
             // The certificate of the connection that served this very response.
             let cert_fp = resp.peer_certificate().and_then(|der| {
@@ -2891,18 +2990,22 @@ impl ProxyContext {
                 self.certs.note_seen(&hostport, &rctx.profile.load().label);
                 Some(fp)
             });
-            log_request_rule(
-                cert_fp.as_deref(),
-                rctx,
-                filter_engine::EventAction::Allowed,
-                method.as_str(),
-                &url,
-                src_of(&orig_referer, &headers, &url, rtype, page_hint.as_deref()),
-                rtype,
-                Some(status.as_u16()),
-                None,
-                if challenge { CHALLENGE_NOTE } else { "" },
-            );
+            if lm_watch.is_some() {
+                deferred_log = Some(cert_fp);
+            } else {
+                log_request_rule(
+                    cert_fp.as_deref(),
+                    rctx,
+                    filter_engine::EventAction::Allowed,
+                    method.as_str(),
+                    &url,
+                    src_of(&orig_referer, &headers, &url, rtype, page_hint.as_deref()),
+                    rtype,
+                    Some(status.as_u16()),
+                    None,
+                    if challenge { CHALLENGE_NOTE } else { "" },
+                );
+            }
         }
         // Moved out of the response (the body stream does not need them): no header-map copy.
         let mut resp = resp;
@@ -3629,6 +3732,45 @@ impl ProxyContext {
             // Appended, so the site's own timing entries survive.
             builder = builder.header("server-timing", format!("argus;desc=\"{m}\""));
         }
+        let body = match lm_watch {
+            Some((limit, rule)) => {
+                let (rctx, method, url, rtype) = (rctx.clone(), method.clone(), url.clone(), rtype);
+                let source =
+                    src_of(&orig_referer, &headers, &url, rtype, page_hint.as_deref()).to_string();
+                let code = status.as_u16();
+                let cert_fp = deferred_log.take().flatten();
+                crate::large_media::cut_off(
+                    body,
+                    limit,
+                    Box::new(move |cut| {
+                        if cut {
+                            Self::record_large_media_cut(
+                                &rctx,
+                                method.as_str(),
+                                &url,
+                                &source,
+                                rtype,
+                                &rule,
+                            );
+                        } else if !bypass_full {
+                            log_request_rule(
+                                cert_fp.as_deref(),
+                                &rctx,
+                                filter_engine::EventAction::Allowed,
+                                method.as_str(),
+                                &url,
+                                &source,
+                                rtype,
+                                Some(code),
+                                None,
+                                "",
+                            );
+                        }
+                    }),
+                )
+            }
+            None => body,
+        };
         let mut response = builder
             .body(body)
             .map_err(|e| Error::Connection(format!("build response: {e}")))?;

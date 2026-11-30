@@ -65,6 +65,46 @@ impl Hit {
     pub fn hosts(&self) -> &[(String, u8)] {
         &self.hosts
     }
+
+    /// What "large media" means in this table (KiB).
+    pub fn large_media_kib(&self) -> u32 {
+        self.table.large_media_kib
+    }
+}
+
+/// `no-large-media` is on for the page of an image or media request: what the response stage needs
+/// to judge the answer.
+pub(crate) struct LargeMedia {
+    /// The switch's log text: `no-large-media: example.com true`.
+    pub rule: String,
+    /// The threshold (KiB).
+    pub kib: u32,
+    /// The page host the switch was evaluated for (the key of the click-to-load allowances).
+    pub page: String,
+}
+
+/// Is `no-large-media` on for the page `source` (the request's page: its `Referer`, or the page
+/// the tracker knows for a stylesheet-initiated or referrer-less request) of an image or media
+/// request? Costs one atomic load on a profile with no switch table, and one AND on a table
+/// without the switch.
+pub(crate) fn large_media(
+    profile: &Profile,
+    rtype: RequestType,
+    source: &str,
+) -> Option<LargeMedia> {
+    if !matches!(rtype, RequestType::Image | RequestType::Media) {
+        return None;
+    }
+    let hit = lookup(profile, bits::LARGE_MEDIA, source, source)?;
+    (hit.on & bits::LARGE_MEDIA != 0).then(|| LargeMedia {
+        rule: hit.rule(Switch::LargeMedia),
+        kib: hit.large_media_kib(),
+        page: hit
+            .hosts()
+            .first()
+            .map(|(h, _)| h.clone())
+            .unwrap_or_default(),
+    })
 }
 
 /// Which switches in `want` are on for the host of `eval_url`, unless Argus is off for
@@ -504,6 +544,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hit.on, bits::SCRIPTING);
+    }
+
+    #[test]
+    fn large_media_is_asked_for_images_and_media_of_a_page_that_has_it_on() {
+        let on = profile("no-large-media: example.com true\nno-popups: * true\n");
+        let src = "https://www.example.com/page";
+        let lm = large_media(&on, RequestType::Image, src).expect("on for the page's site");
+        assert_eq!(lm.rule, "no-large-media: example.com true");
+        assert_eq!(lm.page, "www.example.com");
+        assert_eq!(lm.kib, 50, "uBO's default");
+        assert!(large_media(&on, RequestType::Media, src).is_some());
+        // only images and media are covered
+        for t in [
+            RequestType::Xhr,
+            RequestType::Font,
+            RequestType::Script,
+            RequestType::Document,
+            RequestType::Stylesheet,
+        ] {
+            assert!(large_media(&on, t, src).is_none(), "{t:?}");
+        }
+        // the page decides: another site, or a request with no known page, is not held back
+        assert!(large_media(&on, RequestType::Image, "https://other.test/").is_none());
+        assert!(large_media(&on, RequestType::Image, "").is_none());
+        // an explicit off beats an inherited on
+        let off = profile("no-large-media: * true\nno-large-media: kept.test false\n");
+        assert!(large_media(&off, RequestType::Image, "https://kept.test/").is_none());
+        assert!(large_media(&off, RequestType::Image, "https://x.test/").is_some());
+    }
+
+    #[test]
+    fn large_media_costs_a_profile_without_the_switch_nothing() {
+        let none = Profile::new(0, 0, Arc::new(filter_engine::SharedEngine::new()));
+        let other = profile("no-scripting: * true\nno-popups: a.test true\n");
+        let walks = |p: &Profile| p.switches.as_ref().map_or(0, |c| c.walks());
+        for p in [&none, &other] {
+            for _ in 0..3 {
+                assert!(large_media(p, RequestType::Image, "https://a.test/").is_none());
+                assert!(large_media(p, RequestType::Media, "https://a.test/").is_none());
+            }
+            assert_eq!(
+                walks(p),
+                0,
+                "no table walk for an image on a table without the switch"
+            );
+        }
+        let on = profile("no-large-media: a.test true\n");
+        assert!(large_media(&on, RequestType::Image, "https://a.test/").is_some());
+        assert_eq!(walks(&on), 1);
+        // a request type it does not cover never walks
+        assert!(large_media(&on, RequestType::Xhr, "https://a.test/").is_none());
+        assert_eq!(walks(&on), 1);
     }
 
     /// Cost of the gate per request; run with `--release --ignored --nocapture`.

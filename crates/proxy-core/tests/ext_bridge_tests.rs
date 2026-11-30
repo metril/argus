@@ -1429,16 +1429,123 @@ async fn a_pin_is_reported_only_once_a_connection_is_bound_to_the_session() {
     hub.bound_document(p, "https://a.test/", &profile_slot(5), 0);
     assert_eq!(hub.session_profile(p), (Some(5), ExtProfileHow::Seen));
     // a connection binds: the pin applies from then on, whatever the documents say
-    assert_eq!(hub.bind_pin(p), Some(3));
+    let bp = hub.bind(p).unwrap();
+    assert_eq!(bp.pin, Some(3));
     assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
     hub.bound_document(p, "https://b.test/", &profile_slot(9), 0);
     assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
     // pin 0 is "no pin" on a connection, so it is never reported as one
     let (z, _sid, _rx) = hub.open(restricted_ident("t0", &["0"]));
-    assert_eq!(hub.bind_pin(z), None);
+    let bz = hub.bind(z).unwrap();
+    assert_eq!(bz.pin, None);
     assert_eq!(hub.session_profile(z), (None, ExtProfileHow::Unknown));
     hub.bound_document(z, "https://a.test/", &profile_slot(7), 0);
     assert_eq!(hub.session_profile(z), (Some(7), ExtProfileHow::Seen));
+}
+
+#[tokio::test]
+async fn the_pin_ends_with_the_last_bound_connection() {
+    let f = fx(true);
+    let hub = f.gm.ext();
+    let (p, _sid, _rx) = hub.open(restricted_ident("t3", &["3"]));
+    hub.bound_document(p, "https://a.test/", &profile_slot(5), 0);
+    assert_eq!(hub.bound_connections(p), 0);
+    let a = hub.bind(p).unwrap();
+    let b = hub.bind(p).unwrap();
+    assert_eq!(hub.bound_connections(p), 2);
+    assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
+    // one connection closes: the other still carries the pin
+    drop(a);
+    assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
+    // the last one closes: the browser's traffic is resolved by address again, so nothing is pinned
+    drop(b);
+    assert_eq!(hub.bound_connections(p), 0);
+    assert_eq!(hub.session_profile(p), (Some(5), ExtProfileHow::Seen));
+    // a binding that outlives its session does not panic or count
+    let c = hub.bind(p).unwrap();
+    hub.close(p);
+    drop(c);
+    assert_eq!(hub.bound_connections(p), 0);
+}
+
+async fn ack(rx: &mut tokio::sync::mpsc::Receiver<ExtOut>) -> Option<serde_json::Value> {
+    while let Ok(m) = rx.try_recv() {
+        if let ExtOut::Text(t) = m {
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            if v["t"] == "mediaallowed" {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn large_media_allowances_belong_to_the_session_and_the_page_host() {
+    let f = fx(true);
+    let hub = f.gm.ext();
+    let (s, _sid, mut rx) = hub.open(ident("t"));
+    let (o, _sid2, _rx2) = hub.open(ident("t"));
+    let u = "https://cdn.test/v.mp4";
+    assert!(!hub.large_media_allowed(s, "a.test", u, true));
+    // one click: an ack that says whether a connection is bound, the page's media pass
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":4,"page":"https://A.test:8443/x?q=1#f","all":false}"#,
+    )
+    .await;
+    let a = ack(&mut rx).await.expect("an ack");
+    assert_eq!(
+        (a["id"].clone(), a["bound"].clone()),
+        (4.into(), false.into())
+    );
+    assert!(hub.large_media_allowed(s, "a.test", u, true));
+    assert!(hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+    // not another page, not another session
+    assert!(!hub.large_media_allowed(s, "b.test", u, true));
+    assert!(!hub.large_media_allowed(o, "a.test", u, true));
+    assert!(!hub.large_media_allowed(9999, "a.test", u, true));
+    // "Load all", then the tab leaves the site
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":5,"page":"https://a.test/","all":true}"#,
+    )
+    .await;
+    let _bound = hub.bind(s).unwrap();
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":6,"page":"https://a.test/","all":true}"#,
+    )
+    .await;
+    let mut last = None;
+    while let Some(v) = ack(&mut rx).await {
+        last = Some(v);
+    }
+    assert_eq!(last.unwrap()["bound"], true);
+    hub.on_text(s, r#"{"t":"revokemedia","page":"https://a.test/other"}"#)
+        .await;
+    assert!(!hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+    // what is not an http(s) page, or has no page, changes nothing and gets no ack
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":7,"page":"file:///x","all":true}"#,
+    )
+    .await;
+    hub.on_text(s, r#"{"t":"allowmedia","id":8,"all":true}"#)
+        .await;
+    hub.on_text(s, r#"{"t":"allowmedia","id":9,"page":5,"all":true}"#)
+        .await;
+    assert!(ack(&mut rx).await.is_none());
+    assert!(!hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+    // the end of the session takes the allowances with it
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":10,"page":"https://a.test/","all":true}"#,
+    )
+    .await;
+    assert!(hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+    hub.close(s);
+    assert!(!hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
 }
 
 #[tokio::test]

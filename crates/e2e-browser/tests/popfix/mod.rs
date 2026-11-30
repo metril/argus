@@ -1188,20 +1188,26 @@ async fn popup_until<D: Drv>(d: &mut D, what: &str, expr: &str) {
     until(what, async || d.popup_eval(expr).await == true).await;
 }
 
-const NO_SCRIPTING_SWITCH: &str =
-    "document.querySelector('[data-testid=\"sw-no-scripting\"] button[role=switch]')";
+fn switch_button(kind: &str) -> String {
+    format!("document.querySelector('[data-testid=\"sw-{kind}\"] button[role=switch]')")
+}
 
 /// Open the popup for the tab of case `tag`, flip `no-scripting` in it and wait for the save.
 async fn flip_in_popup<D: Drv>(d: &mut D, tag: &str) {
+    flip_kind_in_popup(d, tag, "no-scripting").await;
+}
+
+/// Open the popup for the tab of case `tag`, flip the switch `kind` in it and wait for the save.
+async fn flip_kind_in_popup<D: Drv>(d: &mut D, tag: &str, kind: &str) {
+    let button = switch_button(kind);
     d.open_popup(&format!("c={tag}")).await;
     popup_until(
         d,
         "the popup's switches to load",
-        &format!("!!{NO_SCRIPTING_SWITCH} && !{NO_SCRIPTING_SWITCH}.disabled"),
+        &format!("!!{button} && !{button}.disabled"),
     )
     .await;
-    d.popup_eval(&format!("({NO_SCRIPTING_SWITCH}.click(), true)"))
-        .await;
+    d.popup_eval(&format!("({button}.click(), true)")).await;
     popup_until(
         d,
         "the switch to be saved",
@@ -1495,5 +1501,209 @@ pub async fn switch_from_popup_past_a_service_worker<D: Drv>(
     cleanup(d, &format!("{tag}_off")).await;
     leave_profile(d, argus, &profile, &token_id).await;
     argus.set_guard_service_workers(true).await;
+    eprintln!("CASE {tag} took {:?}", t0.elapsed());
+}
+
+use e2e_browser::media::{svg_of, wav_of, LM_PAGE};
+
+const LM_OK: &str = "data-st=\"big=ok small=ok v=ok\"";
+const LM_HELD: &str = "data-st=\"big=fail small=ok v=fail\"";
+
+/// Wait for the page's reported state to contain `want`; on a timeout say what it showed instead.
+async fn lm_wait<D: Drv>(d: &mut D, what: &str, needle: &str, want: &str) {
+    for _ in 0..200 {
+        if d.page_has(needle, want).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut seen = vec![];
+    for a in ["ok", "fail"] {
+        for b in ["ok", "fail"] {
+            for c in ["ok", "fail"] {
+                let t = format!("data-st=\"big={a} small={b} v={c}\"");
+                if d.page_has(needle, &t).await {
+                    seen.push(t);
+                }
+            }
+        }
+    }
+    let raw = d
+        .ext_eval(&format!(
+            "const t = (await api.tabs.query(J({{}}))).find(t => (t.url||'').includes({needle:?})); if (!t) return 'no tab'; const r = await api.scripting.executeScript(J({{ target: {{ tabId: t.id }}, func: () => document.body ? document.body.getAttribute('data-st') + ' | ' + document.querySelectorAll('[data-argus-lm]').length + ' buttons' : 'no body' }})); return r[0].result;"
+        ))
+        .await;
+    panic!("timed out waiting for {what}: wanted {want}, the page shows {seen:?} / {raw}");
+}
+
+/// Navigate the tab whose URL contains `needle` to `url`, from the extension (a link-like load in both browsers).
+async fn navigate<D: Drv>(d: &mut D, needle: &str, url: &str) {
+    d.ext_eval(&format!(
+        "const t = (await api.tabs.query(J({{}}))).find(t => (t.url||'').includes({needle:?})); await api.tabs.update(t.id, J({{ url: {url:?}, active: true }})); try {{ await api.windows.update(t.windowId, J({{ focused: true }})); }} catch (e) {{}} return true;"
+    ))
+    .await;
+}
+
+/// `no-large-media`, end to end in the real extension: turned on from the popup, large media is held
+/// back after the reload (the small image loads), the page shows "Click to load" where it was, a click
+/// loads that one element, "Load all on this page" loads the rest and stays on within the site, and
+/// leaving the site takes it back.
+pub async fn large_media_click_to_load<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin) {
+    let tag = "large_media";
+    eprintln!("CASE {tag}");
+    let t0 = std::time::Instant::now();
+    origin.route("/lm", MockResponse::html(LM_PAGE));
+    origin.route(
+        "/big.svg",
+        MockResponse::ok(svg_of(100 * 1024))
+            .header("content-type", "image/svg+xml")
+            .header("cache-control", "no-store"),
+    );
+    origin.route(
+        "/small.svg",
+        MockResponse::ok(svg_of(10 * 1024))
+            .header("content-type", "image/svg+xml")
+            .header("cache-control", "no-store"),
+    );
+    origin.route(
+        "/big.wav",
+        MockResponse::ok(wav_of(100 * 1024))
+            .header("content-type", "audio/wav")
+            .header("cache-control", "no-store"),
+    );
+    origin.route(
+        "/elsewhere",
+        MockResponse::html("<!doctype html><title>elsewhere</title><body>elsewhere</body>"),
+    );
+    let page = |c: &str| origin.https_url("shop.test", &format!("/lm?c={c}"));
+    let (profile, token_id, _) = own_profile(d, argus, "Large media").await;
+
+    // the switch is off: everything loads
+    d.open(&page(tag)).await;
+    lm_wait(d, "everything to load", &format!("c={tag}"), LM_OK).await;
+
+    // turned on in the popup: nothing changes until it closes, then the page reloads (bypassing the
+    // cache) and the large image and the video are held back, the small image loads
+    flip_kind_in_popup(d, tag, "no-large-media").await;
+    d.close_popup().await;
+    lm_wait(
+        d,
+        "the large media to be held back",
+        &format!("c={tag}"),
+        LM_HELD,
+    )
+    .await;
+    until("Click to load on the held-back elements", async || {
+        d.page_has(&format!("c={tag}"), "data-argus-lm").await
+    })
+    .await;
+    // the popup says how many
+    d.open_popup(&format!("c={tag}")).await;
+    let mut shown = Value::Null;
+    for _ in 0..100 {
+        shown = d
+            .popup_eval("document.querySelector('[data-testid=\"lm-count\"]')?.textContent ?? null")
+            .await;
+        if shown == "2 files held back on this page." {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        shown, "2 files held back on this page.",
+        "the popup's count"
+    );
+    d.close_popup().await;
+
+    // a click loads that element (a trusted click on its button), then the other
+    let button = "#argus-lm-overlay button";
+    d.click(&format!("c={tag}"), button).await;
+    lm_wait(
+        d,
+        "the clicked image to load",
+        &format!("c={tag}"),
+        "data-st=\"big=ok small=ok v=fail\"",
+    )
+    .await;
+    d.click(&format!("c={tag}"), button).await;
+    lm_wait(d, "the video to load", &format!("c={tag}"), LM_OK).await;
+
+    // (one click let the page through for 5 seconds: wait for the window to end)
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    // "Load all on this page": a new page of the same site is held back again; one press loads it all
+    let tag2 = "large_media_all";
+    navigate(d, &format!("c={tag}"), &page(tag2)).await;
+    lm_wait(
+        d,
+        "the page to be held back again",
+        &format!("c={tag2}"),
+        LM_HELD,
+    )
+    .await;
+    d.open_popup(&format!("c={tag2}")).await;
+    popup_until(
+        d,
+        "Load all to be offered",
+        "!!document.querySelector('[data-testid=\"lm-all\"]') && !document.querySelector('[data-testid=\"lm-all\"]').disabled",
+    )
+    .await;
+    d.popup_eval("(document.querySelector('[data-testid=\"lm-all\"]').click(), true)")
+        .await;
+    popup_until(
+        d,
+        "Load all to be on",
+        "document.querySelector('[data-testid=\"lm-all-on\"]')?.textContent === 'Large media loads on this page.'",
+    )
+    .await;
+    d.close_popup().await;
+    lm_wait(
+        d,
+        "every held-back element to load",
+        &format!("c={tag2}"),
+        LM_OK,
+    )
+    .await;
+    // and it stays on for the site: another page of it loads everything at once
+    let tag3 = "large_media_same_site";
+    navigate(d, &format!("c={tag2}"), &page(tag3)).await;
+    lm_wait(
+        d,
+        "the same site to load everything",
+        &format!("c={tag3}"),
+        LM_OK,
+    )
+    .await;
+
+    // leaving the site takes it back
+    navigate(
+        d,
+        &format!("c={tag3}"),
+        &origin.https_url("other.test", &format!("/elsewhere?c={tag3}_away")),
+    )
+    .await;
+    until("the other site", async || {
+        d.page_has(&format!("c={tag3}_away"), "elsewhere").await
+    })
+    .await;
+    let tag4 = "large_media_back";
+    navigate(d, &format!("c={tag3}_away"), &page(tag4)).await;
+    lm_wait(
+        d,
+        "large media to be held back again",
+        &format!("c={tag4}"),
+        LM_HELD,
+    )
+    .await;
+
+    // leave nothing behind
+    argus
+        .admin(
+            "DELETE",
+            &format!("/api/v1/my-rules/switches/site/shop.test/no-large-media?profile={profile}"),
+            None,
+        )
+        .await;
+    cleanup(d, "large_media").await;
+    leave_profile(d, argus, &profile, &token_id).await;
     eprintln!("CASE {tag} took {:?}", t0.elapsed());
 }

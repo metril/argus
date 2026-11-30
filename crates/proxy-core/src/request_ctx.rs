@@ -244,6 +244,8 @@ pub struct ConnCtx {
     /// (0: none). Set once, from the CONNECT head or the first plain request.
     ext_session: std::sync::atomic::AtomicU64,
     ext_pin: std::sync::atomic::AtomicU64,
+    /// Keeps the session counted as bound for as long as the connection lives.
+    ext_binding: OnceLock<crate::ext_bridge::Binding>,
     ext_store: OnceLock<Arc<str>>,
     /// Local address the connection was accepted on.
     local_ip: OnceLock<std::net::IpAddr>,
@@ -293,6 +295,7 @@ impl ConnCtx {
             ext_listener: AtomicBool::new(false),
             ext_session: std::sync::atomic::AtomicU64::new(0),
             ext_pin: std::sync::atomic::AtomicU64::new(0),
+            ext_binding: OnceLock::new(),
             ext_store: OnceLock::new(),
             local_ip: OnceLock::new(),
         }
@@ -360,14 +363,26 @@ impl ConnCtx {
 
     /// Bind the connection (once) to extension session `session`, optionally pinning it to
     /// `profile`, and re-resolve. Later calls are ignored: nothing inside a tunnel can rebind.
-    pub fn set_ext(&self, profiles: &Profiles, session: u64, store: &str, profile: Option<u64>) {
+    pub fn set_ext(
+        &self,
+        profiles: &Profiles,
+        session: u64,
+        store: &str,
+        binding: Option<crate::ext_bridge::Binding>,
+    ) {
         let _ = self.ext_store.set(Arc::from(store));
         if self
             .ext_session
             .compare_exchange(0, session, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            self.ext_pin.store(profile.unwrap_or(0), Ordering::Relaxed);
+            self.ext_pin.store(
+                binding.as_ref().and_then(|b| b.pin).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            if let Some(b) = binding {
+                let _ = self.ext_binding.set(b);
+            }
             self.reresolve(profiles, false);
         }
     }

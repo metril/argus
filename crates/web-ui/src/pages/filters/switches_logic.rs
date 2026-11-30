@@ -30,11 +30,6 @@ pub fn describe(k: SwitchKind) -> &'static str {
     }
 }
 
-/// Shown next to a switch that is stored and exported but not applied yet.
-pub fn not_enforced(k: SwitchKind) -> Option<&'static str> {
-    (k == SwitchKind::NoLargeMedia).then_some("(stored, not enforced yet)")
-}
-
 fn order(k: SwitchKind) -> usize {
     KINDS.iter().position(|x| *x == k).unwrap_or(KINDS.len())
 }
@@ -620,11 +615,10 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].3.as_deref(), Some("Close pop-ups is off"));
-        assert_eq!(
-            not_enforced(NoLargeMedia),
-            Some("(stored, not enforced yet)")
-        );
-        assert_eq!(not_enforced(NoScripting), None);
+        // every switch is enforced: nothing says otherwise
+        assert!(KINDS
+            .iter()
+            .all(|k| !describe(*k).to_lowercase().contains("not enforced")));
     }
 
     #[test]

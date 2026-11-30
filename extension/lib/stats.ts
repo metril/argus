@@ -43,7 +43,7 @@ export function classify(headers: { name: string; value?: string }[] | undefined
   const h = headers?.find((x) => x.name.toLowerCase() === 'x-adblock');
   if (!h) return 'allowed';
   switch ((h.value ?? '').toLowerCase()) {
-    case 'blocked': case 'policy': return 'blocked';
+    case 'blocked': case 'policy': case 'large-media': return 'blocked';
     case 'redirected': case 'rewritten': return 'redirected';
     default: return 'other'; // cert-error, destination-refused, unresolved-upstream, ...
   }

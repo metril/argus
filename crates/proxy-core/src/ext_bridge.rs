@@ -267,9 +267,12 @@ struct Session {
     /// Profile id the session's proxy connections are pinned to (token restricted to profiles).
     /// Never `Some(0)`: pin 0 means "no pin" on a connection.
     pinned: Option<u64>,
-    /// A proxy connection (extension listener or SOCKS `ext` credentials) was bound to this
-    /// session, so `pinned` is really applied to the browser's traffic.
-    bound: bool,
+    /// Live proxy connections (extension listener or SOCKS `ext` credentials) bound to this
+    /// session: while there is one, `pinned` is really applied to the browser's traffic.
+    bound: u32,
+    /// What the extension let through for `no-large-media` (see [`crate::large_media`]), by page
+    /// host. Runtime only: never persisted.
+    media: crate::large_media::Allow,
     tx: mpsc::Sender<ExtOut>,
     perms: Perms,
     jobs: HashMap<u32, (mpsc::Sender<JobEvent>, Arc<AtomicBool>)>,
@@ -400,6 +403,16 @@ fn http_url(v: &serde_json::Value, k: &str) -> Option<String> {
     ok.then(|| s.split('#').next().unwrap_or(s).to_string())
 }
 
+/// The page host an `allowmedia` / `revokemedia` names (`page` is the tab's http(s) URL): lower
+/// case, no trailing dot, no port. The same host the switch table is asked about.
+fn media_page_host(v: &serde_json::Value) -> Option<String> {
+    let page = http_url(v, "page")?;
+    let host = filter_engine::RequestMatcher::host_of(&page)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
 fn parse_popcheck(v: &serde_json::Value) -> Option<PopCheck> {
     let id = u32::try_from(v.get("id")?.as_u64()?).ok()?;
     let kind = match v.get("kind")?.as_str()? {
@@ -454,6 +467,23 @@ impl Session {
             ProfileNote::One(id, _) if id == pid => ProfileNote::One(pid, slot.clone()),
             _ => ProfileNote::Many,
         };
+    }
+}
+
+/// A proxy connection bound to an extension session (see [`ExtHub::bind`]). Dropping it (the
+/// connection closed) takes the connection off the session's count.
+pub struct Binding {
+    hub: Weak<ExtHub>,
+    session: u64,
+    /// The profile the session pins its connections to, if any.
+    pub pin: Option<u64>,
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        if let Some(h) = self.hub.upgrade() {
+            h.unbind(self.session);
+        }
     }
 }
 
@@ -826,7 +856,8 @@ impl ExtHub {
                 user: ident.user,
                 profiles,
                 pinned,
-                bound: false,
+                bound: 0,
+                media: crate::large_media::Allow::default(),
                 tx,
                 perms: Perms::default(),
                 jobs: HashMap::new(),
@@ -1167,12 +1198,33 @@ impl ExtHub {
     }
 
     /// A proxy connection is being bound to `session`: records it (the pin is then really applied
-    /// to the browser's traffic) and returns the pin for the connection.
-    pub fn bind_pin(&self, session: u64) -> Option<u64> {
+    /// to the browser's traffic) and returns the binding, which carries the pin for the
+    /// connection. The session counts as bound until every binding is dropped (the connection
+    /// closed).
+    pub fn bind(&self, session: u64) -> Option<Binding> {
         let mut g = self.inner.lock();
         let s = g.sessions.get_mut(&session)?;
-        s.bound = true;
-        s.pinned
+        s.bound += 1;
+        Some(Binding {
+            hub: self.me.clone(),
+            session,
+            pin: s.pinned,
+        })
+    }
+
+    fn unbind(&self, session: u64) {
+        if let Some(s) = self.inner.lock().sessions.get_mut(&session) {
+            s.bound = s.bound.saturating_sub(1);
+        }
+    }
+
+    /// Connections bound to `session` right now.
+    pub fn bound_connections(&self, session: u64) -> u32 {
+        self.inner
+            .lock()
+            .sessions
+            .get(&session)
+            .map_or(0, |s| s.bound)
     }
 
     /// Where the current profile-table epoch is read from (a note from an older epoch is stale).
@@ -1190,8 +1242,8 @@ impl ExtHub {
         let Some(s) = g.sessions.get(&session) else {
             return (None, How::Unknown);
         };
-        // The pin only filters traffic of connections bound to the session.
-        if let (true, Some(p)) = (s.bound, s.pinned) {
+        // The pin only filters traffic of connections bound to the session (while one is open).
+        if let (true, Some(p)) = (s.bound > 0, s.pinned) {
             return (Some(p), How::Pinned);
         }
         let stale = self.epoch_src.get().is_some_and(|f| f() != s.profile_epoch);
@@ -1301,6 +1353,14 @@ impl ExtHub {
                     s.popups.push_back((url, opener, now));
                 }
             }
+            Some("allowmedia") => self.on_allowmedia(id, &v),
+            Some("revokemedia") => {
+                if let Some(host) = media_page_host(&v) {
+                    if let Some(s) = self.inner.lock().sessions.get_mut(&id) {
+                        s.media.revoke(&host);
+                    }
+                }
+            }
             Some("popcheck") => {
                 if let Some(chk) = parse_popcheck(&v) {
                     self.on_popcheck(id, chk);
@@ -1309,6 +1369,38 @@ impl ExtHub {
             Some("popclosed") => self.on_popclosed(id, &v),
             _ => {}
         }
+    }
+
+    /// The extension's click-to-load: let the large images and media of page `page` through (for
+    /// a short window, or with `all` until revoked), then confirm with `mediaallowed`.
+    fn on_allowmedia(&self, id: u64, v: &serde_json::Value) {
+        let Some(host) = media_page_host(v) else {
+            return;
+        };
+        let all = v.get("all").and_then(|a| a.as_bool()).unwrap_or(false);
+        let mut g = self.inner.lock();
+        let Some(s) = g.sessions.get_mut(&id) else {
+            return;
+        };
+        s.media.allow(&host, all, Instant::now());
+        // The reply carries the echoed id and whether any connection of the browser is bound to
+        // the session (an unbound browser is not recognised by the proxy, so nothing is let through).
+        let reply = serde_json::json!({
+            "t": "mediaallowed",
+            "id": v.get("id").cloned().unwrap_or(serde_json::Value::Null),
+            "bound": s.bound > 0,
+        });
+        let _ = s.tx.try_send(ExtOut::Text(reply.to_string()));
+    }
+
+    /// May the large image or media `url`, loaded by a page of host `page`, pass for `session`?
+    /// (The proxy asks only for a response that is large.)
+    pub fn large_media_allowed(&self, session: u64, page: &str, url: &str, media: bool) -> bool {
+        self.inner
+            .lock()
+            .sessions
+            .get_mut(&session)
+            .is_some_and(|s| s.media.allowed(page, url, media, Instant::now()))
     }
 
     /// The opener the extension reported for a document navigation to `url` in this session,

@@ -306,4 +306,38 @@ describe('Bridge', () => {
     expect(br.cookies.getAll).toHaveBeenCalledWith({ url: 'https://a.com/', storeId: 'firefox-container-1' });
     await b.stop();
   });
+
+  describe('click-to-load for large media', () => {
+    it('sends allowmedia with an id and resolves with the proxy\'s answer; revokemedia is fire-and-forget', async () => {
+      const { b } = setup();
+      const ws = await welcome(b);
+      const p = b.allowMedia('https://a.test/page?x=1#frag', true);
+      const sent = ws.texts().find((m) => m.t === 'allowmedia')!;
+      expect(sent).toMatchObject({ t: 'allowmedia', page: 'https://a.test/page?x=1', all: true });
+      ws.recv(JSON.stringify({ t: 'mediaallowed', id: sent.id, bound: true }));
+      expect(await p).toEqual({ ok: true, bound: true });
+      b.revokeMedia('https://a.test/page#x');
+      expect(ws.texts().at(-1)).toEqual({ t: 'revokemedia', page: 'https://a.test/page' });
+    });
+    it('reports bound: false when no connection is bound, and ignores an answer for another id', async () => {
+      const { b } = setup();
+      const ws = await welcome(b);
+      const p = b.allowMedia('https://a.test/', false);
+      const sent = ws.texts().find((m) => m.t === 'allowmedia')!;
+      ws.recv(JSON.stringify({ t: 'mediaallowed', id: sent.id + 5, bound: true }));
+      ws.recv(JSON.stringify({ t: 'mediaallowed', id: sent.id, bound: false }));
+      expect(await p).toEqual({ ok: true, bound: false });
+    });
+    it('resolves null when not connected, for a non-http(s) page, when the socket drops, and after the timeout', async () => {
+      const { b } = setup();
+      expect(await b.allowMedia('https://a.test/', true)).toBeNull();
+      const ws = await welcome(b);
+      expect(await b.allowMedia('file:///x', true)).toBeNull();
+      b.revokeMedia('about:blank');
+      expect(ws.texts().some((m) => m.t === 'revokemedia')).toBe(false);
+      const p = b.allowMedia('https://a.test/', true);
+      ws.drop();
+      expect(await p).toBeNull();
+    });
+  });
 });

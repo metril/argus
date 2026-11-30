@@ -781,6 +781,7 @@ async fn popfix_firefox(group: popfix::Group) {
             popfix::no_scripting_survives_a_reload(&mut d, &argus, &origin).await;
             popfix::switch_from_popup(&mut d, &argus, &origin).await;
             popfix::switch_from_popup_past_a_service_worker(&mut d, &argus, &origin).await;
+            popfix::large_media_click_to_load(&mut d, &argus, &origin).await;
         }
     }
 
