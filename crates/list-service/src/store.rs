@@ -558,7 +558,8 @@ impl ListStore {
             {
                 continue;
             }
-            let Some(r) = self.get_report(&l.id)? else {
+            // A report that cannot be read is skipped: it must not stop the service opening.
+            let Some(r) = self.get_report(&l.id).ok().flatten() else {
                 continue;
             };
             let done = self.update_list(&l.id, |l| {
