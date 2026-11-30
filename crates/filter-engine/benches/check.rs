@@ -155,7 +155,7 @@ fn bench_real(c: &mut Criterion) {
             b.iter(|| {
                 black_box(shared.check_gen_deferred_gb_q(
                     &filter_engine::Query::new(black_box(url), source, ty),
-                    &|_| false,
+                    &|_| None,
                 ))
             })
         });

@@ -152,6 +152,16 @@ pub struct SharedEngine {
 
 /// One installed engine together with data built from the same rules (the extended-rule index),
 /// swapped as a unit: a reader holding a `Generation` never sees a mix of builds.
+/// How far a `$genericblock` exception reaches (AdGuard: an `$important` exception outranks the
+/// `$important` generic blocks too, a plain one does not).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GenericOff {
+    /// Generic blocking rules are left out, except the `$important` ones.
+    Normal,
+    /// Generic blocking rules are left out, `$important` ones included.
+    Important,
+}
+
 pub struct Generation {
     pub engine: Arc<AdblockEngine>,
     /// Companion built from the same build, opaque here (downcast by the owner of the type).
@@ -167,6 +177,8 @@ pub struct Generation {
     /// [`Self::specific_blob`] as an engine, built by the first page a `$genericblock` exception
     /// covers: a profile with no such exception keeps the serialized bytes and never builds it.
     specific: std::sync::OnceLock<Option<Arc<AdblockEngine>>>,
+    /// The thread that built [`Self::specific`] (a diagnostic: tests check it was not a worker).
+    specific_by: std::sync::OnceLock<std::thread::ThreadId>,
     /// Strictly increasing per install; equal ids mean the same build.
     pub id: u64,
 }
@@ -193,13 +205,28 @@ impl Generation {
         !self.specific_blob.is_empty()
     }
 
+    /// The thread that built the second engine, if it is built.
+    #[doc(hidden)]
+    pub fn specific_built_by(&self) -> Option<std::thread::ThreadId> {
+        self.specific_by.get().copied()
+    }
+
+    /// Is the second engine built already? (Else the next page a `$genericblock` exception covers
+    /// builds it: see [`SharedEngine::ensure_specific`].)
+    pub fn specific_ready(&self) -> bool {
+        self.specific.get().is_some()
+    }
+
     /// The engine of the rules that stay in force on a `$genericblock` page (see
     /// [`Self::has_specific`]), built on first use with the loaded resources; `None` when the
     /// blob does not load (logged once): the caller keeps the verdict it has.
     fn specific_engine(&self, resources: &[Resource]) -> Option<&Arc<AdblockEngine>> {
         self.specific
             .get_or_init(|| match try_build_engine(&self.specific_blob, resources) {
-                Ok(e) => Some(e),
+                Ok(e) => {
+                    let _ = self.specific_by.set(std::thread::current().id());
+                    Some(e)
+                }
                 Err(e) => {
                     warn!("The engine for $genericblock pages does not load: {e}");
                     None
@@ -366,6 +393,7 @@ impl SharedEngine {
                 origins: Arc::default(),
                 domains: Arc::new(DomainSet::empty()),
                 specific_blob: Arc::default(),
+                specific_by: std::sync::OnceLock::new(),
                 specific: std::sync::OnceLock::new(),
                 id: 0,
             })),
@@ -430,6 +458,7 @@ impl SharedEngine {
             domains: cur.domains.clone(),
             specific_blob: cur.specific_blob.clone(),
             specific: std::sync::OnceLock::new(),
+            specific_by: std::sync::OnceLock::new(),
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
         info!("Loaded {n} scriptlet/redirect resources");
@@ -683,6 +712,7 @@ impl SharedEngine {
             domains: gen_domains,
             specific_blob: specific,
             specific: std::sync::OnceLock::new(),
+            specific_by: std::sync::OnceLock::new(),
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
         crate::reaper::retire(self.ext_rules.swap(ext));
@@ -781,8 +811,12 @@ impl SharedEngine {
         let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cur = self.engine.load_full();
         let specific = std::sync::OnceLock::new();
+        let specific_by = std::sync::OnceLock::new();
         if let Some(e) = cur.specific.get() {
             let _ = specific.set(e.clone());
+            if let Some(t) = cur.specific_by.get() {
+                let _ = specific_by.set(*t);
+            }
         }
         crate::reaper::retire(self.engine.swap(Arc::new(Generation {
             engine: cur.engine.clone(),
@@ -791,8 +825,15 @@ impl SharedEngine {
             domains: cur.domains.clone(),
             specific_blob: cur.specific_blob.clone(),
             specific,
+            specific_by,
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
+    }
+
+    /// Run `f` on the live generation without taking a reference to it (one atomic load).
+    #[inline]
+    pub fn with_generation<R>(&self, f: impl FnOnce(&Generation) -> R) -> R {
+        f(&self.engine.load())
     }
 
     /// The live generation (engine + companion), one atomic load.
@@ -1031,66 +1072,129 @@ impl SharedEngine {
 
     /// [`Self::check_gen_deferred`] for a [`Query`] shared with other engines.
     pub fn check_gen_deferred_q(&self, q: &Query<'_>) -> (MatchResult, Arc<Generation>) {
-        self.check_gen_deferred_gb_q(q, &|_| false)
+        self.check_gen_deferred_gb_q(q, &|_| None)
     }
 
     /// [`Self::check_gen_deferred_q`] for a page that a `$genericblock` exception may cover.
     /// `page_has_genericblock` is asked (with the generation that judged the request) only when
-    /// the verdict is a block and the build has generic blocking rules to leave out; when it says
-    /// yes the request is judged again without them (see [`Self::generic_off_verdict`]). Every
-    /// other request costs one test of the generation's blob length.
+    /// the verdict is a block and the build has generic blocking rules to leave out; when it
+    /// names a reach the request is judged again without them (see [`Self::generic_off_verdict`]).
+    /// Every other request costs one test of the generation's blob length. The second engine is
+    /// built here, on the calling thread, when nothing warmed it; async callers use
+    /// [`Self::check_gen_deferred_gb_ready_q`] and build it off their worker.
     pub fn check_gen_deferred_gb_q(
         &self,
         q: &Query<'_>,
-        page_has_genericblock: &dyn Fn(&Generation) -> bool,
+        page_has_genericblock: &dyn Fn(&Generation) -> Option<GenericOff>,
     ) -> (MatchResult, Arc<Generation>) {
+        loop {
+            match self.gb_inner(q, page_has_genericblock, true) {
+                Ok(v) => return v,
+                // Not reached (it builds the engine itself); building it and asking again is safe.
+                Err(g) => self.ensure_specific(&g),
+            }
+        }
+    }
+
+    /// [`Self::check_gen_deferred_gb_q`] that never builds the second engine: when the page needs
+    /// it and it is not built yet, the generation that needs it comes back as the error, to be
+    /// built off the caller's worker with [`Self::ensure_specific`] before asking again.
+    pub fn check_gen_deferred_gb_ready_q(
+        &self,
+        q: &Query<'_>,
+        page_has_genericblock: &dyn Fn(&Generation) -> Option<GenericOff>,
+    ) -> Result<(MatchResult, Arc<Generation>), Arc<Generation>> {
+        self.gb_inner(q, page_has_genericblock, false)
+    }
+
+    fn gb_inner(
+        &self,
+        q: &Query<'_>,
+        page_has_genericblock: &dyn Fn(&Generation) -> Option<GenericOff>,
+        build: bool,
+    ) -> Result<(MatchResult, Arc<Generation>), Arc<Generation>> {
         loop {
             let guard = self.engine.load();
             let r = if self.enabled.load(Ordering::Relaxed) {
                 let r = self.decide_q(&guard.engine, q);
-                let r = if r.blocked && guard.has_specific() && page_has_genericblock(&guard) {
-                    self.generic_off_verdict(&guard, r, q)
+                let level = if r.blocked && guard.has_specific() {
+                    page_has_genericblock(&guard)
                 } else {
-                    r
+                    None
+                };
+                let r = match level {
+                    Some(level) => match self.generic_off_verdict(&guard, r, q, level, build) {
+                        Some(r) => r,
+                        None => return Err(arc_swap::Guard::into_inner(guard)),
+                    },
+                    None => r,
                 };
                 Self::attributed(&guard, r)
             } else {
                 MatchResult::allowed()
             };
             if self.engine.load().id == guard.id {
-                return (r, arc_swap::Guard::into_inner(guard));
+                return Ok((r, arc_swap::Guard::into_inner(guard)));
             }
         }
     }
 
-    /// The verdict `first` (a block) becomes on a page covered by a `$genericblock` exception:
-    /// AdGuard drops the generic blocking rules from the request's basic-rule slot and nothing
-    /// else, so the request is judged again by the build's engine without them. That engine keeps
-    /// every exception, `$badfilter`, `$redirect`, `$csp` and `$removeparam` rule, so those, and
-    /// the rules with a permitted `$domain=`, behave as before. The domain set is skipped (its
-    /// rules are all generic). A block by an `$important` rule stays: it outranks the exception.
+    /// Build `g`'s second engine now (blocking: run it where blocking is fine, such as
+    /// `spawn_blocking`). A no-op when it is built or the build has none.
+    pub fn ensure_specific(&self, g: &Generation) {
+        if g.has_specific() {
+            let _ = g.specific_engine(&self.resources.load());
+        }
+    }
+
+    /// Build the live generation's second engine when `needs` says its page set can need it (it
+    /// has an index with `$genericblock` exceptions, or the profile's other layer has), so no
+    /// request pays for it. Blocking, like [`Self::ensure_specific`]: call it off the async
+    /// workers, right after an install.
+    pub fn warm_specific(&self, needs: &dyn Fn(&Generation) -> bool) {
+        let g = self.engine.load_full();
+        if g.has_specific() && needs(&g) {
+            self.ensure_specific(&g);
+        }
+    }
+
+    /// The verdict `first` (a block) becomes on a page covered by a `$genericblock` exception of
+    /// reach `level`: AdGuard drops the generic blocking rules from the request's basic-rule slot
+    /// and nothing else, so the request is judged again by the build's engine without them. That
+    /// engine keeps every exception, `$badfilter`, `$redirect`, `$csp` and `$removeparam` rule, so
+    /// those, and the rules with a permitted `$domain=`, behave as before. The domain set is
+    /// skipped (its rules are all generic). A block by an `$important` rule stays unless the
+    /// exception is `$important` too (the second engine has no generic `$important` block).
+    /// `None`: the second engine is not built and `build` is off.
     fn generic_off_verdict(
         &self,
         g: &Generation,
         first: MatchResult,
         q: &Query<'_>,
-    ) -> MatchResult {
-        // An `$important` block outranks the exception; an IP-range list is no filter rule.
-        if first.important
+        level: GenericOff,
+        build: bool,
+    ) -> Option<MatchResult> {
+        // An `$important` block outranks a plain exception; an IP-range list is no filter rule.
+        if (first.important && level < GenericOff::Important)
             || first
                 .matched_rule
                 .as_deref()
                 .is_some_and(|r| r.starts_with(IP_LIST_RULE))
         {
-            return first;
+            return Some(first);
         }
         let Some(request) = q.request() else {
-            return first;
+            return Some(first);
         };
+        if !build && !g.specific_ready() {
+            return None;
+        }
         let Some(eng) = g.specific_engine(&self.resources.load()) else {
-            return first;
+            return Some(first);
         };
-        RequestMatcher::to_match_result(eng.check_network_request(request))
+        Some(RequestMatcher::to_match_result(
+            eng.check_network_request(request),
+        ))
     }
 
     /// [`Self::check_deferred_q`] for a page that a `$genericblock` exception may cover (see
@@ -1098,7 +1202,7 @@ impl SharedEngine {
     pub fn check_deferred_gb_q(
         &self,
         q: &Query<'_>,
-        page_has_genericblock: &dyn Fn(&Generation) -> bool,
+        page_has_genericblock: &dyn Fn(&Generation) -> Option<GenericOff>,
     ) -> MatchResult {
         self.check_gen_deferred_gb_q(q, page_has_genericblock).0
     }

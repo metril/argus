@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
 use filter_engine::formats::ExtRule;
+use filter_engine::GenericOff;
 use serde::{Deserialize, Serialize};
 
 use crate::cookie::{
@@ -915,24 +916,28 @@ impl ExtIndex {
     }
     /// Does a `$genericblock` exception cover the page at `url` (`$domain=` judged against the
     /// page itself)? Then the generic blocking rules (no permitted `$domain=`) do not apply to
-    /// the requests the page makes; the caller leaves them out of its engines and passes
-    /// [`RequestInfo::generic_block_off`] here. One bit test when no such exception exists.
-    pub fn genericblock(&self, url: &str) -> bool {
+    /// the requests the page makes; the caller leaves them out of its engines and passes the
+    /// reach as [`RequestInfo::generic_block_off`] here: [`GenericOff::Important`] when a covering
+    /// exception is `$important` (it outranks generic `$important` blocks too), else
+    /// [`GenericOff::Normal`]. One bit test when no such exception exists.
+    pub fn genericblock(&self, url: &str) -> Option<GenericOff> {
         if self.present & target::GENERICBLOCK == 0 {
-            return false;
+            return None;
         }
         let info = RequestInfo::new(url, "GET", ResourceType::Document);
         let own = std::cell::OnceCell::new();
-        let Some(ctx) = Ctx::new(&info, &own) else {
-            return false;
-        };
-        self.net_ids(&self.resp, &ctx).into_iter().any(|i| {
-            let r = &self.rules[i as usize];
-            r.exception
-                && r.value.is_empty()
-                && r.target_mask() & target::GENERICBLOCK != 0
-                && matches!(r.action, Action::Disable { .. })
-        })
+        let ctx = Ctx::new(&info, &own)?;
+        self.net_ids(&self.resp, &ctx)
+            .into_iter()
+            .filter_map(|i| {
+                let r = &self.rules[i as usize];
+                r.is_genericblock_exception().then(|| r.generic_off())
+            })
+            .max()
+    }
+    /// Does the index hold any `$genericblock` exception (a page can need the second engine)?
+    pub fn has_genericblock(&self) -> bool {
+        self.present & target::GENERICBLOCK != 0
     }
     /// For input rule `i`: `("backtracking", times a match was given up)` when one of its
     /// regular expressions runs on the backtracking engine (look-around, back-references).
@@ -1171,7 +1176,10 @@ impl ExtIndex {
         let mut cookie_ids: Vec<u32> = Vec::new();
         let n_live = live.len();
         for id in live {
-            if req.generic_block_off && self.rules[id as usize].is_generic_block() {
+            if req
+                .generic_block_off
+                .is_some_and(|l| self.rules[id as usize].is_generic_block(l))
+            {
                 continue;
             }
             match &self.rules[id as usize].action {

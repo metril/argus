@@ -73,9 +73,10 @@ pub struct Compiled {
 /// reach its `basicRule` slot): not an exception, no permitted `$domain=` / `from=` (`~domain`
 /// entries do not restrict a rule), and not one of the kinds AdGuard files elsewhere, which
 /// `$genericblock` leaves alone: `$redirect` / `$redirect-rule`, `$csp`, `$removeparam`, and
-/// `$badfilter` (it only cancels). `$important` rules are left out of the second engine too: they
-/// outrank the exception, so the caller keeps the first engine's verdict when it is a block
-/// by one (see [`crate::SharedEngine::check_gen_deferred_gb_q`]).
+/// `$badfilter` (it only cancels). `$important` rules are left out of the second engine too: a
+/// plain exception does not reach them, so the caller keeps the first engine's verdict when it is
+/// a block by one, while an `$important` exception does (see
+/// [`crate::SharedEngine::check_gen_deferred_gb_q`]).
 fn is_generic_block(f: &NetworkFilter) -> bool {
     !f.mask.intersects(
         NetworkFilterMask::IS_EXCEPTION

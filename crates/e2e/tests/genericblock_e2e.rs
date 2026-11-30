@@ -265,3 +265,80 @@ e2e_test!(
         assert_eq!(one("/own-gen.js", "else.test").await, Out::Blocked);
     }
 );
+
+// ---- reach of an `$important` exception, and the page of a frame ------------------------------
+
+e2e_test!(
+    an_important_exception_also_switches_off_generic_important_blocks,
+    rules = [
+        "/imp.js$script,important",
+        "/impspec.js$script,important,domain=gbimp.test",
+        "/extimp.js$script,denyallow=cdn.test,important",
+        "/gen.js$script",
+        "@@||gbimp.test^$genericblock,important",
+        "@@||gbplain.test^$genericblock",
+    ],
+    |env| {
+        js(&env, &["/imp.js", "/impspec.js", "/extimp.js", "/gen.js"]);
+        let c = env.client();
+        let one = |p: &'static str, page: &'static str| {
+            let (env, c) = (&env, &c);
+            async move { fetch(env, c, "x.test", p, Some(page), "script").await }
+        };
+        // A plain exception leaves generic `$important` blocks (engine and extended) in force.
+        assert_eq!(one("/gen.js", "gbplain.test").await, Out::Passed);
+        assert_eq!(one("/imp.js", "gbplain.test").await, Out::Blocked);
+        assert_eq!(one("/extimp.js", "gbplain.test").await, Out::Blocked);
+        // An `$important` one takes them too, and still leaves a specific `$important` block.
+        assert_eq!(one("/gen.js", "gbimp.test").await, Out::Passed);
+        assert_eq!(one("/imp.js", "gbimp.test").await, Out::Passed);
+        assert_eq!(one("/extimp.js", "gbimp.test").await, Out::Passed);
+        assert_eq!(one("/impspec.js", "gbimp.test").await, Out::Blocked);
+        // Elsewhere everything blocks.
+        assert_eq!(one("/imp.js", "else.test").await, Out::Blocked);
+    }
+);
+
+/// `host` with the port the mock origin serves it on (what a browser's `Referer` carries).
+fn authority(env: &TestEnv, host: &str) -> String {
+    let u = env.origin.https_url(host, "/");
+    u.trim_start_matches("https://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+e2e_test!(
+    a_request_in_a_third_party_frame_is_judged_by_the_top_page_when_it_is_known,
+    rules = ["/gen.js$script", "@@||gbpage.test^$genericblock"],
+    |env| {
+        js(&env, &["/gen.js"]);
+        env.origin
+            .route("/f.html", MockResponse::html("<html><body>f</body></html>"));
+        let c = env.client();
+        let (frame, deep) = (authority(&env, "frame.test"), authority(&env, "deep.test"));
+        let from = |page: &str| {
+            let (env, c, page) = (&env, &c, page.to_string());
+            async move { fetch(env, c, "x.test", "/gen.js", Some(&page), "script").await }
+        };
+        let navigate = |host: &'static str, parent: Option<&str>, dest: &'static str| {
+            let (env, c, parent) = (&env, &c, parent.map(str::to_string));
+            async move { fetch(env, c, host, "/f.html", parent.as_deref(), dest).await }
+        };
+        // The top page is not known: the frame's own address decides, as before.
+        assert_eq!(from(&frame).await, Out::Blocked);
+        // The covered page frames frame.test: its requests are the covered page's.
+        navigate("frame.test", Some("gbpage.test"), "iframe").await;
+        assert_eq!(from(&frame).await, Out::Passed);
+        // A frame within that frame is too.
+        navigate("deep.test", Some(&frame), "iframe").await;
+        assert_eq!(from(&deep).await, Out::Passed);
+        // A page that is not covered frames it: judged by that top page, not covered.
+        navigate("frame.test", Some("other.test"), "iframe").await;
+        assert_eq!(from(&frame).await, Out::Blocked);
+        // The frame's origin opened as a page of its own is a top page again.
+        navigate("frame.test", Some("gbpage.test"), "iframe").await;
+        assert_eq!(from(&frame).await, Out::Passed);
+        navigate("frame.test", None, "document").await;
+        assert_eq!(from(&frame).await, Out::Blocked);
+    }
+);

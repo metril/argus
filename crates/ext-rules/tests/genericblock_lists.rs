@@ -300,10 +300,13 @@ fn genericblock_pages_judge_like_a_build_without_the_generic_rules() {
         "https://adguardpartner.com.evil.test/",
     ];
     for p in covered {
-        assert!(idx.genericblock(p), "{p} is covered by a list exception");
+        assert!(
+            idx.genericblock(p).is_some(),
+            "{p} is covered by a list exception"
+        );
     }
     for p in plain_pages {
-        assert!(!idx.genericblock(p), "{p}");
+        assert!(idx.genericblock(p).is_none(), "{p}");
     }
     assert!(
         ext.iter()
@@ -329,7 +332,8 @@ fn genericblock_pages_judge_like_a_build_without_the_generic_rules() {
             for page in covered {
                 requests += 1;
                 let q = Query::new(&url, page, rtype);
-                let (got, _) = engine.check_gen_deferred_gb_q(&q, &|_| true);
+                let (got, _) = engine
+                    .check_gen_deferred_gb_q(&q, &|_| Some(filter_engine::GenericOff::Normal));
                 let want = reference_engine.check_deferred_q(&q);
                 blocked_gb += got.blocked as u64;
                 if !same(&got, &want) && differ.len() < 25 {

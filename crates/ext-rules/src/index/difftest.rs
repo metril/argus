@@ -136,6 +136,7 @@ fn gen_rule(r: &mut StdRng) -> String {
                     "popunder",
                     "generichide",
                     "genericblock",
+                    "genericblock,important",
                     "elemhide",
                     "specifichide",
                     "document",
@@ -315,8 +316,8 @@ struct Req {
     popup_check: bool,
     headers: Vec<(String, String)>,
     drops: bool,
-    /// Judge it as made by a page a `$genericblock` exception covers.
-    gb: bool,
+    /// Judge it as made by a page a `$genericblock` exception covers, and how far it reaches.
+    gb: Option<filter_engine::GenericOff>,
 }
 
 fn random_cookie_header(r: &mut StdRng, names: &[String]) -> Vec<(String, String)> {
@@ -388,7 +389,11 @@ fn random_req(r: &mut StdRng, hosts: &[String], paths: &[String], names: &[Strin
         popup_check,
         headers: random_cookie_header(r, names),
         drops: r.gen_bool(0.5),
-        gb: r.gen_bool(0.3),
+        gb: match r.gen_range(0..10) {
+            0..=1 => Some(filter_engine::GenericOff::Normal),
+            2..=3 => Some(filter_engine::GenericOff::Important),
+            _ => None,
+        },
     }
 }
 
@@ -853,7 +858,7 @@ fn map_cookie_rules_still_act() {
             popup_check: false,
             headers: vec![("cookie".into(), hdr[0].1.into())],
             drops: true,
-            gb: false,
+            gb: None,
         };
         h.check_request(&qq).unwrap();
         h.check_response(

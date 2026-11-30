@@ -3,6 +3,7 @@
 
 use ext_rules::*;
 use filter_engine::formats::classify_rejected;
+use filter_engine::GenericOff;
 
 fn rule(raw: &str, trusted: bool) -> ExtRule {
     let mut r = classify_rejected(raw).unwrap_or_else(|| ExtRule::new(ExtKind::Other, raw));
@@ -214,21 +215,35 @@ fn genericblock_is_known_without_a_response() {
         ],
         false,
     );
-    assert!(i.genericblock("https://site.example/p"));
-    assert!(i.genericblock("https://sub.site.example/"));
-    assert!(i.genericblock("https://b.example/"), "the `domain=` form");
-    assert!(!i.genericblock("https://other.example/"));
-    assert!(
-        !i.genericblock("https://gh.example/"),
+    let n = Some(GenericOff::Normal);
+    assert_eq!(i.genericblock("https://site.example/p"), n);
+    assert_eq!(i.genericblock("https://sub.site.example/"), n);
+    assert_eq!(
+        i.genericblock("https://b.example/"),
+        n,
+        "the `domain=` form"
+    );
+    assert_eq!(i.genericblock("https://other.example/"), None);
+    assert_eq!(
+        i.genericblock("https://gh.example/"),
+        None,
         "generichide alone is not genericblock"
     );
-    assert!(!build(&["||a.example^"]).genericblock("https://a.example/"));
+    assert_eq!(
+        build(&["||a.example^"]).genericblock("https://a.example/"),
+        None
+    );
+    assert!(i.has_genericblock() && !build(&["||a.example^"]).has_genericblock());
     for k in 0..4 {
         assert_eq!(i.state_of(k), Some(&RuleState::Active));
     }
 }
 
 fn blocks(i: &ExtIndex, url: &str, off: bool) -> bool {
+    blocks_at(i, url, off.then_some(GenericOff::Normal))
+}
+
+fn blocks_at(i: &ExtIndex, url: &str, off: Option<GenericOff>) -> bool {
     let r = RequestInfo {
         source_url: Some("https://page.example/"),
         generic_block_off: off,
@@ -278,8 +293,33 @@ fn genericblock_keeps_redirects_and_popups_in_force() {
     ]);
     let d = i.request_decision(&RequestInfo {
         source_url: Some("https://page.example/"),
-        generic_block_off: true,
+        generic_block_off: Some(GenericOff::Normal),
         ..RequestInfo::new("https://r.example/a.js", "GET", ResourceType::Script)
     });
     assert!(d.redirect.is_some());
+}
+
+#[test]
+fn an_important_genericblock_exception_reaches_generic_important_blocks() {
+    let i = build(&[
+        "||imp.example^$denyallow=cdn.example,important",
+        "||impdom.example^$method=get,domain=page.example,important",
+        "||plain.example^$denyallow=cdn.example",
+        "@@||site.example^$genericblock,important",
+        "@@||other.example^$genericblock",
+        "@@||both.example^$genericblock",
+        "@@||both.example^$genericblock,important",
+    ]);
+    let (n, imp) = (Some(GenericOff::Normal), Some(GenericOff::Important));
+    // The exception's reach is the strongest covering one.
+    assert_eq!(i.genericblock("https://site.example/"), imp);
+    assert_eq!(i.genericblock("https://other.example/"), n);
+    assert_eq!(i.genericblock("https://both.example/"), imp);
+    // A plain exception leaves a generic `$important` block, an `$important` one takes it.
+    assert!(blocks_at(&i, "https://imp.example/a.js", n));
+    assert!(!blocks_at(&i, "https://imp.example/a.js", imp));
+    // A specific `$important` block stays, a plain generic one goes at both reaches.
+    assert!(blocks_at(&i, "https://impdom.example/a.js", imp));
+    assert!(!blocks_at(&i, "https://plain.example/a.js", n));
+    assert!(!blocks_at(&i, "https://plain.example/a.js", imp));
 }

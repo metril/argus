@@ -4,7 +4,9 @@
 
 use std::cell::Cell;
 
-use filter_engine::{build_set, ListFormat, ListInput, MatchResult, Query, SharedEngine};
+use filter_engine::{
+    build_set, GenericOff, ListFormat, ListInput, MatchResult, Query, SharedEngine,
+};
 
 const PAGE: &str = "https://site.example/";
 
@@ -47,8 +49,10 @@ fn judge(e: &SharedEngine, url: &str, src: &str, gb: bool) -> MatchResult {
 }
 
 fn judge_as(e: &SharedEngine, url: &str, src: &str, rtype: &str, gb: bool) -> MatchResult {
-    e.check_gen_deferred_gb_q(&Query::new(url, src, rtype), &|_| gb)
-        .0
+    e.check_gen_deferred_gb_q(&Query::new(url, src, rtype), &|_| {
+        gb.then_some(GenericOff::Normal)
+    })
+    .0
 }
 
 #[test]
@@ -171,7 +175,7 @@ fn nothing_changes_off_such_pages_and_the_check_is_not_asked_for_allowed_request
         let (plain, g1) = e.check_gen_deferred_q(&q);
         let (v, g2) = e.check_gen_deferred_gb_q(&q, &|_| {
             asked.set(asked.get() + 1);
-            false
+            None
         });
         assert_eq!(format!("{plain:?}"), format!("{v:?}"), "{u}");
         assert_eq!(g1.id, g2.id);
@@ -229,4 +233,72 @@ fn the_ip_range_lists_are_not_filter_rules_and_stay_on() {
         assert!(r.matched_rule.unwrap().starts_with("ip-list:"));
     }
     assert!(!judge(&e, "https://gen.example/ad.js", PAGE, true).blocked);
+}
+
+fn judge_at(e: &SharedEngine, url: &str, level: Option<GenericOff>) -> MatchResult {
+    e.check_gen_deferred_gb_q(&Query::new(url, PAGE, "script"), &|_| level)
+        .0
+}
+
+#[test]
+fn an_important_exception_also_leaves_out_generic_important_blocks() {
+    let e = engine(RULES);
+    let (normal, important) = (Some(GenericOff::Normal), Some(GenericOff::Important));
+    // A plain exception leaves a generic `$important` block alone, an `$important` one does not.
+    assert!(judge_at(&e, "https://imp.example/ad.js", normal).blocked);
+    assert!(!judge_at(&e, "https://imp.example/ad.js", important).blocked);
+    // Without any exception it blocks.
+    assert!(judge_at(&e, "https://imp.example/ad.js", None).blocked);
+    // A specific `$important` block, and the rest of the plain blocks, behave as at the lower
+    // reach.
+    let r = judge_at(&e, "https://imp.example/dom.js", important);
+    assert_eq!(
+        r.matched_rule.as_deref(),
+        Some("||imp.example/dom.js$important,domain=site.example")
+    );
+    assert!(!judge_at(&e, "https://gen.example/ad.js", important).blocked);
+    assert!(judge_at(&e, "https://spec.example/ad.js", important).blocked);
+}
+
+#[test]
+fn the_second_engine_is_built_off_the_request_path_or_asked_for() {
+    let url = "https://gen.example/ad.js";
+    let q = Query::new(url, PAGE, "script");
+    let on = |_: &filter_engine::Generation| Some(GenericOff::Normal);
+    let e = engine(RULES);
+    // Not built: the non-building check says which generation needs it and answers nothing.
+    assert!(!e.generation().specific_ready());
+    let Err(g) = e.check_gen_deferred_gb_ready_q(&q, &on) else {
+        panic!("answered without the second engine");
+    };
+    assert!(!g.specific_ready());
+    // A page the exception does not cover, and an allowed request, never need it.
+    let Ok((plain, _)) = e.check_gen_deferred_gb_ready_q(&q, &|_| None) else {
+        panic!("a page no exception covers needs no second engine");
+    };
+    assert!(plain.blocked);
+    // Built off the path, the same check answers, and with the verdict the building one gives.
+    e.ensure_specific(&g);
+    assert!(e.generation().specific_ready());
+    let Ok((r, _)) = e.check_gen_deferred_gb_ready_q(&q, &on) else {
+        panic!("built, so it answers");
+    };
+    assert!(!r.blocked);
+    // The building check builds it itself.
+    let e = engine(RULES);
+    assert!(!e.check_gen_deferred_gb_q(&q, &on).0.blocked);
+    assert!(e.generation().specific_ready());
+}
+
+#[test]
+fn warming_builds_the_second_engine_only_when_the_page_set_needs_it() {
+    let e = engine(RULES);
+    e.warm_specific(&|_| false);
+    assert!(!e.generation().specific_ready());
+    e.warm_specific(&|g| g.has_specific());
+    assert!(e.generation().specific_ready());
+    // A build without generic blocking rules has none to warm.
+    let e = engine("||x.example/a.js$domain=site.example\n");
+    e.warm_specific(&|_| true);
+    assert!(!e.generation().specific_ready());
 }

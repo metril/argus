@@ -76,3 +76,9 @@ pub use types::{
 };
 pub use urlskip::UrlSkip;
 pub use xmlprune::{apply_xmlprune, XmlPrune, MAX_XML_BYTES};
+
+/// Does the extended-rule index of `g` hold a `$genericblock` exception (so a page can need the
+/// build's second engine)?
+pub fn generation_has_genericblock(g: &filter_engine::Generation) -> bool {
+    g.aux::<ExtIndex>().is_some_and(|i| i.has_genericblock())
+}

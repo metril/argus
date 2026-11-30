@@ -117,9 +117,9 @@ pub struct DecisionCtx<'a> {
     /// The request's allowance of regex work, shared by every ext evaluation of it (see
     /// [`ext_rules::RequestInfo::budget`]); `None`: this call gets its own.
     pub budget: Option<&'a ext_rules::SharedBudget>,
-    /// A `$genericblock` exception covers the page that issued the request: the index leaves its
-    /// generic `Block` rules out.
-    pub generic_block_off: bool,
+    /// A `$genericblock` exception covers the page that issued the request (and how far it
+    /// reaches): the index leaves its generic `Block` rules out.
+    pub generic_block_off: Option<filter_engine::GenericOff>,
 }
 
 /// Request-side verdict from the ext index. `None` (without building anything) when the index
@@ -196,7 +196,7 @@ pub fn index_overlay_genericblock(overlay: &filter_engine::SharedEngine) {
     let rules: Vec<filter_engine::formats::ExtRule> = overlay
         .ext_rules()
         .iter()
-        .filter(|r| r.raw.starts_with("@@") && r.raw.contains("genericblock"))
+        .filter(|r| ext_rules::parse_rule(r).is_ok_and(|p| p.is_genericblock_exception()))
         .cloned()
         .collect();
     if !rules.is_empty() {
@@ -1041,5 +1041,52 @@ mod cname_wiring_tests {
             ),
             Default::default()
         );
+    }
+}
+
+/// Build the second engines (`$genericblock` pages) a profile's pair of engines can need, off the
+/// async workers: when either layer's index has a `$genericblock` exception, both layers' generic
+/// blocking rules are left out on a covered page, so both need theirs.
+pub async fn warm_genericblock(
+    base: &Arc<filter_engine::SharedEngine>,
+    overlay: Option<&Arc<filter_engine::SharedEngine>>,
+) {
+    let has = ext_rules::generation_has_genericblock;
+    if !(base.with_generation(has) || overlay.is_some_and(|o| o.with_generation(has))) {
+        return;
+    }
+    let engines: Vec<_> = std::iter::once(base).chain(overlay).cloned().collect();
+    // A failed task only leaves the engines to be built by the request that needs them.
+    let _ = tokio::task::spawn_blocking(move || {
+        for e in engines {
+            e.warm_specific(&|_| true);
+        }
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod overlay_index_tests {
+    use super::index_overlay_genericblock;
+    use ext_rules::ExtIndex;
+
+    fn index_of(rules: &str) -> bool {
+        let ov = filter_engine::overlay_from_rules(rules).unwrap().unwrap();
+        index_overlay_genericblock(&ov);
+        ov.generation().aux::<ExtIndex>().is_some()
+    }
+
+    /// The overlay gets an index for a `$genericblock` exception, and only for one: a rule that
+    /// merely has the word in its host or its `$domain=` does not make one.
+    #[test]
+    fn the_overlay_index_is_made_by_the_option_not_the_word() {
+        assert!(index_of("@@||site.test^$genericblock"));
+        assert!(index_of("@@||site.test^$genericblock,domain=a.test"));
+        assert!(!index_of("@@||genericblock.test^$denyallow=cdn.test"));
+        assert!(!index_of(
+            "||x.test^$denyallow=cdn.test,domain=genericblock.test"
+        ));
+        // Not an exception, or not the option.
+        assert!(!index_of("||site.test^$denyallow=a.test"));
     }
 }

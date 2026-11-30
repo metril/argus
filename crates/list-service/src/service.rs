@@ -27,6 +27,22 @@ use crate::report::{BuildState, BuildSummary};
 use crate::store::{ListStatus, ListStore, CUSTOM_REPORT_ID};
 use crate::{Error, Result};
 
+/// Build the second engine of `engine`'s live generation off the async workers, when its index
+/// holds a `$genericblock` exception: the first request a covered page makes must not wait for
+/// the deserialization. A profile's overlay or another list set that makes the base need it is
+/// warmed by the proxy once it knows the pair.
+pub(crate) async fn warm_genericblock(engine: &Arc<SharedEngine>) {
+    if !engine.with_generation(|g| g.has_specific() && ext_rules::generation_has_genericblock(g)) {
+        return;
+    }
+    let e = engine.clone();
+    // A failed task only leaves the engine to be built by the request that needs it.
+    let _ = tokio::task::spawn_blocking(move || {
+        e.warm_specific(&ext_rules::generation_has_genericblock)
+    })
+    .await;
+}
+
 /// Runtime settings of the list service.
 #[derive(Debug, Clone)]
 pub struct ListServiceConfig {
@@ -1035,6 +1051,7 @@ impl ListService {
             domains.clone(),
             origins.clone(),
         );
+        warm_genericblock(&self.engine).await;
         self.installed_once.store(true, Ordering::Release);
         *self.installed_key.lock() = Some(key);
         self.installed_policy
@@ -1096,6 +1113,7 @@ impl ListService {
                     Arc::new(p.domains),
                     Arc::new(p.origins),
                 );
+                warm_genericblock(&self.engine).await;
                 self.installed_once.store(true, Ordering::Release);
                 *self.installed_key.lock() = Some(key);
                 self.installed_policy
@@ -1679,6 +1697,38 @@ mod tests {
         assert!(matches!(svc.summary().state, BuildState::Failed { .. }));
         // The flight state is clean: a later trigger can run.
         assert!(!svc.flight.lock().running);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_build_with_a_genericblock_exception_warms_its_second_engine_off_the_worker() {
+        let build = |content: &'static str| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ListStore::open(dir.path()).unwrap();
+            let mut l = FilterList::new(
+                "one".into(),
+                "One".into(),
+                "https://127.0.0.1:1/one.txt".into(),
+            );
+            l.enabled = true;
+            store.upsert(&l).unwrap();
+            store.put_content("one", content).unwrap();
+            let cfg = ListServiceConfig {
+                data_dir: dir.path().to_path_buf(),
+                persist_engine: false,
+                ..Default::default()
+            };
+            let engine = Arc::new(SharedEngine::new());
+            let svc = ListService::new(cfg, store, engine.clone(), reqwest::Client::new());
+            svc.reload_now().await;
+            (engine.generation(), dir)
+        };
+        // With an exception the engine is built before the install is reported, not by a request.
+        let (g, _d) = build("||gen.example/ad.js\n@@||page.example^$genericblock\n").await;
+        assert!(g.specific_ready());
+        assert_ne!(g.specific_built_by(), Some(std::thread::current().id()));
+        // Without one nothing is built (a profile that never uses it never pays for it).
+        let (g, _d) = build("||gen.example/ad.js\n").await;
+        assert!(g.has_specific() && !g.specific_ready());
     }
 
     #[tokio::test]

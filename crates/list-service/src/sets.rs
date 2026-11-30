@@ -165,7 +165,11 @@ impl ListService {
     }
 
     /// Compile the set and install it into `target`; returns the signature it was built from.
-    async fn build_set_into(&self, key: &SetKey, target: &SharedEngine) -> Result<Vec<String>> {
+    async fn build_set_into(
+        &self,
+        key: &SetKey,
+        target: &Arc<SharedEngine>,
+    ) -> Result<Vec<String>> {
         let mut inputs: Vec<BuildInput> = Vec::new();
         for id in key.ids() {
             let Some(list) = self.store().get(id)? else {
@@ -233,6 +237,7 @@ impl ListService {
             Arc::new(built.domains),
             Arc::new(built.origins),
         );
+        crate::service::warm_genericblock(target).await;
         self.sets.builds.fetch_add(1, Ordering::AcqRel);
         Ok(sig)
     }

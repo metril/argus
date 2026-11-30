@@ -134,47 +134,167 @@ fn apply_overlay(
     base: filter_engine::MatchResult,
     q: &filter_engine::Query<'_>,
 ) -> filter_engine::MatchResult {
-    apply_overlay_on(profile, base, q, None)
+    let Some(ov) = profile.overlay.as_ref().filter(|o| o.is_enabled()) else {
+        return base;
+    };
+    // Neither verdict is counted here: the caller records the final one once.
+    overlay_tail(ov, base, q, ov.check_deferred_q(q))
 }
 
-/// Does a `$genericblock` exception in `g`'s own rules cover the page at `page`? One bit test of
-/// the generation's extended-rule index when there is none.
-fn generation_genericblock(g: &filter_engine::Generation, page: &str) -> bool {
+/// How far a `$genericblock` exception in `g`'s own rules covers the page at `page` (`None`:
+/// not at all). One bit test of the generation's extended-rule index when there is none.
+fn generation_genericblock(
+    g: &filter_engine::Generation,
+    page: &str,
+) -> Option<filter_engine::GenericOff> {
     g.aux::<ext_rules::ExtIndex>()
-        .is_some_and(|i| i.genericblock(page))
+        .and_then(|i| i.genericblock(page))
 }
 
-/// [`generation_genericblock`] for the profile's overlay (false without one).
-fn overlay_genericblock(profile: &Profile, page: &str) -> bool {
+/// [`generation_genericblock`] for the profile's overlay (`None` without one).
+fn overlay_genericblock(profile: &Profile, page: &str) -> Option<filter_engine::GenericOff> {
     profile
         .overlay
         .as_ref()
-        .is_some_and(|o| o.is_enabled() && generation_genericblock(&o.generation(), page))
+        .filter(|o| o.is_enabled())
+        .and_then(|o| generation_genericblock(&o.generation(), page))
+}
+
+/// Does any of the profile's own indexes hold a `$genericblock` exception?
+fn profile_has_genericblock(profile: &Profile) -> bool {
+    let has = ext_rules::generation_has_genericblock;
+    profile.engine.with_generation(has)
+        || profile
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.is_enabled() && o.with_generation(has))
+}
+
+/// The page a request's generic blocking rules are judged by (AdGuard: the tab's top frame).
+/// That is the top page a frame of the issuing page's origin was seen under, when the proxy
+/// knows it, else the issuing page itself (its `Referer`, or for a navigation its own URL).
+/// Resolved at most once, and only when a blocked request needs it.
+struct GbPage<'a> {
+    source: &'a str,
+    tops: Option<(&'a crate::pages::PageTracker, &'a str)>,
+    top: std::sync::OnceLock<Option<String>>,
+}
+
+impl<'a> GbPage<'a> {
+    /// Judged by `source` alone.
+    fn plain(source: &'a str) -> Self {
+        Self {
+            source,
+            tops: None,
+            top: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Judged by the top page `pages` knows of `source` (device `dev`), and keeping that record
+    /// up: while the profile has a `$genericblock` exception a frame navigation records its top
+    /// page and a top-level one forgets its origin as a frame; with none nothing is kept.
+    fn of(
+        pages: &'a crate::pages::PageTracker,
+        dev: &'a str,
+        profile: &Profile,
+        url: &str,
+        source: &'a str,
+        rtype: RequestType,
+    ) -> Self {
+        if !source.is_empty() && profile_has_genericblock(profile) {
+            match rtype {
+                RequestType::Document => pages.forget_top(dev, url),
+                RequestType::Subdocument => pages.note_frame_top(dev, url, source),
+                _ => {}
+            }
+        }
+        Self::lookup(pages, dev, profile, source, rtype)
+    }
+
+    /// [`Self::of`] without the bookkeeping (the request's frame was recorded already).
+    fn lookup(
+        pages: &'a crate::pages::PageTracker,
+        dev: &'a str,
+        profile: &Profile,
+        source: &'a str,
+        rtype: RequestType,
+    ) -> Self {
+        if source.is_empty() || rtype == RequestType::Document || !profile_has_genericblock(profile)
+        {
+            return Self::plain(source);
+        }
+        Self {
+            tops: Some((pages, dev)),
+            ..Self::plain(source)
+        }
+    }
+
+    fn url(&self) -> &str {
+        self.top
+            .get_or_init(|| {
+                self.tops
+                    .and_then(|(pages, dev)| pages.top_of(dev, self.source))
+            })
+            .as_deref()
+            .unwrap_or(self.source)
+    }
+
+    /// The reach of the `$genericblock` exception of `g` or the profile's overlay on this page.
+    fn level(&self, profile: &Profile) -> Option<filter_engine::GenericOff> {
+        let page = self.url();
+        profile
+            .engine
+            .with_generation(|g| generation_genericblock(g, page))
+            .max(overlay_genericblock(profile, page))
+    }
+}
+
+/// A second engine that a request needs and nothing has built yet: the engine (for its loaded
+/// resources) and the generation that holds it.
+struct NeedSpecific {
+    engine: Arc<SharedEngine>,
+    generation: Arc<filter_engine::Generation>,
+}
+
+impl NeedSpecific {
+    /// Build it on the blocking pool, so no async worker waits for the deserialization.
+    async fn build(self) {
+        // A failed task leaves the engine unbuilt: the caller then builds it itself, still right.
+        let _ = tokio::task::spawn_blocking(move || {
+            self.engine.ensure_specific(&self.generation);
+        })
+        .await;
+    }
 }
 
 /// [`apply_overlay`] for a request made by `page`: `$genericblock` exceptions of either engine
 /// (the lists and custom rules, the profile's own rules) switch the generic blocking rules of
-/// both off, as one filter set would. `None`: the page is unknown, nothing is left out.
+/// both off, as one filter set would. `Err`: the overlay's second engine is needed and not built.
 fn apply_overlay_on(
     profile: &Profile,
     base: filter_engine::MatchResult,
     q: &filter_engine::Query<'_>,
-    page: Option<&str>,
+    page: &GbPage<'_>,
+) -> std::result::Result<filter_engine::MatchResult, NeedSpecific> {
+    let Some(ov) = profile.overlay.as_ref().filter(|o| o.is_enabled()) else {
+        return Ok(base);
+    };
+    let (o, _) = ov
+        .check_gen_deferred_gb_ready_q(q, &|_| page.level(profile))
+        .map_err(|generation| NeedSpecific {
+            engine: ov.clone(),
+            generation,
+        })?;
+    Ok(overlay_tail(ov, base, q, o))
+}
+
+/// What the overlay's verdict `o` makes of the base's.
+fn overlay_tail(
+    ov: &SharedEngine,
+    base: filter_engine::MatchResult,
+    q: &filter_engine::Query<'_>,
+    o: filter_engine::MatchResult,
 ) -> filter_engine::MatchResult {
-    let Some(ov) = &profile.overlay else {
-        return base;
-    };
-    if !ov.is_enabled() {
-        return base;
-    }
-    // Neither verdict is counted here: the caller records the final one once.
-    let o = match page {
-        Some(page) => ov.check_deferred_gb_q(q, &|g| {
-            generation_genericblock(g, page)
-                || generation_genericblock(&profile.engine.generation(), page)
-        }),
-        None => ov.check_deferred_q(q),
-    };
     if o.blocked || o.exception_rule.is_some() {
         return o;
     }
@@ -194,17 +314,58 @@ fn apply_overlay_on(
 }
 
 /// The verdict of both of the profile's engines for a request made by `page`, with the generic
-/// blocking rules left out when a `$genericblock` exception covers `page` (see
-/// [`apply_overlay_on`]); the base's generation comes back for the extended-rule index.
-fn judge_on(
+/// blocking rules left out when a `$genericblock` exception covers it (see [`apply_overlay_on`]);
+/// the base's generation comes back for the extended-rule index. A second engine that is not
+/// built yet is built on the blocking pool first (never on the worker), and the request is judged
+/// again, so the verdict is the same one a warm engine gives.
+async fn judge_on(
+    profile: &Profile,
+    url: &str,
+    source: &str,
+    rtype: &str,
+    page: &GbPage<'_>,
+) -> (filter_engine::MatchResult, Arc<filter_engine::Generation>) {
+    // Each round builds at least one engine, and a profile has two; the last one builds inline.
+    // (The query holds a cell that is not `Sync`, so it lives inside a round, never across the
+    // await.)
+    for _ in 0..3 {
+        let need = {
+            let q = filter_engine::Query::new(url, source, rtype);
+            match try_judge_on(profile, &q, page) {
+                Ok(v) => return v,
+                Err(need) => need,
+            }
+        };
+        need.build().await;
+    }
+    let q = filter_engine::Query::new(url, source, rtype);
+    let (base, g) = profile
+        .engine
+        .check_gen_deferred_gb_q(&q, &|_| page.level(profile));
+    let v = match apply_overlay_on(profile, base.clone(), &q, page) {
+        Ok(v) => v,
+        Err(need) => {
+            need.engine.ensure_specific(&need.generation);
+            apply_overlay_on(profile, base.clone(), &q, page).unwrap_or(base)
+        }
+    };
+    (v, g)
+}
+
+fn try_judge_on(
     profile: &Profile,
     q: &filter_engine::Query<'_>,
-    page: &str,
-) -> (filter_engine::MatchResult, Arc<filter_engine::Generation>) {
-    let (base, g) = profile.engine.check_gen_deferred_gb_q(q, &|g| {
-        generation_genericblock(g, page) || overlay_genericblock(profile, page)
-    });
-    (apply_overlay_on(profile, base, q, Some(page)), g)
+    page: &GbPage<'_>,
+) -> std::result::Result<(filter_engine::MatchResult, Arc<filter_engine::Generation>), NeedSpecific>
+{
+    let (base, g) = profile
+        .engine
+        .check_gen_deferred_gb_ready_q(q, &|_| page.level(profile))
+        .map_err(|generation| NeedSpecific {
+            engine: profile.engine.clone(),
+            generation,
+        })?;
+    Ok((apply_overlay_on(profile, base, q, page)?, g))
 }
 
 /// Merge overlay cosmetic resources into the base's. The overlay wins: its `site#@#selector`
@@ -925,8 +1086,9 @@ impl ProxyContext {
             .await?;
         let replay = self.cname.replay_url(url, &host, &cn)?;
         let profile = rctx.profile.load();
-        let q = filter_engine::Query::new(&replay, source, rtype.as_str());
-        let (mut verdict, _) = judge_on(&profile, &q, source);
+        let dev = device_key(rctx);
+        let gb = GbPage::of(&self.internal.pages, &dev, &profile, url, source, rtype);
+        let (mut verdict, _) = judge_on(&profile, &replay, source, rtype.as_str(), &gb).await;
         // Extended `$cname` rules: an `@@...$cname` exception exempts the uncloaked request (even
         // from the network engine's own block); a `$cname` block rule judges the canonical name.
         if let Some(idx) = generation.and_then(|g| g.aux::<ext_rules::ExtIndex>()) {
@@ -1519,7 +1681,7 @@ impl ProxyContext {
 
     /// Whether a request should be blocked by the profile in `rctx` (respects the engine's
     /// master toggle, records stats). Used by the WebSocket path.
-    pub fn should_block_with(
+    pub async fn should_block_with(
         &self,
         rctx: &RequestCtx,
         url: &str,
@@ -1527,13 +1689,14 @@ impl ProxyContext {
         resource_type: &str,
     ) -> bool {
         self.judge_upgrade(rctx, url, source_url, resource_type)
+            .await
             .blocked
     }
 
     /// [`Self::should_block_with`] for a request that goes on to a connection of its own (a
     /// WebSocket handshake): besides the verdict, the connect-time `$ipaddress` check to run on
     /// the address the handshake connects to (before any byte is sent), when a rule can apply.
-    pub fn judge_upgrade(
+    pub async fn judge_upgrade(
         &self,
         rctx: &RequestCtx,
         url: &str,
@@ -1545,8 +1708,16 @@ impl ProxyContext {
             return UpgradeVerdict::default();
         }
         // One adblock request serves the base engine and the overlay.
-        let q = filter_engine::Query::new(url, source_url, resource_type);
-        let (v, generation) = judge_on(&profile, &q, source_url);
+        let dev = device_key(rctx);
+        let gb = GbPage::of(
+            &self.internal.pages,
+            &dev,
+            &profile,
+            url,
+            source_url,
+            RequestType::Websocket,
+        );
+        let (v, generation) = judge_on(&profile, url, source_url, resource_type, &gb).await;
         let excepted = v.exception_rule.is_some();
         let outcome = Some(log_outcome(self.block_response(), RequestType::Websocket));
         let blocked = profile
@@ -2099,12 +2270,13 @@ impl ProxyContext {
                         }
                     }
                 }
-                let q = filter_engine::Query::new(&url, source, rtype.as_str());
-                let (mut verdict, gen_) = judge_on(&profile, &q, source);
+                let gb = GbPage::of(&self.internal.pages, &dev, &profile, &url, source, rtype);
+                let (mut verdict, gen_) =
+                    judge_on(&profile, &url, source, rtype.as_str(), &gb).await;
                 // A `fetch` of a URL whose `$script` rule serves a stub gets that stub too.
                 if verdict.blocked && verdict.redirect.is_none() && rtype == RequestType::Xhr {
-                    let sq = filter_engine::Query::new(&url, source, RequestType::Script.as_str());
-                    let (sv, _) = judge_on(&profile, &sq, source);
+                    let (sv, _) =
+                        judge_on(&profile, &url, source, RequestType::Script.as_str(), &gb).await;
                     verdict = verdict.with_sibling_stub(&url, &sv);
                 }
                 let is_nav_get =
@@ -2281,9 +2453,12 @@ impl ProxyContext {
                             cookie_drops: rctx.ext.is_some()
                                 && self.cookie_provenance.load(Ordering::Relaxed),
                             budget: Some(&ext_budget),
-                            generic_block_off: idx.has_request_rules()
-                                && (idx.genericblock(source)
-                                    || overlay_genericblock(&profile, source)),
+                            generic_block_off: if idx.has_request_rules() {
+                                GbPage::lookup(&self.internal.pages, &dev, &profile, source, rtype)
+                                    .level(&profile)
+                            } else {
+                                None
+                            },
                         },
                     );
                     // `$urlskip`: a navigation goes to the URL the rule extracts, unless it is
@@ -4800,5 +4975,196 @@ mod generichide_tests {
         assert_eq!(run(SPECIFICHIDE), (vec!["[data-g]".to_string()], false));
         assert_eq!(run(GENERICHIDE | SPECIFICHIDE), (Vec::new(), true));
         assert_eq!(run(PCSS | SPECIFICHIDE), (Vec::new(), true));
+    }
+}
+
+#[cfg(test)]
+mod genericblock_tests {
+    use super::{judge_on, GbPage};
+    use crate::pages::PageTracker;
+    use crate::request_ctx::Profile;
+    use crate::request_type::RequestType;
+    use ext_rules::ExtIndex;
+    use filter_engine::{build_set, ListFormat, ListInput, SharedEngine};
+    use std::sync::Arc;
+
+    /// An engine with the lists' rules and the extended-rule index its `$genericblock`
+    /// exceptions live in (as the list service installs it).
+    fn engine(rules: &str) -> Arc<SharedEngine> {
+        let e = Arc::new(SharedEngine::new());
+        let built = build_set(&[ListInput {
+            id: "l".into(),
+            content: rules.into(),
+            format: ListFormat::Abp,
+            ..Default::default()
+        }]);
+        let idx = Arc::new(ExtIndex::build(&built.ext));
+        let live = filter_engine::build_engine(&built.blob, &e.resources());
+        e.install_set_full(
+            Arc::new(built.blob),
+            Arc::new(built.specific),
+            live,
+            Some(idx),
+            Arc::new(built.ext),
+            Arc::new(built.ip),
+            Arc::new(built.domains),
+            Arc::new(built.origins),
+        );
+        e
+    }
+
+    const RULES: &str = "||gen.example/ad.js\n||spec.example/ad.js$domain=page.example\n@@||page.example^$genericblock\n";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_second_engine_is_built_off_the_request_worker() {
+        let p = Profile::new(0, 0, engine(RULES));
+        let pages = PageTracker::default();
+        let gb = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            "https://gen.example/ad.js",
+            "https://page.example/",
+            RequestType::Script,
+        );
+        assert!(!p.engine.generation().specific_ready());
+        let (v, g) = judge_on(
+            &p,
+            "https://gen.example/ad.js",
+            "https://page.example/",
+            "script",
+            &gb,
+        )
+        .await;
+        assert!(!v.blocked, "{v:?}");
+        // Built, and not by the thread that runs the request (this test's only worker).
+        let by = g.specific_built_by().expect("built");
+        assert_ne!(by, std::thread::current().id());
+        // A specific rule on the page still blocks.
+        let (v, _) = judge_on(
+            &p,
+            "https://spec.example/ad.js",
+            "https://page.example/",
+            "script",
+            &gb,
+        )
+        .await;
+        assert!(v.blocked, "{v:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_exception_in_the_overlay_builds_and_uses_the_base_engine_off_the_worker() {
+        // The base has the generic rule and no exception; the profile's own rules carry it.
+        let base = engine("||gen.example/ad.js\n");
+        let ov = filter_engine::overlay_from_rules("@@||page.example^$genericblock")
+            .unwrap()
+            .unwrap();
+        crate::ext::index_overlay_genericblock(&ov);
+        let p = Profile::new(0, 0, base).with(|p| p.overlay = Some(ov.clone()));
+        let pages = PageTracker::default();
+        let url = "https://gen.example/ad.js";
+        let gb = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            url,
+            "https://page.example/",
+            RequestType::Script,
+        );
+        let (v, g) = judge_on(&p, url, "https://page.example/", "script", &gb).await;
+        assert!(!v.blocked, "{v:?}");
+        assert_ne!(g.specific_built_by(), Some(std::thread::current().id()));
+        assert!(g.specific_ready());
+        // Another page is still judged by the generic rule.
+        let gb = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            url,
+            "https://other.example/",
+            RequestType::Script,
+        );
+        let (v, _) = judge_on(&p, url, "https://other.example/", "script", &gb).await;
+        assert!(v.blocked, "{v:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn warming_at_install_leaves_nothing_for_the_request() {
+        let e = engine(RULES);
+        crate::ext::warm_genericblock(&e, None).await;
+        let g = e.generation();
+        assert!(g.specific_ready());
+        assert_ne!(g.specific_built_by(), Some(std::thread::current().id()));
+        // Without an exception anywhere nothing is built.
+        let plain = engine("||gen.example/ad.js\n");
+        crate::ext::warm_genericblock(&plain, None).await;
+        assert!(!plain.generation().specific_ready());
+    }
+
+    #[test]
+    fn a_frame_is_judged_by_the_top_page_when_it_is_known() {
+        let p = Profile::new(0, 0, engine(RULES));
+        let pages = PageTracker::default();
+        let level = |src: &str, rtype| {
+            GbPage::of(&pages, "d", &p, "https://x.test/a", src, rtype).level(&p)
+        };
+        // Unknown top page: the frame itself (not covered).
+        assert_eq!(level("https://frame.test/", RequestType::Script), None);
+        // The frame navigation says it sits under the covered page.
+        let _ = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            "https://frame.test/f.html",
+            "https://page.example/",
+            RequestType::Subdocument,
+        );
+        assert!(level("https://frame.test/", RequestType::Script).is_some());
+        // Another device never learned it.
+        assert!(GbPage::of(
+            &pages,
+            "e",
+            &p,
+            "https://x.test/a",
+            "https://frame.test/",
+            RequestType::Script
+        )
+        .level(&p)
+        .is_none());
+        // A frame inside the frame resolves through it.
+        let _ = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            "https://deep.test/",
+            "https://frame.test/f.html",
+            RequestType::Subdocument,
+        );
+        assert!(level("https://deep.test/", RequestType::Script).is_some());
+        // A top-level navigation to the frame's origin makes it a top page again.
+        let _ = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            "https://frame.test/",
+            "https://frame.test/",
+            RequestType::Document,
+        );
+        assert_eq!(level("https://frame.test/", RequestType::Script), None);
+    }
+
+    #[test]
+    fn nothing_is_recorded_or_looked_up_without_a_genericblock_exception() {
+        let p = Profile::new(0, 0, engine("||gen.example/ad.js\n"));
+        let pages = PageTracker::default();
+        let _ = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            "https://frame.test/f.html",
+            "https://page.example/",
+            RequestType::Subdocument,
+        );
+        assert!(pages.top_of("d", "https://frame.test/").is_none());
     }
 }

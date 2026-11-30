@@ -282,3 +282,44 @@ when the last attempt failed and the previous state is still serving). A device'
 the last time a connection resolved to it (second resolution). It is recorded in proxy memory at
 connection resolve time, not per request, and is empty until the device connects after a proxy
 start.
+
+## `$genericblock`: pages, reach and cost
+
+`@@...$genericblock` (AdGuard) switches off the generic blocking rules (no permitted `$domain=`;
+a `~domain`-only rule counts as generic) on the page it covers. uBlock Origin does not support it:
+`FilterCompiler.tokenIdToNormalizedType` maps it to the `unsupported` type, and `FilterCompiler.compile`
+returns `FILTER_UNSUPPORTED` for a rule whose only type is `unsupported`, so the rule is discarded
+(`src/js/static-net-filtering.js`, uBlock master). Argus enforces it for every list, as the
+exception is only ever written for AdGuard.
+
+`$elemhide` and HTML filtering (`##^`): in uBlock Origin `$elemhide` (`ehide`) is exactly
+`specifichide` plus `generichide` (`FilterCompiler.process`, case `NODE_TYPE_NET_OPTION_NAME_EHIDE`), which
+only gate the CSS retrieval in `CosmeticFilteringEngine.retrieveSpecificSelectors`
+(`noSpecificCosmeticFiltering` / `noGenericCosmeticFiltering`, `src/js/cosmetic-filtering.js`).
+HTML filtering is a separate path, `htmlFilteringEngine.retrieve` called from the response
+handler in `src/js/traffic.js`, and checks none of them. AdGuard's `$elemhide` does not touch
+HTML filtering either (only `$content` does), so both dialects agree and Argus needs no
+per-dialect rule: `$elemhide` never switches `##^` off.
+
+- **Reach.** A plain exception leaves generic `$important` blocks in force; an `$important`
+  exception (`@@...$genericblock,important`) switches them off too. `$redirect`, `$csp`,
+  `$removeparam`, `$header`, `$popup` rules and every `@@` exception keep applying.
+- **Which page.** A navigation is judged by its own URL. A request made by a page is judged by
+  that page (hint, `Referer`, `Origin`). For a request made inside a cross-origin frame, Argus
+  prefers the top page that framed it, when it saw the frame's navigation: a profile with a
+  `$genericblock` exception remembers, per device, which top page each frame origin was last
+  loaded under (bounded, expires when idle; a top-level navigation to the origin forgets it).
+  With no such record the frame's own address decides. Two tabs of one device showing the same
+  third-party origin under different pages can mislead each other (last navigation wins).
+- **Build cost of the second engine.** The network engine of a list set is built twice: the full
+  one, and one without the generic blocking rules (what a covered page is judged by). The second
+  is built on every compile, even for a set with no `$genericblock` exception, because an
+  exception can come later from a profile's own rules or another list set and the base cannot
+  know. Measured on the 29 cached public lists (815k network rules): about 40 ms extra CPU per
+  build (clone of the kept rules, then serialize), a 1.7 MiB blob next to the 53 MiB main one
+  (about 4%), kept in the persisted engine file, and a transient copy of the kept rules in memory
+  while the build runs. The blob is deserialized into an engine (about the size of the main one,
+  41 MiB for these lists) only when an index has a `$genericblock` exception: right after the
+  install, on the blocking pool; a profile whose own rules carry the exception warms its base the
+  same way. If a request needs it before then, the request waits on the blocking pool, never on a
+  worker. A set with no exception never builds it.
