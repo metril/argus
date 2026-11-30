@@ -456,6 +456,7 @@ pub async fn proxy_upgrade(
         Default::default()
     } else {
         ctx.judge_upgrade(rctx, &check_url, &origin, "websocket")
+            .await
     };
     if verdict.blocked {
         debug!("Blocked WebSocket to {}", check_url);

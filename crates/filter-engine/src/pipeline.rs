@@ -222,6 +222,9 @@ impl ListReport {
 pub struct BuiltSet {
     /// Serialized engine (everything except the pure domain rules in [`Self::domains`]).
     pub blob: Vec<u8>,
+    /// The engine's rules minus the generic blocking ones (empty: none to leave out); what a
+    /// page covered by a `$genericblock` exception is judged by. See [`crate::compile`].
+    pub specific: Vec<u8>,
     /// Pure domain / exact-host block rules, kept out of the engine.
     pub domains: DomainSet,
     /// All extended rules, in list order.
@@ -238,8 +241,9 @@ impl BuiltSet {
     /// rules, IP filter) into `engine`. Returns the per-list reports. CPU-bound.
     pub fn install_into(self, engine: &crate::SharedEngine) -> Vec<ListReport> {
         let live = crate::build_engine(&self.blob, &engine.resources());
-        engine.install_set_with(
+        engine.install_set_full(
             std::sync::Arc::new(self.blob),
+            std::sync::Arc::new(self.specific),
             live,
             None,
             std::sync::Arc::new(self.ext),
@@ -570,6 +574,7 @@ pub fn build_set_checked(
     }
     BuiltSet {
         blob: compiled.blob,
+        specific: compiled.specific,
         domains: domain_build.set,
         ext,
         ip: IpFilter::from_ranges(&ip_block, &ip_allow),

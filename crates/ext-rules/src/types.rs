@@ -82,6 +82,10 @@ pub struct RequestInfo<'a> {
     /// The caller wants [`RequestDecision::cookie_drops`] (cookie provenance). Off: the names of
     /// removed cookies are never computed.
     pub want_cookie_drops: bool,
+    /// A `$genericblock` exception covers the page that issued the request (see
+    /// [`crate::ExtIndex::genericblock`], which gives the reach): generic blocking rules do not
+    /// apply; generic `$important` ones too at [`filter_engine::GenericOff::Important`].
+    pub generic_block_off: Option<filter_engine::GenericOff>,
     /// The allowance of backtracking-regex and lazy-compile work to spend. Every evaluation of one
     /// request that is handed the same [`crate::SharedBudget`] draws on one time and attempt
     /// bound, not one each; `None`: this evaluation gets its own.
@@ -101,6 +105,7 @@ impl<'a> RequestInfo<'a> {
             popup_check: false,
             headers: &[],
             want_cookie_drops: false,
+            generic_block_off: None,
             budget: None,
         }
     }

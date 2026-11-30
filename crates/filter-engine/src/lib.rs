@@ -68,7 +68,7 @@ pub use scriptlet_resources::{
 pub use session_log::{session_log, SessionEntry, SessionKind, SessionLog};
 pub use shared::{
     build_engine, compile_engine, overlay_from_rules, overlay_from_rules_shared, try_build_engine,
-    Cosmetics, ExtScriptlet, Generation, IpFilter, Query, ResourceReport, SharedEngine,
+    Cosmetics, ExtScriptlet, Generation, GenericOff, IpFilter, Query, ResourceReport, SharedEngine,
 };
 pub use stats::{BlockingStats, FilterStats};
 pub use ubo_redirects::{
