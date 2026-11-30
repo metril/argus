@@ -116,6 +116,11 @@ impl ProfileTable {
     pub fn default_slot(&self) -> &ProfileSlot {
         &self.default
     }
+
+    /// Every profile slot, the default included.
+    pub fn slots(&self) -> impl Iterator<Item = &ProfileSlot> {
+        std::iter::once(&self.default).chain(self.by_id.values())
+    }
 }
 
 struct PrefixLevel<K> {

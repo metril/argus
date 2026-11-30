@@ -150,7 +150,7 @@ fn ext_noop_cost() {
                 // The checks the enforcement adds on the same request.
                 let nav = *t == RequestType::Document;
                 if nav && idx.has_urlskip_rules() {
-                    sink += usize::from(ext::skip_target(idx, u, "GET", false).is_some());
+                    sink += usize::from(ext::skip_target(idx, u, "GET", false, None).is_some());
                 }
                 if idx.has_redirect_rules() {
                     sink += usize::from(

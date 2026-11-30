@@ -562,6 +562,7 @@ pub fn build_set_checked(
         let (from_conv, from_compile) = (c.ext, cs.ext_rules);
         ext.extend(from_conv.into_iter().chain(from_compile).map(|mut e| {
             e.list = input.id.clone();
+            e.adguard = is_adguard_origin(input);
             e
         }));
         ip_block.extend(c.ip_block);
@@ -960,5 +961,22 @@ mod tests {
         assert_eq!(built.reports[3].ext, 1);
         assert!(built.ip.block.contains("192.0.2.9".parse().unwrap()));
         assert_eq!(built.reports[2].ip_ranges, 1);
+    }
+
+    #[test]
+    fn extended_rules_know_whether_their_list_is_adguards() {
+        // `$replace` without `g` reads differently in the two dialects; the rule carries which.
+        let rule = "||x.example^$replace=/a/b/\n";
+        let built = build_set(&[
+            input("ublock-filters", rule, ListFormat::Ubo, false),
+            input("adguard-base", rule, ListFormat::Auto, false),
+            input("mine", rule, ListFormat::Adguard, false),
+            input("auto", rule, ListFormat::Auto, false),
+        ]);
+        let by_list = |l: &str| built.ext.iter().find(|e| e.list == l).map(|e| e.adguard);
+        assert_eq!(by_list("ublock-filters"), Some(false));
+        assert_eq!(by_list("adguard-base"), Some(true));
+        assert_eq!(by_list("mine"), Some(true));
+        assert_eq!(by_list("auto"), Some(false));
     }
 }

@@ -188,9 +188,9 @@ fn other_modifiers_are_unsupported_never_ignored() {
 #[test]
 fn bad_regexes_are_unsupported_with_a_reason() {
     for raw in [
-        r"[$domain=/(?=x)/]##.ad",
-        r"/^(a)\1$/##.ad",
-        r"[$path=/(?!x)/]a.com##.ad",
+        r"[$domain=/(?<=x+)y/]##.ad",
+        r"/^(a)\2$/##.ad",
+        r"[$path=/(?<=x+)y/]a.com##.ad",
         r"/(/##.ad",
         r"[$domain=/a{1000}{1000}{1000}/]##.ad",
     ] {

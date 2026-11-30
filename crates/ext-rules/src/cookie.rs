@@ -9,13 +9,13 @@
 //!   rules do not touch the request. From untrusted lists only tightening is applied.
 //! * `@@...$cookie[=value]` exceptions disable all cookie rules / the rule with the same value.
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{Budget, JsFlags, JsRegex};
 
 #[derive(Debug, Clone)]
 pub enum CookieName {
     Any,
     Exact(String),
-    Regex(Regex),
+    Regex(JsRegex),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +66,10 @@ impl CookieSpec {
             .strip_prefix('/')
             .and_then(|r| r.rfind('/').map(|i| (&r[..i], &r[i + 1..])))
         {
-            let mut b = RegexBuilder::new(r.0);
-            b.size_limit(1 << 20).case_insensitive(r.1.contains('i'));
-            CookieName::Regex(b.build().map_err(|e| format!("unsupported regex: {e}"))?)
+            CookieName::Regex(
+                JsRegex::new(r.0, JsFlags::new(1 << 20).icase(r.1.contains('i')))
+                    .map_err(|e| format!("unsupported regex: {e}"))?,
+            )
         } else {
             CookieName::Exact(head.to_string())
         };
@@ -102,10 +103,17 @@ impl CookieSpec {
     }
 
     pub fn matches_name(&self, n: &str) -> bool {
+        self.matches_name_with(n, &mut Budget::new())
+    }
+
+    /// [`Self::matches_name`] spending the request's `budget`; a regex that gave up does not
+    /// match (the rule leaves that cookie alone).
+    #[inline(always)]
+    pub fn matches_name_with(&self, n: &str, budget: &mut Budget) -> bool {
         match &self.name {
             CookieName::Any => true,
             CookieName::Exact(e) => e == n,
-            CookieName::Regex(r) => r.is_match(n),
+            CookieName::Regex(r) => r.try_match(n, budget).unwrap_or(false),
         }
     }
 }
@@ -113,6 +121,15 @@ impl CookieSpec {
 /// Drop cookies matched by removing specs from a `Cookie` request header. `None` = unchanged;
 /// `Some("")` = every cookie removed (drop the header).
 pub fn filter_request_cookie(header: &str, specs: &[&CookieSpec]) -> Option<String> {
+    filter_request_cookie_with(header, specs, &mut Budget::new())
+}
+
+/// [`filter_request_cookie`] spending the request's `budget` over every cookie and spec.
+pub fn filter_request_cookie_with(
+    header: &str,
+    specs: &[&CookieSpec],
+    budget: &mut Budget,
+) -> Option<String> {
     let mut changed = false;
     let kept: Vec<&str> = header
         .split(';')
@@ -120,7 +137,9 @@ pub fn filter_request_cookie(header: &str, specs: &[&CookieSpec]) -> Option<Stri
         .filter(|c| !c.is_empty())
         .filter(|c| {
             let name = c.split_once('=').map_or(*c, |x| x.0).trim();
-            let drop = specs.iter().any(|s| !s.modifies() && s.matches_name(name));
+            let drop = specs
+                .iter()
+                .any(|s| !s.modifies() && s.matches_name_with(name, budget));
             changed |= drop;
             !drop
         })
@@ -133,6 +152,15 @@ pub fn filter_request_cookie(header: &str, specs: &[&CookieSpec]) -> Option<Stri
 /// on the whole pair when it has no `=`; but such a nameless cookie is reported with the name `""`,
 /// because its whole text is a value.
 pub fn removed_request_cookies(header: &str, specs: &[&CookieSpec]) -> Vec<(String, usize)> {
+    removed_request_cookies_with(header, specs, &mut Budget::new())
+}
+
+/// [`removed_request_cookies`] spending the request's `budget`.
+pub fn removed_request_cookies_with(
+    header: &str,
+    specs: &[&CookieSpec],
+    budget: &mut Budget,
+) -> Vec<(String, usize)> {
     header
         .split(';')
         .map(str::trim)
@@ -144,7 +172,7 @@ pub fn removed_request_cookies(header: &str, specs: &[&CookieSpec]) -> Vec<(Stri
             };
             let i = specs
                 .iter()
-                .position(|s| !s.modifies() && s.matches_name(name))?;
+                .position(|s| !s.modifies() && s.matches_name_with(name, budget))?;
             Some((reported.to_string(), i))
         })
         .collect()
@@ -181,6 +209,15 @@ pub struct Applied {
 
 /// [`apply_set_cookie`] plus which spec did it and what it set.
 pub fn apply_set_cookie_traced(line: &str, specs: &[&CookieSpec]) -> Applied {
+    apply_set_cookie_traced_with(line, specs, &mut Budget::new())
+}
+
+/// [`apply_set_cookie_traced`] spending the response's `budget`.
+pub fn apply_set_cookie_traced_with(
+    line: &str,
+    specs: &[&CookieSpec],
+    budget: &mut Budget,
+) -> Applied {
     let mut parts = line.split(';');
     let first = parts.next().unwrap_or("");
     let name = first.split_once('=').map_or(first, |x| x.0).trim();
@@ -202,7 +239,7 @@ pub fn apply_set_cookie_traced(line: &str, specs: &[&CookieSpec]) -> Applied {
     for (i, s) in specs
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.matches_name(name))
+        .filter(|(_, s)| s.matches_name_with(name, budget))
     {
         if !s.modifies() {
             return Applied {

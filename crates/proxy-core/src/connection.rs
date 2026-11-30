@@ -339,6 +339,7 @@ impl ConnectionHandler {
                 "",
                 crate::request_type::RequestType::Other,
                 &cn,
+                None,
             );
             if cd.exempt.is_some() {
                 return false;

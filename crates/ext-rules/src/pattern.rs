@@ -6,7 +6,7 @@
 //! end of the address; `||` anchors at a hostname label start; `|` anchors at either end; matching
 //! is case-insensitive unless `$match-case`.
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{Budget, JsFlags, JsRegex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Anchor {
@@ -25,7 +25,7 @@ enum Tok {
 pub(crate) enum Pattern {
     Any,
     Glob(Glob),
-    Regex(Regex),
+    Regex(JsRegex),
 }
 
 #[derive(Debug, Clone)]
@@ -43,12 +43,54 @@ fn is_sep(c: u8) -> bool {
 }
 
 impl Pattern {
+    /// Cheap necessary condition for a match (false proves there is none); only a backtracking
+    /// regex says no here.
+    pub fn may_match(&self, url: &str) -> bool {
+        match self {
+            Pattern::Regex(r) => r.may_match(url),
+            _ => true,
+        }
+    }
+
+    /// A regex on the backtracking engine?
+    pub fn is_fallback(&self) -> bool {
+        matches!(self, Pattern::Regex(r) if r.is_fallback())
+    }
+
+    /// The regular expression, if this is one (tests).
+    #[cfg(test)]
+    pub(crate) fn regex(&self) -> Option<&JsRegex> {
+        match self {
+            Pattern::Regex(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// A regex that needs more than the plain engine (size retry or backtracking): costly
+    /// enough that cheaper conditions go first, and kept out of the hot index buckets.
+    pub fn is_gated(&self) -> bool {
+        matches!(self, Pattern::Regex(r) if r.is_gated())
+    }
+
+    /// Fewest bytes of URL a match needs (0 for everything but a gated regex).
+    pub fn min_len(&self) -> usize {
+        match self {
+            Pattern::Regex(r) if r.is_gated() => r.min_len(),
+            _ => 0,
+        }
+    }
+
+    /// A rare whole URL token a gated regex's every match contains (lowercase).
+    pub fn regex_token(&self) -> Option<&str> {
+        match self {
+            Pattern::Regex(r) if r.is_gated() => r.token(),
+            _ => None,
+        }
+    }
+
     pub fn parse(p: &str, match_case: bool) -> Result<Pattern, String> {
         if p.len() > 2 && p.starts_with('/') && p.ends_with('/') {
-            let re = RegexBuilder::new(&p[1..p.len() - 1])
-                .case_insensitive(!match_case)
-                .size_limit(1 << 20)
-                .build()
+            let re = JsRegex::new(&p[1..p.len() - 1], JsFlags::new(1 << 20).icase(!match_case))
                 .map_err(|e| format!("unsupported regex pattern: {e}"))?;
             return Ok(Pattern::Regex(re));
         }
@@ -113,6 +155,27 @@ impl Pattern {
         match self {
             Pattern::Any => true,
             Pattern::Regex(r) => r.is_match(url),
+            Pattern::Glob(g) => g.matches(url.as_bytes(), host),
+        }
+    }
+
+    /// [`Self::matches`] spending the request's `budget`; a regex that gave up does not match.
+    /// `prefiltered`: [`Self::may_match`] already said yes for `url`.
+    pub fn matches_with(
+        &self,
+        url: &str,
+        host: (usize, usize),
+        budget: &mut Budget,
+        prefiltered: bool,
+    ) -> bool {
+        match self {
+            Pattern::Any => true,
+            Pattern::Regex(r) => if prefiltered {
+                r.try_match_prefiltered(url, budget)
+            } else {
+                r.try_match(url, budget)
+            }
+            .unwrap_or(false),
             Pattern::Glob(g) => g.matches(url.as_bytes(), host),
         }
     }

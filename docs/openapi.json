@@ -3385,6 +3385,15 @@
           "kind": {
             "type": "string"
           },
+          "limit_trips": {
+            "description": "How often a match of this rule was given up at the step limit since the build (that match\ncounted as \"no match\"). Present with `regex_engine`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "list": {
             "description": "Source list id.",
             "type": "string"
@@ -3394,6 +3403,13 @@
           },
           "reason": {
             "description": "Why the rule is unsupported / invalid.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "regex_engine": {
+            "description": "`backtracking` when a pattern of the rule uses look-around or a back-reference and runs\non the step-limited engine; absent for ordinary rules.",
             "type": [
               "string",
               "null"
@@ -5002,6 +5018,15 @@
                 "kind": {
                   "type": "string"
                 },
+                "limit_trips": {
+                  "description": "How often a match of this rule was given up at the step limit since the build (that match\ncounted as \"no match\"). Present with `regex_engine`.",
+                  "format": "int32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "list": {
                   "description": "Source list id.",
                   "type": "string"
@@ -5011,6 +5036,13 @@
                 },
                 "reason": {
                   "description": "Why the rule is unsupported / invalid.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "regex_engine": {
+                  "description": "`backtracking` when a pattern of the rule uses look-around or a back-reference and runs\non the step-limited engine; absent for ordinary rules.",
                   "type": [
                     "string",
                     "null"

@@ -1,7 +1,7 @@
 //! Page-location scope of cosmetic / scriptlet / HTML-filter rules: AdGuard `[$path=…]` and
 //! `[$domain=…]` prefixes (the document's hostname and its path plus query).
 
-use regex::{Regex, RegexBuilder};
+use crate::re::{JsFlags, JsRegex};
 
 use crate::parse::{unsupported_or_invalid, RuleError};
 use crate::util::{compile_slash_regex, DomainSet, REGEX_SIZE_LIMIT};
@@ -12,7 +12,7 @@ pub(crate) enum PathCond {
     /// `[$path]` without a pattern: the site's main page only (AdGuard KB).
     Main,
     /// Plain pattern (`|` anchors, `*`, `^`) or `/regex/`, matched against path plus query.
-    Re(Regex),
+    Re(JsRegex),
 }
 
 impl PathCond {
@@ -48,9 +48,7 @@ impl PathCond {
             body.join(".*"),
             if end { "$" } else { "" }
         );
-        RegexBuilder::new(&re)
-            .size_limit(REGEX_SIZE_LIMIT)
-            .build()
+        JsRegex::new(&re, JsFlags::new(REGEX_SIZE_LIMIT))
             .map(Self::Re)
             .map_err(|e| format!("unsupported path pattern: {e}"))
     }
@@ -144,7 +142,7 @@ mod tests {
         assert!(pc(r"/\/(sub1|sub2)\/page\.html/").matches("/sub2/page.html"));
         assert!(pc(r"/^\/$/").matches("/") && !pc(r"/^\/$/").matches("/a"));
         assert!(PathCond::parse(None).unwrap().matches("/?q=1") && !PathCond::Main.matches("/a"));
-        assert!(PathCond::parse(Some("/(?=x)/"))
+        assert!(PathCond::parse(Some("/(?<=x+)y/"))
             .unwrap_err()
             .contains("unsupported"));
     }
