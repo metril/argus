@@ -92,8 +92,9 @@ fn install_text(engine: &SharedEngine, text: String, trusted: bool, gated: bool)
     }
     let index = Arc::new(ext_rules::ExtIndex::build(&ext));
     let live = filter_engine::build_engine(&built.blob, &engine.resources());
-    engine.install_set_with(
+    engine.install_set_full(
         Arc::new(built.blob),
+        Arc::new(built.specific),
         live,
         Some(index),
         Arc::new(ext),

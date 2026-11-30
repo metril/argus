@@ -61,8 +61,44 @@ pub struct Compiled {
     /// The engine holds exception, `$important` or redirect rules (a domain-set hit must then
     /// still consult it; see [`crate::DomainSet::engine_overrides`]).
     pub engine_overrides: bool,
+    /// The same rules minus the generic blocking ones, serialized (see [`specific_filters`]);
+    /// what a page with a `$genericblock` exception is judged by. Empty when there is nothing to
+    /// leave out (no generic blocking rule), so no second engine is ever built for it.
+    pub specific: Vec<u8>,
     /// One entry per input list, in order.
     pub per_list: Vec<ListCompileStats>,
+}
+
+/// Is `f` a generic blocking rule in AdGuard's sense (tsurlfilter `isGeneric` over the rules that
+/// reach its `basicRule` slot): not an exception, no permitted `$domain=` / `from=` (`~domain`
+/// entries do not restrict a rule), and not one of the kinds AdGuard files elsewhere, which
+/// `$genericblock` leaves alone: `$redirect` / `$redirect-rule`, `$csp`, `$removeparam`, and
+/// `$badfilter` (it only cancels). `$important` rules are left out of the second engine too: they
+/// outrank the exception, so the caller keeps the first engine's verdict when it is a block
+/// by one (see [`crate::SharedEngine::check_gen_deferred_gb_q`]).
+fn is_generic_block(f: &NetworkFilter) -> bool {
+    !f.mask.intersects(
+        NetworkFilterMask::IS_EXCEPTION
+            | NetworkFilterMask::IS_REDIRECT
+            | NetworkFilterMask::IS_CSP
+            | NetworkFilterMask::IS_REMOVEPARAM
+            | NetworkFilterMask::BAD_FILTER,
+    ) && f.opt_domains.is_none()
+}
+
+/// The network rules of `net` that stay in force on a `$genericblock` page, serialized as an
+/// engine (cosmetic rules are not needed there). Empty when no rule is left out.
+fn specific_filters(net: &[NetworkFilter]) -> Vec<u8> {
+    if !net.iter().any(is_generic_block) {
+        return Vec::new();
+    }
+    let kept: Vec<NetworkFilter> = net
+        .iter()
+        .filter(|f| !is_generic_block(f))
+        .cloned()
+        .collect();
+    let set = FilterSet::new_with_rules(kept, Vec::new(), true);
+    Engine::from_filter_set(set, true).serialize()
 }
 
 struct ChunkOut {
@@ -277,11 +313,13 @@ pub fn compile_lists_checked(
         net.extend(o.net);
         cos.extend(o.cos);
     }
+    let specific = specific_filters(&net);
     // debug=true keeps rule text so block pages / logs can show the matched rule.
     let set = FilterSet::new_with_rules(net, cos, true);
     let engine = Engine::from_filter_set(set, true);
     Compiled {
         blob: engine.serialize(),
+        specific,
         engine_overrides,
         per_list,
     }

@@ -11,6 +11,10 @@ fn rule(raw: &str, trusted: bool) -> ExtRule {
     r
 }
 
+fn build(raws: &[&str]) -> ExtIndex {
+    build_as(raws, true)
+}
+
 fn build_as(raws: &[&str], trusted: bool) -> ExtIndex {
     ExtIndex::build(&raws.iter().map(|r| rule(r, trusted)).collect::<Vec<_>>())
 }
@@ -165,7 +169,7 @@ fn generichide_is_known_without_a_response() {
     assert!(!i.generichide("https://other.example/"));
     assert!(!i.generichide("https://nope.example/"));
     assert_eq!(i.state_of(0), Some(&RuleState::Active));
-    assert!(matches!(i.state_of(2), Some(RuleState::NotEnforced(r)) if r.contains("genericblock")));
+    assert_eq!(i.state_of(2), Some(&RuleState::Active));
 }
 
 /// The page bits a response plan reports for each hide exception: what the proxy hands to
@@ -197,4 +201,85 @@ fn hide_exceptions_report_their_page_bits_alone_and_combined() {
     assert!(gh);
     let (eh, _) = bits(&["@@||site.example^$elemhide"]);
     assert!(eh & PCSS != 0 && eh & S != 0);
+}
+
+#[test]
+fn genericblock_is_known_without_a_response() {
+    let i = build_as(
+        &[
+            "@@||site.example^$genericblock",
+            "@@*$genericblock,domain=b.example",
+            "@@||gh.example^$generichide",
+            "@@||site.example^$generichide,genericblock,domain=~other.example",
+        ],
+        false,
+    );
+    assert!(i.genericblock("https://site.example/p"));
+    assert!(i.genericblock("https://sub.site.example/"));
+    assert!(i.genericblock("https://b.example/"), "the `domain=` form");
+    assert!(!i.genericblock("https://other.example/"));
+    assert!(
+        !i.genericblock("https://gh.example/"),
+        "generichide alone is not genericblock"
+    );
+    assert!(!build(&["||a.example^"]).genericblock("https://a.example/"));
+    for k in 0..4 {
+        assert_eq!(i.state_of(k), Some(&RuleState::Active));
+    }
+}
+
+fn blocks(i: &ExtIndex, url: &str, off: bool) -> bool {
+    let r = RequestInfo {
+        source_url: Some("https://page.example/"),
+        generic_block_off: off,
+        ..RequestInfo::new(url, "GET", ResourceType::Script)
+    };
+    i.request_decision(&r).block.is_some()
+}
+
+#[test]
+fn genericblock_leaves_out_generic_ext_blocks_only() {
+    // `denyallow` / `to` / `method` blocks are ext rules; `~domain` alone is still generic.
+    let i = build(&[
+        "||generic.example^$denyallow=cdn.example",
+        "||negated.example^$method=get,domain=~ok.example",
+        "||scoped.example^$method=get,domain=page.example",
+        "||wildcard.example^$to=wildcard.example,domain=~x.example|page.example",
+        "||imp.example^$denyallow=cdn.example,important",
+        "@@||cancelled.example^$method=get",
+        "||cancelled.example^$method=get,domain=page.example",
+    ]);
+    for (u, expect_off) in [
+        ("https://generic.example/a.js", false),
+        ("https://negated.example/a.js", false),
+        ("https://scoped.example/a.js", true),
+        ("https://wildcard.example/a.js", true),
+        ("https://imp.example/a.js", true),
+    ] {
+        assert!(blocks(&i, u, false), "{u} blocked normally");
+        assert_eq!(
+            blocks(&i, u, true),
+            expect_off,
+            "{u} on a genericblock page"
+        );
+    }
+    assert!(
+        !blocks(&i, "https://cancelled.example/a.js", true),
+        "exceptions still apply"
+    );
+}
+
+#[test]
+fn genericblock_keeps_redirects_and_popups_in_force() {
+    // AdGuard files `$redirect` apart from the blocking slot: generic ones stay.
+    let i = build(&[
+        "||r.example^$redirect=noopjs,to=r.example",
+        "||p.example^$popup,method=get",
+    ]);
+    let d = i.request_decision(&RequestInfo {
+        source_url: Some("https://page.example/"),
+        generic_block_off: true,
+        ..RequestInfo::new("https://r.example/a.js", "GET", ResourceType::Script)
+    });
+    assert!(d.redirect.is_some());
 }

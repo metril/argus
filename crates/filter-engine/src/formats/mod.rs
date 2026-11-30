@@ -74,7 +74,11 @@ pub use iplist::{IpRange, IpSet};
 /// (`ExtRule.adguard`), so stored extended-rule states and replace output change.
 ///
 /// 16: the rule-origins table also lists the hosts the user's own rules switch Argus off for.
-pub const CONVERTER_VERSION: u32 = 16;
+///
+/// 17: `$genericblock` is enforced (stored extended-rule states change from not-enforced to
+/// enforced), `$elemhide` no longer switches HTML filtering off, and a build keeps a second
+/// engine of its rules minus the generic blocking ones (persisted with the first).
+pub const CONVERTER_VERSION: u32 = 17;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

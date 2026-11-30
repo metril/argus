@@ -223,8 +223,9 @@ impl ListService {
         .map_err(|e| Error::Other(format!("compile task failed: {e}")))??;
         // The library goes in with the rules compiled under it, never before.
         target.adopt_library(library, report);
-        target.install_set_with(
+        target.install_set_full(
             Arc::new(built.blob),
+            Arc::new(built.specific),
             engine,
             Some(index),
             Arc::new(built.ext),

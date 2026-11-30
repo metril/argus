@@ -15,7 +15,9 @@ mapping uses the built-in `default` profile.
   `#@#.selector` in the overlay only affects the overlay's own rules; an overlay exception does
   not cancel a list's procedural filter (`:has-text`, `:remove()`, ...); `$generichide` cannot
   remove the non-class/id generic selectors already in the list's static stylesheet; and
-  `$elemhide` is not supported (in lists or overlay).
+  `$elemhide` is not supported (in lists or overlay). A `$genericblock` exception in the overlay
+  does work (it and the lists' exceptions each switch off the generic blocking rules of both
+  engines for that page); every other extended rule in the overlay is still not applied.
 - **Userscripts and script policy**: stored under the profile's storage namespace (installed
   scripts, GM values and cookies, site and source rules, temporary grants, panel settings and PIN).
   The namespace is `default` for the default profile and `p<id>` for every other profile. It is

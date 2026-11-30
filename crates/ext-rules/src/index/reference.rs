@@ -138,6 +138,25 @@ impl ExtIndex {
                 && matches!(r.action, Action::Disable { .. })
         })
     }
+    /// Does a `$genericblock` exception cover the page at `url`? (Linear scan twin of
+    /// [`ExtIndex::genericblock`].)
+    pub(super) fn ref_genericblock(&self, rf: &RefIdx, url: &str) -> bool {
+        if self.present & target::GENERICBLOCK == 0 {
+            return false;
+        }
+        let info = RequestInfo::new(url, "GET", ResourceType::Document);
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(&info, &own) else {
+            return false;
+        };
+        self.ref_net_ids(rf, &rf.resp, &ctx).into_iter().any(|i| {
+            let r = &self.rules[i as usize];
+            r.exception
+                && r.value.is_empty()
+                && r.target_mask() & target::GENERICBLOCK != 0
+                && matches!(r.action, Action::Disable { .. })
+        })
+    }
     pub(super) fn ref_net_ids(&self, rf: &RefIdx, idx: &OldNet, ctx: &Ctx<'_>) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if idx.len == 0 {
@@ -266,6 +285,21 @@ impl ExtIndex {
         let mut cookies: Vec<&CookieSpec> = Vec::new();
         let mut cookie_ids: Vec<u32> = Vec::new();
         for id in live {
+            // A generic blocking rule (see `is_generic_block`) is left out on a `$genericblock` page.
+            let r = &self.rules[id as usize];
+            if req.generic_block_off
+                && matches!(r.action, Action::Block)
+                && !r.important
+                && r.net.as_ref().is_some_and(|n| {
+                    n.src.include.is_empty()
+                        && !n.popup
+                        && !n.popunder
+                        && n.ip.is_none()
+                        && !n.cname
+                })
+            {
+                continue;
+            }
             match &self.rules[id as usize].action {
                 Action::Block => {
                     d.block.get_or_insert(id);

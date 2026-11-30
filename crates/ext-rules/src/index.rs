@@ -191,18 +191,14 @@ fn needs_trust(r: &ParsedRule) -> bool {
 
 /// Why a parsed rule is matched here but not yet applied by the proxy (`None`: enforced). One
 /// place to flip when the proxy hook for a feature lands.
-fn not_enforced(r: &ParsedRule) -> Option<&'static str> {
+fn not_enforced(_r: &ParsedRule) -> Option<&'static str> {
     // Enforced by the proxy: `$redirect` / `$redirect-rule` (resource served), `$urlskip`
     // (navigation redirect), `$ipaddress` (checked on the connected address, see
-    // `ExtIndex::state_of` for upstream-proxy mode), `$cname` (uncloaked name) and `$generichide`
-    // (the main engine's generic hides are masked). `$genericblock` is the one family left.
-    if r.exception && r.target_mask() & target::GENERICBLOCK != 0 {
-        return Some(GENERICBLOCK_WHY);
-    }
+    // `ExtIndex::state_of` for upstream-proxy mode), `$cname` (uncloaked name), `$generichide`
+    // (the main engine's generic hides are masked) and `$genericblock` (the generic network
+    // rules are left out for the page). Nothing is left to refuse.
     None
 }
-
-const GENERICBLOCK_WHY: &str = "$genericblock is not enforced: uBlock Origin does not support it, and adblock-rust cannot say whether the rule that blocked a request was generic, so generic network rules cannot be switched off per page";
 
 /// Why `$ipaddress=` rules cannot be judged while an upstream proxy carries the traffic.
 pub const IP_BLIND_WHY: &str = "ipaddress cannot be enforced while an upstream proxy is configured: the origin's address is unknown to Argus (the proxy resolves and connects)";
@@ -917,6 +913,27 @@ impl ExtIndex {
                 && matches!(r.action, Action::Disable { .. })
         })
     }
+    /// Does a `$genericblock` exception cover the page at `url` (`$domain=` judged against the
+    /// page itself)? Then the generic blocking rules (no permitted `$domain=`) do not apply to
+    /// the requests the page makes; the caller leaves them out of its engines and passes
+    /// [`RequestInfo::generic_block_off`] here. One bit test when no such exception exists.
+    pub fn genericblock(&self, url: &str) -> bool {
+        if self.present & target::GENERICBLOCK == 0 {
+            return false;
+        }
+        let info = RequestInfo::new(url, "GET", ResourceType::Document);
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(&info, &own) else {
+            return false;
+        };
+        self.net_ids(&self.resp, &ctx).into_iter().any(|i| {
+            let r = &self.rules[i as usize];
+            r.exception
+                && r.value.is_empty()
+                && r.target_mask() & target::GENERICBLOCK != 0
+                && matches!(r.action, Action::Disable { .. })
+        })
+    }
     /// For input rule `i`: `("backtracking", times a match was given up)` when one of its
     /// regular expressions runs on the backtracking engine (look-around, back-references).
     pub fn regex_info(&self, i: usize) -> Option<(&'static str, u32)> {
@@ -1154,6 +1171,9 @@ impl ExtIndex {
         let mut cookie_ids: Vec<u32> = Vec::new();
         let n_live = live.len();
         for id in live {
+            if req.generic_block_off && self.rules[id as usize].is_generic_block() {
+                continue;
+            }
             match &self.rules[id as usize].action {
                 Action::Block => {
                     d.block.get_or_insert(id);

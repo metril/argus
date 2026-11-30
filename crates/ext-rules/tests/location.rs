@@ -368,7 +368,11 @@ fn generichide_exception_disables_generic_ext_cosmetics_only() {
         1,
         "specific rule survives"
     );
-    assert!(matches!(i.state_of(2), Some(RuleState::NotEnforced(_))));
+    assert_eq!(
+        i.state_of(2),
+        Some(&RuleState::Active),
+        "genericblock is enforced"
+    );
     let req = RequestInfo::new("https://site.example/", "GET", ResourceType::Document);
     let h = [("Content-Type", "text/html")];
     let p = i.response_plan(
@@ -663,7 +667,7 @@ fn generichide_with_location_scoped_generic_rules() {
         "generichide is enforced"
     );
     let g = build(&["@@||site.example^$genericblock"]);
-    assert!(matches!(g.state_of(0), Some(RuleState::NotEnforced(r)) if r.contains("genericblock")));
+    assert_eq!(g.state_of(0), Some(&RuleState::Active));
 }
 
 #[test]

@@ -1011,10 +1011,11 @@ impl ListService {
         }
         summary.domain_set = built.domains.len();
         summary.ext_stats = Some(index.stats().clone());
-        let (ext, ip, blob, domains, origins) = (
+        let (ext, ip, blob, specific, domains, origins) = (
             Arc::new(built.ext),
             Arc::new(built.ip),
             Arc::new(built.blob),
+            Arc::new(built.specific),
             Arc::new(built.domains),
             Arc::new(built.origins),
         );
@@ -1024,8 +1025,9 @@ impl ListService {
             summary.duplicates, summary.compressed, summary.duration_ms
         );
         // Engine and extended-rule index are one generation: swapped together.
-        self.engine.install_set_with(
+        self.engine.install_set_full(
             blob.clone(),
+            specific.clone(),
             engine,
             Some(index),
             ext.clone(),
@@ -1046,7 +1048,9 @@ impl ListService {
         if self.cfg.persist_engine {
             let path = self.cfg.data_dir.join(persist::FILE_NAME);
             let res = tokio::task::spawn_blocking(move || {
-                persist::save(&path, &key, &blob, &domains, &origins, &ext, &ip, &summary)
+                persist::save(
+                    &path, &key, &blob, &specific, &domains, &origins, &ext, &ip, &summary,
+                )
             })
             .await;
             match res {
@@ -1082,8 +1086,9 @@ impl ListService {
                     summary.network, summary.cosmetic
                 );
                 summary.ext_stats = Some(index.stats().clone());
-                self.engine.install_set_with(
+                self.engine.install_set_full(
                     Arc::new(p.blob),
+                    Arc::new(p.specific),
                     engine,
                     Some(index),
                     Arc::new(p.ext),

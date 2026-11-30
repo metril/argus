@@ -135,6 +135,7 @@ fn gen_rule(r: &mut StdRng) -> String {
                     "popup",
                     "popunder",
                     "generichide",
+                    "genericblock",
                     "elemhide",
                     "specifichide",
                     "document",
@@ -314,6 +315,8 @@ struct Req {
     popup_check: bool,
     headers: Vec<(String, String)>,
     drops: bool,
+    /// Judge it as made by a page a `$genericblock` exception covers.
+    gb: bool,
 }
 
 fn random_cookie_header(r: &mut StdRng, names: &[String]) -> Vec<(String, String)> {
@@ -385,6 +388,7 @@ fn random_req(r: &mut StdRng, hosts: &[String], paths: &[String], names: &[Strin
         popup_check,
         headers: random_cookie_header(r, names),
         drops: r.gen_bool(0.5),
+        gb: r.gen_bool(0.3),
     }
 }
 
@@ -401,6 +405,7 @@ fn info<'a>(q: &'a Req, h: &'a [(&'a str, &'a str)]) -> RequestInfo<'a> {
         popup_check: q.popup_check,
         headers: h,
         want_cookie_drops: q.drops,
+        generic_block_off: q.gb,
         ..RequestInfo::new(&q.url, q.method, q.rt)
     }
 }
@@ -549,6 +554,13 @@ impl Harness {
                 "generichide",
                 self.idx.generichide(&q.url),
                 self.idx.ref_generichide(&self.rf, &q.url)
+            );
+        }
+        if q.rt == ResourceType::Document {
+            same!(
+                "genericblock",
+                self.idx.genericblock(&q.url),
+                self.idx.ref_genericblock(&self.rf, &q.url)
             );
         }
         // the index equals a linear scan, both stages
@@ -841,6 +853,7 @@ fn map_cookie_rules_still_act() {
             popup_check: false,
             headers: vec![("cookie".into(), hdr[0].1.into())],
             drops: true,
+            gb: false,
         };
         h.check_request(&qq).unwrap();
         h.check_response(

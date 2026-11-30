@@ -2,7 +2,8 @@
 //! when its cache key still matches, so the proxy blocks within milliseconds and works offline.
 //!
 //! File layout: `MAGIC | key[32] | body_len u64 LE | body | sha256(body)[32]`, where `body` is
-//! `blob_len u64 LE | engine blob | dom_len u64 LE | domain set | sidecar JSON`; the domain set is
+//! `blob_len u64 LE | engine blob | spec_len u64 LE | the engine's rules minus the generic blocking
+//! ones | dom_len u64 LE | domain set | org_len u64 LE | rule origins | sidecar JSON`; the domain set is
 //! the raw table of `filter_engine::DomainSet` (loaded without re-hashing) and the sidecar holds
 //! the extended-rule list, IP ranges and build summary.
 //!
@@ -20,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::report::BuildSummary;
 
-const MAGIC: &[u8; 6] = b"ABENG\x05";
+const MAGIC: &[u8; 6] = b"ABENG\x06";
 pub(crate) const FILE_NAME: &str = "engine.bin";
 
 pub(crate) type Key = [u8; 32];
@@ -88,6 +89,7 @@ struct Sidecar {
 #[derive(Debug)]
 pub(crate) struct Persisted {
     pub blob: Vec<u8>,
+    pub specific: Vec<u8>,
     pub domains: DomainSet,
     pub origins: filter_engine::origins::RuleOrigins,
     pub ext: Vec<ExtRule>,
@@ -101,6 +103,7 @@ pub(crate) fn save(
     path: &Path,
     key: &Key,
     blob: &[u8],
+    specific: &[u8],
     domains: &DomainSet,
     origins: &filter_engine::origins::RuleOrigins,
     ext: &[ExtRule],
@@ -116,9 +119,13 @@ pub(crate) fn save(
     .map_err(std::io::Error::other)?;
     let dom = domains.to_bytes();
     let org = origins.to_bytes();
-    let mut body = Vec::with_capacity(24 + blob.len() + dom.len() + org.len() + sidecar.len());
+    let mut body = Vec::with_capacity(
+        32 + blob.len() + specific.len() + dom.len() + org.len() + sidecar.len(),
+    );
     body.extend_from_slice(&(blob.len() as u64).to_le_bytes());
     body.extend_from_slice(blob);
+    body.extend_from_slice(&(specific.len() as u64).to_le_bytes());
+    body.extend_from_slice(specific);
     body.extend_from_slice(&(dom.len() as u64).to_le_bytes());
     body.extend_from_slice(&dom);
     body.extend_from_slice(&(org.len() as u64).to_le_bytes());
@@ -181,6 +188,7 @@ pub(crate) fn load(path: &Path, key: &Key) -> Result<Persisted, String> {
         return Err("checksum mismatch".into());
     }
     let (blob, rest) = split_chunk(body).ok_or("short engine blob")?;
+    let (specific, rest) = split_chunk(rest).ok_or("short specific engine")?;
     let (dom, rest) = split_chunk(rest).ok_or("short domain set")?;
     let (org, side_bytes) = split_chunk(rest).ok_or("short rule origins")?;
     let domains = DomainSet::from_bytes(dom)?;
@@ -188,6 +196,7 @@ pub(crate) fn load(path: &Path, key: &Key) -> Result<Persisted, String> {
     let side: Sidecar = serde_json::from_slice(side_bytes).map_err(|e| format!("sidecar: {e}"))?;
     Ok(Persisted {
         blob: blob.to_vec(),
+        specific: specific.to_vec(),
         domains,
         origins,
         ext: side.ext,
@@ -220,6 +229,7 @@ mod tests {
             &path,
             &key(1),
             b"engine-bytes",
+            b"specific-bytes",
             &domains,
             &Default::default(),
             &[],
@@ -229,6 +239,7 @@ mod tests {
         .unwrap();
         let p = load(&path, &key(1)).unwrap();
         assert_eq!(p.blob, b"engine-bytes");
+        assert_eq!(p.specific, b"specific-bytes");
         assert_eq!(p.summary.network, 7);
         assert_eq!(p.domains.len(), 1);
         assert!(p
@@ -303,6 +314,7 @@ mod tests {
             &path,
             &k,
             &built.blob,
+            &built.specific,
             &built.domains,
             &built.origins,
             &[],

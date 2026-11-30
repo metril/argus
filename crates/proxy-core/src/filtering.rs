@@ -134,6 +134,33 @@ fn apply_overlay(
     base: filter_engine::MatchResult,
     q: &filter_engine::Query<'_>,
 ) -> filter_engine::MatchResult {
+    apply_overlay_on(profile, base, q, None)
+}
+
+/// Does a `$genericblock` exception in `g`'s own rules cover the page at `page`? One bit test of
+/// the generation's extended-rule index when there is none.
+fn generation_genericblock(g: &filter_engine::Generation, page: &str) -> bool {
+    g.aux::<ext_rules::ExtIndex>()
+        .is_some_and(|i| i.genericblock(page))
+}
+
+/// [`generation_genericblock`] for the profile's overlay (false without one).
+fn overlay_genericblock(profile: &Profile, page: &str) -> bool {
+    profile
+        .overlay
+        .as_ref()
+        .is_some_and(|o| o.is_enabled() && generation_genericblock(&o.generation(), page))
+}
+
+/// [`apply_overlay`] for a request made by `page`: `$genericblock` exceptions of either engine
+/// (the lists and custom rules, the profile's own rules) switch the generic blocking rules of
+/// both off, as one filter set would. `None`: the page is unknown, nothing is left out.
+fn apply_overlay_on(
+    profile: &Profile,
+    base: filter_engine::MatchResult,
+    q: &filter_engine::Query<'_>,
+    page: Option<&str>,
+) -> filter_engine::MatchResult {
     let Some(ov) = &profile.overlay else {
         return base;
     };
@@ -141,7 +168,13 @@ fn apply_overlay(
         return base;
     }
     // Neither verdict is counted here: the caller records the final one once.
-    let o = ov.check_deferred_q(q);
+    let o = match page {
+        Some(page) => ov.check_deferred_gb_q(q, &|g| {
+            generation_genericblock(g, page)
+                || generation_genericblock(&profile.engine.generation(), page)
+        }),
+        None => ov.check_deferred_q(q),
+    };
     if o.blocked || o.exception_rule.is_some() {
         return o;
     }
@@ -158,6 +191,20 @@ fn apply_overlay(
         }
     }
     base
+}
+
+/// The verdict of both of the profile's engines for a request made by `page`, with the generic
+/// blocking rules left out when a `$genericblock` exception covers `page` (see
+/// [`apply_overlay_on`]); the base's generation comes back for the extended-rule index.
+fn judge_on(
+    profile: &Profile,
+    q: &filter_engine::Query<'_>,
+    page: &str,
+) -> (filter_engine::MatchResult, Arc<filter_engine::Generation>) {
+    let (base, g) = profile.engine.check_gen_deferred_gb_q(q, &|g| {
+        generation_genericblock(g, page) || overlay_genericblock(profile, page)
+    });
+    (apply_overlay_on(profile, base, q, Some(page)), g)
 }
 
 /// Merge overlay cosmetic resources into the base's. The overlay wins: its `site#@#selector`
@@ -879,8 +926,7 @@ impl ProxyContext {
         let replay = self.cname.replay_url(url, &host, &cn)?;
         let profile = rctx.profile.load();
         let q = filter_engine::Query::new(&replay, source, rtype.as_str());
-        let (verdict, _) = profile.engine.check_gen_deferred_q(&q);
-        let mut verdict = apply_overlay(&profile, verdict, &q);
+        let (mut verdict, _) = judge_on(&profile, &q, source);
         // Extended `$cname` rules: an `@@...$cname` exception exempts the uncloaked request (even
         // from the network engine's own block); a `$cname` block rule judges the canonical name.
         if let Some(idx) = generation.and_then(|g| g.aux::<ext_rules::ExtIndex>()) {
@@ -1500,8 +1546,7 @@ impl ProxyContext {
         }
         // One adblock request serves the base engine and the overlay.
         let q = filter_engine::Query::new(url, source_url, resource_type);
-        let (base, generation) = profile.engine.check_gen_deferred_q(&q);
-        let v = apply_overlay(&profile, base, &q);
+        let (v, generation) = judge_on(&profile, &q, source_url);
         let excepted = v.exception_rule.is_some();
         let outcome = Some(log_outcome(self.block_response(), RequestType::Websocket));
         let blocked = profile
@@ -2055,13 +2100,12 @@ impl ProxyContext {
                     }
                 }
                 let q = filter_engine::Query::new(&url, source, rtype.as_str());
-                let (verdict, gen_) = engine.check_gen_deferred_q(&q);
-                let mut verdict = apply_overlay(&profile, verdict, &q);
+                let (mut verdict, gen_) = judge_on(&profile, &q, source);
                 // A `fetch` of a URL whose `$script` rule serves a stub gets that stub too.
                 if verdict.blocked && verdict.redirect.is_none() && rtype == RequestType::Xhr {
                     let sq = filter_engine::Query::new(&url, source, RequestType::Script.as_str());
-                    let (sv, _) = engine.check_gen_deferred_q(&sq);
-                    verdict = verdict.with_sibling_stub(&url, &apply_overlay(&profile, sv, &sq));
+                    let (sv, _) = judge_on(&profile, &sq, source);
+                    verdict = verdict.with_sibling_stub(&url, &sv);
                 }
                 let is_nav_get =
                     rtype == RequestType::Document && (method == hyper::Method::GET || is_head);
@@ -2237,6 +2281,9 @@ impl ProxyContext {
                             cookie_drops: rctx.ext.is_some()
                                 && self.cookie_provenance.load(Ordering::Relaxed),
                             budget: Some(&ext_budget),
+                            generic_block_off: idx.has_request_rules()
+                                && (idx.genericblock(source)
+                                    || overlay_genericblock(&profile, source)),
                         },
                     );
                     // `$urlskip`: a navigation goes to the URL the rule extracts, unless it is

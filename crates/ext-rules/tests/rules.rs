@@ -978,6 +978,13 @@ fn page_scoped_exceptions_report_what_they_switch_off() {
         disabled("@@||site.example^$document") & (PCSS | JS),
         PCSS | JS
     );
+    // HTML filtering (`##^`) is switched off by `$content` alone, as in AdGuard: neither
+    // `$elemhide` nor `$specifichide` touches it.
+    use ext_rules::target::HTML;
+    assert_eq!(disabled("@@||site.example^$elemhide") & HTML, 0);
+    assert_eq!(disabled("@@||site.example^$ehide") & HTML, 0);
+    assert_eq!(disabled("@@||site.example^$specifichide") & HTML, 0);
+    assert_ne!(disabled("@@||site.example^$content") & HTML, 0);
     // another site, and a rule scoped to a cosmetic selector, switch nothing off
     assert_eq!(disabled("@@||other.example^$elemhide"), 0);
     assert_eq!(disabled("site.example#@#.ad"), 0);
