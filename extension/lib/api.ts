@@ -122,7 +122,7 @@ export async function call<T>(s: Settings, method: string, path: string, signal?
     if (res.ok) return { ok: true, value: (await res.json()) as T };
     if (res.status === 429 && !isRefused(res)) {
       const retryAfter = parseRetryAfter(res.headers.get('retry-after'));
-      apiBackoff.hit(retryAfter, Date.now());
+      apiBackoff.hit(res.headers.get('x-ratelimit-scope'), retryAfter, Date.now());
       return { ok: false, scope: false, status: 429, ...(retryAfter !== undefined ? { retryAfter } : {}) };
     }
     let scope = false;

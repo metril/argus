@@ -38,9 +38,14 @@ pub enum ApiError {
     #[error("Rate limit exceeded: {0}")]
     RateLimitExceeded(String),
 
-    /// A request-rate bucket ran dry; `retry_after` is the `Retry-After` in seconds.
+    /// A request-rate bucket ran dry; `retry_after` is the `Retry-After` in seconds and `scope`
+    /// (`global`, `ip`, `auth` or `principal`) the `X-RateLimit-Scope` naming the bucket.
     #[error("Rate limit exceeded: {message}")]
-    RateLimited { message: String, retry_after: u64 },
+    RateLimited {
+        message: String,
+        retry_after: u64,
+        scope: &'static str,
+    },
 
     #[error("CSRF validation failed")]
     CsrfValidationFailed,
@@ -217,10 +222,12 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message, details) = self.parts();
         // Every 429 says when to come back (concurrency limits have no exact answer: a short wait).
-        let retry_after = match &self {
-            ApiError::RateLimited { retry_after, .. } => Some(*retry_after),
-            ApiError::RateLimitExceeded(_) => Some(5),
-            _ => None,
+        let (retry_after, scope) = match &self {
+            ApiError::RateLimited {
+                retry_after, scope, ..
+            } => (Some(*retry_after), Some(*scope)),
+            ApiError::RateLimitExceeded(_) => (Some(5), None),
+            _ => (None, None),
         };
         let body = ErrorEnvelope {
             error: ErrorBody {
@@ -233,6 +240,12 @@ impl IntoResponse for ApiError {
         if let Some(secs) = retry_after {
             resp.headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        if let Some(scope) = scope {
+            resp.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-ratelimit-scope"),
+                axum::http::HeaderValue::from_static(scope),
+            );
         }
         resp
     }

@@ -733,6 +733,8 @@ pub struct RateLimiters {
     ip: DefaultKeyedRateLimiter<IpAddr>,
     auth: DefaultKeyedRateLimiter<IpAddr>,
     principal: DefaultKeyedRateLimiter<String>,
+    /// Addresses whose bucket was empty at their last refused charge, and until when.
+    tripped: dashmap::DashMap<IpAddr, std::time::Instant>,
     checks: std::sync::atomic::AtomicU64,
 }
 
@@ -759,6 +761,7 @@ impl RateLimiters {
             ip: governor::RateLimiter::keyed(per_minute(ip_rpm)),
             auth: governor::RateLimiter::keyed(per_minute(auth_rpm)),
             principal: governor::RateLimiter::keyed(per_minute(principal_rpm)),
+            tripped: dashmap::DashMap::new(),
             checks: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -768,6 +771,8 @@ impl RateLimiters {
             self.ip.retain_recent();
             self.auth.retain_recent();
             self.principal.retain_recent();
+            let now = std::time::Instant::now();
+            self.tripped.retain(|_, until| *until > now);
         }
     }
 
@@ -777,7 +782,23 @@ impl RateLimiters {
 
     pub fn check_ip(&self, ip: IpAddr) -> Result<(), RetryAfter> {
         self.housekeeping();
-        self.ip.check_key(&ip).map_err(retry_after)
+        self.ip.check_key(&ip).map_err(|e| {
+            let r = retry_after(e);
+            self.tripped.insert(
+                ip,
+                std::time::Instant::now() + std::time::Duration::from_secs(r.0),
+            );
+            r
+        })
+    }
+
+    /// Whole seconds until this address's bucket has a token again, if its last charge was
+    /// refused and that has not changed yet. Costs a map lookup; consumes nothing.
+    pub fn ip_tripped(&self, ip: IpAddr) -> Option<RetryAfter> {
+        self.housekeeping();
+        let until = *self.tripped.get(&ip)?;
+        let left = until.checked_duration_since(std::time::Instant::now())?;
+        Some(RetryAfter(left.as_secs_f64().ceil().max(1.0) as u64))
     }
 
     pub fn check_auth(&self, ip: IpAddr) -> Result<(), RetryAfter> {

@@ -1,4 +1,9 @@
-/** After a 429 the proxy says when to come back (`Retry-After`, seconds): until then, send nothing. */
+/**
+ * After a 429 the proxy says when to come back (`Retry-After`, seconds) and which bucket refused
+ * (`X-RateLimit-Scope`): until then, send nothing. Only the token's own limit (`principal`), the
+ * server-wide one (`global`) or an unnamed one holds the calls; an address or login-attempt limit
+ * (`ip`, `auth`) does not govern an authenticated token.
+ */
 const DEFAULT_S = 30;
 const MAX_S = 300;
 
@@ -10,8 +15,9 @@ export function parseRetryAfter(v: string | null | undefined): number | undefine
 
 export class Backoff {
   private until = 0;
-  /** A 429 arrived: pause for `retryAfterS` (default 30 s, at least 1 s, at most 5 min). */
-  hit(retryAfterS: number | undefined, now: number): void {
+  /** A 429 from bucket `scope` arrived: pause for `retryAfterS` (default 30 s, at least 1 s, at most 5 min). */
+  hit(scope: string | null | undefined, retryAfterS: number | undefined, now: number): void {
+    if (scope === 'ip' || scope === 'auth') return;
     const s = Math.min(Math.max(retryAfterS ?? DEFAULT_S, 1), MAX_S);
     this.until = Math.max(this.until, now + s * 1000);
   }

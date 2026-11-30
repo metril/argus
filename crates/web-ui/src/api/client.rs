@@ -399,7 +399,9 @@ impl ApiClient {
         body: Option<&str>,
         if_match: Option<&str>,
     ) -> Result<gloo_net::http::Response, ApiError> {
-        if BACKOFF.with(|b| b.borrow().wait_secs(js_sys::Date::now())) > 0 {
+        if !super::backoff::is_exempt(path)
+            && BACKOFF.with(|b| b.borrow().wait_secs(js_sys::Date::now())) > 0
+        {
             return Err(ApiError::RateLimited);
         }
         let url = self.url(path);
@@ -437,7 +439,11 @@ impl ApiClient {
         if response.status() == 429 {
             let hint =
                 super::backoff::parse_retry_after(response.headers().get("retry-after").as_deref());
-            BACKOFF.with(|b| b.borrow_mut().hit(hint, js_sys::Date::now()));
+            let scope = response.headers().get("x-ratelimit-scope");
+            BACKOFF.with(|b| {
+                b.borrow_mut()
+                    .hit(scope.as_deref(), hint, js_sys::Date::now())
+            });
         }
         Ok(response)
     }

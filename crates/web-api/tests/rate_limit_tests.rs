@@ -16,6 +16,10 @@ use tower::ServiceExt;
 struct Resp {
     status: StatusCode,
     retry_after: Option<String>,
+    scope: Option<String>,
+    /// Every header name but the per-request ones, sorted.
+    header_names: Vec<String>,
+    body: Vec<u8>,
 }
 
 async fn send(
@@ -33,12 +37,32 @@ async fn send(
     let peer: SocketAddr = format!("{ip}:4000").parse().unwrap();
     req.extensions_mut().insert(ConnectInfo(peer));
     let resp = ctx.router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .map(|v| v.to_str().unwrap().to_string());
+    let scope = resp
+        .headers()
+        .get("x-ratelimit-scope")
+        .map(|v| v.to_str().unwrap().to_string());
+    let mut header_names: Vec<String> = resp
+        .headers()
+        .keys()
+        .map(|k| k.as_str().to_string())
+        .filter(|k| !matches!(k.as_str(), "x-request-id" | "date"))
+        .collect();
+    header_names.sort();
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap()
+        .to_vec();
     Resp {
-        status: resp.status(),
-        retry_after: resp
-            .headers()
-            .get(header::RETRY_AFTER)
-            .map(|v| v.to_str().unwrap().to_string()),
+        status,
+        retry_after,
+        scope,
+        header_names,
+        body,
     }
 }
 
@@ -270,4 +294,131 @@ async fn static_web_ui_files_do_not_use_the_address_bucket() {
             == StatusCode::TOO_MANY_REQUESTS;
     }
     assert!(limited);
+}
+
+#[tokio::test]
+async fn a_valid_cookie_with_a_bad_csrf_token_is_charged_to_its_principal() {
+    let ctx = ctx(1000, 2).await;
+    let admin = ctx.admin().await;
+    let cookie = [("cookie", format!("access_token={}", admin.access))];
+    let mut codes = vec![];
+    for _ in 0..4 {
+        codes.push(send(&ctx, "10.0.2.1", "POST", "/api/v1/tokens", &cookie).await);
+    }
+    let statuses: Vec<_> = codes.iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::FORBIDDEN,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::TOO_MANY_REQUESTS
+        ],
+        "{statuses:?}"
+    );
+    assert_eq!(codes[2].scope.as_deref(), Some("principal"));
+}
+
+#[tokio::test]
+async fn a_429_names_the_bucket_that_refused() {
+    let ctx = ctx(1, 1).await;
+    let admin = ctx.admin().await;
+    let secret = ctx.token(&admin, &["lists:read"]).await;
+    send(&ctx, "10.0.3.1", "GET", "/api/v1/health", &[]).await;
+    let ip = send(&ctx, "10.0.3.1", "GET", "/api/v1/health", &[]).await;
+    assert_eq!(ip.scope.as_deref(), Some("ip"));
+    send(&ctx, "10.0.3.2", "GET", LISTS, &bearer(&secret)).await;
+    let principal = send(&ctx, "10.0.3.2", "GET", LISTS, &bearer(&secret)).await;
+    assert_eq!(principal.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(principal.scope.as_deref(), Some("principal"));
+}
+
+#[tokio::test]
+async fn a_flood_of_malformed_credentials_is_refused_up_front_but_our_clients_still_work() {
+    let ctx = ctx(3, 1000).await;
+    let admin = ctx.admin().await;
+    let secret = ctx.token(&admin, &["lists:read"]).await;
+    let cookie = [("cookie", format!("access_token={}", admin.access))];
+    let ip = "10.0.4.1";
+    // Trip the bucket with junk of a plausible shape (that reaches verification).
+    let shaped = format!("abk_0123456789abcdef_{}", "ab".repeat(32));
+    for _ in 0..4 {
+        send(&ctx, ip, "GET", LISTS, &bearer(&shaped)).await;
+    }
+    assert!(ctx
+        .state
+        .rate_limiters
+        .ip_tripped(ip.parse().unwrap())
+        .is_some());
+    // Malformed credentials are refused before any lookup: the token cache is not touched.
+    let lookups = ctx.state.tokens.verifications();
+    for junk in ["Bearer junk", "Bearer abk_nope", "Basic x"] {
+        let r = send(&ctx, ip, "GET", LISTS, &[("authorization", junk.into())]).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{junk}");
+        assert_eq!(r.scope.as_deref(), Some("ip"));
+    }
+    let r = send(
+        &ctx,
+        ip,
+        "GET",
+        LISTS,
+        &[("cookie", "access_token=junk".into())],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(ctx.state.tokens.verifications(), lookups);
+    // The signed-in clients on the same address are not locked out.
+    assert_eq!(
+        send(&ctx, ip, "GET", LISTS, &bearer(&secret)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&ctx, ip, "GET", LISTS, &cookie).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_refused_request_reveals_nothing_beyond_its_status() {
+    let ctx = ctx(2, 1000).await;
+    let admin = ctx.admin().await;
+    let secret = ctx.token(&admin, &["lists:read"]).await;
+    let shaped_junk = format!("abk_0123456789abcdef_{}", "cd".repeat(32));
+    let ip = "10.0.5.1";
+    for _ in 0..3 {
+        send(&ctx, ip, "GET", LISTS, &bearer("junk")).await;
+    }
+    // Refused before any lookup (malformed) or after one (well-formed but not ours): the shape
+    // alone decides which, and nothing else about the credential shows.
+    let malformed = send(&ctx, ip, "GET", LISTS, &bearer("junk")).await;
+    let other_malformed = send(
+        &ctx,
+        ip,
+        "GET",
+        LISTS,
+        &[("cookie", "access_token=x".into())],
+    )
+    .await;
+    let shaped = send(&ctx, ip, "GET", LISTS, &bearer(&shaped_junk)).await;
+    let shaped_jwt = send(
+        &ctx,
+        ip,
+        "GET",
+        LISTS,
+        &[("cookie", "access_token=aaa.bbb.ccc".into())],
+    )
+    .await;
+    for (a, b) in [(&malformed, &other_malformed), (&shaped, &shaped_jwt)] {
+        assert_eq!(a.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(b.status, a.status);
+        assert_eq!(a.header_names, b.header_names);
+        assert_eq!(a.body, b.body);
+        assert_eq!(a.scope, b.scope);
+    }
+    assert_eq!(shaped.status, malformed.status);
+    assert_eq!(shaped.body, malformed.body);
+    // Only a valid request differs, and only by getting through.
+    let valid = send(&ctx, ip, "GET", LISTS, &bearer(&secret)).await;
+    assert_eq!(valid.status, StatusCode::OK);
+    assert!(valid.scope.is_none() && valid.retry_after.is_none());
 }

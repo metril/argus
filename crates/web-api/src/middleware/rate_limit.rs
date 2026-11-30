@@ -28,6 +28,7 @@ use std::sync::{
 
 use super::request_id::ClientInfo;
 use crate::auth::middleware::ACCESS_TOKEN_COOKIE;
+use crate::auth::tokens::TOKEN_PREFIX;
 use crate::error::ApiError;
 use crate::state::{AppState, RetryAfter};
 
@@ -62,11 +63,62 @@ fn carries_credentials(h: &HeaderMap) -> bool {
         })
 }
 
-fn throttled(message: &str, r: RetryAfter) -> ApiError {
+fn throttled(scope: &'static str, r: RetryAfter) -> ApiError {
+    let message = match scope {
+        "global" => "Server is under heavy load, try again later",
+        _ => "Too many requests, slow down",
+    };
     ApiError::RateLimited {
         message: message.into(),
         retry_after: r.0,
+        scope,
     }
+}
+
+/// Could this be a credential we issued? Only the shape is checked (no lookup, no hashing): an API
+/// token is `abk_<id>_<secret>`, a session is a three-part JWT.
+fn plausible_token(t: &str) -> bool {
+    let mut p = t.split('_');
+    let (Some(TOKEN_PREFIX), Some(id), Some(secret), None) =
+        (p.next(), p.next(), p.next(), p.next())
+    else {
+        return false;
+    };
+    t.len() <= 256
+        && [id, secret]
+            .iter()
+            .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn plausible_jwt(t: &str) -> bool {
+    let parts: Vec<&str> = t.split('.').collect();
+    t.len() <= 4096
+        && parts.len() == 3
+        && parts.iter().all(|x| {
+            !x.is_empty()
+                && x.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+        })
+}
+
+/// Does every credential on the request have the shape of one we issue?
+fn credentials_plausible(h: &HeaderMap) -> bool {
+    let bearer_ok = h.get_all(header::AUTHORIZATION).iter().all(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|v| v.split_once(' '))
+            .is_some_and(|(scheme, t)| {
+                scheme.eq_ignore_ascii_case("bearer") && plausible_token(t.trim())
+            })
+    });
+    bearer_ok
+        && h.get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|c| c.trim().split_once('='))
+            .filter(|(k, _)| *k == ACCESS_TOKEN_COOKIE)
+            .all(|(_, v)| plausible_jwt(v))
 }
 
 fn charge(state: &AppState, d: &DeferredIp) -> Result<(), ApiError> {
@@ -75,7 +127,7 @@ fn charge(state: &AppState, d: &DeferredIp) -> Result<(), ApiError> {
     }
     state.rate_limiters.check_ip(d.ip).map_err(|r| {
         tracing::warn!("Rate limit exceeded for {}", d.ip);
-        throttled("Too many requests, slow down", r)
+        throttled("ip", r)
     })
 }
 
@@ -101,7 +153,7 @@ pub async fn rate_limit_middleware(
     next: Next,
 ) -> Response {
     if let Err(r) = state.rate_limiters.check_global() {
-        return throttled("Server is under heavy load, try again later", r).into_response();
+        return throttled("global", r).into_response();
     }
     let Some(ip) = req.extensions().get::<ClientInfo>().and_then(|c| c.ip) else {
         return next.run(req).await;
@@ -115,7 +167,7 @@ pub async fn rate_limit_middleware(
     if req.method() == Method::POST && is_credential_endpoint(path) {
         if let Err(r) = state.rate_limiters.check_auth(ip) {
             tracing::warn!("Rate limit exceeded for {ip}");
-            return throttled("Too many requests, slow down", r).into_response();
+            return throttled("auth", r).into_response();
         }
     }
     if !(is_api && carries_credentials(req.headers())) {
@@ -123,9 +175,17 @@ pub async fn rate_limit_middleware(
             Ok(()) => next.run(req).await,
             Err(r) => {
                 tracing::warn!("Rate limit exceeded for {ip}");
-                throttled("Too many requests, slow down", r).into_response()
+                throttled("ip", r).into_response()
             }
         };
+    }
+    // This address's bucket ran dry a moment ago. A real client of ours is not charged to it, so
+    // it keeps working; but a credential that could not have come from us is refused without
+    // reaching the token cache or the JWT check.
+    if let Some(r) = state.rate_limiters.ip_tripped(ip) {
+        if !credentials_plausible(req.headers()) {
+            return throttled("ip", r).into_response();
+        }
     }
     let deferred = DeferredIp {
         ip,

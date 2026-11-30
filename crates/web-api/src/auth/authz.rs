@@ -456,6 +456,16 @@ fn check(
     };
     meta.principal = Some(principal.clone());
 
+    // Charged before the CSRF check: a valid cookie with a bad token is still the principal's request.
+    if let Err(RetryAfter(retry_after)) = state.rate_limiters.check_principal(&principal.rate_key())
+    {
+        return Err(ApiError::RateLimited {
+            message: "Too many requests, please slow down".to_string(),
+            retry_after,
+            scope: "principal",
+        });
+    }
+
     if via == Via::Cookie && is_unsafe(req.method()) && state.api_config.security.enable_csrf {
         let sid = principal.session_id().unwrap_or_default();
         if !csrf::verify(
@@ -466,14 +476,6 @@ fn check(
         ) {
             return Err(ApiError::CsrfValidationFailed);
         }
-    }
-
-    if let Err(RetryAfter(retry_after)) = state.rate_limiters.check_principal(&principal.rate_key())
-    {
-        return Err(ApiError::RateLimited {
-            message: "Too many requests, please slow down".to_string(),
-            retry_after,
-        });
     }
 
     if let RouteAuth::AnyOf(any) = rule {
