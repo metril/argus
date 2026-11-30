@@ -60,6 +60,7 @@ fn plan(internal: &Internal) -> HtmlPlan {
         internal,
         host: "example.test",
         nonce: &new_nonce(),
+        style_nonce: &new_nonce(),
         script_ok: true,
         observer_ok: true,
         ext_script: "",
@@ -215,7 +216,10 @@ fn benches(c: &mut Criterion) {
                 black_box(policy),
                 PolicyKind::Header,
                 &origin,
-                "NONCE",
+                proxy_core::csp::Nonces {
+                    script: "NONCE",
+                    style: "SNONCE",
+                },
                 Needs {
                     script: true,
                     style: true,
@@ -240,6 +244,7 @@ fn benches(c: &mut Criterion) {
                 internal: &internal,
                 host: "example.test",
                 nonce: "NONCE",
+                style_nonce: "SNONCE",
                 script_ok: true,
                 observer_ok: true,
                 ext_script: "",
@@ -264,7 +269,10 @@ fn benches(c: &mut Criterion) {
                 policy,
                 PolicyKind::Header,
                 &origin,
-                &nonce,
+                proxy_core::csp::Nonces {
+                    script: &nonce,
+                    style: &nonce,
+                },
                 Needs {
                     script: true,
                     style: true,
@@ -280,6 +288,7 @@ fn benches(c: &mut Criterion) {
                 internal: &internal,
                 host: "example.test",
                 nonce: &nonce,
+                style_nonce: &new_nonce(),
                 script_ok: true,
                 observer_ok: true,
                 ext_script: "",

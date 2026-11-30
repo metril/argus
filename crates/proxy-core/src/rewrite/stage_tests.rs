@@ -265,6 +265,8 @@ fn removal_replacement_and_extra_injections() {
             find: regex::Regex::new("secret").unwrap(),
             replace: "[x]".into(),
         }],
+        meta_referrer: None,
+        meta_referrer_tighten: false,
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} added")))),
         policy: None,
         unwrap_noscript: false,
@@ -288,6 +290,59 @@ fn removal_replacement_and_extra_injections() {
     }
 }
 
+/// `$referrerpolicy` also rewrites `<meta name="referrer">` (AdGuard KB), whatever the case of
+/// the name or the spelling of the attribute, and leaves other meta tags alone.
+#[test]
+fn meta_referrer_content_is_replaced() {
+    let p = HtmlPlan {
+        meta_referrer: Some("origin".into()),
+        ..plan()
+    };
+    assert!(!p.is_empty());
+    let input = "<html><head><meta name=\"Referrer\" content=\"always\"><meta name=\"viewport\" content=\"a\"><meta name=\"referr&#101;r\" content=\"never\"></head><body></body></html>";
+    for sizes in [&[usize::MAX][..], &[1], &[5]] {
+        let out = String::from_utf8(run_chunked(
+            &p,
+            encoding_rs::UTF_8,
+            false,
+            0,
+            input.as_bytes(),
+            sizes,
+        ))
+        .unwrap();
+        assert_eq!(
+            out,
+            "<html><head><!--INJ--><meta name=\"Referrer\" content=\"origin\"><meta name=\"viewport\" content=\"a\"><meta name=\"referr&#101;r\" content=\"origin\"></head><body></body></html>",
+            "{sizes:?}"
+        );
+    }
+}
+
+/// A meta rewrite from an untrusted list keeps the page's own policy when that leaks less, so a
+/// list cannot loosen what the site asked for (legacy spellings `never`/`always` included).
+#[test]
+fn an_untrusted_meta_referrer_keeps_a_stricter_site_policy() {
+    let p = HtmlPlan {
+        meta_referrer: Some("strict-origin".into()),
+        meta_referrer_tighten: true,
+        ..plan()
+    };
+    let input = "<html><head><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"referrer\" content=\"never\"><meta name=\"referrer\" content=\"unsafe-url\"><meta name=\"referrer\" content=\"always\"><meta name=\"referrer\" content=\"bogus\"><meta name=\"referrer\" content=\"same-origin\"></head><body></body></html>";
+    let out = String::from_utf8(run_chunked(
+        &p,
+        encoding_rs::UTF_8,
+        false,
+        0,
+        input.as_bytes(),
+        &[usize::MAX],
+    ))
+    .unwrap();
+    assert_eq!(
+        out,
+        "<html><head><!--INJ--><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"referrer\" content=\"strict-origin\"><meta name=\"referrer\" content=\"strict-origin\"><meta name=\"referrer\" content=\"strict-origin\"><meta name=\"referrer\" content=\"same-origin\"></head><body></body></html>"
+    );
+}
+
 /// A meta policy whose quotes are character references (what Cloudflare's challenge page sends):
 /// the adapter must see the decoded policy and its answer must be encoded back, not mangled.
 #[test]
@@ -298,6 +353,8 @@ fn meta_csp_with_character_references_is_decoded_and_encoded() {
         injections: vec![],
         remove_selectors: vec![],
         replacements: vec![],
+        meta_referrer: None,
+        meta_referrer_tighten: false,
         meta_csp: Some(Arc::new(|c: &str| {
             assert_eq!(c, "default-src 'none'; script-src 'nonce-x' a&b");
             Some(format!("{c}; connect-src 'self'"))
@@ -333,6 +390,8 @@ fn meta_csp_encoded_http_equiv_and_breakout_stay_inert() {
         injections: vec![],
         remove_selectors: vec![],
         replacements: vec![],
+        meta_referrer: None,
+        meta_referrer_tighten: false,
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} x")))),
         policy: None,
         unwrap_noscript: false,

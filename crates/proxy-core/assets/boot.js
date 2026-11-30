@@ -12,6 +12,10 @@ function cs(){return gCS&&gCS.get?RAF(gCS.get,document,[]):null;}
 var me=cs();
 /* Everything a request that carries the page token goes through is captured here, before any page script: `fetch`, and for the panel the element/DOM built-ins. */
 var mkEl=Document.prototype.createElement,apC=Node.prototype.appendChild,stA=Element.prototype.setAttribute,rmE=Element.prototype.remove,AEL=EventTarget.prototype.addEventListener;
+/* A friendly frame's script is made, filled and appended with these (the parent's own, captured now): a page that patched the frame realm's prototypes through `window[0]` never sees the nonce. */
+var tcD=Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'textContent')||Object.getOwnPropertyDescriptor(Node.prototype,'textContent'),tcSet=tcD&&tcD.set,gHd=Object.getOwnPropertyDescriptor(Document.prototype,'head'),gDE=Object.getOwnPropertyDescriptor(Document.prototype,'documentElement');
+function dHead(d){try{return RAF(gHd.get,d,[]);}catch(e){return null;}}
+function dRoot(d){try{return RAF(gDE.get,d,[]);}catch(e){return null;}}
 var cfg=cfg0||{};if(!cfg0){var ce=document.getElementById('__ab_cfg');try{cfg=JSON.parse(ce.textContent)||{};}catch(e){}/* A page's MutationObserver is handed the removed node later: its text must be empty by then. */try{ce.firstChild.data='';}catch(e){}try{ce.remove();}catch(e){}}
 /* A page cached from an earlier build has no name in its config: take one. */
 function rnd(){var u=new Uint8Array(11),A='abcdefghijklmnopqrstuvwxyz',AN=A+'0123456789',n;RAF(gRV,cry,[u]);
@@ -39,10 +43,16 @@ try{Object.defineProperty(self,cfg.r,{value:rt,writable:true,configurable:true})
 /* Sites with a privileged userscript: drop any service worker already registered for this origin (a worker can read the page's bundles and GM traffic). New registrations are refused by the proxy. */
 if(cfg.sw){try{if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations){navigator.serviceWorker.getRegistrations().then(function(rs){for(var i=0;i<rs.length;i++){try{rs[i].unregister();}catch(e){}}}).catch(function(){});}}catch(e){}}
 var nonce=nonce0!==undefined?nonce0:((me&&me.nonce)||'');
+/* The nonce of a style we add admits styles only (`cfg.sn`, a second per-document nonce): the `<style>` stays in the page and its `.nonce` is readable. */
+var snonce=cfg.sn||'';
+/* A nonce on one of our script elements is wiped once it has been used: the content attribute is hidden from selectors by the browser, but `element.nonce` is not, and a removed node is still handed to a page's MutationObserver. Native setter and removeAttribute, captured now. */
+var nonceD=Object.getOwnPropertyDescriptor(HTMLElement.prototype,'nonce'),nonceSet=nonceD&&nonceD.set,rmAt=Element.prototype.removeAttribute;
+function unnonce(e){try{if(nonceSet)RAF(nonceSet,e,['']);}catch(x){}try{RAF(rmAt,e,['nonce']);}catch(x){}}
+if(me)unnonce(me);
 if(!cfg0&&me){try{me.remove();}catch(e){}}
 var tt=null;
 try{if(window.trustedTypes&&trustedTypes.createPolicy){tt=trustedTypes.createPolicy('adblock-proxy',{createScriptURL:function(u){if(typeof u==='string'&&u.indexOf('/__adblock__/')===0)return u;throw new TypeError('adblock-proxy: refused');},createScript:function(s){return s;}});}}catch(e){}
-function loadScript(path){var s=document.createElement('script');s.async=false;s.src=tt?tt.createScriptURL(path):path;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);}
+function loadScript(path){var s=document.createElement('script');s.async=false;s.src=tt?tt.createScriptURL(path):path;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);unnonce(s);}
 /* The page token (`cfg.t`) is host-bound, valid 24 h, and authorises only POST /__adblock__/panel/state (read this host's panel state) and /__adblock__/cc (report classes/ids/unsupported scriptlets for this host).
    It is sent only by the captured `fetch` above and never leaves this closure: the panel script gets a one-shot function (under a random window property named in its tag's `data-k`, deleted when it has run or failed)
    that returns `state(url)` only when called while `document.currentScript` is the very tag created here, so no other script can take it. The tag carries nothing else and is removed by the panel (or here when the load fails). */
@@ -53,12 +63,12 @@ var k=rnd(),s=RAF(mkEl,document,['script']);
 function done(ok){RDEL(window,k);if(!ok){pl=0;try{RAF(rmE,s,[]);}catch(e){}}}
 RDP(window,k,{value:function(){
 if(cs()!==s)return;RDEL(window,k);
-return{state:function(u){return RAF(FETCH,window,['/__adblock__/panel/state',{method:'POST',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:String(u)})}]);}};},configurable:true});
+return{sn:snonce,state:function(u){return RAF(FETCH,window,['/__adblock__/panel/state',{method:'POST',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:String(u)})}]);}};},configurable:true});
 RAF(AEL,s,['load',function(){done(true);}]);RAF(AEL,s,['error',function(){done(false);}]);
 s.async=false;RAF(stA,s,['data-k',k]);
 try{s.src=tt?tt.createScriptURL(cfg.pn):cfg.pn;}catch(e){done(false);return;}
 if(nonce)RAF(stA,s,['nonce',nonce]);
-try{RAF(apC,document.head||document.documentElement,[s]);}catch(e){done(false);}}
+try{RAF(apC,document.head||document.documentElement,[s]);unnonce(s);}catch(e){done(false);}}
 /* Two dynamic stylesheets, each adopted by the document: `gen` for the generic selectors the class/id
    observer asks for (document only), `proc` for the procedural engine's token rules (document and shadow
    roots). The text is kept here, not on the sheet, so the page sees a plain CSSStyleSheet. */
@@ -68,7 +78,7 @@ if(!d.s&&window.CSSStyleSheet&&document.adoptedStyleSheets!==undefined){d.s=new 
 return d.s;}
 function put(d,css){
 try{if(dyn(d)){d.t+=css;d.s.replaceSync(d.t);return true;}}catch(e){d.s=null;}
-if(!d.el){d.el=document.createElement('style');if(nonce)d.el.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(d.el);}
+if(!d.el){d.el=document.createElement('style');if(snonce)d.el.setAttribute('nonce',snonce);(document.head||document.documentElement).appendChild(d.el);}
 d.el.appendChild(document.createTextNode(css));return false;}
 function addCss(css){put(gen,css);}
 function addProcCss(css){put(proc,css);SH.fb(css);}
@@ -194,7 +204,7 @@ Object.defineProperty(EP,'attachShadow',{value:px,writable:d.writable,enumerable
 }catch(e){}
 scanAll();
 return api;})();
-function procedural(items){if(!items||!items.length)return;try{argusProceduralEngine(window,{addCss:addProcCss,nonce:nonce,shadow:SH.on?SH:null}).start(items);}catch(e){}}
+function procedural(items){if(!items||!items.length)return;try{argusProceduralEngine(window,{addCss:addProcCss,nonce:snonce,shadow:SH.on?SH:null}).start(items);}catch(e){}}
 /* A selector the browser rejects must cost only itself, not the batch it came in. */
 function validSel(s){try{document.createDocumentFragment().querySelector(s);return true;}catch(e){return false;}}
 function observer(){
@@ -244,7 +254,7 @@ function friendly(w){
 try{var d=w.document;if(!d||doneDocs.has(d))return;
 var h=String(w.location.href);
 if(!(h==='about:blank'||h==='about:srcdoc'||h.indexOf('blob:')===0))return;
-if(!d.documentElement)return;
+if(!dRoot(d))return;
 doneDocs.add(d);
 var fc={};for(var k in cfg){if(Object.prototype.hasOwnProperty.call(cfg,k)&&k!=='l'&&k!=='k'&&k!=='pn'&&k!=='sw')fc[k]=cfg[k];}
 fc.u=pageUrl;fc.r=rname(w);
@@ -254,10 +264,10 @@ fc.sc=cfg.sc!==undefined?cfg.sc:(se?se.textContent:'');
 var code='('+RAF(FTS,argusBoot,[])+')('+JSON.stringify(fc)+','+JSON.stringify(nonce)+','+JSON.stringify(base||(/^https?:/.test(location.origin)?location.origin:''))+','+JSON.stringify(css)+');\n';
 if(typeof rt.sl==='function')code+='(function(){var f=('+RAF(FTS,rt.sl,[])+');var r='+rtx(fc.r)+';r.sl=f;f('+JSON.stringify(fc.r)+');})();\n';
 if(typeof rt.xs==='string')code+='(function(){'+rtx(fc.r)+'.xs='+JSON.stringify(rt.xs)+';})();\n'+rt.xs+'\n';
-var s=d.createElement('script');if(nonce)s.setAttribute('nonce',nonce);s.setAttribute('data-r',fc.r);
-s.textContent=tt&&tt.createScript?tt.createScript(code):code;
+var s=RAF(mkEl,d,['script']);if(nonce)RAF(stA,s,['nonce',nonce]);RAF(stA,s,['data-r',fc.r]);
+RAF(tcSet,s,[tt&&tt.createScript?tt.createScript(code):code]);
 /* The frame needs `fc.t` for its own beacons (class/id reports, unsupported scriptlets); the text is gone before anything else can run. */
-try{(d.head||d.documentElement).appendChild(s);}finally{try{s.textContent=tt&&tt.createScript?tt.createScript(''):'';s.remove();}catch(e){}}}catch(e){}}
+try{RAF(apC,dHead(d)||dRoot(d),[s]);}finally{try{RAF(tcSet,s,[tt&&tt.createScript?tt.createScript(''):'']);unnonce(s);RAF(rmE,s,[]);}catch(e){}}}catch(e){}}
 rt.frame=friendly;
 if(cfg.f){
 try{var P=HTMLIFrameElement.prototype,gw=Object.getOwnPropertyDescriptor(P,'contentWindow'),gd=Object.getOwnPropertyDescriptor(P,'contentDocument');
