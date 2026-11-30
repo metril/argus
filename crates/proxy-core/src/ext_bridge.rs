@@ -268,8 +268,12 @@ struct Session {
     /// Never `Some(0)`: pin 0 means "no pin" on a connection.
     pinned: Option<u64>,
     /// A proxy connection (extension listener or SOCKS `ext` credentials) was bound to this
-    /// session, so `pinned` is really applied to the browser's traffic.
+    /// session, so `pinned` is really applied to the browser's traffic. Stays set for the life
+    /// of the session: keep-alive connections come and go, and the next one gets the same pin.
     bound: bool,
+    /// What the extension let through for `no-large-media` (see [`crate::large_media`]), by page
+    /// host. Runtime only: never persisted.
+    media: crate::large_media::Allow,
     tx: mpsc::Sender<ExtOut>,
     perms: Perms,
     jobs: HashMap<u32, (mpsc::Sender<JobEvent>, Arc<AtomicBool>)>,
@@ -292,6 +296,9 @@ struct Session {
     /// Pop-up / pop-under checks answered with a rule that matched, waiting for the extension's
     /// `popclosed`. Bounded by [`MAX_PENDING_CLOSES`], valid for [`PENDING_CLOSE_TTL`].
     pending_closes: VecDeque<PendingClose>,
+    /// A `popcheck` was answered "profile not known yet": the extension is told to ask again
+    /// (`popretry`) as soon as the profile becomes known.
+    pop_waiting: bool,
 }
 
 /// The profile a session's bound documents resolved to. A session is one browser install, but
@@ -369,7 +376,7 @@ pub enum PopOutcome {
 
 /// The proxy side of the pop-up check, installed by the server (the hub does not hold the proxy).
 pub trait PopJudge: Send + Sync {
-    /// `slot`: the session's one profile (`None`: unknown or ambiguous, so fail open).
+    /// `slot`: the session's one profile (`None`: unknown or ambiguous, so no close).
     fn judge(
         &self,
         session: u64,
@@ -378,6 +385,12 @@ pub trait PopJudge: Send + Sync {
     ) -> PopJudged;
     /// The extension reported what it did with a check this proxy answered with a rule.
     fn closed(&self, session: u64, p: &PendingClose, outcome: PopOutcome, why: Option<&str>);
+    /// The profile the profile table alone settles for a session, whatever documents it has
+    /// seen: the profile its bound connections are pinned to (`pinned`), else the only profile
+    /// of an Argus that has just one. `None`: the table does not say.
+    fn resolve(&self, _pinned: Option<u64>) -> Option<crate::request_ctx::ProfileSlot> {
+        None
+    }
 }
 
 /// Longest URL accepted in a `popcheck`.
@@ -398,6 +411,16 @@ fn http_url(v: &serde_json::Value, k: &str) -> Option<String> {
                 .is_some_and(|p| p.eq_ignore_ascii_case("https://")));
     // The fragment is never kept (it can carry what the user typed or was given).
     ok.then(|| s.split('#').next().unwrap_or(s).to_string())
+}
+
+/// The page host an `allowmedia` / `revokemedia` names (`page` is the tab's http(s) URL): lower
+/// case, no trailing dot, no port. The same host the switch table is asked about.
+fn media_page_host(v: &serde_json::Value) -> Option<String> {
+    let page = http_url(v, "page")?;
+    let host = filter_engine::RequestMatcher::host_of(&page)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
 }
 
 fn parse_popcheck(v: &serde_json::Value) -> Option<PopCheck> {
@@ -454,6 +477,16 @@ impl Session {
             ProfileNote::One(id, _) if id == pid => ProfileNote::One(pid, slot.clone()),
             _ => ProfileNote::Many,
         };
+        if matches!(self.profile, ProfileNote::One(..)) {
+            self.pop_retry();
+        }
+    }
+
+    /// Tell the extension to ask its waiting `popcheck`s again (the profile is known now).
+    fn pop_retry(&mut self) {
+        if std::mem::take(&mut self.pop_waiting) {
+            let _ = self.tx.try_send(ExtOut::Text(r#"{"t":"popretry"}"#.into()));
+        }
     }
 }
 
@@ -827,6 +860,7 @@ impl ExtHub {
                 profiles,
                 pinned,
                 bound: false,
+                media: crate::large_media::Allow::default(),
                 tx,
                 perms: Perms::default(),
                 jobs: HashMap::new(),
@@ -839,6 +873,7 @@ impl ExtHub {
                 profile: ProfileNote::None,
                 profile_epoch: 0,
                 pending_closes: VecDeque::new(),
+                pop_waiting: false,
             },
         );
         id
@@ -1172,6 +1207,9 @@ impl ExtHub {
         let mut g = self.inner.lock();
         let s = g.sessions.get_mut(&session)?;
         s.bound = true;
+        if s.pinned.is_some() {
+            s.pop_retry();
+        }
         s.pinned
     }
 
@@ -1190,7 +1228,7 @@ impl ExtHub {
         let Some(s) = g.sessions.get(&session) else {
             return (None, How::Unknown);
         };
-        // The pin only filters traffic of connections bound to the session.
+        // The pin only filters traffic of connections bound to the session .
         if let (true, Some(p)) = (s.bound, s.pinned) {
             return (Some(p), How::Pinned);
         }
@@ -1301,6 +1339,14 @@ impl ExtHub {
                     s.popups.push_back((url, opener, now));
                 }
             }
+            Some("allowmedia") => self.on_allowmedia(id, &v),
+            Some("revokemedia") => {
+                if let Some(host) = media_page_host(&v) {
+                    if let Some(s) = self.inner.lock().sessions.get_mut(&id) {
+                        s.media.revoke(&host);
+                    }
+                }
+            }
             Some("popcheck") => {
                 if let Some(chk) = parse_popcheck(&v) {
                     self.on_popcheck(id, chk);
@@ -1309,6 +1355,38 @@ impl ExtHub {
             Some("popclosed") => self.on_popclosed(id, &v),
             _ => {}
         }
+    }
+
+    /// The extension's click-to-load: let the large images and media of page `page` through (for
+    /// a short window, or with `all` until revoked), then confirm with `mediaallowed`.
+    fn on_allowmedia(&self, id: u64, v: &serde_json::Value) {
+        let Some(host) = media_page_host(v) else {
+            return;
+        };
+        let all = v.get("all").and_then(|a| a.as_bool()).unwrap_or(false);
+        let mut g = self.inner.lock();
+        let Some(s) = g.sessions.get_mut(&id) else {
+            return;
+        };
+        s.media.allow(&host, all, Instant::now());
+        // The reply carries the echoed id and whether any connection of the browser is bound to
+        // the session (an unbound browser is not recognised by the proxy, so nothing is let through).
+        let reply = serde_json::json!({
+            "t": "mediaallowed",
+            "id": v.get("id").cloned().unwrap_or(serde_json::Value::Null),
+            "bound": s.bound,
+        });
+        let _ = s.tx.try_send(ExtOut::Text(reply.to_string()));
+    }
+
+    /// May the large image or media `url`, loaded by a page of host `page`, pass for `session`?
+    /// (The proxy asks only for a response that is large.)
+    pub fn large_media_allowed(&self, session: u64, page: &str, url: &str, media: bool) -> bool {
+        self.inner
+            .lock()
+            .sessions
+            .get_mut(&session)
+            .is_some_and(|s| s.media.allowed(page, url, media, Instant::now()))
     }
 
     /// The opener the extension reported for a document navigation to `url` in this session,
@@ -1341,15 +1419,40 @@ impl ExtHub {
     /// extension did not flag the target as a clicked link) and remembers a matched rule for the
     /// `popclosed` that follows.
     fn on_popcheck(&self, id: u64, chk: PopCheck) {
-        let slot = {
+        enum Known {
+            Slot(crate::request_ctx::ProfileSlot),
+            /// Two profiles in one session: never judged.
+            Ambiguous,
+            Unknown,
+        }
+        let known = {
             let g = self.inner.lock();
             let Some(s) = g.sessions.get(&id) else {
                 return;
             };
-            match &s.profile {
-                ProfileNote::One(_, slot) => Some(slot.clone()),
-                _ => None,
+            let stale = self.epoch_src.get().is_some_and(|f| f() != s.profile_epoch);
+            // The pin only filters traffic of connections bound to the session; it outranks
+            // what documents resolved to (as in `session_profile`).
+            let pin = s.pinned.filter(|_| s.bound);
+            match (&s.profile, stale, pin) {
+                (_, _, Some(p)) => self
+                    .pop_judge
+                    .get()
+                    .and_then(|j| j.resolve(Some(p)))
+                    .map_or(Known::Unknown, Known::Slot),
+                (ProfileNote::Many, false, _) => Known::Ambiguous,
+                (ProfileNote::One(_, slot), false, _) => Known::Slot(slot.clone()),
+                _ => self
+                    .pop_judge
+                    .get()
+                    .and_then(|j| j.resolve(None))
+                    .map_or(Known::Unknown, Known::Slot),
             }
+        };
+        let (slot, unknown) = match known {
+            Known::Slot(slot) => (Some(slot), false),
+            Known::Ambiguous => (None, false),
+            Known::Unknown => (None, true),
         };
         let judged = match self.pop_judge.get() {
             Some(j) => j.judge(id, slot.as_ref(), &chk),
@@ -1385,7 +1488,13 @@ impl ExtHub {
                 });
             }
         }
-        let msg = serde_json::json!({"t": "popverdict", "id": chk.id, "close": close});
+        // "Not known yet" is not "do not close": the extension asks again on `popretry`.
+        s.pop_waiting |= unknown;
+        let msg = if unknown {
+            serde_json::json!({"t": "popverdict", "id": chk.id, "close": false, "unknown": true})
+        } else {
+            serde_json::json!({"t": "popverdict", "id": chk.id, "close": close})
+        };
         let _ = s.tx.try_send(ExtOut::Text(msg.to_string()));
     }
 

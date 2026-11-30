@@ -487,16 +487,37 @@ async fn clicked_target_is_never_closed_and_is_logged_kept() {
     assert_eq!(hub.pending_closes_len(s), 0);
 }
 
+/// Publish a table with a second profile, so the table alone no longer settles a session's profile.
+fn two_profiles(ctx: &ProxyContext, slot: &ProfileSlot) {
+    let other = default_profile_slot(engine(""));
+    other.store(Arc::new(proxy_core::request_ctx::Profile::new(
+        5,
+        0,
+        other.load().engine.clone(),
+    )));
+    let t = proxy_core::profiles::ProfileTable::builder(slot.clone())
+        .profile(5, other)
+        .build();
+    ctx.profiles().publish(t);
+}
+
 #[tokio::test]
 async fn popcheck_without_a_known_profile_or_with_two_fails_open() {
     let (ctx, slot) = setup(RULE);
     ctx.install_pop_judge();
+    two_profiles(&ctx, &slot);
     let hub = ctx.internal().gm.ext().clone();
     let (s, _sid, mut rx) = hub.open(ident("t"));
     let c = check(1, "popup", "https://pop.test/x", "https://page.test/", None);
-    // no document has been bound yet: no profile
+    // no document has been bound yet: no profile (not yet known, which is not "do not close")
     hub.on_text(s, &c).await;
-    assert_eq!(verdict(&mut rx).await["close"], false);
+    assert_eq!(
+        verdict(&mut rx).await,
+        json!({"t":"popverdict","id":1,"close":false,"unknown":true})
+    );
+    // the first document tells the extension to ask again, once
+    hub.bound_document(s, "https://page.test/", &slot, 0);
+    assert_eq!(verdict(&mut rx).await, json!({"t":"popretry"}));
     // one profile: judged
     hub.bound_document(s, "https://page.test/", &slot, 0);
     hub.on_text(s, &c).await;
@@ -515,10 +536,110 @@ async fn popcheck_without_a_known_profile_or_with_two_fails_open() {
     };
     hub.bound_document(s, "https://page.test/", &other, 0);
     hub.on_text(s, &c).await;
-    assert_eq!(verdict(&mut rx).await["close"], false);
+    assert_eq!(
+        verdict(&mut rx).await,
+        json!({"t":"popverdict","id":1,"close":false}),
+        "ambiguous is final, not 'not yet'"
+    );
     hub.bound_document(s, "https://page.test/", &slot, 0);
     hub.on_text(s, &c).await;
     assert_eq!(verdict(&mut rx).await["close"], false, "stays ambiguous");
+    assert!(rx.try_recv().is_err(), "no retry for an ambiguous session");
+}
+
+/// The ordering that used to lose the pop-up: a new session (a worker that did not resume, or a
+/// restarted Argus) is asked about a pop-up before any document of it was seen.
+#[tokio::test]
+async fn popcheck_before_the_sessions_first_document_is_retried_and_then_closes() {
+    let (ctx, slot) = setup(RULE);
+    ctx.install_pop_judge();
+    two_profiles(&ctx, &slot);
+    let hub = ctx.internal().gm.ext().clone();
+    let (s, _sid, mut rx) = hub.open(ident("t"));
+    let c = check(1, "popup", "https://pop.test/x", "https://page.test/", None);
+    hub.on_text(s, &c).await;
+    let v = verdict(&mut rx).await;
+    assert_eq!(
+        (v["close"].clone(), v["unknown"].clone()),
+        (json!(false), json!(true))
+    );
+    // a second unknown answer does not queue a second retry
+    hub.on_text(s, &c).await;
+    assert_eq!(verdict(&mut rx).await["unknown"], true);
+    hub.bound_document(s, "https://page.test/", &slot, 0);
+    assert_eq!(verdict(&mut rx).await, json!({"t":"popretry"}));
+    hub.bound_document(s, "https://page.test/", &slot, 0);
+    assert!(rx.try_recv().is_err(), "one retry per wait");
+    hub.on_text(s, &c).await;
+    assert_eq!(
+        verdict(&mut rx).await,
+        json!({"t":"popverdict","id":1,"close":true})
+    );
+}
+
+/// A note from before the profile table changed is stale: not known (and not judged), then retried.
+#[tokio::test]
+async fn popcheck_with_a_stale_profile_note_is_not_yet_known() {
+    let (ctx, slot) = setup(RULE);
+    ctx.install_pop_judge();
+    two_profiles(&ctx, &slot);
+    let hub = ctx.internal().gm.ext().clone();
+    let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let e = epoch.clone();
+    hub.set_epoch_source(Arc::new(move || {
+        e.load(std::sync::atomic::Ordering::Relaxed)
+    }));
+    let (s, _sid, mut rx) = hub.open(ident("t"));
+    hub.bound_document(s, "https://page.test/", &slot, 0);
+    let c = check(1, "popup", "https://pop.test/x", "https://page.test/", None);
+    hub.on_text(s, &c).await;
+    assert_eq!(verdict(&mut rx).await["close"], true);
+    epoch.store(1, std::sync::atomic::Ordering::Relaxed);
+    hub.on_text(s, &c).await;
+    assert_eq!(verdict(&mut rx).await["unknown"], true);
+    hub.bound_document(s, "https://page.test/", &slot, 1);
+    assert_eq!(verdict(&mut rx).await, json!({"t":"popretry"}));
+}
+
+/// An Argus with a single profile settles the session's profile without any document.
+#[tokio::test]
+async fn popcheck_in_a_single_profile_argus_needs_no_document() {
+    let (ctx, _slot) = setup(RULE);
+    ctx.install_pop_judge();
+    let hub = ctx.internal().gm.ext().clone();
+    let (s, _sid, mut rx) = hub.open(ident("t"));
+    let c = check(1, "popup", "https://pop.test/x", "https://page.test/", None);
+    hub.on_text(s, &c).await;
+    assert_eq!(
+        verdict(&mut rx).await,
+        json!({"t":"popverdict","id":1,"close":true})
+    );
+}
+
+/// A session pinned to a profile (token restricted to it) is judged by the pin once a connection
+/// is bound, whatever documents were seen; before that it is not yet known, and binding retries.
+#[tokio::test]
+async fn popcheck_of_a_pinned_session_uses_the_pin_once_bound() {
+    let (ctx, slot) = setup(RULE);
+    ctx.install_pop_judge();
+    two_profiles(&ctx, &slot);
+    let hub = ctx.internal().gm.ext().clone();
+    let (s, _sid, mut rx) = hub.open(ExtIdent {
+        token_id: "t".into(),
+        user: "u".into(),
+        profiles: Some(vec!["5".into()]),
+    });
+    let c = check(1, "popup", "https://pop.test/x", "https://page.test/", None);
+    hub.on_text(s, &c).await;
+    assert_eq!(verdict(&mut rx).await["unknown"], true);
+    assert_eq!(hub.bind_pin(s), Some(5));
+    assert_eq!(verdict(&mut rx).await, json!({"t":"popretry"}));
+    // profile 5 has no rules: judged by the pin, not by the default profile's `||pop.test^$popup`
+    hub.on_text(s, &c).await;
+    assert_eq!(
+        verdict(&mut rx).await,
+        json!({"t":"popverdict","id":1,"close":false})
+    );
 }
 
 #[tokio::test]

@@ -15,6 +15,8 @@ import { StoreRelay } from '../lib/storerelay';
 import { Arming, type PickerMode } from '../lib/arming';
 import { handlePickerMessage } from '../lib/pickerbg';
 import { SwitchReload, sessionPendingStore } from '../lib/switchreload';
+import { LargeMedia, heldCount } from '../lib/largemedia';
+import { LM_MSG } from '../lib/largemedia-page';
 import { createCookieService, registerCookieListeners, servePort } from '../lib/cookiejar/service';
 
 /** The toolbar badge is a colored dot for the site state; nothing when there is nothing to say. */
@@ -106,8 +108,19 @@ export default defineBackground(() => {
   const guard = new ClickGuard();
   // Disconnected: the guard script is gone, so what the guard knew is stale; connecting injects (and re-greets) again.
   const frameScripts = { sync: async (c: boolean) => { if (!c) guard.reset(); await Promise.all([friendly.sync(c), guardScript.sync(c)]); } };
-  const bridge = new Bridge({ WebSocketCtor: WebSocket, browser, getSettings, proxy, storeRelay: new StoreRelay(browser), frames: frameScripts });
+  const bridge = new Bridge({ WebSocketCtor: WebSocket, browser, getSettings, proxy, storeRelay: new StoreRelay(browser), frames: frameScripts, onPopRetry: () => void watch.retry() });
   const watch = new PopupWatch({ browser, bridge, guard, onClosed: (tabId) => void stats.dispatch({ t: 'popclose', tabId }) });
+  // Click-to-load for `no-large-media`: the in-page script is injected once something was held back.
+  const largeMedia = new LargeMedia({
+    tabs: browser.tabs as never,
+    scripting: browser.scripting as never,
+    bridge,
+    ownId: browser.runtime.id,
+    base: browser.runtime.getURL('/' as any),
+    frames: async (tabId) => (((await (browser as any).webNavigation?.getAllFrames?.({ tabId })) ?? []) as { url?: string }[]).map((f) => f.url ?? ''),
+  });
+  /** Per tab: the proxy's log position when the page started or "Load all" was pressed; what was held back since is what the popup counts. */
+  const lmFloor = new Map<number, number>();
   void proxy.init().then(() => bridge.connect());
   const b: any = browser;
   if (firefox && b.proxy?.onRequest) {
@@ -137,11 +150,12 @@ export default defineBackground(() => {
   }
 
   browser.tabs.onUpdated.addListener((tabId, info, tab) => {
+    if (info.url) void largeMedia.onUrl(tabId, info.url);
     if (info.status === 'complete' || info.url) void update(tabId, tab.url);
     watch.onUpdated(tabId, info.url);
   });
   browser.storage.onChanged.addListener((changes: Record<string, unknown>) => onStorageChanged(changes, { clearCache, bridge, proxy }));
-  browser.tabs.onRemoved.addListener((id) => { routes.forget(id); watch.forget(id); guard.forget(id); void stats.dispatch({ t: 'close', tabId: id }); });
+  browser.tabs.onRemoved.addListener((id) => { largeMedia.onRemoved(id); lmFloor.delete(id); routes.forget(id); watch.forget(id); guard.forget(id); void stats.dispatch({ t: 'close', tabId: id }); });
   // New tabs / windows opened by a page: the proxy learns the opener (for `$popup`), and a tab
   // that a rule blocks as a pop-up / pop-under is closed on the proxy's verdict.
   b.webNavigation?.onCreatedNavigationTarget?.addListener((d: { tabId: number; url?: string; sourceTabId?: number }) => {
@@ -152,7 +166,8 @@ export default defineBackground(() => {
     ev?.addListener((d: { tabId: number; frameId: number; url: string }) => { if (d.frameId === 0) watch.onUpdated(d.tabId, d.url); });
   }
   b.webNavigation?.onCommitted?.addListener((d: { tabId: number; frameId: number; url: string; documentId?: string; transitionType?: string; transitionQualifiers?: string[] }) => {
-    if (d.frameId === 0) guard.onNavigated(d.tabId, { id: d.documentId, url: d.url });
+    if (d.frameId !== 0) largeMedia.onFrameCommitted(d.tabId, d.frameId);
+    if (d.frameId === 0) { guard.onNavigated(d.tabId, { id: d.documentId, url: d.url }); lmFloor.set(d.tabId, feed.cursor); void largeMedia.onCommitted(d.tabId, d.url); }
     void watch.onCommitted(d);
   });
   // The click guard's reports (content script of this extension, registered while connected).
@@ -211,7 +226,7 @@ export default defineBackground(() => {
   const logs = new LogStore((browser.storage as any).session);
   const reqs = new ReqLog();
   wr?.onBeforeRequest?.addListener(
-    (d: { tabId: number; url: string }) => { if (d.tabId >= 0) reqs.add({ tabId: d.tabId, url: d.url, at: Date.now() }); },
+    (d: { tabId: number; frameId?: number; url: string }) => { if (d.tabId >= 0) reqs.add({ tabId: d.tabId, frameId: d.frameId, url: d.url, at: Date.now() }); },
     { urls: ['<all_urls>'] },
   );
   const feed = new LogFeed((browser.storage as any).session);
@@ -239,13 +254,17 @@ export default defineBackground(() => {
     } catch { /* no tab hints */ }
     const rows = joinEntries(entries, reqs.all(), pages);
     await logs.add(rows);
+    // The proxy's own log says what it held back (a page cannot forge a row); the script goes into the frame that asked.
+    void largeMedia.onRows(rows);
     for (const p of ports) { try { p.postMessage({ t: 'rows', rows }); } catch { /* port gone */ } }
     return true;
   }
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   /** History for tabs without a logger page open: poll shortly after activity. */
   function schedulePoll() {
-    if (pollTimer) return;
+    // The open logger page already polls every second; a second poller would double the calls
+    // against the API's per-address budget (100 a minute by default).
+    if (pollTimer || liveTimer) return;
     pollTimer = setTimeout(() => { pollTimer = undefined; void pollLog(); }, 2000);
   }
   let liveTimer: ReturnType<typeof setInterval> | undefined;
@@ -305,6 +324,24 @@ export default defineBackground(() => {
       return reconcileTab(id).then(() => stats.tab(id)).then((st) => ({ stats: { ...st, pending: [] } }));
     }
     if (msg?.type === 'switch-changed' || msg?.type === 'switch-reload') return switchReload.handle(msg, sender);
+    // Click-to-load (`no-large-media`): the in-page button, the popup's "Load all on this page" and its count.
+    if ((msg as Record<string, unknown>)?.[LM_MSG] === 'allow') return largeMedia.handle(msg as never, sender);
+    if (msg?.type === 'lm-all') {
+      const id = msg.tabId;
+      return largeMedia.handle(msg as never, sender)?.then(async (r) => {
+        // What was held back so far no longer counts: it loads now.
+        if (typeof id === 'number' && (r as { ok?: boolean })?.ok) { await pollLog(); lmFloor.set(id, feed.cursor); }
+        return r;
+      });
+    }
+    if (msg?.type === 'lm-state') {
+      if (!fromExtensionPage(sender, browser.runtime.id, browser.runtime.getURL('/' as any)) || typeof msg.tabId !== 'number') return undefined;
+      const id = msg.tabId;
+      return pollLog().then(() => logs.rows(id)).then((rows: LogRow[]) => {
+        const floor = lmFloor.get(id) ?? 0;
+        return { count: heldCount(rows, floor), all: largeMedia.all(id) };
+      });
+    }
     if (msg?.type === 'ext-profile') {
       if (!fromExtensionPage(sender, browser.runtime.id, browser.runtime.getURL('/' as any))) return undefined;
       // This instance's own session (in Chrome's split incognito mode the incognito background has its own).

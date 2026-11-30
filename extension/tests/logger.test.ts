@@ -68,6 +68,10 @@ describe('join', () => {
     const rows = joinEntries([e({ seq: 1 }), e({ seq: 2, time: '2026-01-01T00:00:01.100Z' }), e({ seq: 3, url: 'https://z.test/q' }), e({ seq: 4, url: 'https://z.test/r', source_host: 'nobody.test' })], reqs, { 9: 'www.site.test' });
     expect(rows.map((r) => r.tabId)).toEqual([1, 2, 9, -1]);
   });
+  it('carries the frame of the browser\'s own record of the request', () => {
+    const rows = joinEntries([e()], [{ tabId: 1, frameId: 5, url: e().url, at: Date.parse('2026-01-01T00:00:00Z') }], {});
+    expect(rows[0]).toMatchObject({ tabId: 1, frameId: 5 });
+  });
   it('ignores a request too far away in time', () => {
     const rows = joinEntries([e()], [{ tabId: 1, url: e().url, at: Date.parse('2026-01-01T01:00:00Z') }], {});
     expect(rows[0]!.tabId).toBe(-1);

@@ -413,8 +413,8 @@ pub async fn menu(
 }
 
 /// Which profile this browser's traffic is filtered with, so the extension can read and set that
-/// profile's per-site switches. Resolution: the session's pinned profile (only once a connection
-/// was bound to the session), the one every document of the session resolved to, an Argus with
+/// profile's per-site switches. Resolution: the session's pinned profile (only while a connection
+/// is bound to the session), the one every document of the session resolved to, an Argus with
 /// only the default profile; otherwise `profile` is null. A token's profile restriction is never
 /// taken for the profile in use. The `X-Argus-Session` header is optional (an
 /// unknown session counts as none).

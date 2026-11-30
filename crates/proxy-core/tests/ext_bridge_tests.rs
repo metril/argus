@@ -1442,6 +1442,106 @@ async fn a_pin_is_reported_only_once_a_connection_is_bound_to_the_session() {
 }
 
 #[tokio::test]
+async fn the_pin_outlives_every_connection_and_a_profile_table_change() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let f = fx(true);
+    let hub = f.gm.ext();
+    let epoch = Arc::new(AtomicU64::new(1));
+    let e = epoch.clone();
+    hub.set_epoch_source(Arc::new(move || e.load(Ordering::Relaxed)));
+    let (p, _sid, _rx) = hub.open(restricted_ident("t3", &["3"]));
+    assert_eq!(hub.bind_pin(p), Some(3));
+    // the keep-alive connections all close and the profile table changes: still pinned, the
+    // next connection gets the same pin
+    epoch.store(2, Ordering::Relaxed);
+    assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
+    assert_eq!(hub.bind_pin(p), Some(3));
+    // only the end of the session ends it
+    hub.close(p);
+    assert_eq!(hub.session_profile(p), (None, ExtProfileHow::Unknown));
+}
+
+async fn ack(rx: &mut tokio::sync::mpsc::Receiver<ExtOut>) -> Option<serde_json::Value> {
+    while let Ok(m) = rx.try_recv() {
+        if let ExtOut::Text(t) = m {
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            if v["t"] == "mediaallowed" {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn large_media_allowances_belong_to_the_session_and_the_page_host() {
+    let f = fx(true);
+    let hub = f.gm.ext();
+    let (s, _sid, mut rx) = hub.open(ident("t"));
+    let (o, _sid2, _rx2) = hub.open(ident("t"));
+    let u = "https://cdn.test/v.mp4";
+    assert!(!hub.large_media_allowed(s, "a.test", u, true));
+    // one click: an ack that says whether a connection is bound, the page's media pass
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":4,"page":"https://A.test:8443/x?q=1#f","all":false}"#,
+    )
+    .await;
+    let a = ack(&mut rx).await.expect("an ack");
+    assert_eq!(
+        (a["id"].clone(), a["bound"].clone()),
+        (4.into(), false.into())
+    );
+    assert!(hub.large_media_allowed(s, "a.test", u, true));
+    assert!(hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+    // not another page, not another session
+    assert!(!hub.large_media_allowed(s, "b.test", u, true));
+    assert!(!hub.large_media_allowed(o, "a.test", u, true));
+    assert!(!hub.large_media_allowed(9999, "a.test", u, true));
+    // "Load all", then the tab leaves the site
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":5,"page":"https://a.test/","all":true}"#,
+    )
+    .await;
+    hub.bind_pin(s);
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":6,"page":"https://a.test/","all":true}"#,
+    )
+    .await;
+    let mut last = None;
+    while let Some(v) = ack(&mut rx).await {
+        last = Some(v);
+    }
+    assert_eq!(last.unwrap()["bound"], true);
+    hub.on_text(s, r#"{"t":"revokemedia","page":"https://a.test/other"}"#)
+        .await;
+    assert!(!hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+    // what is not an http(s) page, or has no page, changes nothing and gets no ack
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":7,"page":"file:///x","all":true}"#,
+    )
+    .await;
+    hub.on_text(s, r#"{"t":"allowmedia","id":8,"all":true}"#)
+        .await;
+    hub.on_text(s, r#"{"t":"allowmedia","id":9,"page":5,"all":true}"#)
+        .await;
+    assert!(ack(&mut rx).await.is_none());
+    assert!(!hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+    // the end of the session takes the allowances with it
+    hub.on_text(
+        s,
+        r#"{"t":"allowmedia","id":10,"page":"https://a.test/","all":true}"#,
+    )
+    .await;
+    assert!(hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+    hub.close(s);
+    assert!(!hub.large_media_allowed(s, "a.test", "https://x/i.png", false));
+}
+
+#[tokio::test]
 async fn the_noted_profile_resets_when_the_profile_table_changes() {
     use std::sync::atomic::{AtomicU64, Ordering};
     let f = fx(true);

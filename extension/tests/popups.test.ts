@@ -115,6 +115,46 @@ describe('PopupWatch', () => {
     expect(w.bridge.popclosed).not.toHaveBeenCalled();
   });
 
+  it('unknown_profile_is_asked_again_on_retry_and_closes_then', async () => {
+    const w = world();
+    w.bridge.popcheck.mockResolvedValueOnce({ id: 7, close: false, unknown: true } as any);
+    await create(w);
+    await commit(w, 2);
+    expect(w.tabs.size).toBe(2);
+    expect(w.bridge.popcheck).toHaveBeenCalledTimes(1);
+    w.bridge.popcheck.mockResolvedValueOnce({ id: 8, close: false, unknown: true } as any);
+    await w.watch.retry(); // still not known: stays waiting
+    expect(w.bridge.popcheck).toHaveBeenCalledTimes(2);
+    expect(w.tabs.has(2)).toBe(true);
+    await w.watch.retry(); // known now (default verdict: close)
+    expect(w.bridge.popcheck).toHaveBeenCalledTimes(3);
+    expect(w.tabs.has(2)).toBe(false);
+    expect(w.bridge.popclosed).toHaveBeenCalledWith(7, 'removed');
+    await w.watch.retry();
+    expect(w.bridge.popcheck).toHaveBeenCalledTimes(3);
+  });
+
+  it('a_judged_pair_is_not_asked_again_by_retry', async () => {
+    const w = world();
+    w.verdicts.push({ close: false });
+    await create(w);
+    await commit(w, 2);
+    await w.watch.retry();
+    expect(w.bridge.popcheck).toHaveBeenCalledTimes(1);
+    expect(w.tabs.has(2)).toBe(true);
+  });
+
+  it('no_answer_does_not_remember_the_question', async () => {
+    const w = world();
+    w.bridge.popcheck.mockResolvedValueOnce(null);
+    await create(w);
+    await commit(w, 2);
+    expect(w.tabs.has(2)).toBe(true);
+    await commit(w, 2);
+    expect(w.bridge.popcheck).toHaveBeenCalledTimes(2);
+    expect(w.tabs.has(2)).toBe(false);
+  });
+
   it('no_close_after_socket_drop', async () => {
     const w = world();
     w.bridge.popcheck.mockImplementation(async () => { w.bridge.connected = false; return { id: 7, close: true }; });
@@ -586,6 +626,22 @@ describe('Bridge popcheck', () => {
     expect(await p).toEqual({ id, close: true });
     b.popclosed(id, 'kept', 'clicked');
     expect(JSON.parse(WS.last.sent.at(-1)!)).toEqual({ t: 'popclosed', id, outcome: 'kept', why: 'clicked' });
+    await b.stop();
+  });
+
+  it('unknown_verdict_is_passed_on_and_popretry_calls_the_hook', async () => {
+    const hook = vi.fn();
+    const b = new Bridge({ WebSocketCtor: WS as any, onPopRetry: hook, browser: { permissions: { getAll: async () => ({ origins: [] }), contains: async () => true }, storage: { local: { get: async () => ({}) } } }, getSettings: async () => ({ argusUrl: 'https://a.local', token: 't' }) });
+    await b.connect();
+    WS.last.onopen();
+    WS.last.onmessage({ data: JSON.stringify({ t: 'welcome', sid: SID, v: 1 }) });
+    await new Promise((r) => setTimeout(r, 5));
+    const p = b.popcheck(m);
+    const id = sent()[0].id;
+    WS.last.onmessage({ data: JSON.stringify({ t: 'popverdict', id, close: false, unknown: true }) });
+    expect(await p).toEqual({ id, close: false, unknown: true });
+    WS.last.onmessage({ data: JSON.stringify({ t: 'popretry' }) });
+    expect(hook).toHaveBeenCalledTimes(1);
     await b.stop();
   });
 
