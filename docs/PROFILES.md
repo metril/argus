@@ -185,7 +185,8 @@ inherit the page's policy).
 
 Limits. A worker that answers navigations from its own cache keeps doing so until the browser's
 own check of the worker script (a navigation does not trigger one; up to 24 hours) or the
-extension's reload: Argus sees none of those navigations. A page restored by Back/Forward or from
+extension's reload (the popup reloads the page with the cache and the worker bypassed, see
+"In the browser extension" below): Argus sees none of those navigations. A page restored by Back/Forward or from
 the instant-back cache, and a speculatively prefetched or prerendered page activated after a flip
 (Chromium holds the response), show the old state until reloaded. With `no-scripting` for `*`
 every HTML-like response of every host is `no-store` and every origin is cleared once and loses its
@@ -225,6 +226,28 @@ a profile's overlay) counts, decided by where the line comes from: no subscribed
 off, whatever it contains, and a list exception that wins over your line does not hide it. A flip is saved and live on the next request: the
 switches live in their own table, so no engine or profile is rebuilt, and a profile without
 switches costs one atomic read per request. Deleting a profile deletes its switches.
+
+### In the browser extension
+
+The extension's popup has a "Switches for <host>" card under the actions: Block pop-ups
+(`no-popups`), Disable JavaScript (`no-scripting`), Block remote fonts (`no-remote-fonts`) and
+Disable cosmetic filtering (`no-cosmetic-filtering`), for the tab's exact host (the server
+resolves parent domains and `*`). Each shows the state in force and, when a parent domain or all
+sites decide it, where it comes from ("from example.com", "from all sites"). Turning one off where
+the host has its own entry removes that entry when the inherited state is already off, and writes
+an explicit `off` otherwise, so the table stays as small as uBO's. The extension only ever writes
+the host itself: parent domains, `*` and address prefixes are for the dashboard. The switches are
+the ones of the profile this browser's traffic is filtered with, which the extension asks Argus for
+(`GET /ext/profile`: the profile its token pins once the browser's proxy connections are bound
+to the session, else the one every page of its session resolved to since the devices last
+changed, else the only profile there is; a token's profile restriction alone proves nothing, as
+the traffic is resolved by address). When that cannot be told (no page has loaded yet, or devices
+sharing the address differ) the card says so and changes nothing; "Argus on this site" follows the same profile. The card is greyed for a site Argus does
+not decrypt or is off for. Private windows share the profile's switches.
+
+The page reloads when the popup closes (or at "Reload now"), with the browser's cache and any
+service worker bypassed, so the first load already sees the new switches, as in uBO. No
+`browsingData` permission is needed.
 
 The API is `GET /my-rules/switches/site/{host}` and `PUT`/`DELETE
 /my-rules/switches/site/{host}/{switch}` (`PUT` body `{"on": true|false}`; `DELETE` puts the

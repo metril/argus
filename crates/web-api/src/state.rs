@@ -186,6 +186,10 @@ pub trait ExtBridge: Send + Sync {
         store: &str,
         req: &api_types::ExtTriggerRequest,
     ) -> Result<bool, ExtError>;
+    /// The profile the session's browser is filtered with, as far as the bridge knows.
+    fn session_profile(&self, _session: u64) -> (Option<u64>, api_types::ExtProfileHow) {
+        (None, api_types::ExtProfileHow::Unknown)
+    }
     /// A script approved for browser logins whose last request fell back to the jar.
     fn browser_fallback(&self, profile: &str, script: &str) -> bool;
     /// Sink for audit records (installed by [`AppState::ext_audit`] wiring).

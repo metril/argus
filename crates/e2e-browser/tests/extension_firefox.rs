@@ -482,6 +482,8 @@ mod popfix;
 struct FirefoxDrv {
     m: Marionette,
     ext: String,
+    /// The window handle of the popup's tab.
+    popup: Option<String>,
 }
 
 fn unwrap_value(v: Value) -> Value {
@@ -616,6 +618,47 @@ impl popfix::Drv for FirefoxDrv {
         self.ext = h.as_str().expect("handle").to_string();
         true
     }
+    async fn open_popup(&mut self, needle: &str) {
+        let id = popfix::Drv::ext_eval(
+            self,
+            &format!("return (await api.tabs.query(J({{}}))).find(t => (t.url || '').includes({needle:?})).id;"),
+        )
+        .await;
+        // the popup's page in a tab, for the given tab (WebDriver cannot click the toolbar button)
+        self.m
+            .open_privileged(&format!("moz-extension://{UUID}/popup.html#tab={id}"))
+            .await
+            .expect("open the popup page");
+        let h = unwrap_value(
+            self.m
+                .call("WebDriver:GetWindowHandle", json!({}))
+                .await
+                .unwrap(),
+        );
+        self.popup = Some(h.as_str().expect("handle").to_string());
+    }
+    async fn popup_eval(&mut self, expr: &str) -> Value {
+        let h = self.popup.clone().expect("an open popup");
+        self.m
+            .call(
+                "WebDriver:SwitchToWindow",
+                json!({"handle": h, "focus": false}),
+            )
+            .await
+            .expect("switch to the popup");
+        self.m
+            .run(&format!("return await ({expr});"), json!([]))
+            .await
+            .unwrap_or_else(|e| panic!("popup_eval `{expr}`: {e}"))
+    }
+    async fn close_popup(&mut self) {
+        self.popup = None;
+        popfix::Drv::ext_eval(
+            self,
+            "for (const t of await api.tabs.query(J({}))) if ((t.url || '').includes('/popup.html')) await api.tabs.remove(t.id); return true;",
+        )
+        .await;
+    }
     async fn ext_eval(&mut self, body: &str) -> Value {
         self.switch_to_ext().await;
         let code = format!(
@@ -704,7 +747,11 @@ async fn popfix_firefox(group: popfix::Group) {
     .as_str()
     .expect("handle")
     .to_string();
-    let mut d = FirefoxDrv { m, ext };
+    let mut d = FirefoxDrv {
+        m,
+        ext,
+        popup: None,
+    };
     use popfix::Drv;
 
     // a tab opened before the extension connects (loads straight from the origin)
@@ -732,6 +779,8 @@ async fn popfix_firefox(group: popfix::Group) {
             popfix::noscript_content_revealed(&mut d, &argus, &origin).await;
             popfix::no_scripting_stops_every_script(&mut d, &argus, &origin).await;
             popfix::no_scripting_survives_a_reload(&mut d, &argus, &origin).await;
+            popfix::switch_from_popup(&mut d, &argus, &origin).await;
+            popfix::switch_from_popup_past_a_service_worker(&mut d, &argus, &origin).await;
         }
     }
 

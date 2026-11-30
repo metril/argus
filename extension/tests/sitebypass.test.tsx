@@ -30,7 +30,7 @@ beforeEach(() => {
   const b: any = fakeBrowser;
   b.tabs.query = async () => [{ id: 7, url }];
   b.tabs.reload = vi.fn();
-  b.runtime.sendMessage = async (m: { type: string }) => (m.type === 'tab-stats' ? { stats: emptyStats() } : m.type === 'interception' ? { route: 'argus' } : undefined);
+  b.runtime.sendMessage = async (m: { type: string }) => (m.type === 'tab-stats' ? { stats: emptyStats() } : m.type === 'interception' ? { route: 'argus' } : m.type === 'ext-profile' ? { ok: true, profile: '0', name: 'default', how: 'only' } : undefined);
   vi.stubGlobal('close', vi.fn());
   vi.stubGlobal('fetch', (u: string, init?: RequestInit) => {
     const path = new URL(u).pathname.replace('/api/v1', '');

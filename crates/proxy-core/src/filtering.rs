@@ -1899,7 +1899,7 @@ impl ProxyContext {
                 self.internal
                     .gm
                     .ext()
-                    .bound_document(s, &url, &rctx.profile)
+                    .bound_document(s, &url, &rctx.profile, rctx.epoch)
             });
         let mut csp: Option<String> = None;
         // Per-site switches that are on for the page of a document or frame request: their
