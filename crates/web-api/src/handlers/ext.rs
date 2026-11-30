@@ -15,8 +15,8 @@ use std::time::Duration;
 use api_types::{
     AuditEntry, ExtAuditEvent, ExtCookieAttrs, ExtCookieChange, ExtCookieProvenance,
     ExtCookieRecord, ExtError, ExtIdent, ExtLogEntry, ExtLogResponse, ExtMenuResponse, ExtOut,
-    ExtRuleRequest, ExtRuleResult, ExtSiteRule, ExtSiteRules, ExtTriggerRequest,
-    ExtTriggerResponse, Scope, UserRole,
+    ExtProfile, ExtProfileHow, ExtRuleRequest, ExtRuleResult, ExtSiteRule, ExtSiteRules,
+    ExtTriggerRequest, ExtTriggerResponse, Scope, UserRole,
 };
 use axum::{
     extract::{
@@ -410,6 +410,84 @@ pub async fn menu(
         .menu(session, &store_of(&headers), &q.mdoc)
         .map_err(map_err)?;
     Ok(Json(r))
+}
+
+/// Which profile this browser's traffic is filtered with, so the extension can read and set that
+/// profile's per-site switches. Resolution: the session's pinned profile, the one every document
+/// of the session resolved to, a token restricted to exactly one profile, an Argus with only the
+/// default profile; otherwise `profile` is null. The `X-Argus-Session` header is optional (an
+/// unknown session counts as none).
+#[utoipa::path(
+    get, path = "/ext/profile", tag = "ext",
+    security(("bearer_auth" = ["rules:site"])),
+    responses((status = 200, description = "The profile, or null when it cannot be told", body = ExtProfile))
+)]
+pub async fn profile(
+    State(state): State<Arc<AppState>>,
+    Extension(p): Extension<Principal>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ExtProfile>> {
+    let from_session = match (state.ext.get(), &p.actor) {
+        (Some(b), Actor::Token { token_id }) => headers
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|sid| b.session_for(sid, token_id))
+            .map(|s| b.session_profile(s)),
+        _ => None,
+    };
+    let st = state.clone();
+    let restricted = p.profiles.clone();
+    let (id, how) = blocking(move || {
+        if let Some((Some(id), how)) = from_session {
+            return Ok((Some(id), how));
+        }
+        let ambiguous = matches!(from_session, Some((_, ExtProfileHow::Ambiguous)));
+        if let Some([only]) = restricted.as_deref() {
+            if let Ok(id) = only.parse::<u64>() {
+                return Ok((Some(id), ExtProfileHow::Restricted));
+            }
+        }
+        if restricted.is_none() && st.profiles.list()?.len() == 1 {
+            return Ok((Some(0), ExtProfileHow::Only));
+        }
+        Ok((
+            None,
+            if ambiguous {
+                ExtProfileHow::Ambiguous
+            } else {
+                ExtProfileHow::Unknown
+            },
+        ))
+    })
+    .await?;
+    let Some(id) = id else {
+        return Ok(Json(ExtProfile {
+            profile: None,
+            name: None,
+            how,
+        }));
+    };
+    if !p.may_access_profile(&id.to_string()) {
+        return Ok(Json(ExtProfile {
+            profile: None,
+            name: None,
+            how: ExtProfileHow::Unknown,
+        }));
+    }
+    let st = state.clone();
+    let name = blocking(move || Ok(st.profiles.get(id)?.map(|r| r.name))).await?;
+    Ok(Json(match name {
+        Some(n) => ExtProfile {
+            profile: Some(id.to_string()),
+            name: Some(n),
+            how,
+        },
+        None => ExtProfile {
+            profile: None,
+            name: None,
+            how: ExtProfileHow::Unknown,
+        },
+    }))
 }
 
 /// Run one menu command in the page.

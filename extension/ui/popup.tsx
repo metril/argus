@@ -11,6 +11,8 @@ import { PageStats, StatsView, ScopeNotice, SiteNotes, SiteToggle, useSiteSwitch
 import { Segmented } from './cookies/kit';
 import { SiteBypassRow, useSiteBypass } from './sitebypass';
 import { SiteRulesCard, useSiteRules } from './siterules';
+import { SiteSwitchesCard, useDeviceProfile, useSiteSwitches } from './siteswitches';
+import { switchHost } from '../lib/switches';
 import { hostLabel, isSignedIn, settings } from './store';
 
 type Tab = { id?: number; url?: string; cookieStoreId?: string };
@@ -43,7 +45,10 @@ export function App() {
   // The popup follows the active tab: a navigation or a tab switch re-derives every card.
   useEffect(() => {
     let alive = true;
-    const read = () => void browser.tabs.query({ active: true, currentWindow: true }).then(([t]) => {
+    // `#tab=<id>`: the popup shown for a given tab (as the logger and the cookie manager do).
+    const fixed = /tab=(\d+)/.exec(location.hash);
+    const find = (): Promise<unknown> => (fixed ? browser.tabs.get(Number(fixed[1])).catch(() => undefined) : browser.tabs.query({ active: true, currentWindow: true }).then(([t]) => t));
+    const read = () => void find().then((t) => {
       if (!alive) return;
       const next = (t as Tab | undefined) ?? null;
       setTab((prev) => (prev && next && prev.id === next.id && prev.url === next.url ? prev : next));
@@ -64,6 +69,13 @@ export function App() {
     addEventListener('keydown', esc);
     return () => removeEventListener('keydown', esc);
   }, [more]);
+
+  // While the popup shows, the background holds this port: when it closes, the pages whose switches changed reload.
+  useEffect(() => {
+    let port: { disconnect(): void } | undefined;
+    try { port = browser.runtime.connect({ name: 'popup-switches' }); } catch { /* no background */ }
+    return () => { try { port?.disconnect(); } catch { /* gone */ } };
+  }, []);
 
   const arm = async (id: number, mode: 'picker' | 'zapper') => {
     setArmErr(false);
@@ -99,7 +111,14 @@ export function App() {
   const siteKey = registrableDomain(plainHost(tabUrl));
   const sr = useSiteRules(signed ? s : null, siteKey, () => setNeedScope(true));
   const bp = useSiteBypass(s ?? { argusUrl: '', token: '' }, signed ? plainHost(tabUrl) : '');
-  const sw = useSiteSwitch(s ?? { argusUrl: '', token: '' }, signed ? siteKey : '', () => setNeedScope(true));
+  const profile = useDeviceProfile(signed ? s : null, () => setNeedScope(true));
+  // Per profile: the device's own (a switch read or written for the wrong profile would be someone else's setting).
+  const pid = profile.k === 'ok' ? profile.id : profile.k === 'loading' ? undefined : null;
+  const sw = useSiteSwitch(s ?? { argusUrl: '', token: '' }, signed ? siteKey : '', () => setNeedScope(true), pid);
+  const swHost = signed ? switchHost(tabUrl) : '';
+  const sws = useSiteSwitches(s ?? { argusUrl: '', token: '' }, swHost, pid ?? undefined, async (h) => {
+    if (tabId !== undefined) await browser.runtime.sendMessage({ type: 'switch-changed', tabId, host: h }).catch(() => undefined);
+  }, () => setNeedScope(true));
   if (s === null || tab === undefined) return <div class="pop"><Header /><div class="main"><Skeleton /></div></div>;
   const r = resolveState({ configured: signed, ...(tabUrl ? { tabUrl } : {}), ...(lookup ? { lookup } : {}) });
   if (r.view === 'signin' || switching) {
@@ -143,6 +162,13 @@ export function App() {
           {site && <SiteBypassRow st={bp} reloadElsewhere={sw.changed} reload={() => { if (tabId !== undefined) void browser.tabs.reload(tabId); }} onSignIn={() => setSwitching(true)} />}
         </div>
         {armErr && <div class="note" data-testid="arm-error">Could not start on this page.</div>}
+        {swHost && (
+          <SiteSwitchesCard
+            host={swHost} profile={profile} st={sws} dashboard={s.argusUrl}
+            inactive={bp.view.k === 'ready' && bp.view.s.bypassed ? 'bypassed' : sw.off ? 'off' : undefined}
+            reload={() => { void (tabId !== undefined ? browser.runtime.sendMessage({ type: 'switch-reload', tabId }) : Promise.resolve()).catch(() => undefined).finally(() => window.close()); }}
+          />
+        )}
         {site && <SiteRulesCard site={site} sr={sr} />}
         <Scripts state={menu} reload={() => setN(n + 1)} />
         <section class="sec">

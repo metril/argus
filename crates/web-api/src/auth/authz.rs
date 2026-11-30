@@ -136,6 +136,7 @@ const RESTRICTED_GLOBAL_READS: [Scope; 6] = [
 ///   profile `0` (the bypass list is global),
 ///   own-token and own-session management and plain authenticated routes: allowed (a token can
 ///   never mint more than its parent holds, restriction included);
+/// - the caller's own profile (`rules:site` read, `GET /ext/profile`): allowed;
 /// - global reads of lists, stats, system status, CA info and the config: allowed;
 /// - custom rules are the default profile's overlay: readable only with access to profile `0`;
 /// - everything else (any write to global state, users, audit, admin routes): refused.
@@ -161,6 +162,11 @@ pub fn restricted_may_use(p: &Principal, rule: &RouteAuth, method: &Method) -> b
     // when its profiles include the default profile.
     if required.iter().all(|s| *s == Scope::BypassSite) {
         return !is_unsafe(method) || p.may_access_profile("0");
+    }
+    // `GET /ext/profile` names the caller's own profile; every other `rules:site` route is
+    // profile-aware and never gets here.
+    if required.iter().all(|s| *s == Scope::RulesSite) && !is_unsafe(method) {
+        return true;
     }
     if is_unsafe(method) {
         return false;

@@ -5,7 +5,7 @@ mod common;
 
 use api_types::{
     ExtAuditEvent, ExtError, ExtGrant, ExtIdent, ExtMenuCommand, ExtMenuResponse, ExtOut,
-    ExtTriggerRequest,
+    ExtProfileHow, ExtTriggerRequest,
 };
 use axum::http::StatusCode;
 use axum_test::{TestServer, WsMessage};
@@ -27,6 +27,7 @@ struct Fake {
     fallback: Mutex<bool>,
     outs: Mutex<Vec<tokio::sync::mpsc::Sender<ExtOut>>>,
     sessions: std::sync::atomic::AtomicUsize,
+    seen: Mutex<Option<(Option<u64>, ExtProfileHow)>>,
 }
 
 const SID: &str = "0123456789abcdef0123456789abcdef";
@@ -93,6 +94,9 @@ impl ExtBridge for Fake {
         self.menu(session, store, &req.mdoc)?;
         self.triggers.lock().push(req.clone());
         Ok(true)
+    }
+    fn session_profile(&self, _s: u64) -> (Option<u64>, ExtProfileHow) {
+        self.seen.lock().unwrap_or((None, ExtProfileHow::Unknown))
     }
     fn browser_fallback(&self, _p: &str, _s: &str) -> bool {
         *self.fallback.lock()
@@ -1263,5 +1267,122 @@ async fn turned_off_when_setting_off() {
     assert_eq!(
         pop_states(&ctx).await,
         ("turned_off".into(), "enforced".into())
+    );
+}
+
+/// A bridge session for `tok`, kept open by the returned socket.
+async fn live_session(ctx: &TestContext, tok: &str) -> axum_test::TestWebSocket {
+    let mut ws = hello(&ws_server(ctx), tok).await;
+    let _: Value = ws.receive_json().await;
+    ws
+}
+
+async fn ext_profile(ctx: &TestContext, tok: &str, sid: Option<&str>) -> Value {
+    let mut r = ctx.bearer("GET", "/api/v1/ext/profile", tok);
+    if let Some(s) = sid {
+        r = r.add_header("x-argus-session", s);
+    }
+    let r = r.await;
+    r.assert_status_ok();
+    r.json()
+}
+
+#[tokio::test]
+async fn ext_profile_resolves_pinned_seen_restricted_only_and_ambiguous() {
+    let (ctx, fake) = with_bridge().await;
+    let admin = ctx.admin().await;
+    let tok = ctx
+        .token(&admin, &["userscripts:bridge", "rules:site"])
+        .await;
+    let _ws = live_session(&ctx, &tok).await;
+    // the scope is rules:site
+    let weak = ctx.token(&admin, &["userscripts:bridge"]).await;
+    ctx.bearer("GET", "/api/v1/ext/profile", &weak)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    // a pinned session
+    let p = admin
+        .post("/api/v1/profiles")
+        .json(&json!({"name": "Kids"}))
+        .await
+        .json::<Value>()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pid: u64 = p.parse().unwrap();
+    *fake.seen.lock() = Some((Some(pid), ExtProfileHow::Pinned));
+    let v = ext_profile(&ctx, &tok, Some(SID)).await;
+    assert_eq!(v, json!({"profile": p, "name": "Kids", "how": "pinned"}));
+    // every document of the session resolved to one profile
+    *fake.seen.lock() = Some((Some(pid), ExtProfileHow::Seen));
+    let v = ext_profile(&ctx, &tok, Some(SID)).await;
+    assert_eq!(
+        (v["profile"].as_str(), v["how"].as_str()),
+        (Some(p.as_str()), Some("seen"))
+    );
+    // two profiles exist and the hub does not know: null, and it says why
+    *fake.seen.lock() = Some((None, ExtProfileHow::Ambiguous));
+    let v = ext_profile(&ctx, &tok, Some(SID)).await;
+    assert_eq!(
+        v,
+        json!({"profile": null, "name": null, "how": "ambiguous"})
+    );
+    // no session header, and an unknown sid, both count as no session
+    *fake.seen.lock() = Some((Some(pid), ExtProfileHow::Seen));
+    for sid in [None, Some("ffffffffffffffffffffffffffffffff")] {
+        let v = ext_profile(&ctx, &tok, sid).await;
+        assert_eq!(v, json!({"profile": null, "name": null, "how": "unknown"}));
+    }
+    // a token restricted to exactly one profile, with or without a session
+    let one = restricted_bridge_token(&admin, &[&p]).await;
+    let v = ext_profile(&ctx, &one, None).await;
+    assert_eq!(
+        v,
+        json!({"profile": p, "name": "Kids", "how": "restricted"})
+    );
+    // restricted to two: ambiguous without a session
+    let two = restricted_bridge_token(&admin, &[&p, "0"]).await;
+    let v = ext_profile(&ctx, &two, None).await;
+    assert_eq!(
+        (v["profile"].is_null(), v["how"].as_str()),
+        (true, Some("unknown"))
+    );
+    // a pinned id the token may not use is never revealed
+    *fake.seen.lock() = Some((Some(0), ExtProfileHow::Seen));
+    let _ws2 = live_session(&ctx, &one).await;
+    let v = ext_profile(&ctx, &one, Some(SID)).await;
+    assert!(v["profile"].is_null());
+}
+
+async fn restricted_bridge_token(admin: &common::Sess, profiles: &[&str]) -> String {
+    let r = admin
+        .post("/api/v1/tokens")
+        .json(&json!({"name": "r", "scopes": ["userscripts:bridge", "rules:site"], "profiles": profiles}))
+        .await;
+    r.assert_status(StatusCode::CREATED);
+    r.json::<Value>()["secret"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn ext_profile_is_the_default_when_it_is_the_only_profile() {
+    let (ctx, _fake) = with_bridge().await;
+    let admin = ctx.admin().await;
+    let tok = ctx.token(&admin, &["rules:site"]).await;
+    let v = ext_profile(&ctx, &tok, None).await;
+    assert_eq!(
+        (v["profile"].as_str(), v["how"].as_str()),
+        (Some("0"), Some("only"))
+    );
+    assert!(v["name"].is_string());
+    // once a second profile exists nothing is certain any more
+    admin
+        .post("/api/v1/profiles")
+        .json(&json!({"name": "Other"}))
+        .await
+        .assert_status(StatusCode::CREATED);
+    let v = ext_profile(&ctx, &tok, None).await;
+    assert_eq!(
+        (v["profile"].is_null(), v["how"].as_str()),
+        (true, Some("unknown"))
     );
 }

@@ -61,6 +61,36 @@ pub struct ExtTriggerResponse {
     pub delivered: bool,
 }
 
+/// How the profile of an extension session was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub enum ExtProfileHow {
+    /// The session's token pins one profile.
+    Pinned,
+    /// Every document of the session resolved to this profile.
+    Seen,
+    /// The token is restricted to exactly this profile.
+    Restricted,
+    /// Argus has only the default profile.
+    Only,
+    /// Several profiles are possible (devices share this address).
+    Ambiguous,
+    /// Nothing is known yet (no documents seen, several profiles).
+    Unknown,
+}
+
+/// The profile this browser's traffic is filtered with (`GET /ext/profile`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct ExtProfile {
+    /// Profile id (decimal); null when it cannot be told.
+    pub profile: Option<String>,
+    /// The profile's name; null when `profile` is.
+    pub name: Option<String>,
+    pub how: ExtProfileHow,
+}
+
 // ---- plain types shared by the proxy hub and the web API (not part of the OpenAPI document)
 
 /// Who opened an extension channel (the bridge token's owner).

@@ -108,7 +108,7 @@ export function StatsView({ settings, onScope }: { settings: Settings; onScope: 
 export interface SiteSwitchState { off: boolean | undefined; busy: boolean; changed: boolean; failed: boolean; toggle: (on: boolean) => void }
 
 /** Per-site exception state: exceptions are per registrable domain; a reload applies the change. */
-export function useSiteSwitch(settings: Settings, site: string, onScope: () => void): SiteSwitchState {
+export function useSiteSwitch(settings: Settings, site: string, onScope: () => void, profile: string | null | undefined): SiteSwitchState {
   const [off, setOff] = useState<boolean>();
   const [busy, setBusy] = useState(false);
   const [changed, setChanged] = useState(false);
@@ -116,17 +116,19 @@ export function useSiteSwitch(settings: Settings, site: string, onScope: () => v
   useEffect(() => {
     const ac = new AbortController();
     setOff(undefined); setChanged(false); setFailed(false);
-    if (!site) return;
-    void getSiteState(settings, site, ac.signal).then((r) => {
+    // The device's profile (undefined: still asking; null: cannot be told, so nothing is shown or changed).
+    if (!site || !profile) return;
+    void getSiteState(settings, site, ac.signal, profile).then((r) => {
       if (ac.signal.aborted) return;
       if (r.ok) setOff(r.value.disabled); else if (r.scope) onScope(); else setFailed(true);
     });
     return () => ac.abort();
-  }, [settings.argusUrl, settings.token, site]);
+  }, [settings.argusUrl, settings.token, site, profile]);
   const toggle = async (on: boolean) => {
     if (busy) return;
     setBusy(true); setFailed(false);
-    const r = await setSiteOff(settings, site, !on);
+    if (!profile) { setBusy(false); return; }
+    const r = await setSiteOff(settings, site, !on, profile);
     setBusy(false);
     if (r.ok) { setOff(!on); setChanged(true); } else if (r.scope) onScope(); else setFailed(true);
   };

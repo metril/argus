@@ -124,7 +124,7 @@ export async function call<T>(s: Settings, method: string, path: string, signal?
       try {
         const err = (await res.json())?.error;
         scope = res.status === 403 && err?.code === 'insufficient_scope';
-        restricted = res.status === 403 && err?.code === 'profile_restricted';
+        restricted = res.status === 403 && (err?.code === 'profile_restricted' || err?.code === 'profile_forbidden');
         if (typeof err?.message === 'string' && err.message) message = err.message.slice(0, 300);
       } catch { /* not the envelope */ }
     }
@@ -137,9 +137,28 @@ export async function call<T>(s: Settings, method: string, path: string, signal?
 export const fetchFilterStats = (s: Settings, signal?: AbortSignal) => call<FilterStats>(s, 'GET', '/stats/filter', signal);
 export const fetchRecentBlocked = (s: Settings) => call<{ entries: { url: string; time: string; source_host?: string | null }[] }>(s, 'GET', '/stats/blocked/recent?limit=200');
 const siteUrl = (site: string) => `/rules/site-exceptions/${encodeURIComponent(site)}`;
-export const getSiteState = (s: Settings, site: string, signal?: AbortSignal) => call<{ site: string; disabled: boolean }>(s, 'GET', siteUrl(site), signal);
+/** `?profile=<id>`: the device's profile (decimal id); empty for the default profile, as before. */
+const inProfile = (profile?: string) => (profile ? `?profile=${encodeURIComponent(profile)}` : '');
+export const getSiteState = (s: Settings, site: string, signal?: AbortSignal, profile?: string) => call<{ site: string; disabled: boolean }>(s, 'GET', siteUrl(site) + inProfile(profile), signal);
 /** `off` switches ad blocking off for the site (PUT), otherwise back on (DELETE). */
-export const setSiteOff = (s: Settings, site: string, off: boolean) => call<{ sites: string[] }>(s, off ? 'PUT' : 'DELETE', siteUrl(site));
+export const setSiteOff = (s: Settings, site: string, off: boolean, profile?: string) => call<{ sites: string[] }>(s, off ? 'PUT' : 'DELETE', siteUrl(site) + inProfile(profile));
+
+/** The profile this browser's traffic is filtered with (`GET /ext/profile`); `sid` is the bridge session, when there is one. */
+export type ExtProfile = components['schemas']['ExtProfile'];
+export const fetchExtProfile = (s: Settings, sid?: string) =>
+  call<ExtProfile>(s, 'GET', '/ext/profile', undefined, sid ? { headers: { 'X-Argus-Session': sid } } : undefined);
+
+/** One site's per-site switches (uBlock Origin's "My rules" switches) in one profile. */
+export type SiteSwitches = components['schemas']['SiteSwitches'];
+export type SwitchKind = components['schemas']['SwitchKind'];
+export type SwitchState = components['schemas']['SwitchState'];
+const switchUrl = (host: string, profile: string, kind?: SwitchKind) =>
+  `/my-rules/switches/site/${encodeURIComponent(host)}${kind ? `/${kind}` : ''}?profile=${encodeURIComponent(profile)}`;
+export const getSiteSwitches = (s: Settings, host: string, profile: string, signal?: AbortSignal) => call<SiteSwitches>(s, 'GET', switchUrl(host, profile), signal);
+/** Set the switch for exactly this host (it then decides, whatever its parents say). */
+export const putSiteSwitch = (s: Settings, host: string, profile: string, kind: SwitchKind, on: boolean) => call<SiteSwitches>(s, 'PUT', switchUrl(host, profile, kind), undefined, { body: { on } });
+/** Remove the host's own entry: it inherits from its parents again. */
+export const deleteSiteSwitch = (s: Settings, host: string, profile: string, kind: SwitchKind) => call<SiteSwitches>(s, 'DELETE', switchUrl(host, profile, kind));
 
 /** Whether Argus leaves a host undecrypted, and why (`GET /bypass/sites/{host}`). */
 export type SiteBypass = components['schemas']['SiteBypassState'];

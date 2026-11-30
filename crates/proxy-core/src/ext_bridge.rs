@@ -1150,6 +1150,23 @@ impl ExtHub {
         self.inner.lock().sessions.get(&session)?.pinned
     }
 
+    /// The profile `session`'s browser is filtered with, as far as the hub knows: the pinned one,
+    /// else the one every document of the session resolved to. `Ambiguous` once two documents
+    /// differed; `Unknown` when nothing was seen (or the session is gone).
+    pub fn session_profile(&self, session: u64) -> (Option<u64>, api_types::ExtProfileHow) {
+        use api_types::ExtProfileHow as How;
+        let g = self.inner.lock();
+        let Some(s) = g.sessions.get(&session) else {
+            return (None, How::Unknown);
+        };
+        match (&s.pinned, &s.profile) {
+            (Some(p), _) => (Some(*p), How::Pinned),
+            (None, ProfileNote::One(p, _)) => (Some(*p), How::Seen),
+            (None, ProfileNote::Many) => (None, How::Ambiguous),
+            (None, ProfileNote::None) => (None, How::Unknown),
+        }
+    }
+
     /// The extension listener's port (0 = off), told to every session after hello.
     pub fn set_proxy(&self, host: Option<String>, port: u16) {
         let msg = self.proxy_msg_for(host.clone(), port);

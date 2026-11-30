@@ -134,6 +134,10 @@ impl web_api::ExtBridge for crate::ext_bridge::ExtHub {
         crate::ext_bridge::ExtHub::trigger(self, session, store, req)
     }
 
+    fn session_profile(&self, session: u64) -> (Option<u64>, api_types::ExtProfileHow) {
+        crate::ext_bridge::ExtHub::session_profile(self, session)
+    }
+
     fn browser_fallback(&self, profile: &str, script: &str) -> bool {
         crate::ext_bridge::ExtHub::browser_fallback(self, profile, script)
     }

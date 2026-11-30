@@ -39,6 +39,16 @@ pub trait Drv {
     async fn restart_extension(&mut self) -> bool {
         false
     }
+    /// Open the extension's popup for the tab whose URL contains `needle` (Chromium: the real action
+    /// popup; Firefox: `popup.html#tab=<id>` in a tab, which a driven browser cannot click open).
+    async fn open_popup(&mut self, needle: &str);
+    /// Evaluate a JS expression (it may be an async function call) in the open popup; the result must be JSON.
+    async fn popup_eval(&mut self, expr: &str) -> Value;
+    /// Close the popup the way the user does: its page goes away.
+    async fn close_popup(&mut self);
+    /// Let service workers start (Chromium: the automation driver otherwise holds every new
+    /// target for ever, and a registration never settles).
+    async fn allow_service_workers(&mut self) {}
 }
 
 pub fn routes(origin: &TestOrigin) {
@@ -201,6 +211,29 @@ document.getElementById('go').onclick = () => {
             r#"<!doctype html><title>framer</title><iframe src="{o}?c={c}"></iframe>"#
         ))
     });
+    // an app-shell: a service worker that serves the document it cached at install, whatever the
+    // network says, and a page that records when it is controlled
+    origin.route_fn("/app", |req| {
+        let unreg = req.path_and_query.contains("unreg=1");
+        let body = if unreg {
+            "navigator.serviceWorker.getRegistrations().then(rs => Promise.all(rs.map(r => r.unregister()))).then(() => { document.documentElement.dataset.unreg = '1'; });"
+        } else {
+            "navigator.serviceWorker.register('/appsw.js?u=' + encodeURIComponent(location.href)).then(() => navigator.serviceWorker.ready).then(() => { const mark = () => { document.documentElement.dataset.sw = '1'; }; if (navigator.serviceWorker.controller) mark(); else navigator.serviceWorker.addEventListener('controllerchange', mark); }).catch((e) => { document.documentElement.dataset.swerr = String(e).replace(/\"/g, ''); });"
+        };
+        MockResponse::html(format!(
+            "<!doctype html><title>plain</title><body><script>document.title = 'ran'; {body}</script></body>"
+        ))
+    });
+    origin.route(
+        "/appsw.js",
+        MockResponse::ok(
+            "const u = new URL(location.href).searchParams.get('u');\n\
+             self.addEventListener('install', e => e.waitUntil(caches.open('shell').then(c => c.add(u)).then(() => self.skipWaiting())));\n\
+             self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n\
+             self.addEventListener('fetch', e => { if (e.request.mode === 'navigate' && e.request.url === u) e.respondWith(caches.match(u).then(r => r || fetch(e.request))); });",
+        )
+        .header("content-type", "application/javascript"),
+    );
     for p in ["/content", "/ad", "/next"] {
         origin.route(
             p,
@@ -1147,5 +1180,310 @@ pub async fn no_scripting_survives_a_reload<D: Drv>(d: &mut D, argus: &Argus, or
         .await;
     argus.set_custom_rules("").await;
     cleanup(d, tag).await;
+    eprintln!("CASE {tag} took {:?}", t0.elapsed());
+}
+
+/// Whether the popup answers `expr` with `true`.
+async fn popup_until<D: Drv>(d: &mut D, what: &str, expr: &str) {
+    until(what, async || d.popup_eval(expr).await == true).await;
+}
+
+const NO_SCRIPTING_SWITCH: &str =
+    "document.querySelector('[data-testid=\"sw-no-scripting\"] button[role=switch]')";
+
+/// Open the popup for the tab of case `tag`, flip `no-scripting` in it and wait for the save.
+async fn flip_in_popup<D: Drv>(d: &mut D, tag: &str) {
+    d.open_popup(&format!("c={tag}")).await;
+    popup_until(
+        d,
+        "the popup's switches to load",
+        &format!("!!{NO_SCRIPTING_SWITCH} && !{NO_SCRIPTING_SWITCH}.disabled"),
+    )
+    .await;
+    d.popup_eval(&format!("({NO_SCRIPTING_SWITCH}.click(), true)"))
+        .await;
+    popup_until(
+        d,
+        "the switch to be saved",
+        "!!document.querySelector('[data-testid=\"sw-saved\"]')",
+    )
+    .await;
+}
+
+fn docs_of(origin: &TestOrigin, path: &str, tag: &str) -> Vec<e2e::RecordedRequest> {
+    origin
+        .requests_for(path)
+        .into_iter()
+        .filter(|r| r.path_and_query.contains(&format!("c={tag}")))
+        .collect()
+}
+
+/// A profile of its own, and a token pinned to it with the scopes the popup needs. The extension
+/// signs in with it, so the browser's traffic is filtered with that profile (loopback is not a valid
+/// device address). Returns the profile id, the token's id and secret, and the old token to restore.
+async fn own_profile<D: Drv>(d: &mut D, argus: &Argus, name: &str) -> (String, String, String) {
+    let p = argus
+        .admin("POST", "/api/v1/profiles", Some(json!({"name": name})))
+        .await["id"]
+        .as_str()
+        .expect("profile id")
+        .to_string();
+    tokio::time::sleep(Duration::from_millis(2500)).await; // the profile's engine is built in the background
+    let t = argus
+        .admin(
+            "POST",
+            "/api/v1/tokens",
+            Some(json!({
+                "name": name,
+                "scopes": ["userscripts:bridge", "logs:read", "rules:site", "bypass:site"],
+                "profiles": [p],
+            })),
+        )
+        .await;
+    let (id, secret) = (
+        t["token"]["id"].as_str().expect("token id").to_string(),
+        t["secret"].as_str().expect("secret").to_string(),
+    );
+    let old = d
+        .ext_eval("return (await api.runtime.sendMessage(J({type:'bridge-status'}))).sid;")
+        .await;
+    // The browser caches the proxy credentials it was given and a closed channel's session lives
+    // on for a grace period, so the old token must go (its sessions end now) for the browser to
+    // be asked again, and answered with the new session.
+    let current = d
+        .ext_eval("return (await api.storage.local.get('token')).token;")
+        .await;
+    let cur_id = current
+        .as_str()
+        .and_then(|t| t.split('_').nth(1))
+        .expect("the extension's token id")
+        .to_string();
+    argus
+        .admin("DELETE", &format!("/api/v1/tokens/{cur_id}"), None)
+        .await;
+    d.ext_eval(&format!(
+        "await api.storage.local.set(J({{ token: {secret:?} }})); return true;"
+    ))
+    .await;
+    until(
+        "the bridge to reconnect with the pinned token",
+        async || {
+            let s = d
+                .ext_eval("return await api.runtime.sendMessage(J({type:'bridge-status'}));")
+                .await;
+            s["connected"] == true && s["sid"] != old
+        },
+    )
+    .await;
+    until("the proxy to be active again", async || {
+        d.ext_eval("return (await api.runtime.sendMessage(J({type:'proxy-get'}))).active === true;")
+            .await
+            == true
+    })
+    .await;
+    (p, id, secret)
+}
+
+/// Sign the extension in again with a plain bridge token, and drop the pinned token and the profile.
+async fn leave_profile<D: Drv>(d: &mut D, argus: &Argus, profile: &str, token_id: &str) {
+    let plain = argus
+        .admin(
+            "POST",
+            "/api/v1/tokens",
+            Some(json!({"name": "ext again", "scopes": ["userscripts:bridge", "logs:read"]})),
+        )
+        .await["secret"]
+        .as_str()
+        .expect("secret")
+        .to_string();
+    argus
+        .admin("DELETE", &format!("/api/v1/tokens/{token_id}"), None)
+        .await;
+    d.ext_eval(&format!(
+        "await api.storage.local.set(J({{ token: {plain:?} }})); return true;"
+    ))
+    .await;
+    until("the bridge to be back", async || {
+        d.ext_eval(
+            "return (await api.runtime.sendMessage(J({type:'bridge-status'}))).connected === true;",
+        )
+        .await
+            == true
+    })
+    .await;
+    argus
+        .admin("DELETE", &format!("/api/v1/profiles/{profile}"), None)
+        .await;
+}
+
+async fn switch_on(argus: &Argus, profile: &str, host: &str) -> bool {
+    argus
+        .admin(
+            "GET",
+            &format!("/api/v1/my-rules/switches/site/{host}?profile={profile}"),
+            None,
+        )
+        .await["switches"]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["switch"] == "no-scripting"))
+        .is_some_and(|s| s["on"] == true)
+}
+
+/// (The host is one no connection of the browser has used yet: a tunnel keeps the session it was opened
+/// for, so after the sign-in with the pinned token only a new host is filtered with the pinned profile.)
+/// The popup's switches, end to end: the device is on its own profile, the toggle writes that
+/// profile (never the default one), nothing reloads while the popup is open, and closing it
+/// reloads the page with `bypassCache` (the origin sees `Cache-Control: no-cache`, not the
+/// `max-age=0` of a plain reload), after which the page's script no longer runs; flipping back
+/// and closing runs it again.
+pub async fn switch_from_popup<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin) {
+    let tag = "switch_from_popup";
+    eprintln!("CASE {tag}");
+    let t0 = std::time::Instant::now();
+    let url = origin.https_url("switch.test", &format!("/ns?c={tag}"));
+    let (profile, token_id, _) = own_profile(d, argus, "Popup switches").await;
+    d.open(&url).await;
+    until("the page to run its script", async || {
+        d.page_has(&format!("c={tag}"), "<title>ran</title>").await
+    })
+    .await;
+    assert_eq!(docs_of(origin, "/ns", tag).len(), 1);
+
+    flip_in_popup(d, tag).await;
+    let host = d
+        .popup_eval("document.querySelector('[data-testid=\"switches\"] .lbl').textContent")
+        .await;
+    assert_eq!(host, "Switches for switch.test", "{tag}: the exact host");
+    // written to the device's profile, not the default one
+    assert!(
+        switch_on(argus, &profile, "switch.test").await,
+        "{tag}: the device's profile has the switch"
+    );
+    assert!(
+        !switch_on(argus, "0", "switch.test").await,
+        "{tag}: the default profile does not"
+    );
+    // nothing reloads while the popup is open
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        docs_of(origin, "/ns", tag).len(),
+        1,
+        "{tag}: the page waits for the popup to close"
+    );
+    d.close_popup().await;
+    until("the reload after the popup closed", async || {
+        docs_of(origin, "/ns", tag).len() == 2
+    })
+    .await;
+    let reload = docs_of(origin, "/ns", tag).remove(1);
+    let header = |n: &str| {
+        reload
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    assert!(
+        header("cache-control").contains("no-cache"),
+        "{tag}: a cache-bypassing reload, not a plain one: {:?}",
+        reload.headers
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        !d.page_has(&format!("c={tag}"), "<title>ran</title>").await,
+        "{tag}: the page's script must not run after the flip"
+    );
+
+    // and back again
+    flip_in_popup(d, tag).await;
+    assert!(!switch_on(argus, &profile, "switch.test").await);
+    d.close_popup().await;
+    until("the page's script to run again", async || {
+        docs_of(origin, "/ns", tag).len() == 3
+            && d.page_has(&format!("c={tag}"), "<title>ran</title>").await
+    })
+    .await;
+
+    leave_profile(d, argus, &profile, &token_id).await;
+    cleanup(d, tag).await;
+    eprintln!("CASE {tag} took {:?}", t0.elapsed());
+}
+
+/// Design case (g): an app-shell service worker serves the cached, unshaped document. The flip
+/// from the popup reloads with `bypassCache`, which skips the worker: the first load afterwards
+/// already reaches Argus and is blocked (a plain reload would serve the cached copy again).
+pub async fn switch_from_popup_past_a_service_worker<D: Drv>(
+    d: &mut D,
+    argus: &Argus,
+    origin: &TestOrigin,
+) {
+    let tag = "switch_from_popup_sw";
+    eprintln!("CASE {tag}");
+    let t0 = std::time::Instant::now();
+    let url = origin.https_url("shell.test", &format!("/app?c={tag}"));
+    // a worker is only neutralised by the guard; this is the case where the user has it off
+    argus.set_guard_service_workers(false).await;
+    d.allow_service_workers().await;
+    let (profile, token_id, _) = own_profile(d, argus, "Popup shell").await;
+    d.open(&url).await;
+    until("the page to be controlled by its worker", async || {
+        d.page_has(&format!("c={tag}"), "data-sw=\"1\"").await
+            || d.page_has(&format!("c={tag}"), "data-swerr").await
+    })
+    .await;
+    assert!(
+        !d.page_has(&format!("c={tag}"), "data-swerr").await,
+        "{tag}: the worker did not register"
+    );
+    // (the worker's install fetched the document once more)
+    until("the worker to have cached the document", async || {
+        docs_of(origin, "/app", tag).len() >= 2
+    })
+    .await;
+    let before = docs_of(origin, "/app", tag).len();
+
+    flip_in_popup(d, tag).await;
+    d.close_popup().await;
+    until(
+        "the reload to reach the origin past the worker",
+        async || docs_of(origin, "/app", tag).len() > before,
+    )
+    .await;
+    let reload = docs_of(origin, "/app", tag).pop().unwrap();
+    assert!(
+        reload
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control")
+                && v.to_ascii_lowercase().contains("no-cache")),
+        "{tag}: {:?}",
+        reload.headers
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        !d.page_has(&format!("c={tag}"), "<title>ran</title>").await,
+        "{tag}: the first reload after the flip must already be blocked"
+    );
+
+    // leave nothing behind: the switch off, the worker unregistered
+    argus
+        .admin(
+            "DELETE",
+            &format!("/api/v1/my-rules/switches/site/shell.test/no-scripting?profile={profile}"),
+            None,
+        )
+        .await;
+    cleanup(d, tag).await;
+    let off = origin.https_url("shell.test", &format!("/app?c={tag}_off&unreg=1"));
+    d.open(&off).await;
+    until("the worker to be unregistered", async || {
+        d.page_has(&format!("c={tag}_off"), "data-unreg=\"1\"")
+            .await
+    })
+    .await;
+    cleanup(d, &format!("{tag}_off")).await;
+    leave_profile(d, argus, &profile, &token_id).await;
+    argus.set_guard_service_workers(true).await;
     eprintln!("CASE {tag} took {:?}", t0.elapsed());
 }

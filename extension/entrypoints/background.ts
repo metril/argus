@@ -1,4 +1,4 @@
-import { cachedLookup, clearCache, fetchExtLog, postExtRule, fetchRecentBlocked, getSettings, hostOf, type Lookup } from '../lib/api';
+import { cachedLookup, clearCache, fetchExtLog, fetchExtProfile, postExtRule, fetchRecentBlocked, getSettings, hostOf, type Lookup } from '../lib/api';
 import { blockedTotal, classify, hostnameOf, StatsStore } from '../lib/stats';
 import { joinEntries, LogStore, ReqLog, type LogRow } from '../lib/logs';
 import { LogFeed } from '../lib/logfeed';
@@ -14,6 +14,7 @@ import { RouteTracker } from '../lib/route';
 import { StoreRelay } from '../lib/storerelay';
 import { Arming, type PickerMode } from '../lib/arming';
 import { handlePickerMessage } from '../lib/pickerbg';
+import { SwitchReload } from '../lib/switchreload';
 import { createCookieService, registerCookieListeners, servePort } from '../lib/cookiejar/service';
 
 /** The toolbar badge is a colored dot for the site state; nothing when there is nothing to say. */
@@ -261,6 +262,10 @@ export default defineBackground(() => {
     });
   });
 
+  // The popup's per-site switches: its port closing reloads the pages it changed (bypassing the cache and the service worker).
+  const switchReload = new SwitchReload(browser.tabs as never, browser.runtime.id, browser.runtime.getURL('/' as any));
+  browser.runtime.onConnect.addListener((port: any) => { switchReload.onConnect(port); });
+
   // Cookie manager: activity log and auto-delete listeners at the top level; the page's port.
   const cookieSvc = createCookieService(browser);
   registerCookieListeners(browser, cookieSvc);
@@ -296,6 +301,12 @@ export default defineBackground(() => {
       if (sender?.id !== browser.runtime.id) return undefined;
       const id = msg.tabId;
       return reconcileTab(id).then(() => stats.tab(id)).then((st) => ({ stats: { ...st, pending: [] } }));
+    }
+    if (msg?.type === 'switch-changed' || msg?.type === 'switch-reload') return switchReload.handle(msg, sender);
+    if (msg?.type === 'ext-profile') {
+      if (!fromExtensionPage(sender, browser.runtime.id, browser.runtime.getURL('/' as any))) return undefined;
+      // This instance's own session (in Chrome's split incognito mode the incognito background has its own).
+      return getSettings().then((st) => fetchExtProfile(st, bridge.status().sid)).then((r) => (r.ok ? { ok: true, ...r.value } : { ok: false, scope: r.scope, restricted: !!r.restricted }));
     }
     if (msg?.type === 'log-rows' || msg?.type === 'log-clear' || msg?.type === 'log-counts') {
       if (!fromExtensionPage(sender, browser.runtime.id, browser.runtime.getURL('/' as any))) return undefined;

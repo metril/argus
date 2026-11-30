@@ -360,6 +360,16 @@ impl Argus {
 
     /// Turn "Close pop-ups and pop-unders" on or off (live).
     pub async fn set_close_popups(&self, on: bool) {
+        self.put_config(json!({"close_popups": on})).await;
+    }
+
+    /// `guard_service_workers` (default on: a filtered site's worker script is neutralised).
+    pub async fn set_guard_service_workers(&self, on: bool) {
+        self.put_config(json!({"guard_service_workers": on})).await;
+    }
+
+    /// Change settings (`PUT /config`, with the ETag it needs).
+    async fn put_config(&self, body: Value) {
         let url = format!("{}/api/v1/config", self.web_url());
         let r = self
             .http
@@ -380,7 +390,7 @@ impl Argus {
             .header("cookie", format!("access_token={}", self.access))
             .header("x-csrf-token", &self.csrf)
             .header("if-match", etag)
-            .json(&json!({"close_popups": on}))
+            .json(&body)
             .send()
             .await
             .unwrap();

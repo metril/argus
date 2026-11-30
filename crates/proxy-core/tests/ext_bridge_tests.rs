@@ -1,7 +1,7 @@
 //! The extension bridge hub: session binding, routing of credentialed calls, menus, jobs.
 //! Every test builds its own hub, manager and temp dir (nothing shared).
 
-use api_types::{ExtError, ExtIdent, ExtOut, ExtTriggerRequest};
+use api_types::{ExtError, ExtIdent, ExtOut, ExtProfileHow, ExtTriggerRequest};
 use common::bypass::{BypassEngine, BypassMode, Entry};
 use proxy_core::ext_bridge::{
     grant_patterns, job_frame, parse_job_frame, take_headers, EvGate, ExtHub, Fallback, HubCtx,
@@ -1384,4 +1384,36 @@ async fn reported_popups_are_consumed_once_per_session() {
     );
     assert_eq!(hub.take_popup(a, "https://pop.test/x"), None, "consumed");
     assert_eq!(hub.take_popup(a, "https://z.test/"), None);
+}
+
+fn profile_slot(id: u64) -> proxy_core::request_ctx::ProfileSlot {
+    let e = Arc::new(filter_engine::SharedEngine::new());
+    Arc::new(arc_swap::ArcSwap::from_pointee(
+        proxy_core::request_ctx::Profile::new(id, 0, e),
+    ))
+}
+
+#[tokio::test]
+async fn session_profile_is_pinned_then_seen_then_ambiguous_then_unknown() {
+    let f = fx(true);
+    let hub = f.gm.ext();
+    // nothing seen yet, and a gone session
+    let (s, _sid, _rx) = hub.open(ident("t"));
+    assert_eq!(hub.session_profile(s), (None, ExtProfileHow::Unknown));
+    assert_eq!(hub.session_profile(999), (None, ExtProfileHow::Unknown));
+    // every document resolved to profile 4
+    hub.bound_document(s, "https://a.test/", &profile_slot(4));
+    hub.bound_document(s, "https://b.test/", &profile_slot(4));
+    assert_eq!(hub.session_profile(s), (Some(4), ExtProfileHow::Seen));
+    // a document of another profile: the hub no longer knows
+    hub.bound_document(s, "https://c.test/", &profile_slot(5));
+    assert_eq!(hub.session_profile(s), (None, ExtProfileHow::Ambiguous));
+    // a pinned session answers its pin whatever its documents say
+    let (p, _sid, _rx) = hub.open(ExtIdent {
+        token_id: "t2".into(),
+        user: "u".into(),
+        profiles: Some(vec!["3".into(), "9".into()]),
+    });
+    hub.bound_document(p, "https://a.test/", &profile_slot(9));
+    assert_eq!(hub.session_profile(p), (Some(3), ExtProfileHow::Pinned));
 }
