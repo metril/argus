@@ -11,7 +11,7 @@ import { PageStats, StatsView, ScopeNotice, SiteNotes, SiteToggle, useSiteSwitch
 import { Segmented } from './cookies/kit';
 import { SiteBypassRow, useSiteBypass } from './sitebypass';
 import { SiteRulesCard, useSiteRules } from './siterules';
-import { SiteSwitchesCard, useDeviceProfile, useSiteSwitches } from './siteswitches';
+import { SiteSwitchesCard, useDeviceProfile, useLargeMedia, useSiteSwitches } from './siteswitches';
 import { switchHost } from '../lib/switches';
 import { holdSwitchPort } from '../lib/switchreload';
 import { hostLabel, isSignedIn, settings } from './store';
@@ -120,6 +120,8 @@ export function App() {
   const sws = useSiteSwitches(s ?? { argusUrl: '', token: '' }, swHost, pid ?? undefined, async (h) => {
     if (tabId !== undefined) await browser.runtime.sendMessage({ type: 'switch-changed', tabId, host: h, popup: POPUP_ID }).catch(() => undefined);
   }, () => setNeedScope(true));
+  const lmOn = sws.view.k === 'ready' && !!sws.view.s.switches.find((x) => x.switch === 'no-large-media')?.on;
+  const media = useLargeMedia(tabId, swHost, lmOn);
   if (s === null || tab === undefined) return <div class="pop"><Header /><div class="main"><Skeleton /></div></div>;
   const r = resolveState({ configured: signed, ...(tabUrl ? { tabUrl } : {}), ...(lookup ? { lookup } : {}) });
   if (r.view === 'signin' || switching) {
@@ -165,7 +167,7 @@ export function App() {
         {armErr && <div class="note" data-testid="arm-error">Could not start on this page.</div>}
         {swHost && (
           <SiteSwitchesCard
-            host={swHost} profile={profile} st={sws} dashboard={s.argusUrl}
+            host={swHost} profile={profile} st={sws} dashboard={s.argusUrl} media={media}
             inactive={bp.view.k === 'ready' && bp.view.s.bypassed ? 'bypassed' : sw.off ? 'off' : undefined}
             reload={() => { void (tabId !== undefined ? browser.runtime.sendMessage({ type: 'switch-reload', tabId, popup: POPUP_ID }) : Promise.resolve()).catch(() => undefined).finally(() => window.close()); }}
           />

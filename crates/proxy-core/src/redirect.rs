@@ -144,6 +144,15 @@ pub fn block_response(ty: RequestType, verdict: &MatchResult, url: &str) -> Resp
     b.body(full_body(body)).expect("static block response")
 }
 
+/// The answer to an image or media request `no-large-media` holds back: bodiless and never
+/// stored, so the element fires `error` (and the extension can offer to load it). `x-adblock:
+/// large-media` tells the extension which responses these are.
+pub fn large_media_response() -> Response<ProxyBody> {
+    base(StatusCode::FORBIDDEN, "large-media")
+        .body(full_body(Bytes::new()))
+        .expect("static large media response")
+}
+
 /// Response for a request the script policy refused: the shape of [`block_response`], tagged
 /// `x-adblock: policy`.
 pub fn policy_block_response(ty: RequestType, url: &str) -> Response<ProxyBody> {
