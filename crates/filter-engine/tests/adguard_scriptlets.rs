@@ -631,14 +631,17 @@ fn generic_ag_rule_resolves_through_scriptlet_script() {
     let e = engine_with("", false);
     let js = e
         .scriptlet_script("ag:prevent-constructor", &["Foo".into()], false)
+        .script()
         .expect("resolves");
     assert!(js.contains("argusAg_prevent_constructor(\"Foo\")"));
     let args = ["a".to_string()];
     assert!(e
         .scriptlet_script("ag:trusted-json-set", &args, false)
+        .script()
         .is_none());
     assert!(e
         .scriptlet_script("ag:trusted-json-set", &args, true)
+        .script()
         .is_some());
 }
 
@@ -676,7 +679,7 @@ fn every_converted_name_injects_and_resolves() {
     let e = engine_with(&rules, true);
     let json = merge_with_bundled_extras(BUNDLED_RESOURCES_JSON).unwrap();
     let res: Vec<adblock::resources::Resource> = serde_json::from_str(&json).unwrap();
-    let known = filter_engine::known_scriptlet_names(&res);
+    let known = filter_engine::ScriptletPolicy::from_resources(&res);
     let built = filter_engine::build_set_checked(
         &[ListInput {
             id: "l".into(),

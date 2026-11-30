@@ -761,3 +761,74 @@ async fn engine_and_ext_rules_swap_together_under_concurrent_requests() {
         }
     }
 }
+
+// ---- the scriptlet gate on the extended-rule path -----------------------------------------------
+//
+// Rules the engine cannot hold (generic `##+js()`, rules with modifiers, AdGuard spellings) are
+// injected from the extended-rule index; `google-ima-dai` is a redirect resource that uBO marks
+// `requiresTrust`, and `amazon_apstag` one it does not run as a scriptlet at all.
+
+const IMA_RULES: [&str; 3] = [
+    "##+js(google-ima-dai)",
+    "[$path=/p]ext.test##+js(google-ima-dai)",
+    "ext.test#%#//scriptlet('ubo-google-ima-dai')",
+];
+
+/// The page and its inline bundles, with uBO's redirect resources as the library.
+async fn page_with_library(env: &TestEnv, rules: &[&str]) -> String {
+    // The e2e crate builds without the bundled snapshot: read the redirect library from the file.
+    let lib = include_str!("../../filter-engine/resources/ubo-redirects.json");
+    env.proxy.engine.set_resources_from_json(lib).unwrap();
+    env.proxy.install_rules_gated(rules);
+    env.origin.route(
+        "/p",
+        MockResponse::html("<html><head></head><body>x</body></html>"),
+    );
+    let html = text(get(env, HttpVersion::Http1, "/p", "document", &[])).await;
+    format!("{html}\n{}", bundles(env, &html).await)
+}
+
+fn ima_marker() -> &'static str {
+    "GoogleIma3Dai"
+}
+
+e2e_test!(
+    a_requires_trust_resource_does_not_inject_from_an_untrusted_list_on_the_extended_path,
+    rules = ["!untrusted"],
+    |env| {
+        for rule in IMA_RULES {
+            let page = page_with_library(&env, &["!untrusted", rule]).await;
+            assert!(!page.contains(ima_marker()), "{rule}: {page}");
+            // Nor does the page runtime stand in for it.
+            assert!(!page.contains("google-ima-dai\""), "{rule}: {page}");
+        }
+    }
+);
+
+e2e_test!(
+    a_requires_trust_resource_injects_from_a_trusted_list_on_the_extended_path,
+    rules = ["!trusted"],
+    |env| {
+        for rule in IMA_RULES {
+            let page = page_with_library(&env, &[rule]).await;
+            assert!(page.contains(ima_marker()), "{rule}: {page}");
+        }
+    }
+);
+
+e2e_test!(
+    a_redirect_resource_ubo_does_not_run_as_a_scriptlet_injects_nothing_on_the_extended_path,
+    rules = ["!trusted"],
+    |env| {
+        for trusted in [true, false] {
+            let rules: Vec<&str> = if trusted {
+                vec!["##+js(amazon_apstag)"]
+            } else {
+                vec!["!untrusted", "##+js(amazon_apstag)"]
+            };
+            let page = page_with_library(&env, &rules).await;
+            // The library's `amazon_apstag.js` is a plain redirect body: its code is not injected.
+            assert!(!page.contains("w.apstag"), "trusted={trusted}: {page}");
+        }
+    }
+);

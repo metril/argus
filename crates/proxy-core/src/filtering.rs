@@ -2943,13 +2943,16 @@ impl ProxyContext {
                         .engine
                         .scriptlet_script(&name, &args, trusted);
                     match code {
-                        Some(js) => {
+                        filter_engine::ExtScriptlet::Script(js) => {
                             cos.injected_script.push('\n');
                             cos.injected_script.push_str(&js);
                         }
+                        // The library has it and the rule's list is not trusted.
+                        filter_engine::ExtScriptlet::NeedsTrust => {}
                         // The page runtime's own `trusted-*` ones need a trusted list too.
-                        None if !trusted && is_trusted_name(&name) => {}
-                        None => transforms.scripts.extend(
+                        filter_engine::ExtScriptlet::Missing
+                            if !trusted && is_trusted_name(&name) => {}
+                        filter_engine::ExtScriptlet::Missing => transforms.scripts.extend(
                             ext_rules::Injection::Scriptlet {
                                 name,
                                 args,

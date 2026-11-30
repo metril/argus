@@ -198,6 +198,8 @@ pub struct ListService {
     meta_cache: crate::argus::MetaCache,
     /// Cache key of the installed engine, to skip recompiling identical inputs.
     installed_key: Mutex<Option<persist::Key>>,
+    /// Digest of the scriptlet policy the installed engine was compiled under (0: none yet).
+    installed_policy: AtomicU64,
     summary: Mutex<BuildSummary>,
     /// Live build state, progress and last cycle (see [`ListService::summary`]).
     state: Mutex<BuildState>,
@@ -206,7 +208,15 @@ pub struct ListService {
     pub(crate) scriptlets_tx: watch::Sender<bool>,
     /// `true` once a fetched/cached resource library was applied (it then outranks the bundled one).
     fetched_resources: Arc<Mutex<bool>>,
-    pub(crate) bundled_tried: AtomicBool,
+    /// Runs once: the bundled library, then the cached one, are in place before the first engine
+    /// key is computed or anything is compiled (see [`ListService::load_initial_resources`]).
+    pub(crate) library_init: tokio::sync::OnceCell<()>,
+    /// A cached `resources.json` was applied and is complete (nothing to fetch).
+    pub(crate) cache_complete: AtomicBool,
+    /// A cached `resources.json` was applied but is incomplete or had invalid entries.
+    pub(crate) cache_partial: AtomicBool,
+    /// Compiles run so far (initial builds and rebuilds of the global engine).
+    compiles: AtomicU64,
     /// Wait requested by the last 403/429 response (`Retry-After` / `x-ratelimit-reset`).
     pub(crate) rate_limit_hint: Mutex<Option<Duration>>,
     /// Live auto-update schedule: `(auto_update, interval)`.
@@ -229,7 +239,7 @@ pub struct ListService {
     panic_next: AtomicBool,
     /// Test hook: make the next engine load fail (as an over-limit rule count does).
     #[cfg(test)]
-    fail_compile: AtomicBool,
+    pub(crate) fail_compile: AtomicBool,
 }
 
 /// Clears the single-flight state on drop, so a build that panics (or a cancelled build task)
@@ -468,13 +478,17 @@ impl ListService {
             installed_once: AtomicBool::new(false),
             meta_cache: Default::default(),
             installed_key: Mutex::new(None),
+            installed_policy: AtomicU64::new(0),
             summary: Mutex::new(summary),
             state: Mutex::new(BuildState::Idle),
             fetch_done: AtomicUsize::new(0),
             last_cycle: Mutex::new((None, 0)),
             scriptlets_tx: watch::channel(false).0,
             fetched_resources: Arc::new(Mutex::new(false)),
-            bundled_tried: AtomicBool::new(false),
+            library_init: tokio::sync::OnceCell::new(),
+            cache_complete: AtomicBool::new(false),
+            cache_partial: AtomicBool::new(false),
+            compiles: AtomicU64::new(0),
             rate_limit_hint: Mutex::new(None),
             #[cfg(test)]
             panic_next: AtomicBool::new(false),
@@ -517,6 +531,12 @@ impl ListService {
 
     pub(crate) fn fetched_resources_handle(&self) -> Arc<Mutex<bool>> {
         self.fetched_resources.clone()
+    }
+
+    /// Number of compiles of the global engine so far (a persisted engine that is reused, or lists
+    /// found unchanged, compile nothing).
+    pub fn compile_count(&self) -> u64 {
+        self.compiles.load(Ordering::Acquire)
     }
 
     /// Number of build cycles started so far.
@@ -708,6 +728,14 @@ impl ListService {
         }
     }
 
+    /// Rebuild without forcing a re-download (lists within their `! Expires:` interval are not
+    /// fetched) and wait until the service is idle again. For rebuilds the installed library
+    /// asks for, not new list content.
+    pub(crate) async fn rebuild_now(self: &Arc<Self>) {
+        self.trigger_with(false);
+        self.wait_idle().await;
+    }
+
     /// Trigger a rebuild and wait until the service is idle again.
     pub async fn reload_now(self: &Arc<Self>) {
         self.trigger();
@@ -721,6 +749,13 @@ impl ListService {
     }
 
     // ---- build -----------------------------------------------------------------------------
+
+    /// Whether the installed engine was compiled under another scriptlet policy than the loaded
+    /// library has now (a rule the old policy refused would stay out of it).
+    pub(crate) fn policy_is_stale(&self) -> bool {
+        let installed = self.installed_policy.load(Ordering::Acquire);
+        installed != 0 && installed != self.policy_digest()
+    }
 
     pub(crate) fn custom_rules_text(&self) -> Option<String> {
         self.custom_rules()
@@ -737,7 +772,14 @@ impl ListService {
         persist::content_digest(custom.unwrap_or(""), std::iter::empty())
     }
 
-    fn key_of(inputs: &[BuildInput]) -> persist::Key {
+    /// Digest of the scriptlet policy of the loaded resource library (see
+    /// [`filter_engine::ScriptletPolicy::digest`]).
+    pub(crate) fn policy_digest(&self) -> u64 {
+        filter_engine::ScriptletPolicy::from_resources(&self.engine.resources()).digest()
+    }
+
+    /// The cache key of `inputs` compiled under the scriptlet policy `policy`.
+    fn key_of(inputs: &[BuildInput], policy: u64) -> persist::Key {
         let mut entries: Vec<KeyEntry<'_>> = inputs
             .iter()
             .filter(|i| i.id != CUSTOM_REPORT_ID)
@@ -754,7 +796,10 @@ impl ListService {
             .iter()
             .find(|i| i.id == CUSTOM_REPORT_ID)
             .map(|i| i.content.as_str());
-        persist::engine_key(&mut entries, &Self::custom_digest(custom))
+        persist::engine_key(
+            &mut entries,
+            &format!("{}|policy:{policy:016x}", Self::custom_digest(custom)),
+        )
     }
 
     /// The cache key of the current store state, from stored content digests (no list text is
@@ -779,7 +824,11 @@ impl ListService {
         let custom = self.custom_rules();
         Some(persist::engine_key(
             &mut entries,
-            &Self::custom_digest(custom.as_deref()),
+            &format!(
+                "{}|policy:{:016x}",
+                Self::custom_digest(custom.as_deref()),
+                self.policy_digest()
+            ),
         ))
     }
 
@@ -838,14 +887,17 @@ impl ListService {
     /// Convert and compile `inputs` off the async threads, install the result and persist it.
     async fn compile_install(&self, inputs: Vec<BuildInput>) -> Result<()> {
         self.set_state(BuildState::Compiling);
-        let key = Self::key_of(&inputs);
+        self.compiles.fetch_add(1, Ordering::AcqRel);
+        let resources = self.engine.resources();
+        let policy = filter_engine::ScriptletPolicy::from_resources(&resources);
+        let policy_digest = policy.digest();
+        let key = Self::key_of(&inputs, policy_digest);
         let ids: Vec<String> = inputs.iter().map(|i| i.id.clone()).collect();
         let trusted_lists: std::collections::HashSet<String> = inputs
             .iter()
             .filter(|i| i.trusted)
             .map(|i| i.id.clone())
             .collect();
-        let resources = self.engine.resources();
         let pool = self.build_pool();
         let started = Instant::now();
         let installed_now: HashMap<String, crate::inspect::Installed> = inputs
@@ -879,7 +931,7 @@ impl ListService {
                 })
                 .collect();
             let known = filter_engine::known_redirect_names(&resources);
-            let known_js = filter_engine::known_scriptlet_names(&resources);
+            let known_js = policy;
             let mut built =
                 pool.install(|| build_set_checked(&list_inputs, Some(&known), Some(&known_js)));
             drop(list_inputs);
@@ -975,6 +1027,8 @@ impl ListService {
         );
         self.installed_once.store(true, Ordering::Release);
         *self.installed_key.lock() = Some(key);
+        self.installed_policy
+            .store(policy_digest, Ordering::Release);
         *self.installed.lock() = installed_now;
         if let Err(e) = self.store.set_summary(&summary) {
             warn!("Failed to persist build summary: {e}");
@@ -1031,6 +1085,8 @@ impl ListService {
                 );
                 self.installed_once.store(true, Ordering::Release);
                 *self.installed_key.lock() = Some(key);
+                self.installed_policy
+                    .store(self.policy_digest(), Ordering::Release);
                 // The key matched, so the stored digests are what the engine was built from.
                 let mut installed: HashMap<String, crate::inspect::Installed> = enabled
                     .iter()
@@ -1082,7 +1138,7 @@ impl ListService {
             panic!("injected build panic");
         }
         self.builds.fetch_add(1, Ordering::AcqRel);
-        self.load_bundled_resources().await;
+        self.load_initial_resources().await;
         let enabled: Vec<FilterList> = self
             .store
             .get_all()?
@@ -1144,7 +1200,7 @@ impl ListService {
             .await;
         // Custom rules compile last so their `@@` exceptions apply to every list.
         inputs.extend(self.custom_input());
-        if *self.installed_key.lock() == Some(Self::key_of(&inputs)) {
+        if *self.installed_key.lock() == Some(Self::key_of(&inputs, self.policy_digest())) {
             info!("Filter lists unchanged; keeping the installed engine");
             return Ok(());
         }
@@ -1552,16 +1608,19 @@ mod tests {
     #[test]
     fn engine_key_follows_the_origin_class_of_the_url_not_the_url() {
         let key = |url: &str| {
-            ListService::key_of(&[BuildInput {
-                id: "a".into(),
-                format: ListFormat::Auto,
-                allowlist: false,
-                trusted: false,
-                content: String::new(),
-                includes: HashMap::new(),
-                digest: "same".into(),
-                source_url: Some(url.into()),
-            }])
+            ListService::key_of(
+                &[BuildInput {
+                    id: "a".into(),
+                    format: ListFormat::Auto,
+                    allowlist: false,
+                    trusted: false,
+                    content: String::new(),
+                    includes: HashMap::new(),
+                    digest: "same".into(),
+                    source_url: Some(url.into()),
+                }],
+                0,
+            )
         };
         let ubo = key("https://example.org/a.txt");
         assert_eq!(ubo, key("https://mirror.example/other.txt"));
@@ -1651,5 +1710,28 @@ mod tests {
         svc.reload_now().await;
         assert_eq!(svc.summary().state, BuildState::Idle);
         assert!(blocked("https://new-ad.test/a.js"));
+    }
+
+    #[cfg(feature = "bundled-ubo-resources")]
+    #[tokio::test]
+    async fn no_caller_gets_past_the_library_load_with_an_empty_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ListStore::open(dir.path()).unwrap();
+        let cfg = ListServiceConfig {
+            data_dir: dir.path().to_path_buf(),
+            persist_engine: false,
+            scriptlet_resources_url: "http://127.0.0.1:1/resources.json".into(),
+            ..Default::default()
+        };
+        let engine = Arc::new(SharedEngine::new());
+        let svc = ListService::new(cfg, store, engine.clone(), reqwest::Client::new());
+        // Two callers at once (the resource loader and the first build): the second must wait for
+        // the first instead of returning while the library is still loading.
+        let late = async {
+            svc.load_initial_resources().await;
+            engine.resources().len()
+        };
+        let (_, loaded) = tokio::join!(svc.load_initial_resources(), late);
+        assert!(loaded > 0, "the second caller saw an empty library");
     }
 }

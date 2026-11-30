@@ -69,6 +69,7 @@ fn raw_list_rules_resolve_end_to_end_with_the_bundled_library() {
     ] {
         let js = engine
             .scriptlet_script(name, &["a".into(), "b".into()], false)
+            .script()
             .unwrap_or_else(|| panic!("{name}"));
         assert!(js.contains(marker), "{name}");
     }
