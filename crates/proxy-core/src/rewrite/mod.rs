@@ -209,6 +209,9 @@ pub struct ResponseInfo<'a> {
     /// The engine generation the request was decided against (carries the ext-rule index), so
     /// the response is judged by the same build as the request.
     pub generation: Option<&'a Arc<filter_engine::Generation>>,
+    /// The generation of the profile's own rules, whose header policies (`$csp`, `$inline-*`,
+    /// `$referrerpolicy`) meet the lists' as one set.
+    pub overlay: Option<&'a Arc<filter_engine::Generation>>,
     pub method: &'a str,
     /// Page the request came from (`""` when unknown).
     pub source_url: &'a str,

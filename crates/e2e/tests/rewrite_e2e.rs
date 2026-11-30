@@ -931,6 +931,125 @@ e2e_test!(
     }
 );
 
+// ---- header policies in a profile's own rules ----------------------------------------------------
+
+/// A device whose profile has `overlay` as its own rules and `base` as its list rules.
+async fn profile_device(
+    env: &TestEnv,
+    base: &[&str],
+    overlay: &[&str],
+    ip: &str,
+) -> e2e::TestClient {
+    let text = |r: &[&str]| r.iter().map(|l| format!("{l}\n")).collect::<String>();
+    let h = env.proxy.profiles();
+    let p = h.profile("hp", &text(overlay));
+    h.device("d", p, &[ip]);
+    h.sync().await;
+    let live = env
+        .proxy
+        .ctx
+        .profiles()
+        .table()
+        .slot(p)
+        .unwrap()
+        .load_full();
+    e2e::install_rules_text(&live.engine, text(base), true);
+    env.client_as(&e2e::ClientOpts::source(ip))
+}
+
+const OWN_BASE: [&str; 9] = [
+    "/ov-exc^$csp=font-src 'none'",
+    "/ov-doc^$csp=frame-src 'none'",
+    "/ov-imp^$csp=worker-src 'none',important",
+    "@@/ov-bexc^$csp",
+    "@@/ov-bdoc^$document",
+    "/ov-both^$csp=base-uri 'none'",
+    "/ov-val^$csp=media-src 'none'",
+    "/ov-val^$csp=base-uri 'none'",
+    "@@/ov-oimp^$csp",
+];
+const OWN_RULES: [&str; 16] = [
+    "/ov-a^$csp=script-src 'none'",
+    "/ov-frame^$frame,csp=object-src 'none'",
+    "/ov-inline^$inline-script",
+    "/ov-ref^$referrerpolicy=origin",
+    "@@/ov-exc^$csp",
+    "@@/ov-doc^$document",
+    "@@/ov-imp^$csp",
+    "/ov-bexc^$csp=img-src 'none'",
+    "/ov-bdoc^$csp=media-src 'none'",
+    "/ov-both^$csp=media-src 'none'",
+    "@@/ov-val^$csp=media-src 'none'",
+    "/ov-oimp^$csp=worker-src 'none',important",
+    "/ov-ownexc^$csp=font-src 'none'",
+    "@@/ov-ownexc^$csp",
+    "/ov-ownimp^$csp=worker-src 'none',important",
+    "@@/ov-ownimp^$csp",
+];
+
+// A profile's own rules carry `$csp`, `$inline-*` and `$referrerpolicy` like a list does, and the
+// lists' rules and the profile's meet as one set: exceptions and `$important` work across both.
+e2e_test!(
+    a_profiles_own_header_rules_apply_and_meet_the_lists_rules,
+    rules = [],
+    |env| {
+        for p in [
+            "a", "frame", "inline", "ref", "exc", "doc", "imp", "bexc", "bdoc", "both", "val",
+            "oimp", "ownexc", "ownimp",
+        ] {
+            env.origin
+                .route(&format!("/ov-{p}"), MockResponse::html(PAGE));
+        }
+        let c = profile_device(&env, &OWN_BASE, &OWN_RULES, "127.0.0.81").await;
+        let get = |p: &'static str, dest: &'static str| {
+            let (env, c) = (&env, &c);
+            async move {
+                let r = c
+                    .request(reqwest::Method::GET, &env.origin.https_url("rw.test", p))
+                    .header("sec-fetch-dest", dest)
+                    .header("accept", "text/html")
+                    .send()
+                    .await
+                    .expect("request");
+                r.headers().clone()
+            }
+        };
+        let csp = |p: &'static str| {
+            let get = &get;
+            async move { csp_of(&get(p, "document").await) }
+        };
+        let a = csp("/ov-a").await;
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert!(a[0].starts_with("script-src 'none'"), "{a:?}");
+        assert!(csp("/ov-frame").await.is_empty());
+        assert_eq!(csp_of(&get("/ov-frame", "iframe").await).len(), 1);
+        assert_eq!(
+            csp("/ov-inline").await,
+            ["script-src 'unsafe-eval' * blob: data:"]
+        );
+        let h = get("/ov-ref", "document").await;
+        assert_eq!(h.get("referrer-policy").unwrap(), "origin");
+        // The profile's `@@` cancels the lists' policy; its `@@$document` too; `$important` of
+        // the lists outlives a plain exception.
+        assert!(csp("/ov-exc").await.is_empty());
+        assert!(csp("/ov-doc").await.is_empty());
+        assert_eq!(csp("/ov-imp").await, ["worker-src 'none'"]);
+        // The lists' exceptions cancel the profile's policy; its own `$important` outlives them.
+        assert!(csp("/ov-bexc").await.is_empty());
+        assert!(csp("/ov-bdoc").await.is_empty());
+        assert_eq!(csp("/ov-oimp").await, ["worker-src 'none'"]);
+        // Both layers' policies are sent; a valued exception cancels only its own value.
+        assert_eq!(
+            csp("/ov-both").await,
+            ["base-uri 'none'", "media-src 'none'"]
+        );
+        assert_eq!(csp("/ov-val").await, ["base-uri 'none'"]);
+        // Within the profile's own rules.
+        assert!(csp("/ov-ownexc").await.is_empty());
+        assert_eq!(csp("/ov-ownimp").await, ["worker-src 'none'"]);
+    }
+);
+
 // ---- challenge pages and the per-site switch -----------------------------------------------
 
 /// A Cloudflare-style challenge: policy in a header and, with quotes as character references, in

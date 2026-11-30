@@ -345,12 +345,17 @@ fn overlay_with(
     }]);
     let engine = make();
     let live = try_build_engine(&built.blob, &engine.resources())?;
+    // The text is trusted (see above): its extended rules carry the flag the list service sets.
+    let mut ext = built.ext;
+    for e in &mut ext {
+        e.trusted = true;
+    }
     engine.install_set_full(
         Arc::new(built.blob),
         Arc::new(built.specific),
         live,
         None,
-        Arc::new(built.ext),
+        Arc::new(ext),
         Arc::new(built.ip),
         Arc::new(built.domains),
         Arc::new(built.origins),

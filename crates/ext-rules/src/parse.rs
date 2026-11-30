@@ -585,6 +585,12 @@ impl ParsedRule {
             && matches!(self.action, Action::Disable { .. })
     }
 
+    /// A `$csp`, `$inline-*` or `$referrerpolicy` rule, or an exception of one (also
+    /// `@@$urlblock`, which switches the `$csp` rules off).
+    pub fn is_header_policy(&self) -> bool {
+        self.target_mask() & (target::CSP | target::INLINE | target::REFERRERPOLICY) != 0
+    }
+
     /// How far this `$genericblock` exception reaches: an `$important` one also covers the
     /// generic `$important` blocks.
     pub fn generic_off(&self) -> filter_engine::GenericOff {
@@ -905,7 +911,13 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             "elemhide" | "ehide" if exception => scope_mask |= PCSS | SPECIFICHIDE,
             "specifichide" | "shide" if exception => scope_mask |= SPECIFICHIDE,
             // AdGuard KB "$urlblock": it also switches off every `$csp` rule of the page.
-            "urlblock" if exception => scope_mask |= BLOCK | URLTRANSFORM | REMOVEPARAM | CSP,
+            // It gives the rule the document and subdocument types, as tsurlfilter's
+            // `NetworkRule.loadOption` does (`OPTIONS.URLBLOCK` sets `Document` and `SubDocument`):
+            // without a type of its own it does not match script, image... requests.
+            "urlblock" if exception => {
+                scope_mask |= BLOCK | URLTRANSFORM | REMOVEPARAM | CSP;
+                incl |= T_DOC | 2;
+            }
             "stealth" if exception && !neg => {
                 if crate::stealth::parse_value(val.unwrap_or("")).is_none() {
                     return inv("unknown $stealth option");
@@ -1147,9 +1159,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     } else {
         let base = if incl != 0 {
             incl
-        } else if is_block && !(exception && act.is_none() && scope_mask & CSP != 0) {
-            // (`@@...$urlblock` also covers documents: the page itself is what it lets through,
-            // `$csp` rules included.)
+        } else if is_block {
             T_ALL & !T_DOC
         } else {
             T_ALL

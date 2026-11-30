@@ -408,7 +408,9 @@ fn a_document_exception_cancels_important_policies_too() {
 /// tsurlfilter: `$urlblock` gives a rule the request types document and subdocument, and a
 /// document-level allowlist rule (`isDocumentLevelAllowlistRule`) in the `basicRule` slot makes
 /// `getDocumentBlockingResult` return null. So a typeless `@@||x^$urlblock` does lift a block of
-/// x's own document, and this widening is what the source says.
+/// x's own document, and nothing else: `$urlblock` gives it no other request type (`OPTIONS.URLBLOCK`
+/// in `network-rule.ts` sets `Document` and `SubDocument` only), so it leaves a script request to x
+/// alone; a type of its own adds to those two.
 #[test]
 fn a_typeless_urlblock_exception_lifts_a_document_block_as_in_tsurlfilter() {
     let rules = build(&[
@@ -427,6 +429,84 @@ fn a_typeless_urlblock_exception_lifts_a_document_block_as_in_tsurlfilter() {
     assert!(rules.request_decision(&doc(y)).block.is_some());
     assert!(rules.request_decision(&doc(z)).block.is_some());
     assert_eq!(rules.block_exception(&doc(z)), None);
+}
+
+#[test]
+fn a_urlblock_exception_covers_documents_and_frames_only_unless_typed() {
+    let rules = build(&[
+        "||x.test^$method=get",
+        "@@||x.test^$urlblock",
+        "||t.test^$method=get",
+        "@@||t.test^$urlblock,script",
+        "||n.test^$method=get",
+        "@@||n.test^$urlblock,~script",
+    ]);
+    let ask = |u: &'static str, t| rules.request_decision(&RequestInfo::new(u, "GET", t)).block;
+    use ResourceType::{Image, Script};
+    // Typeless: documents and frames of x are let through, its scripts and images are not.
+    assert!(ask("https://x.test/", Doc).is_none());
+    assert!(ask("https://x.test/f", Sub).is_none());
+    assert!(ask("https://x.test/a.js", Script).is_some());
+    assert!(ask("https://x.test/a.png", Image).is_some());
+    // A type of its own comes on top of the two.
+    assert!(ask("https://t.test/", Doc).is_none());
+    assert!(ask("https://t.test/a.js", Script).is_none());
+    assert!(ask("https://t.test/a.png", Image).is_some());
+    // `~script` leaves it at documents and frames.
+    assert!(ask("https://n.test/", Sub).is_none());
+    assert!(ask("https://n.test/a.js", Script).is_some());
+    // The policies of such a document stay switched off by it.
+    let p = build(&["||c.test^$csp=img-src 'none'", "@@||c.test^$urlblock"]);
+    assert!(csp(&p, "https://c.test/", Doc, None).is_empty());
+}
+
+/// Policies of two indexes (the lists' and a profile's own rules) judged as one set.
+fn layered(lists: &ExtIndex, own: &ExtIndex, url: &str) -> ResponsePlan<'static> {
+    let r = RequestInfo::new(url, "GET", Doc);
+    layered_header_plan(
+        &[lists, own],
+        &r,
+        &ResponseInfo {
+            status: 200,
+            headers: &HTML,
+        },
+    )
+}
+
+#[test]
+fn two_layers_meet_as_one_set() {
+    let lists = build_trusted(&[
+        "||a.test^$csp=font-src 'none'",
+        "||a.test^$csp=base-uri 'none'",
+        "||imp.test^$csp=worker-src 'none',important",
+        "@@||free.test^$csp",
+        "||ref.test^$referrerpolicy=no-referrer",
+    ]);
+    let own = build_trusted(&[
+        "@@||a.test^$csp=font-src 'none'",
+        "@@||imp.test^$csp",
+        "||free.test^$csp=img-src 'none'",
+        "||mine.test^$csp=media-src 'none'",
+        "||imp2.test^$csp=object-src 'none',important",
+        "@@||imp2.test^$csp",
+        "||ref.test^$referrerpolicy=origin",
+        "||doc.test^$csp=frame-src 'none'",
+        "@@||doc.test^$urlblock",
+    ]);
+    let l = |u: &str| layered(&lists, &own, u).csp;
+    // The profile's exception cancels the lists' policy of that value only.
+    assert_eq!(l("https://a.test/"), ["base-uri 'none'"]);
+    // A plain exception of either layer leaves `$important` in force.
+    assert_eq!(l("https://imp.test/"), ["worker-src 'none'"]);
+    assert_eq!(l("https://imp2.test/"), ["object-src 'none'"]);
+    // The lists' exception cancels the profile's policy.
+    assert!(l("https://free.test/").is_empty());
+    assert_eq!(l("https://mine.test/"), ["media-src 'none'"]);
+    // A document-level exception cancels everything, important or not.
+    assert!(l("https://doc.test/").is_empty());
+    // The first `$referrerpolicy` in list order wins: the lists' before the profile's.
+    let p = layered(&lists, &own, "https://ref.test/");
+    assert_eq!(p.referrer_policy.as_deref(), Some("no-referrer"));
 }
 
 #[test]

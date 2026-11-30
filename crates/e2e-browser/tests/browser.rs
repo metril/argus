@@ -1021,6 +1021,77 @@ dual_test!(
     }
 );
 
+// A friendly frame (about:blank) is booted through the parent, with a script the parent makes, fills
+// and appends. A page script the policy lets run reaches the frame's realm through `window[0]`, which
+// skips the `contentWindow` hook, and patches `setAttribute`, `appendChild` and the `textContent`
+// setter there before touching `iframe.contentWindow`; none of them may see the script nonce. In
+// Firefox the same script listens to the synchronous `DOMNodeInserted` of the frame's document.
+// What it learns is tried as the nonce of an inline script in the page (a nonce-only policy).
+const FRAME_SPY: &str = "(function(){var R={leaks:[],inserted:0,readable:0,control:0,pwned:false,patched:false};\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><img src=\"/slow.png\">';document.body.appendChild(f);\
+function leak(v){if(typeof v==='string'&&v&&v!=='page')R.leaks.push(v);}\
+function patch(w){var E=w.Element.prototype,N=w.Node.prototype,S=w.HTMLScriptElement.prototype;\
+var sa=E.setAttribute;E.setAttribute=function(n,v){if(String(n).toLowerCase()==='nonce')leak(String(v));return sa.apply(this,arguments);};\
+var ac=N.appendChild;N.appendChild=function(n){try{if(n&&n.nonce)leak(n.nonce);}catch(e){}return ac.apply(this,arguments);};\
+[N,S].forEach(function(P){var d=Object.getOwnPropertyDescriptor(P,'textContent');if(!d||!d.set)return;\
+Object.defineProperty(P,'textContent',{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){String(v).replace(/\"([A-Za-z0-9+\\/=_-]{16,})\"/g,function(m,g){leak(g);});return d.set.call(this,v);}});});\
+w.document.addEventListener('DOMNodeInserted',function(e){var t=e.target;if(t&&t.tagName==='SCRIPT'){R.inserted++;try{if(t.nonce){R.readable++;leak(t.nonce);}}catch(x){}}},true);}\
+var ctl=function(e){if(e.target&&e.target.id==='ctl')R.control++;};document.addEventListener('DOMNodeInserted',ctl,true);var cd=document.createElement('div');cd.id='ctl';document.body.appendChild(cd);document.removeEventListener('DOMNodeInserted',ctl,true);\
+var iv=setInterval(function(){var w=window[0];if(!w||!w.document||!w.document.body||String(w.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+patch(w);R.patched=true;void f.contentWindow;},2);\
+setTimeout(function(){var seen={};R.leaks=R.leaks.filter(function(v){return seen[v]?false:(seen[v]=1);});\
+for(var j=0;j<R.leaks.length;j++){var s=document.createElement('script');s.setAttribute('nonce',R.leaks[j]);s.textContent='window.__pwned=1';document.head.appendChild(s);}\
+R.pwned=window.__pwned===1;window.__f2=R;},2500);})();";
+
+dual_test!(
+    a_page_that_patched_a_friendly_frames_realm_cannot_get_the_script_nonce,
+    ["csp.test##.ad"],
+    |s, br| {
+        let page = "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                    <script src=\"/spy2.js\" nonce=\"page\"></script></body></html>";
+        s.origin.route(
+            "/slow.png",
+            MockResponse::ok("x")
+                .header("content-type", "image/png")
+                .delayed(std::time::Duration::from_millis(1500)),
+        );
+        s.origin.route(
+            "/spy2.js",
+            MockResponse::ok(FRAME_SPY).header("content-type", "application/javascript"),
+        );
+        s.origin.route(
+            "/p",
+            MockResponse::html(page).header("content-security-policy", "script-src 'nonce-page'"),
+        );
+        s.goto(&s.url("csp.test", "/p")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        let got = s
+            .eval_any("(w => JSON.stringify(w.__f2))(window.wrappedJSObject || window)")
+            .await
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        eprintln!("{br}: {got}");
+        assert!(
+            got.contains("\"patched\":true"),
+            "{br}: the frame was never reached: {got}"
+        );
+        assert!(got.contains("\"pwned\":false"), "{br}: {got}");
+        assert!(
+            got.contains("\"leaks\":[]"),
+            "{br}: the nonce reached a patched native: {got}"
+        );
+        // Mutation events: a browser that still delivers them (`control` counts the page's own)
+        // would hand the nonce of a script appended after the page's scripts to a
+        // `DOMNodeInserted` listener. Chromium has none since 127 and Firefox 160 delivers none
+        // (not with `dom.mutation_events.enabled` either); this keeps it that way.
+        assert!(
+            got.contains("\"readable\":0"),
+            "{br}: a mutation event gave the nonce away: {got}"
+        );
+    }
+);
+
 // ---- scriptlet ordering -------------------------------------------------------------------------
 
 browser_test!(

@@ -3269,6 +3269,13 @@ impl ProxyContext {
         };
         // Lock-free read (no refcount traffic); held only across the synchronous lookup.
         let source = self.transform_source.load();
+        let overlay_gen = rctx
+            .profile
+            .load()
+            .overlay
+            .as_ref()
+            .filter(|o| o.is_enabled())
+            .map(|o| o.generation());
         let mut transforms: ResponseTransforms = if enabled && !page_off {
             source
                 .as_ref()
@@ -3276,6 +3283,7 @@ impl ProxyContext {
                 .and_then(|s| {
                     s.transforms_for(&ResponseInfo {
                         generation: generation.as_ref(),
+                        overlay: overlay_gen.as_ref(),
                         method: method.as_str(),
                         source_url: src_of(
                             &orig_referer,
@@ -5142,7 +5150,7 @@ mod genericblock_tests {
         let ov = filter_engine::overlay_from_rules("@@||page.example^$genericblock")
             .unwrap()
             .unwrap();
-        crate::ext::index_overlay_genericblock(&ov);
+        crate::ext::index_overlay_extended(&ov);
         let p = Profile::new(0, 0, base).with(|p| p.overlay = Some(ov.clone()));
         let pages = PageTracker::default();
         let url = "https://gen.example/ad.js";

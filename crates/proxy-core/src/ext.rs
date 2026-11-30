@@ -189,14 +189,17 @@ pub fn request_decision(
 }
 
 /// Give a profile's own rules (the overlay engine, which is not run through the extended-rule
-/// index) an index of its `$genericblock` exceptions alone, so they cover the page like a list's
-/// do. Every other extended rule of the overlay stays unapplied, as documented in
-/// `docs/PROFILES.md`.
-pub fn index_overlay_genericblock(overlay: &filter_engine::SharedEngine) {
+/// index) an index of their `$genericblock` exceptions and header policies (`$csp`, `$inline-*`,
+/// `$referrerpolicy`, and exceptions of them), so they apply like a list's do. Every other
+/// extended rule of the overlay stays unapplied, as documented in `docs/PROFILES.md`.
+pub fn index_overlay_extended(overlay: &filter_engine::SharedEngine) {
     let rules: Vec<filter_engine::formats::ExtRule> = overlay
         .ext_rules()
         .iter()
-        .filter(|r| ext_rules::parse_rule(r).is_ok_and(|p| p.is_genericblock_exception()))
+        .filter(|r| {
+            ext_rules::parse_rule(r)
+                .is_ok_and(|p| p.is_genericblock_exception() || p.is_header_policy())
+        })
         .cloned()
         .collect();
     if !rules.is_empty() {
@@ -542,11 +545,26 @@ pub struct ExtTransformSource;
 
 impl TransformSource for ExtTransformSource {
     fn transforms_for(&self, info: &ResponseInfo<'_>) -> Option<ResponseTransforms> {
+        // The profile's own rules: only their header policies are used, judged together with
+        // the lists' (see `layered_header_plan`).
+        let own = info
+            .overlay
+            .and_then(|g| g.aux::<ExtIndex>())
+            .filter(|i| i.has_header_policy_rules());
+        let lists = info
+            .generation
+            .and_then(|g| g.aux::<ExtIndex>())
+            .filter(|i| i.has_response_rules());
+        let empty;
+        let idx = match (lists, own) {
+            (Some(i), _) => i,
+            (None, Some(_)) => {
+                empty = ExtIndex::build(&[]);
+                &empty
+            }
+            (None, None) => return None,
+        };
         let generation = info.generation?;
-        let idx = generation.aux::<ExtIndex>()?;
-        if !idx.has_response_rules() {
-            return None;
-        }
         let url = rule_url(info.url);
         let mut req = RequestInfo::new(&url, info.method, resource_type(info.request_type));
         req.source_url = (info.request_type != RequestType::Document
@@ -560,13 +578,28 @@ impl TransformSource for ExtTransformSource {
         // The response's one allowance (a clock read and an allocation only if a rule uses it).
         let budget = ext_rules::SharedBudget::default();
         req.budget = Some(&budget);
-        let plan = idx.response_plan(
-            &req,
-            &ext_rules::ResponseInfo {
-                status: info.status.as_u16(),
-                headers: &headers,
-            },
-        );
+        let resp = ext_rules::ResponseInfo {
+            status: info.status.as_u16(),
+            headers: &headers,
+        };
+        let mut plan = if lists.is_some() {
+            idx.response_plan(&req, &resp)
+        } else {
+            ext_rules::ResponsePlan::default()
+        };
+        if let Some(own) = own {
+            // Exceptions and `$important` across both layers: the lists' header policies are
+            // judged again together with the profile's own.
+            let layers: Vec<&ExtIndex> = lists.into_iter().chain([own]).collect();
+            let joint = ext_rules::layered_header_plan(&layers, &req, &resp);
+            plan.csp = joint.csp;
+            plan.referrer_policy = joint.referrer_policy;
+            plan.referrer_tighten = joint.referrer_tighten;
+            plan.header_edits.retain(
+                |e| !matches!(e, ext_rules::HeaderEdit::SetAll(n, _) if n == "referrer-policy"),
+            );
+            plan.header_edits.extend(joint.header_edits);
+        }
         if plan.is_noop() && plan.disabled == 0 {
             return None;
         }
@@ -1080,12 +1113,12 @@ pub async fn warm_genericblock(
 
 #[cfg(test)]
 mod overlay_index_tests {
-    use super::index_overlay_genericblock;
+    use super::index_overlay_extended;
     use ext_rules::ExtIndex;
 
     fn index_of(rules: &str) -> bool {
         let ov = filter_engine::overlay_from_rules(rules).unwrap().unwrap();
-        index_overlay_genericblock(&ov);
+        index_overlay_extended(&ov);
         ov.generation().aux::<ExtIndex>().is_some()
     }
 
@@ -1101,5 +1134,37 @@ mod overlay_index_tests {
         ));
         // Not an exception, or not the option.
         assert!(!index_of("||site.test^$denyallow=a.test"));
+    }
+
+    /// Header policies (and exceptions of them) of a profile's own rules get an index too;
+    /// other extended rules stay out of it.
+    #[test]
+    fn the_overlay_index_carries_header_policies_only() {
+        for r in [
+            "||site.test^$csp=script-src 'none'",
+            "@@||site.test^$csp",
+            "||site.test^$inline-script",
+            "||site.test^$referrerpolicy=origin",
+            "@@||site.test^$urlblock",
+        ] {
+            assert!(index_of(r), "{r}");
+        }
+        for r in ["||site.test^$replace=/a/b/", "||site.test^$removeheader=x"] {
+            assert!(!index_of(r), "{r}");
+        }
+        let ov = filter_engine::overlay_from_rules(
+            "||s.test^$csp=img-src 'none'\n||s.test^$replace=/a/b/\n",
+        )
+        .unwrap()
+        .unwrap();
+        index_overlay_extended(&ov);
+        let g = ov.generation();
+        let idx = g.aux::<ExtIndex>().unwrap();
+        assert_eq!(idx.len(), 1);
+        assert!(idx.has_header_policy_rules());
+        assert!(
+            idx.rule(0).unwrap().trusted,
+            "the profile's text is trusted"
+        );
     }
 }

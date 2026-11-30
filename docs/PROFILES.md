@@ -17,7 +17,11 @@ mapping uses the built-in `default` profile.
   remove the non-class/id generic selectors already in the list's static stylesheet; and
   `$elemhide` is not supported (in lists or overlay). A `$genericblock` exception in the overlay
   does work (it and the lists' exceptions each switch off the generic blocking rules of both
-  engines for that page); every other extended rule in the overlay is still not applied.
+  engines for that page), and so do `$csp`, `$inline-script` / `$inline-font` and
+  `$referrerpolicy` rules and their exceptions: they are judged together with the lists' (an
+  exception of either cancels the policies of both, `$important` and `@@$document` / `@@$urlblock`
+  work across them, the lists' `$referrerpolicy` comes before the profile's). Every other extended
+  rule in the overlay is still not applied (see "Rule limits").
 - **Userscripts and script policy**: stored under the profile's storage namespace (installed
   scripts, GM values and cookies, site and source rules, temporary grants, panel settings and PIN).
   The namespace is `default` for the default profile and `p<id>` for every other profile. It is
@@ -72,7 +76,12 @@ connections at their next request.
 
 A profile's own rules support network, cosmetic and exception rules. Rules that rewrite pages or
 responses (`$replace`, `$urltransform`, `#%#` scripts, snippets) are not applied from a profile's
-rules; keep those in the global lists or rules.
+rules; keep those in the global lists or rules. The same holds for the other rules Argus keeps in
+its extended index: `$removeheader`, `$cookie`, `$permissions`, `$jsonprune`, `$xmlprune`, `$hls`,
+`$method`, `$header`, `$denyallow`, a `$to` with a pattern, `$popup` / `$popunder`, `$urltransform`,
+HTML filters (`##^`, `$$`), `#%#` and snippet rules, scriptlets with no uBO equivalent, and cosmetic
+rules scoped by `$path` or a regex host. Only `$genericblock` exceptions and the header policies
+named under "Rules" are the exception to that.
 
 ## Per-site "ad blocking off" from the panel
 

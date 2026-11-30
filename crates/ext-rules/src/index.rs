@@ -1078,12 +1078,7 @@ impl ExtIndex {
             if r.exception || r.target_mask() & mask == 0 {
                 continue;
             }
-            let t = r.target_mask();
-            let off = excs.iter().any(|e| {
-                e.target_mask() & t != 0
-                    && (e.value.is_empty() || same_value(e, r))
-                    && (!r.important || e.important || document_level_for(e, r))
-            });
+            let off = excs.iter().any(|e| cancels(e, r));
             if !off {
                 if out.capacity() == 0 {
                     out.reserve_exact(ids.len() - n_exc);
@@ -1725,6 +1720,74 @@ impl ExtIndex {
             .filter(|&i| self.rules[i as usize].applies_to_page(host, pq))
             .collect()
     }
+}
+
+/// Does the exception `e` cancel the rule `r`? Same kind of rule, the same value or none, and an
+/// `$important` rule only to an `$important` exception or a document-level one.
+fn cancels(e: &ParsedRule, r: &ParsedRule) -> bool {
+    e.target_mask() & r.target_mask() != 0
+        && (e.value.is_empty() || same_value(e, r))
+        && (!r.important || e.important || document_level_for(e, r))
+}
+
+const HEADER_POLICY: u32 = target::CSP | target::INLINE | target::REFERRERPOLICY;
+
+impl ExtIndex {
+    /// Does this index hold a `$csp`, `$inline-*` or `$referrerpolicy` rule or exception?
+    pub fn has_header_policy_rules(&self) -> bool {
+        self.present & HEADER_POLICY != 0
+    }
+
+    /// The rules and exceptions about header policies that match a document or frame response.
+    fn header_policy_rules(&self, req: &RequestInfo<'_>) -> Vec<&ParsedRule> {
+        if self.present & HEADER_POLICY == 0 {
+            return Vec::new();
+        }
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
+            return Vec::new();
+        };
+        let mut ids = self.net_ids_named(&self.resp, &ctx, |_| {});
+        self.rehome_inline_script(req, &mut ids, |c| self.net_ids_named(&self.resp, c, |_| {}));
+        ids.into_iter()
+            .map(|i| &self.rules[i as usize])
+            .filter(|r| r.target_mask() & HEADER_POLICY != 0)
+            .collect()
+    }
+}
+
+/// What `$csp`, `$inline-*` and `$referrerpolicy` rules ask of a document or frame response when
+/// they come from several indexes that judge as one set (the lists' and a profile's own rules,
+/// in that order): an exception of any layer cancels the rules of every layer, `$important` and
+/// the document-level exceptions work across them as they do inside one index. Only the plan's
+/// `csp`, `referrer_policy`, `referrer_tighten` and the `Referrer-Policy` edit are filled.
+pub fn layered_header_plan(
+    layers: &[&ExtIndex],
+    req: &RequestInfo<'_>,
+    resp: &ResponseInfo<'_>,
+) -> ResponsePlan<'static> {
+    let mut plan = ResponsePlan::default();
+    if !matches!(
+        req.resource_type,
+        ResourceType::Document | ResourceType::Subdocument
+    ) {
+        return plan;
+    }
+    let all: Vec<&ParsedRule> = layers
+        .iter()
+        .flat_map(|l| l.header_policy_rules(req))
+        .collect();
+    let excs: Vec<&ParsedRule> = all.iter().copied().filter(|r| r.exception).collect();
+    let mut referrer: Option<(bool, String, bool)> = None;
+    for r in all.iter().filter(|r| !r.exception) {
+        if !excs.iter().any(|e| cancels(e, r)) {
+            collect_header_policy(r, &mut plan, &mut referrer);
+        }
+    }
+    if let Some((_, v, tighten)) = referrer {
+        finish_referrer(&mut plan, resp.headers.iter(), v, tighten);
+    }
+    plan
 }
 
 /// Does the exception `e` switch off the header policy `r` even though `r` is `$important`? A
