@@ -38,6 +38,10 @@ pub enum ApiError {
     #[error("Rate limit exceeded: {0}")]
     RateLimitExceeded(String),
 
+    /// A request-rate bucket ran dry; `retry_after` is the `Retry-After` in seconds.
+    #[error("Rate limit exceeded: {message}")]
+    RateLimited { message: String, retry_after: u64 },
+
     #[error("CSRF validation failed")]
     CsrfValidationFailed,
 
@@ -146,6 +150,12 @@ impl ApiError {
                 m.clone(),
                 vec![],
             ),
+            ApiError::RateLimited { message, .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                message.clone(),
+                vec![],
+            ),
             ApiError::CsrfValidationFailed => (
                 StatusCode::FORBIDDEN,
                 "csrf_failed",
@@ -206,6 +216,12 @@ pub fn envelope(status: StatusCode, code: &str, message: &str) -> Response {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message, details) = self.parts();
+        // Every 429 says when to come back (concurrency limits have no exact answer: a short wait).
+        let retry_after = match &self {
+            ApiError::RateLimited { retry_after, .. } => Some(*retry_after),
+            ApiError::RateLimitExceeded(_) => Some(5),
+            _ => None,
+        };
         let body = ErrorEnvelope {
             error: ErrorBody {
                 code: code.to_string(),
@@ -213,7 +229,12 @@ impl IntoResponse for ApiError {
                 details,
             },
         };
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        resp
     }
 }
 

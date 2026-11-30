@@ -742,6 +742,16 @@ fn per_minute(n: u64) -> Quota {
     )
 }
 
+/// Whole seconds (at least 1) until a refused request would be let through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryAfter(pub u64);
+
+fn retry_after(e: governor::NotUntil<governor::clock::QuantaInstant>) -> RetryAfter {
+    use governor::clock::Clock;
+    let wait = e.wait_time_from(governor::clock::DefaultClock::default().now());
+    RetryAfter(wait.as_secs_f64().ceil().max(1.0) as u64)
+}
+
 impl RateLimiters {
     pub fn new(global_rpm: u64, ip_rpm: u64, principal_rpm: u64, auth_rpm: u64) -> Self {
         Self {
@@ -761,21 +771,23 @@ impl RateLimiters {
         }
     }
 
-    pub fn check_global(&self) -> bool {
-        self.global.check().is_ok()
+    pub fn check_global(&self) -> Result<(), RetryAfter> {
+        self.global.check().map_err(retry_after)
     }
 
-    pub fn check_ip(&self, ip: IpAddr) -> bool {
+    pub fn check_ip(&self, ip: IpAddr) -> Result<(), RetryAfter> {
         self.housekeeping();
-        self.ip.check_key(&ip).is_ok()
+        self.ip.check_key(&ip).map_err(retry_after)
     }
 
-    pub fn check_auth(&self, ip: IpAddr) -> bool {
-        self.auth.check_key(&ip).is_ok()
+    pub fn check_auth(&self, ip: IpAddr) -> Result<(), RetryAfter> {
+        self.auth.check_key(&ip).map_err(retry_after)
     }
 
-    pub fn check_principal(&self, key: &str) -> bool {
-        self.principal.check_key(&key.to_string()).is_ok()
+    pub fn check_principal(&self, key: &str) -> Result<(), RetryAfter> {
+        self.principal
+            .check_key(&key.to_string())
+            .map_err(retry_after)
     }
 }
 

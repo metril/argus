@@ -10,6 +10,7 @@
 //! document, so the document and the enforcement cannot disagree. A route with no declaration is
 //! refused with `403` at runtime and reported by [`RouteTable::undeclared`] (a test fails on it).
 
+use crate::state::RetryAfter;
 use api_types::{Scope, UserRole};
 use axum::{
     extract::{MatchedPath, Request, State},
@@ -432,15 +433,27 @@ fn check(
     })?;
     meta.required = rule.describe();
     if *rule == RouteAuth::Public {
+        crate::middleware::rate_limit::charge_deferred_ip(state, req)?;
         return Ok(None);
     }
-    let (principal, via) = resolve(
+    let (principal, via) = match resolve(
         state,
         req.headers(),
         req.extensions()
             .get::<crate::middleware::ClientInfo>()
             .and_then(|c| c.ip),
-    )?;
+    ) {
+        Ok(p) => {
+            // Valid credentials: this request is the principal's, not the address's.
+            crate::middleware::rate_limit::settle_deferred_ip(req);
+            p
+        }
+        Err(e) => {
+            // Failed authentication is charged to the address (a refused bucket wins over the 401).
+            crate::middleware::rate_limit::charge_deferred_ip(state, req)?;
+            return Err(e);
+        }
+    };
     meta.principal = Some(principal.clone());
 
     if via == Via::Cookie && is_unsafe(req.method()) && state.api_config.security.enable_csrf {
@@ -455,10 +468,12 @@ fn check(
         }
     }
 
-    if !state.rate_limiters.check_principal(&principal.rate_key()) {
-        return Err(ApiError::RateLimitExceeded(
-            "Too many requests, please slow down".to_string(),
-        ));
+    if let Err(RetryAfter(retry_after)) = state.rate_limiters.check_principal(&principal.rate_key())
+    {
+        return Err(ApiError::RateLimited {
+            message: "Too many requests, please slow down".to_string(),
+            retry_after,
+        });
     }
 
     if let RouteAuth::AnyOf(any) = rule {

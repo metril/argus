@@ -160,8 +160,14 @@ what they always did); other lists cap at 200.
 
 ## Rate limits and CORS
 
-Limits are per client IP, per user session / API token, and stricter per IP for login, register
-and refresh. `X-Forwarded-For` is honored only from `trusted_proxies`. CORS is same-origin only
+A request with valid credentials (session cookie, API token, extension token) counts only against
+its own principal's limit (per user for sessions, per token for tokens; default 1000 a minute), so
+several signed-in clients behind one address do not slow each other down. Requests without valid
+credentials (public routes, a wrong or expired token or cookie) count against the client IP's limit
+(default 100 a minute), with a stricter per-IP limit for login, register, refresh and extension-token.
+The web UI's own files (`GET`/`HEAD` outside `/api/`) do not count against the IP limit. Every `429`
+carries `Retry-After` (seconds); the web UI and the extension send nothing until it has passed.
+`X-Forwarded-For` is honored only from `trusted_proxies`. CORS is same-origin only
 unless `cors_origins` lists allowed origins. Session cookies get `Secure` per `webui.cookie_secure`
 (`auto` by default: only when a trusted proxy reports `X-Forwarded-Proto: https`).
 

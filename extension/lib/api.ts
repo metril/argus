@@ -1,4 +1,5 @@
 import type { components } from './api-schema';
+import { apiBackoff, parseRetryAfter } from './backoff';
 
 export type CertInfo = components['schemas']['CertInfo'];
 
@@ -105,10 +106,13 @@ export interface LogEntry {
 
 /** Result of an authenticated JSON call; `scope` means the token lacks a scope (an older extension token). */
 /** `message` is the server's error text (the body of a JSON error), when it sent one. */
-export type Call<T> = { ok: true; value: T } | { ok: false; scope: boolean; status: number; message?: string; restricted?: true };
+export type Call<T> = { ok: true; value: T } | { ok: false; scope: boolean; status: number; message?: string; restricted?: true; retryAfter?: number };
 
 export async function call<T>(s: Settings, method: string, path: string, signal?: AbortSignal, extra?: { headers?: Record<string, string>; body?: unknown }): Promise<Call<T>> {
   if (!s.argusUrl || !s.token) return { ok: false, scope: false, status: 0 };
+  // Told to slow down: wait it out instead of sending more (the poll would otherwise keep hammering).
+  const held = apiBackoff.wait(Date.now());
+  if (held > 0) return { ok: false, scope: false, status: 429, retryAfter: held };
   try {
     const headers: Record<string, string> = { Authorization: `Bearer ${s.token}`, ...extra?.headers };
     if (extra?.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -116,6 +120,11 @@ export async function call<T>(s: Settings, method: string, path: string, signal?
       method, headers, ...(extra?.body !== undefined ? { body: JSON.stringify(extra.body) } : {}), ...(signal ? { signal } : {}),
     });
     if (res.ok) return { ok: true, value: (await res.json()) as T };
+    if (res.status === 429 && !isRefused(res)) {
+      const retryAfter = parseRetryAfter(res.headers.get('retry-after'));
+      apiBackoff.hit(retryAfter, Date.now());
+      return { ok: false, scope: false, status: 429, ...(retryAfter !== undefined ? { retryAfter } : {}) };
+    }
     let scope = false;
     let restricted = false;
     let message: string | undefined;
