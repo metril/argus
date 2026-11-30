@@ -418,13 +418,23 @@ pub fn build_set_checked(
         deduped.push(dedupe(t, &mut seen));
     }
     drop(seen);
-    let origins = crate::origins::RuleOrigins::build(
+    let mut origins = crate::origins::RuleOrigins::build(
         inputs.iter().map(|i| i.id.clone()).collect(),
         deduped
             .iter()
             .enumerate()
             .flat_map(|(li, (t, _))| t.lines().map(move |l| (li, l))),
     );
+    // The user's lines after `!#if` evaluation, as the converter sees them.
+    let user_text: Vec<String> = inputs
+        .iter()
+        .filter(|i| crate::origins::is_user_source(&i.id))
+        .map(|i| {
+            crate::formats::preprocess_and_meta_for(&i.content, &i.includes, i.trusted, i.origin())
+                .0
+        })
+        .collect();
+    origins.set_site_off(user_text.iter().map(String::as_str));
     let domain_routed = routed.routed;
     drop(routed.engine_text);
 
@@ -918,6 +928,19 @@ mod tests {
             assert_eq!(e.line, 4, "{e:?}");
             assert_eq!(e.rule, "||ads.test^$redirect-rule");
         }
+    }
+
+    /// The user's `!#if` blocks count as they do for the converter: a line in a false block does
+    /// not turn a site off.
+    #[test]
+    fn site_off_lines_in_a_false_if_block_do_not_count() {
+        let built = build_set(&[ListInput {
+            id: "\0custom".into(),
+            content: "!#if ext_abp\n@@$domain=a.test\n!#endif\n!#if ext_ublock\n@@$domain=b.test\n!#endif\n".into(),
+            ..Default::default()
+        }]);
+        assert!(!built.origins.site_is_off("a.test"));
+        assert!(built.origins.site_is_off("b.test"));
     }
 
     #[test]

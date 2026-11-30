@@ -77,6 +77,169 @@ rules; keep those in the global lists or rules.
 The in-page panel writes the exception to the rules of the requesting device's profile only. For
 the `default` profile it uses the global custom rules as before.
 
+## Per-site switches ("My rules")
+
+Each profile (the default one too) has its own per-site switches, after uBlock Origin's "My rules":
+`no-popups`, `no-scripting`, `no-remote-fonts`, `no-cosmetic-filtering`, `no-csp-reports` and
+`no-large-media` (stored and exported; large media is not held back yet), each `on` or `off` for a
+site or for every site (`*`). For a page, the most specific entry wins (the host, then each parent
+domain, then `*`) and an explicit `off` beats an inherited `on`; a switch nothing sets is off.
+An IPv4 address broadens one number at a time (`1.2.3.4`, `1.2.3`, `1.2`, `1`, `*`), as in uBO.
+
+* `no-popups`: every pop-up the site opens is closed, with or without a `$popup` rule and before
+  any exception is looked at (a static `@@||x^$document` exception does not lift it, as in uBO's
+  `popupMatch`, which checks the switch first; Argus being off for the site does); links you click still open, pop-unders are left to `$popunder`
+  rules. It needs the browser extension and the `close_popups` setting, which stays the master
+  switch for all closing: with "Close pop-ups" off in Settings the switch does nothing, and
+  `GET /my-rules/switches/site/{host}` says so in an `inert` field next to `no-popups`.
+* `no-scripting`: the page runs no script. Script and worker requests are blocked (whatever the
+  filters say), and the document (every sub-frame document too) gets a separate
+  `Content-Security-Policy: script-src 'nonce-<n>'`, where `<n>` is the nonce of the script tags
+  Argus put in that document, or `script-src 'none'` when it put none. So inline code, event
+  handlers, `eval`, scripts of third-party frames, scripts fetched without a `Referer` and scripts
+  from the browser cache all stop, which the request block alone cannot do (uBO's
+  `script-src http: https:` leaves those open). Argus's own scripts (procedural cosmetic
+  filters, scriptlets, the in-page panel, userscripts) keep working, as uBO's content scripts do
+  under its switch; they and anything they load carry the nonce, and `'strict-dynamic'` is never
+  used, so a script the page inserts cannot ride along. The site's own policy stays; `<noscript>`
+  content shows.
+* `no-remote-fonts`: font requests are blocked, first and third party, and the document gets
+  `font-src 'none'`: no remote font, even from the browser cache, and no `data:` font (uBO gets
+  the same from `font-src *` plus its request block).
+* `no-cosmetic-filtering`: nothing is hidden on the page (as `$elemhide`); scriptlets and HTML
+  filters stay on.
+* `no-csp-reports`: CSP violation reports (a `POST` with `application/csp-report` or
+  `application/reports+json`) are blocked. As in uBO the switch is looked up by the report's own
+  host, not the page's.
+
+A switch is judged by the page of the tab, which the proxy cannot see, so each kind of request
+answers to what it can know:
+
+* A top-level document answers to its own host only. Nothing recorded from other pages affects it
+  and it records nothing.
+* A frame document answers to its own host, to its parent's own switches (the `Referer` page) and
+  to everything recorded for its parent's origin: the document switches that were in force for any
+  frame document of that origin on that device in the last 30 minutes. Switches only add up, so a
+  frame, a navigation or a flood from another page cannot lift one. A frame the browser sent no
+  `Referer` for inherits what the device's register holds, and the register is set by
+  construction: every document (top-level or frame) Argus serves with `no-scripting` in force
+  puts the device in it for 30 minutes (idle), whatever its headers, markup or redirects say.
+  Nothing about the page is looked at, because a page has too many ways to make its frames lose
+  the `Referer` (a `Referrer-Policy` header on the page or on a redirect, a meta tag, an
+  attribute, a `data:` frame, entity-encoded markup, a meta refresh, a body Argus cannot read).
+  The price is an over-block: while the device has loaded a page under `no-scripting` in the last
+  30 minutes, every cross-site frame that sends no `Referer` (on any site, a page that withholds
+  it or an `http:` frame of an `https:` page) is loaded with scripts blocked, and it keeps the
+  register alive while such frames load. The record is origin-keyed and bounded in memory (32 MiB, all devices together); when
+  an entry is evicted only inheritance two or more levels up is lost, never a direct parent's own
+  switch. The same origin framed in a switched tab and open in another tab is switched in both for
+  its own frames, for up to 30 minutes.
+* A script or font request is blocked on the host of its literal `Referer` only, which is a strict
+  subset of what the page's own policy blocks; the policy decides the rest (a font fetched by a
+  CDN stylesheet is stopped by `font-src 'none'`, not by the request block).
+* A CSP report is judged by the report's own host.
+
+A fully qualified name (`example.com.`) is the same site as `example.com`.
+
+On a profile with at least one switch on, no HTML document is ever fresh: Argus rewrites its
+`Cache-Control` to drop `max-age`, `s-maxage`, `immutable` and the stale directives and adds
+`no-cache` (an origin `no-store` stays), validators stay, so every navigation reaches Argus and
+sites with no switch keep their `304`s. That is all `no-remote-fonts` and `no-cosmetic-filtering`
+get: the policy or the hiding they add reaches a page the browser already holds when it next
+receives a full copy of it (a hard reload does it; uBO needs a reload as well). A redirect with
+no usable `Location` (its body is shown) counts as a document.
+
+`no-scripting` is the security boundary and gets the rest. A document it shapes, and any HTML of a
+host it is on for, whatever asked for it (a `fetch`, a prefetch, an `<img>` SVG, an `<object>`), is
+`no-store` with no validators; a document it shapes is requested from the origin with no
+`If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range` or `Range`: a copy made
+under it is never stored, so none can be revalidated, merged or prefetched into a page without the
+policy. A `304` on a profile with switches loses `Cache-Control`, `Expires`, `Pragma`,
+`Content-Type`, `Content-Disposition`, `X-Content-Type-Options`, `Content-Security-Policy`, its
+report-only form and `Permissions-Policy` (browsers merge a `304`'s headers into the stored entry);
+a `304` to a request whose validators Argus removed is a 502, and every other `304` is the
+origin's. The first document or frame response of an origin served under `no-scripting` (the
+origin's own switch, or one a frame inherits) adds `Clear-Site-Data: "cache"` (never `storage` or
+`cookies`), once per origin and kind of document (top-level or frame, as a browser may keep
+separate caches). The record is a fixed-size bit set (512 KiB, `cleared.bits` in the data
+directory) indexed by a keyed hash (SipHash with a random key saved beside it), so it survives a
+restart, a flood of other origins cannot make a victim's cache be cleared again, and a page that
+does not know the key cannot aim at a bit. When it is more than 1/8 full it is zeroed and re-keyed
+(every origin is then cleared once more: cheap). It starts afresh also when the profile has had no
+switch on at all (pages were then served as without the feature and may have been stored fresh),
+and an origin is forgotten, so that its next shaped document response clears again, whenever
+Argus serves or tunnels a document-like response of a host `no-scripting` is on for while shaping
+is suppressed (the engine or the listener is off, Argus is off for the site, the host is bypassed
+or tunnelled): the browser may have stored it with the origin's own max-age. A collision costs one
+origin its one clear (rate: marked origins / 4M). A service worker
+script of a site `no-scripting` applies to (the script's own host, or the host of its `Referer`,
+which is the registering page; nothing recorded from other pages, so a top-level site's worker is
+never touched because another page framed it) is replaced by a worker that unregisters itself,
+whatever the service-worker guard setting and its exempt list say, and every document `no-scripting`
+shapes (including a frame that inherited it) unregisters the site's workers; CacheStorage and
+IndexedDB are never touched. A worker script is never fresh while `no-scripting` is on for some
+site. A document of a host `no-scripting` is on for that arrives as a fetch (Firefox forwards a
+worker's `fetch(event.request)` navigation as `Sec-Fetch-Dest: empty`) carries the host's own
+policy. `no-scripting` also sets `object-src 'none'` (an `<object>` or `<embed>` document does not
+inherit the page's policy).
+
+Limits. A worker that answers navigations from its own cache keeps doing so until the browser's
+own check of the worker script (a navigation does not trigger one; up to 24 hours) or the
+extension's reload: Argus sees none of those navigations. A page restored by Back/Forward or from
+the instant-back cache, and a speculatively prefetched or prerendered page activated after a flip
+(Chromium holds the response), show the old state until reloaded. With `no-scripting` for `*`
+every HTML-like response of every host is `no-store` and every origin is cleared once and loses its
+worker; that is what the switch means. A copy a browser stored before the profile had any switch,
+and that is still fresh, is served with no request until an Argus response for that origin
+arrives (and, in Firefox, only the partition that response belongs to is cleared). The same origin
+framed in a switched tab and open elsewhere is switched for its own frames for up to 30 minutes.
+Inheritance two or more levels up is lost when the 32 MiB frame record evicts it, after 30 idle
+minutes, or when a parent was answered by a service worker; a dynamically created `Referer`-less
+frame on a page whose switches exclude `no-scripting` is not tied to it. `<object>` and `<embed>`
+content does not load on a `no-scripting` page. The register's over-block is stated above. A
+copy of a document stored while shaping was suppressed is cleared by the first shaped document
+response of its origin afterwards; until a document of that origin reaches Argus again (a copy
+served from the cache needs no request), it is served as stored.
+
+While `no-scripting` is on for some site, a frame or document that Argus decrypts but does not
+shape (the engine or the listener's ad blocking is off, Argus is off for that site) gets the same
+`Cache-Control` rewrite as above and nothing else (validators, `Expires` and every other header stay,
+a `304` included): a browser that stores it meanwhile asks again once Argus is back, and the answer
+is then shaped. So a third-party frame of a switched page cannot run from a copy stored during a
+pause. A host forwarded as-is (full bypass) is not touched, and neither is a profile with no
+`no-scripting` on anywhere (served as without the feature). A response Argus cannot change is not
+covered: a connection that is tunnelled (not decrypted: "Don't decrypt this site", Extended
+Validation sites, the fail-safe before the lists load) leaves the origin's own `Cache-Control` as
+sent. A copy stored through such a tunnel, or from a host forwarded as-is, is served from the
+cache without asking Argus until it expires; Argus then forgets that the origin was cleared (for
+a tunnelled host with `no-scripting` of its own) so its next shaped document clears the cache
+again, but a frame of another host that inherits the switch is not covered.
+
+A site Argus is switched off for (the per-site "ad blocking off") is left alone by every switch,
+as uBlock Origin's power button is. A static `@@||x^$document` exception from a list is not
+Argus being off: as in uBO (`traffic.js` `injectCSP` and `pagestore.js` `filterScripting` look at
+the trusted-sites list and the switches, never at a `$document` filter), a switch still applies
+there. Nor is any other exception a list may carry (`@@*$domain=x`): only the per-site line
+(`@@$domain=x`, written next to the sentinel rule `||adblock.invalid^`) in your own rules (My rules or
+a profile's overlay) counts, decided by where the line comes from: no subscribed list can turn a site
+off, whatever it contains, and a list exception that wins over your line does not hide it. A flip is saved and live on the next request: the
+switches live in their own table, so no engine or profile is rebuilt, and a profile without
+switches costs one atomic read per request. Deleting a profile deletes its switches.
+
+The API is `GET /my-rules/switches/site/{host}` and `PUT`/`DELETE
+/my-rules/switches/site/{host}/{switch}` (`PUT` body `{"on": true|false}`; `DELETE` puts the
+switch back to inheriting; hosts are lowercase, IDNs as punycode, no port or path). The
+extension's `rules:site` is enough for a real site: a registrable domain or any subdomain of one,
+a full host name of at least two labels under a top-level name the public suffix list does not
+know (`router.lan`, `foo.internal`), `localhost`, or a full IPv4 address. `*`, a public suffix
+(`com`, `co.uk`, `github.io`), a bare label such as `lan`, `internal` or `intranet`, and an IPv4
+prefix need `rules:write`. The audit entry names the site, the switch and its new state
+(`example.com no-scripting=on`, `=off`, `=inherit`). Also `GET`/`PUT /my-rules/text` (uBO
+"My rules" text, import as merge or replace; dynamic filtering lines, URL rules and unsupported
+switches are reported as skipped; `behind-the-scene` lines are kept and never apply; at most
+256 KiB and 4096 sites) and `GET`/`PUT /my-rules/settings` (`large_media_kib`, default 50). Each
+takes `?profile=`.
+
 ## Editing and rebuilding
 
 Changes to profiles, devices or lists are compiled in the background and debounced. Profile edits

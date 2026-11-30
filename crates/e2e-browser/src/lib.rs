@@ -296,6 +296,18 @@ impl Session {
         rules: &[&str],
         resources: Resources,
     ) -> Option<Session> {
+        Self::start_args(mode, rules, resources, &[]).await
+    }
+
+    /// As [`Self::start_full`], with extra Chromium switches (e.g. `--ignore-certificate-errors`,
+    /// which service workers need: they refuse a page whose certificate chain was only accepted
+    /// by the SPKI list).
+    pub async fn start_args(
+        mode: EntryMode,
+        rules: &[&str],
+        resources: Resources,
+        extra: &[&str],
+    ) -> Option<Session> {
         let Some(bin) = find_browser() else {
             let msg = "no Chromium found (set ARGUS_BROWSER=/path/to/chrome)";
             if common::env::var("REQUIRE_BROWSER").is_some_and(|v| v == "1") {
@@ -340,6 +352,7 @@ impl Session {
         .map(|s| s.to_string())
         .collect();
         args.push(format!("--ignore-certificate-errors-spki-list={spki}"));
+        args.extend(extra.iter().map(|a| a.to_string()));
         if let Some(p) = common::env::var("BROWSER_NETLOG") {
             args.push(format!("--log-net-log={p}"));
         }
@@ -495,6 +508,28 @@ impl Session {
             .unwrap_or_else(|e| panic!("goto {url}: {e}\n{}", self.dump()));
     }
 
+    /// Let the browser use its HTTP cache (the automation default turns it off), for scenarios
+    /// about revalidation.
+    pub async fn enable_cache(&self) {
+        use chromiumoxide::cdp::browser_protocol::network::SetCacheDisabledParams;
+        self.page
+            .execute(SetCacheDisabledParams::new(false))
+            .await
+            .expect("enable the HTTP cache");
+    }
+
+    /// Let service workers start. The automation driver attaches to every new target and holds it
+    /// until it is resumed, which nobody does for a worker: its registration stays `Starting`
+    /// for ever (measured with no proxy at all, straight to the origin's TLS port: the same
+    /// stall). With the auto-attach off a registration through the proxy settles in ~100 ms.
+    pub async fn allow_service_workers(&self) {
+        use chromiumoxide::cdp::browser_protocol::target::SetAutoAttachParams;
+        self.page
+            .execute(SetAutoAttachParams::new(false, false))
+            .await
+            .expect("stop attaching to new targets");
+    }
+
     /// Evaluate a JS expression (promises are awaited) and return its JSON value.
     pub async fn eval(&self, js: &str) -> serde_json::Value {
         let params = EvaluateParams::builder()
@@ -507,6 +542,12 @@ impl Session {
             Ok(r) => r.value().cloned().unwrap_or(serde_json::Value::Null),
             Err(e) => panic!("eval `{js}`: {e}\n{}", self.dump()),
         }
+    }
+
+    /// As [`Self::eval`]; the name `FfSession::eval_any` shares, for scenarios whose page carries a
+    /// policy that forbids `eval`.
+    pub async fn eval_any(&self, js: &str) -> serde_json::Value {
+        self.eval(js).await
     }
 
     /// A second tab in the same browser profile (same origin storage and BroadcastChannels).
@@ -797,6 +838,9 @@ impl FfSession {
         })
     }
 
+    /// Firefox needs nothing for its workers (see `Session::allow_service_workers`).
+    pub async fn allow_service_workers(&self) {}
+
     pub fn port(&self) -> u16 {
         self.origin.https_port()
     }
@@ -830,6 +874,21 @@ impl FfSession {
             .run(body, serde_json::json!([js]))
             .await
             .unwrap_or_else(|e| panic!("eval `{js}`: {e}"))
+    }
+
+    /// Evaluate `js` in Marionette's own sandbox, not in the page: a page policy that forbids
+    /// `eval` (`script-src` without `unsafe-eval`) does not apply. The page is `window`, so write
+    /// `window.navigator`, `window.caches`; its promises are awaited.
+    pub async fn eval_any(&self, js: &str) -> serde_json::Value {
+        let body =
+            "const v = await eval(args[0]); const s = JSON.stringify(v === undefined ? null : v); \
+                    return s === undefined ? null : JSON.parse(s);";
+        self.m
+            .lock()
+            .await
+            .run(body, serde_json::json!([js]))
+            .await
+            .unwrap_or_else(|e| panic!("eval_any `{js}`: {e}"))
     }
 
     /// Poll `js` until it is truthy; panics on timeout.

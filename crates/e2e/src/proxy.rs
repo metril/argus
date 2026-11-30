@@ -73,7 +73,7 @@ pub fn install_rules_gated(engine: &SharedEngine, rules: &[&str]) {
 fn install_text(engine: &SharedEngine, text: String, trusted: bool, gated: bool) {
     let policy = filter_engine::ScriptletPolicy::from_resources(&engine.resources());
     let input = [filter_engine::ListInput {
-        id: "test".into(),
+        id: "\0custom".into(),
         content: text,
         format: filter_engine::ListFormat::Abp,
         allowlist: false,

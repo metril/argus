@@ -11,7 +11,7 @@ use utoipa_axum::{
 
 use crate::handlers::{
     audit, auth, bypass, certificate, certs, devices, dns, downloads, ext, health, lines, lists,
-    policy, profiles, proxy, rules, stats, tokens, users, userscripts, webui_tls,
+    policy, profiles, proxy, rules, stats, switches, tokens, users, userscripts, webui_tls,
 };
 use crate::state::AppState;
 
@@ -96,6 +96,20 @@ pub fn api_router() -> OpenApiRouter<Arc<AppState>> {
             rules::get_site_exception,
             rules::put_site_exception,
             rules::delete_site_exception
+        ))
+        // per-site switches ("My rules")
+        .routes(routes!(switches::get_site_switches))
+        .routes(routes!(
+            switches::put_site_switch,
+            switches::delete_site_switch
+        ))
+        .routes(
+            routes!(switches::get_my_rules_text, switches::put_my_rules_text)
+                .layer(DefaultBodyLimit::max(switches::MAX_BODY_BYTES)),
+        )
+        .routes(routes!(
+            switches::get_my_rules_settings,
+            switches::put_my_rules_settings
         ))
         .routes(routes!(lists::list_ext_rules))
         .routes(routes!(rules::validate))

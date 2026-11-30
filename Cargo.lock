@@ -4606,6 +4606,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "siphasher 1.0.3",
  "socket2",
  "tempfile",
  "thiserror 2.0.18",

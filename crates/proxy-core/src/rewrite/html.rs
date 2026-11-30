@@ -246,6 +246,13 @@ impl RewriteStage {
             }
         }
 
+        if plan.unwrap_noscript {
+            handlers.push(element!("noscript", |el| {
+                el.remove_and_keep_content();
+                Ok(())
+            }));
+        }
+
         if let Some(ph) = &plan.policy {
             use script_policy::{HtmlOp, HtmlWhen};
             for rule in &ph.actions.rules {

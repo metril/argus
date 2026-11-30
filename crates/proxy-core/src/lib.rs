@@ -48,6 +48,7 @@ pub mod sct;
 pub mod self_route;
 pub mod server;
 pub mod stealth;
+pub mod switches;
 pub mod tls;
 pub mod traffic;
 pub mod transparent;

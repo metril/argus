@@ -169,6 +169,8 @@ fn normalize_net(n: IpNet, allow_loopback: bool) -> Result<IpNet> {
 pub struct ProfileStore {
     db: Arc<Db>,
     tx: watch::Sender<u64>,
+    /// Per-site switches of every profile (a separate table: a flip never rebuilds an engine).
+    switches: crate::switches::SwitchStore,
     /// Accept loopback device addresses (tests only; off by default).
     allow_loopback: bool,
 }
@@ -179,6 +181,7 @@ impl ProfileStore {
         Ok(Self {
             db: db.clone(),
             tx: watch::channel(0).0,
+            switches: crate::switches::SwitchStore::open(db),
             allow_loopback: false,
         })
     }
@@ -190,6 +193,12 @@ impl ProfileStore {
             allow_loopback: true,
             ..Self::open(db)?
         })
+    }
+
+    /// The per-site switches of every profile, the default one included. Changing them does not
+    /// announce a profile change.
+    pub fn switches(&self) -> &crate::switches::SwitchStore {
+        &self.switches
     }
 
     /// A receiver whose value increases by one after every committed change.
@@ -370,7 +379,7 @@ impl ProfileStore {
                 "the default profile cannot be deleted".into(),
             ));
         }
-        self.write(|txn| {
+        let removed = self.write(|txn| {
             let d = txn.open_table(tables::DEVICES).map_err(db)?;
             for i in d.iter().map_err(db)? {
                 let (_, v) = i.map_err(db)?;
@@ -384,8 +393,12 @@ impl ProfileStore {
             }
             let mut t = txn.open_table(tables::PROFILES).map_err(db)?;
             let removed = t.remove(id).map_err(db)?.is_some();
+            // The profile's switches go with it, in the same commit.
+            crate::switches::SwitchStore::drop_in(txn, id)?;
             Ok(removed)
-        })
+        })?;
+        self.switches.forget(id);
+        Ok(removed)
     }
 
     // ---- devices ----------------------------------------------------------------------------
@@ -742,6 +755,63 @@ mod tests {
         assert!(s.delete_device(d.id).unwrap());
         assert!(s.delete(p.id).unwrap());
         assert!(!s.delete(p.id).unwrap());
+    }
+
+    #[test]
+    fn profile_delete_drops_switches() {
+        use crate::switches::{Settings, Switch};
+        let (_dir, _db, s) = store();
+        let p = s.put(prof("Kids")).unwrap();
+        let keep = s.put(prof("Adults")).unwrap();
+        for id in [p.id, keep.id] {
+            s.switches()
+                .set_site(id, "example.com", Switch::Scripting, Some(true))
+                .unwrap();
+        }
+        let cell = s.switches().cell(p.id);
+        assert!(cell.load().is_some());
+        let mut rx = s.subscribe();
+        rx.mark_unchanged();
+        // a flip is not a profile change: nothing rebuilds
+        s.switches()
+            .set_site(p.id, "other.test", Switch::Popups, Some(true))
+            .unwrap();
+        assert!(!rx.has_changed().unwrap());
+        assert!(s.delete(p.id).unwrap());
+        assert_eq!(s.switches().get(p.id).unwrap(), Settings::default());
+        assert!(cell.load().is_none());
+        assert!(s.switches().cell(p.id).load().is_none());
+        // the other profile's switches stay
+        assert!(s.switches().get(keep.id).unwrap().rules.len() == 1);
+    }
+
+    #[test]
+    fn a_switch_write_after_the_profile_delete_is_refused() {
+        use crate::switches::{Switch, SwitchError};
+        let (_dir, _db, s) = store();
+        let p = s.put(prof("Kids")).unwrap();
+        assert!(s.delete(p.id).unwrap());
+        // the caller resolved the id before the delete committed: the write finds no profile
+        // and stores nothing, and no live cell comes back with it
+        let r = s
+            .switches()
+            .set_site(p.id, "example.com", Switch::Scripting, Some(true));
+        assert!(matches!(r, Err(SwitchError::NoProfile)), "{r:?}");
+        let r = s.switches().import(
+            p.id,
+            "no-popups: a.test true",
+            crate::switches::ImportMode::Merge,
+        );
+        assert!(matches!(r, Err(SwitchError::NoProfile)));
+        assert_eq!(
+            s.switches().get(p.id).unwrap(),
+            crate::switches::Settings::default()
+        );
+        assert!(s.switches().cell(p.id).load().is_none());
+        // the default profile (id 0) is not stored and always accepts
+        s.switches()
+            .set_site(0, "example.com", Switch::Scripting, Some(true))
+            .unwrap();
     }
 
     #[test]

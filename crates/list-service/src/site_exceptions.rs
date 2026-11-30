@@ -16,12 +16,15 @@ pub fn exception_line(site: &str) -> Option<String> {
     valid(site).then(|| format!("@@$domain={site}"))
 }
 
+/// Is `site` a known public suffix (`com`, `co.uk`, `herokuapp.com`)? Unknown names
+/// (`localhost`, IPs) are not suffixes.
+pub fn is_public_suffix(site: &str) -> bool {
+    psl::suffix(site.as_bytes()).is_some_and(|s| s.is_known() && s.as_bytes() == site.as_bytes())
+}
+
 fn valid(site: &str) -> bool {
-    // A public suffix (`com`, `co.uk`, `herokuapp.com`) would switch blocking off for everyone
-    // under it. Unknown names (`localhost`, IPs) are not suffixes and stay allowed.
-    let is_suffix = psl::suffix(site.as_bytes())
-        .is_some_and(|s| s.is_known() && s.as_bytes() == site.as_bytes());
-    let ok = !is_suffix
+    // A public suffix would switch blocking off for everyone under it.
+    let ok = !is_public_suffix(site)
         && !site.is_empty()
         && site.len() <= 253
         && !site.starts_with(['.', '-'])

@@ -38,6 +38,10 @@ pub struct Profile {
     /// script control is not available; when present and its master switch is off, the request
     /// path does one atomic load and nothing else.
     pub script_control: Option<Arc<crate::scriptctl::ScriptControl>>,
+    /// Live per-site switches of this profile (`common::switches`), taken once at build time:
+    /// the request path loads it with one atomic read, which is `None` while no switch is on. A
+    /// change swaps the table inside the cell; no profile or engine is rebuilt.
+    pub switches: Option<Arc<common::switches::SwitchCell>>,
 }
 
 impl Profile {
@@ -68,6 +72,7 @@ impl Profile {
             userscripts: None,
             script_index: None,
             script_control: None,
+            switches: None,
         }
     }
 
@@ -94,6 +99,12 @@ impl Profile {
         control: Option<Arc<crate::scriptctl::ScriptControl>>,
     ) -> Self {
         self.script_control = control;
+        self
+    }
+
+    /// The same profile with its live per-site switches.
+    pub fn with_switches(mut self, cell: Option<Arc<common::switches::SwitchCell>>) -> Self {
+        self.switches = cell;
         self
     }
 

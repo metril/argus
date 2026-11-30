@@ -279,7 +279,7 @@ fn overlay_with(
         return Ok(None);
     }
     let built = crate::build_set(&[crate::ListInput {
-        id: "profile-overlay".into(),
+        id: crate::origins::OVERLAY_ID.into(),
         content: rules.to_string(),
         format: crate::ListFormat::Abp,
         allowlist: false,
@@ -289,12 +289,14 @@ fn overlay_with(
     }]);
     let engine = make();
     let live = try_build_engine(&built.blob, &engine.resources())?;
-    engine.install_set(
+    engine.install_set_with(
         Arc::new(built.blob),
         live,
+        None,
         Arc::new(built.ext),
         Arc::new(built.ip),
         Arc::new(built.domains),
+        Arc::new(built.origins),
     );
     Ok(Some(Arc::new(engine)))
 }
@@ -896,6 +898,20 @@ impl SharedEngine {
                 .decide_q(&self.engine.load().engine, probe)
                 .exception_rule
                 .is_some()
+    }
+
+    /// [`Self::site_off_with`] for a decision that must not be forged by a list: true only when
+    /// the user's own rules (the custom rules, a profile overlay) carry the per-site "Argus off"
+    /// line for the page's host or a parent domain. Decided by the rule's source, so no
+    /// subscribed list can turn a site off, whatever it spells, and a list exception that wins
+    /// over the user's line in the engine's answer does not hide it.
+    pub fn site_switched_off_with(&self, probe: &Query<'_>) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+            && self
+                .engine
+                .load()
+                .origins
+                .site_is_off(crate::matcher::RequestMatcher::host_of(probe.source))
     }
 
     /// Check whether a network request should be blocked, recording statistics and (on a block)

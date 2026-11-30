@@ -3987,6 +3987,57 @@
         ],
         "type": "object"
       },
+      "ImportMode": {
+        "description": "How an import combines with the stored switches.",
+        "enum": [
+          "merge",
+          "replace"
+        ],
+        "type": "string"
+      },
+      "ImportMyRules": {
+        "description": "Switch text to import (at most 256 KiB).",
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/ImportMode"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "ImportMyRulesResult": {
+        "description": "What an import did.",
+        "properties": {
+          "applied": {
+            "description": "Switch lines stored.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "Lines not stored: dynamic filtering and URL rules, unsupported switches, bad hosts (at\nmost 100 listed).",
+            "items": {
+              "$ref": "#/components/schemas/SkippedRule"
+            },
+            "type": "array"
+          },
+          "skipped_count": {
+            "description": "Exact number of lines not stored.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "applied",
+          "skipped",
+          "skipped_count"
+        ],
+        "type": "object"
+      },
       "ImportResultDto": {
         "description": "Per-script import outcome.",
         "properties": {
@@ -4656,6 +4707,33 @@
         },
         "required": [
           "cached_certificates"
+        ],
+        "type": "object"
+      },
+      "MyRulesSettings": {
+        "description": "Settings of the switches of a profile.",
+        "properties": {
+          "large_media_kib": {
+            "description": "What \"large media\" means, in KiB: images and media at or above it are held back where\n`no-large-media` is on (0 holds back all of them). Default 50.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "large_media_kib"
+        ],
+        "type": "object"
+      },
+      "MyRulesText": {
+        "description": "The switch text of a profile, in uBlock Origin's \"My rules\" format (`name: host true|false`).",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
         ],
         "type": "object"
       },
@@ -6710,6 +6788,18 @@
         ],
         "type": "object"
       },
+      "SetSiteSwitch": {
+        "description": "Turn the switch named in the path on or off for a site (the site then sets it, whatever its\nparents say).",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "type": "object"
+      },
       "SiteBypassSource": {
         "description": "Why a host is (or is not) left undecrypted.",
         "enum": [
@@ -6959,6 +7049,48 @@
           "counts",
           "limit",
           "has_more"
+        ],
+        "type": "object"
+      },
+      "SiteSwitches": {
+        "description": "The six switches in force for one site.",
+        "properties": {
+          "site": {
+            "description": "The site, as stored: lowercase, IDNs as punycode.",
+            "type": "string"
+          },
+          "switches": {
+            "items": {
+              "$ref": "#/components/schemas/SwitchState"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "site",
+          "switches"
+        ],
+        "type": "object"
+      },
+      "SkippedRule": {
+        "description": "A line the import did not store.",
+        "properties": {
+          "line": {
+            "description": "1-based line number.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "line",
+          "text",
+          "reason"
         ],
         "type": "object"
       },
@@ -7397,6 +7529,56 @@
           "description",
           "default_mode",
           "subscribed"
+        ],
+        "type": "object"
+      },
+      "SwitchKind": {
+        "description": "A per-site switch, named as in uBlock Origin.",
+        "enum": [
+          "no-popups",
+          "no-cosmetic-filtering",
+          "no-remote-fonts",
+          "no-large-media",
+          "no-csp-reports",
+          "no-scripting"
+        ],
+        "type": "string"
+      },
+      "SwitchState": {
+        "description": "Where the state of one switch on a site comes from.",
+        "properties": {
+          "explicit": {
+            "description": "The entry set at exactly this site; absent when the site inherits.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "inert": {
+            "description": "Why the switch does nothing at the moment, when it cannot: `no-popups` while Settings\nhas \"Close pop-ups\" off. Absent when the switch works.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on": {
+            "description": "The state in force for the site: the most specific entry wins, an explicit `false`\nbeats an inherited `true`, and a switch nothing sets is off.",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "The host (a parent domain, or `*` for every site) whose entry decides `on`; absent when\nnothing sets the switch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "switch": {
+            "$ref": "#/components/schemas/SwitchKind"
+          }
+        },
+        "required": [
+          "switch",
+          "on"
         ],
         "type": "object"
       },
@@ -9786,7 +9968,7 @@
       "profiles:write": "Create, edit and delete filtering profiles.",
       "rules:ext": "Add or remove one custom rule at a time through the browser extension (a single validated line); nothing else in the rules.",
       "rules:read": "Read custom rules; validate rules and test URLs against the engine (no changes).",
-      "rules:site": "Switch ad blocking off or on for a single site (a document exception in the custom rules); nothing else in the rules.",
+      "rules:site": "Switch ad blocking off or on for a single site (a document exception in the custom rules), or flip a per-site switch (pop-ups, scripts, web fonts, element hiding) for one site; nothing else in the rules.",
       "rules:write": "Replace the custom rules.",
       "scripts:read": "View userscripts and their source.",
       "scripts:write": "Install, update, enable, disable and remove userscripts; view and clear their stored values.",
@@ -17224,6 +17406,713 @@
         "summary": "Live request log as server-sent events: one `request` event per matching request (JSON\n`RequestLogEntry`), a `lagged` event (`{\"skipped\": n}`) when the client fell behind and\nevents were dropped, and a keep-alive comment every 15 seconds. Same filters as\n`/logs/requests`.",
         "tags": [
           "stats"
+        ]
+      }
+    },
+    "/api/v1/my-rules/settings": {
+      "get": {
+        "operationId": "get_my_rules_settings",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyRulesSettings"
+                }
+              }
+            },
+            "description": "Settings"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:read"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:read"
+            ]
+          }
+        ],
+        "summary": "Settings of the profile's switches.",
+        "tags": [
+          "rules"
+        ]
+      },
+      "put": {
+        "operationId": "put_my_rules_settings",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MyRulesSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyRulesSettings"
+                }
+              }
+            },
+            "description": "Settings after the change"
+          },
+          "400": {
+            "description": "Threshold out of range"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Set what \"large media\" means for the profile (KiB; 0 holds back every image and media\nelement). The setting is stored; holding large media back is not enforced yet.",
+        "tags": [
+          "rules"
+        ]
+      }
+    },
+    "/api/v1/my-rules/switches/site/{host}": {
+      "get": {
+        "operationId": "get_site_switches",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Host name; lowercased, IDNs converted to punycode",
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteSwitches"
+                }
+              }
+            },
+            "description": "Switches of the site"
+          },
+          "400": {
+            "description": "Not a plain host name"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:read"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:read"
+            ]
+          }
+        ],
+        "summary": "The six switches in force for one site: the effective state, the entry set at exactly this\nsite, and which parent (or `*`) decides it. Readable with `rules:site`, so the browser\nextension needs no access to the rest of the rules.",
+        "tags": [
+          "rules"
+        ]
+      }
+    },
+    "/api/v1/my-rules/switches/site/{host}/{switch}": {
+      "delete": {
+        "operationId": "delete_site_switch",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Host name; lowercased, IDNs converted to punycode",
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The switch",
+            "in": "path",
+            "name": "switch",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SwitchKind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteSwitches"
+                }
+              }
+            },
+            "description": "Switches of the site after the change"
+          },
+          "400": {
+            "description": "Not a plain host name"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "description": "The token may only change a real site, not `*`, a public suffix or an IPv4 prefix"
+          },
+          "404": {
+            "description": "No such profile"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Remove the site's own entry for one switch, so it inherits again from its parent domains or\n`*`. The change is live at once. The same host rules as for `PUT` apply.",
+        "tags": [
+          "rules"
+        ]
+      },
+      "put": {
+        "operationId": "put_site_switch",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Host name; lowercased, IDNs converted to punycode",
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The switch",
+            "in": "path",
+            "name": "switch",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SwitchKind"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSiteSwitch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteSwitches"
+                }
+              }
+            },
+            "description": "Switches of the site after the change"
+          },
+          "400": {
+            "description": "Not a plain host name"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "description": "The token may only change a real site, not `*`, a public suffix or an IPv4 prefix"
+          },
+          "404": {
+            "description": "No such profile"
+          },
+          "413": {
+            "description": "Too many sites"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:site"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Turn one switch on or off for a site (the site then sets it, whatever its parents say). The\nchange is live at once. With `rules:write` the host may also be `*` (every site), a parent\ndomain or any IPv4 prefix, as in uBlock Origin's \"My rules\"; with `rules:site` alone only a\nreal site: a full host name that is not a public suffix (`com`, `co.uk`), or a full IPv4\naddress. The audit entry names the site, the switch and its new state.",
+        "tags": [
+          "rules"
+        ]
+      }
+    },
+    "/api/v1/my-rules/text": {
+      "get": {
+        "operationId": "get_my_rules_text",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyRulesText"
+                }
+              }
+            },
+            "description": "Switch text"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:read"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:read"
+            ]
+          }
+        ],
+        "summary": "The profile's switches as uBlock Origin \"My rules\" text (`name: host true|false`, sorted).",
+        "tags": [
+          "rules"
+        ]
+      },
+      "put": {
+        "operationId": "put_my_rules_text",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportMyRules"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportMyRulesResult"
+                }
+              }
+            },
+            "description": "What was stored and what was skipped"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "413": {
+            "description": "The text is too large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Import uBlock Origin \"My rules\" text (at most 256 KiB, 4096 sites): merge it into the\nswitches or replace them. Dynamic filtering lines, URL rules and unsupported switches are\nreported as skipped and not stored; `behind-the-scene` lines are kept and never apply.",
+        "tags": [
+          "rules"
         ]
       }
     },

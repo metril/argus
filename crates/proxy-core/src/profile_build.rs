@@ -342,7 +342,8 @@ impl Inner {
                             .with(|p| p.display_name = Arc::from(rec.name.as_str()))
                             .with_overlay(compiled.overlay)
                             .with_userscripts(default.userscripts.clone())
-                            .with_script_control(control.clone()),
+                            .with_script_control(control.clone())
+                            .with_switches(Some(self.store.switches().cell(rec.id))),
                     );
                     let slot = match slot {
                         Some(s) => {

@@ -72,7 +72,9 @@ pub use iplist::{IpRange, IpSet};
 /// 15: regex rules with look-around, back-references or very large patterns are compiled (second
 /// and third tier) instead of being refused; `$replace` keeps the dialect's `g` flag meaning
 /// (`ExtRule.adguard`), so stored extended-rule states and replace output change.
-pub const CONVERTER_VERSION: u32 = 15;
+///
+/// 16: the rule-origins table also lists the hosts the user's own rules switch Argus off for.
+pub const CONVERTER_VERSION: u32 = 16;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

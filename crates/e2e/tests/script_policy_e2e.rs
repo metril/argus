@@ -671,3 +671,56 @@ e2e_test!(
         assert!(body.to_ascii_lowercase().contains("refresh"), "{body}");
     }
 );
+
+e2e_test!(
+    a_304_for_a_document_adds_and_keeps_no_policy_header,
+    rules = [],
+    |env| {
+        env.origin.route_fn("/n", |req| {
+            if req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+            {
+                MockResponse::new(304, "")
+                    .header("content-type", "text/html")
+                    .header("etag", "\"n1\"")
+                    .header("content-security-policy", "default-src *")
+                    .header("permissions-policy", "camera=*")
+            } else {
+                MockResponse::html(PAGE)
+                    .header("etag", "\"n1\"")
+                    .header("content-security-policy", "frame-ancestors 'self'")
+            }
+        });
+        let (store, _) = env.proxy.script_control();
+        store
+            .create_site_rule(
+                P,
+                Scope::parse("app.test").unwrap(),
+                Preset::Untrusted,
+                None,
+            )
+            .unwrap();
+        enable(&env, |_| {});
+        let c = c_of(&env);
+        let r = page(&env, &c, "app.test", "/n").await;
+        assert_eq!(csp_values(&r).len(), 2, "{:?}", csp_values(&r));
+        // the stored response keeps its policies: the 304 neither adds the generated header
+        // nor replaces it with the site's own lines
+        let r = c
+            .request(
+                reqwest::Method::GET,
+                &env.origin.https_url("app.test", "/n"),
+            )
+            .header("sec-fetch-dest", "document")
+            .header("accept", "text/html")
+            .header("if-none-match", "W/\"n1\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 304);
+        assert!(csp_values(&r).is_empty(), "{:?}", csp_values(&r));
+        assert!(r.headers().get("permissions-policy").is_none());
+    }
+);

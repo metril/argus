@@ -12,7 +12,7 @@ use chrono::Utc;
 use std::sync::Arc;
 
 use super::request_id::ClientInfo;
-use crate::auth::authz::{Actor, AuditActor, AuditMeta};
+use crate::auth::authz::{Actor, AuditActor, AuditMeta, AuditTarget};
 use crate::state::AppState;
 
 /// First path parameter's actual value, found by aligning the route template with the path.
@@ -45,6 +45,10 @@ pub async fn audit_middleware(
     }
 
     let named = response.extensions().get::<AuditActor>().cloned();
+    let target = response
+        .extensions()
+        .get::<AuditTarget>()
+        .map(|t| t.0.clone());
     let (actor_type, actor_id, actor_name) = match (&meta.principal, named) {
         (Some(p), _) => match &p.actor {
             Actor::Token { token_id } => {
@@ -66,7 +70,7 @@ pub async fn audit_middleware(
         actor_id,
         actor_name,
         method: method.to_string(),
-        target: target_of(&meta.route, &path),
+        target: target.or_else(|| target_of(&meta.route, &path)),
         route: meta.route,
         scope: meta.required,
         status,

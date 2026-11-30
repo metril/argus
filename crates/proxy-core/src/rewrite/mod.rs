@@ -239,6 +239,10 @@ pub struct HtmlPlan {
     pub meta_csp: Option<MetaCsp>,
     /// Script-policy element rules (`<noscript>` unwrapping, strip mode, `ping`, meta refresh).
     pub policy: Option<Arc<PolicyHtml>>,
+    /// Unwrap every `<noscript>` so its content shows (the per-site `no-scripting` switch: the
+    /// page runs no script, so the browser must not hide what a no-script visitor is meant to
+    /// see). Independent of the script policy.
+    pub unwrap_noscript: bool,
 }
 
 impl HtmlPlan {
@@ -248,6 +252,7 @@ impl HtmlPlan {
             && self.remove_selectors.is_empty()
             && self.replacements.is_empty()
             && self.element_filters.is_empty()
+            && !self.unwrap_noscript
             && self.policy.is_none()
     }
 }

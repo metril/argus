@@ -137,7 +137,7 @@ fn short_hash(data: &[u8]) -> String {
 }
 
 /// Write `data` to `path` readable by the owner only (atomically: temp file, then rename).
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp{:x}", rand::random::<u32>()));
     let mut o = std::fs::OpenOptions::new();
@@ -289,7 +289,7 @@ impl Internal {
     pub fn new() -> Self {
         let mut key = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut key);
-        Self::from_key(key, None)
+        Self::from_key(key, None, None)
     }
 
     /// Like [`Self::new`], with the HMAC key kept in `dir` (generated once, mode 0600) so page
@@ -304,7 +304,7 @@ impl Internal {
                 if ok {
                     prune_dir(&sdir, Duration::from_secs(30 * 24 * 3600), SCRIPTLET_FILES);
                 }
-                Self::from_key(key, ok.then_some(sdir))
+                Self::from_key(key, ok.then_some(sdir), Some(dir.join("cleared.bits")))
             }
             Err(e) => {
                 tracing::warn!("internal key not persisted ({e}); tokens end with this process");
@@ -313,7 +313,11 @@ impl Internal {
         }
     }
 
-    fn from_key(key: [u8; 32], scriptlet_dir: Option<std::path::PathBuf>) -> Self {
+    fn from_key(
+        key: [u8; 32],
+        scriptlet_dir: Option<std::path::PathBuf>,
+        cleared: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
             key,
             scriptlet_dir,
@@ -325,7 +329,7 @@ impl Internal {
             gm: Arc::new(crate::gm::GmHost::new()),
             us_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panel: Arc::default(),
-            pages: Default::default(),
+            pages: cleared.map_or_else(Default::default, crate::pages::PageTracker::persistent),
             pv_counts: moka::sync::Cache::builder()
                 .max_capacity(16_384)
                 .time_to_idle(Duration::from_secs(600))
@@ -1090,6 +1094,75 @@ mod tests {
         assert_eq!(third.stored_scriptlet(hash).unwrap(), "window.a=1;");
         // Without a state dir every process has its own key.
         assert!(!Internal::new().token_valid(&tok, "x.test"));
+    }
+
+    /// A6 across a restart: what `Clear-Site-Data` went out for stays done, with a state dir;
+    /// without one every process starts empty.
+    #[test]
+    fn the_clear_once_record_survives_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let first = Internal::with_state_dir(d.path());
+        assert!(first.pages.clear_due(0, 0, "d", "https://a.test/", true));
+        drop(first);
+        let second = Internal::with_state_dir(d.path());
+        assert!(!second.pages.clear_due(0, 0, "d", "https://a.test/", true));
+        assert!(second.pages.clear_due(0, 0, "d", "https://b.test/", true));
+        assert!(Internal::new()
+            .pages
+            .clear_due(0, 0, "d", "https://a.test/", true));
+    }
+
+    /// The switch epoch and the clear-once record are both stored: after a restart a cleared
+    /// origin that is reused (the same epoch) is not cleared again, and it is once the epoch has
+    /// moved (the last switch went off and a copy may have been stored).
+    #[test]
+    fn the_epoch_survives_a_restart_while_a_cleared_origin_is_reused() {
+        use common::switches::{Switch, SwitchStore};
+        let d = tempfile::tempdir().unwrap();
+        let db = common::db::Db::open(d.path()).unwrap();
+        let store = SwitchStore::open(&db);
+        store
+            .set_site(0, "a.test", Switch::Scripting, Some(true))
+            .unwrap();
+        store
+            .set_site(0, "a.test", Switch::Scripting, None)
+            .unwrap();
+        let epoch = store.cell(0).epoch();
+        assert_eq!(epoch, 1);
+        store
+            .set_site(0, "a.test", Switch::Scripting, Some(true))
+            .unwrap();
+        let first = Internal::with_state_dir(d.path());
+        assert!(first
+            .pages
+            .clear_due(0, epoch, "d", "https://a.test/", true));
+        drop(first);
+        drop(store);
+        // restart: both are read back
+        let store = SwitchStore::open(&db);
+        assert_eq!(store.cell(0).epoch(), epoch, "the epoch is stored");
+        let second = Internal::with_state_dir(d.path());
+        assert!(
+            !second
+                .pages
+                .clear_due(0, store.cell(0).epoch(), "d", "https://a.test/", true),
+            "reused after a restart: not cleared again"
+        );
+        // the last switch goes off: the epoch moves, and the origin is cleared once more
+        store
+            .set_site(0, "a.test", Switch::Scripting, None)
+            .unwrap();
+        store
+            .set_site(0, "a.test", Switch::Scripting, Some(true))
+            .unwrap();
+        let moved = store.cell(0).epoch();
+        assert_eq!(moved, epoch + 1);
+        assert!(second
+            .pages
+            .clear_due(0, moved, "d", "https://a.test/", true));
+        assert!(!second
+            .pages
+            .clear_due(0, moved, "d", "https://a.test/", true));
     }
 
     #[test]
