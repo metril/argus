@@ -23,7 +23,22 @@ pub struct RuleOrigins {
 
 /// List ids whose text is the user's own: the custom rules and a profile's overlay.
 pub fn is_user_source(id: &str) -> bool {
-    id == "\0custom" || id == "profile-overlay"
+    id == CUSTOM_BUILD_ID || id == OVERLAY_ID
+}
+
+/// Build id of the custom rules.
+pub const CUSTOM_BUILD_ID: &str = "\0custom";
+/// Build id of a profile's overlay (NUL-prefixed: no API-supplied list id can carry it).
+pub const OVERLAY_ID: &str = "\0overlay";
+
+/// May a subscribed list carry `id`? No control characters and no id the build or the API gives
+/// to the user's own rules, so list text never counts as the user's.
+pub fn is_valid_list_id(id: &str) -> bool {
+    !id.chars().any(char::is_control)
+        && !matches!(
+            id,
+            "custom" | "profile-overlay" | CUSTOM_BUILD_ID | OVERLAY_ID
+        )
 }
 
 /// The host of a per-site "Argus off" line: exactly `@@$domain=<host>` (what Argus writes), or
@@ -132,6 +147,7 @@ impl RuleOrigins {
         if self.site_off.is_empty() {
             return false;
         }
+        let host = host.to_ascii_lowercase();
         let mut h = host.trim_end_matches('.');
         loop {
             if self
@@ -321,6 +337,29 @@ mod tests {
         assert!(o.site_is_off("a.test") && o.site_is_off("x.a.test") && o.site_is_off("b.test"));
         assert!(!o.site_is_off("c.test") && !o.site_is_off("ba.test") && !o.site_is_off("test"));
         assert_eq!(RuleOrigins::from_bytes(&o.to_bytes()).unwrap(), o);
+    }
+
+    #[test]
+    fn site_is_off_ignores_host_case() {
+        let mut o = RuleOrigins::default();
+        o.set_site_off(["@@$domain=a.test"].into_iter());
+        assert!(o.site_is_off("A.Test") && o.site_is_off("X.A.TEST."));
+    }
+
+    #[test]
+    fn list_ids_cannot_be_the_users_own() {
+        for bad in [
+            "custom",
+            "profile-overlay",
+            "\0custom",
+            "\0overlay",
+            "a\nb",
+            "x\u{7f}",
+        ] {
+            assert!(!is_valid_list_id(bad), "{bad:?}");
+        }
+        assert!(is_valid_list_id("easylist") && !is_user_source("profile-overlay"));
+        assert!(is_user_source("\0overlay"));
     }
 
     /// Only a host-scoped rule that shares its selector text with a generic one is kept.

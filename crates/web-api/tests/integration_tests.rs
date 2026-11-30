@@ -796,6 +796,25 @@ async fn proxy_stats_and_filter_stats() {
 // ---------------------------------------------------------------- lists
 
 #[tokio::test]
+async fn reserved_list_ids_are_refused() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    for id in [
+        "profile-overlay",
+        "\u{0}custom",
+        "\u{0}overlay",
+        "custom",
+        "a\nb",
+    ] {
+        admin
+            .post("/api/v1/lists")
+            .json(&json!({"id": id, "name": "T", "url": "https://example.com/x.txt"}))
+            .await
+            .assert_status_bad_request();
+    }
+}
+
+#[tokio::test]
 async fn list_urls_to_internal_destinations_are_refused_with_a_stable_code() {
     let ctx = TestContext::new().await.unwrap();
     let admin = ctx.admin().await;

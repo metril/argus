@@ -231,6 +231,11 @@ pub async fn add_filter_list(
     ApiJson(req): ApiJson<AddFilterListRequest>,
 ) -> ApiResult<(StatusCode, Json<FilterListResponse>)> {
     req.validate()?;
+    if !filter_engine::origins::is_valid_list_id(&req.id) {
+        return Err(ApiError::ValidationError(
+            "List id is reserved or contains control characters".into(),
+        ));
+    }
     validate_filter_url(&state, &req.url).await?;
     if state.filter_store.exists(&req.id)? {
         return Err(ApiError::AlreadyExists(format!("Filter list '{}'", req.id)));

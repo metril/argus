@@ -352,7 +352,7 @@ e2e_test!(
         let g = env.proxy.engine.generation();
         let st = g.aux::<ext_rules::ExtIndex>().unwrap().stats().clone();
         assert_eq!(st.per_kind["js-inject"].dropped_untrusted, 1);
-        assert_eq!(st.dropped_untrusted_by_list["test"], 1);
+        assert_eq!(st.dropped_untrusted_by_list["\0custom"], 1);
     }
 );
 

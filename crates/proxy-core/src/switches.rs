@@ -890,6 +890,33 @@ mod tests {
         assert!(lookup(&p, BOUNDARY, url, url).is_none());
     }
 
+    /// A subscribed list under the old overlay id (or the new one's text) never turns a site off.
+    #[test]
+    fn a_subscribed_list_with_a_reserved_looking_id_cannot_turn_a_site_off() {
+        for id in ["profile-overlay", "custom"] {
+            let built = filter_engine::pipeline::build_set(&[filter_engine::pipeline::ListInput {
+                id: id.into(),
+                content: "@@$domain=a.test\n".into(),
+                trusted: true,
+                ..Default::default()
+            }]);
+            let engine = filter_engine::SharedEngine::new();
+            engine.set_enabled(true);
+            let live = filter_engine::build_engine(&built.blob, &engine.resources());
+            engine.install_set_with(
+                Arc::new(built.blob),
+                live,
+                None,
+                Arc::new(Vec::new()),
+                Arc::new(built.ip),
+                Arc::new(built.domains),
+                Arc::new(built.origins),
+            );
+            let p = profile("no-scripting: a.test true\n").with(|p| p.engine = Arc::new(engine));
+            assert!(!crate::filtering::site_off(&p, "https://a.test/p"), "{id}");
+        }
+    }
+
     /// N3: only a host with `no-scripting` of its own is forgotten; the record moves with the
     /// epoch; a profile with no table, or none with `no-scripting` on, does nothing.
     #[test]

@@ -149,6 +149,9 @@ impl CatalogueEntry for FilterCatalogueEntry {
 
     fn validate(&self) -> Result<(), String> {
         named(&self.id, &self.name, &self.category)?;
+        if !filter_engine::origins::is_valid_list_id(&self.id) {
+            return Err("reserved list id".into());
+        }
         if !https(&self.url) {
             return Err("url is not https".into());
         }
@@ -979,6 +982,35 @@ mod tests {
         let mut e = l.entries[0].clone();
         e.format = "clash".into();
         assert_eq!(e.list_format(), None);
+    }
+
+    #[tokio::test]
+    async fn entries_with_reserved_ids_are_skipped() {
+        let s = Signer::new();
+        let d = doc(&s, "filters", None);
+        let e = |id: &str| {
+            format!(
+                r#"{{"id":{id},"name":"N","url":"https://example.test/x.txt","format":"abp","category":"ads"}}"#
+            )
+        };
+        let text = format!(
+            r#"{{"schema":1,"kind":"filters","entries":[{},{},{},{}]}}"#,
+            e(r#""profile-overlay""#),
+            e(r#""\u0000custom""#),
+            e(r#""\u0000overlay""#),
+            e(r#""ok""#)
+        );
+        let sig = s.sign(&text, "v2026.11.23", "filters.json");
+        let meta = s.meta("v2026.11.23", "filters", &text);
+        d.apply(text, sig, Some(meta)).await.unwrap();
+        let ids: Vec<_> = d
+            .get()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        assert_eq!(ids, ["ok"]);
     }
 
     #[tokio::test]

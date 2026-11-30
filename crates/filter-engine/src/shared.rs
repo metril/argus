@@ -279,7 +279,7 @@ fn overlay_with(
         return Ok(None);
     }
     let built = crate::build_set(&[crate::ListInput {
-        id: "profile-overlay".into(),
+        id: crate::origins::OVERLAY_ID.into(),
         content: rules.to_string(),
         format: crate::ListFormat::Abp,
         allowlist: false,
