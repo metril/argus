@@ -180,7 +180,7 @@ pub trait ExtBridge: Send + Sync {
         store: &str,
         mdoc: &str,
     ) -> Result<api_types::ExtMenuResponse, ExtError>;
-    fn trigger(
+    async fn trigger(
         &self,
         session: u64,
         store: &str,

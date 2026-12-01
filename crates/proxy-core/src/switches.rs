@@ -412,7 +412,7 @@ pub(crate) fn document_like(content_type: Option<&str>) -> bool {
 /// The `Content-Security-Policy` a document gets for the switches on. A separate header: the
 /// browser enforces the intersection with whatever policy the site sends.
 ///
-/// `no-scripting` is `script-src 'nonce-<n>'` when Argus put script tags with that nonce in the
+/// `no-scripting` is `script-src 'nonce-<n>'` (plus the hash of the frame script, so frames keep working) when Argus put script tags with that nonce in the
 /// document (cosmetic runtime, scriptlets, panel, userscripts keep working, as uBO's content
 /// scripts do under its switch) and `script-src 'none'` otherwise. Never `'strict-dynamic'`: a
 /// script the page inserts must not inherit trust. It stops what the request-side block cannot
@@ -428,11 +428,14 @@ pub(crate) fn document_like(content_type: Option<&str>) -> bool {
 ///
 /// `no-remote-fonts` is `font-src 'none'`: uBO's `font-src *` stops `data:` fonts and its request
 /// block the remote ones; one directive does both, cached fonts included.
-pub(crate) fn document_csp(on: u8, nonce: Option<&str>) -> Option<String> {
+pub(crate) fn document_csp(on: u8, nonce: Option<&str>, frame: Option<&str>) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if on & bits::SCRIPTING != 0 {
         parts.push(match nonce {
-            Some(n) => format!("script-src 'nonce-{n}'; object-src 'none'"),
+            Some(n) => format!(
+                "script-src 'nonce-{n}'{}; object-src 'none'",
+                frame.map(|h| format!(" {h}")).unwrap_or_default()
+            ),
             None => "script-src 'none'; object-src 'none'".to_string(),
         });
     }
@@ -491,22 +494,25 @@ mod tests {
 
     #[test]
     fn document_csp_text() {
-        assert_eq!(document_csp(0, None), None);
-        assert_eq!(document_csp(bits::POPUPS | bits::COSMETIC, Some("n")), None);
+        assert_eq!(document_csp(0, None, None), None);
         assert_eq!(
-            document_csp(bits::SCRIPTING, None).as_deref(),
+            document_csp(bits::POPUPS | bits::COSMETIC, Some("n"), None),
+            None
+        );
+        assert_eq!(
+            document_csp(bits::SCRIPTING, None, None).as_deref(),
             Some("script-src 'none'; object-src 'none'")
         );
         assert_eq!(
-            document_csp(bits::SCRIPTING, Some("AbC+/=")).as_deref(),
+            document_csp(bits::SCRIPTING, Some("AbC+/="), None).as_deref(),
             Some("script-src 'nonce-AbC+/='; object-src 'none'")
         );
         assert_eq!(
-            document_csp(bits::REMOTE_FONTS, Some("n")).as_deref(),
+            document_csp(bits::REMOTE_FONTS, Some("n"), None).as_deref(),
             Some("font-src 'none'")
         );
         assert_eq!(
-            document_csp(bits::SCRIPTING | bits::REMOTE_FONTS, None).as_deref(),
+            document_csp(bits::SCRIPTING | bits::REMOTE_FONTS, None, None).as_deref(),
             Some("script-src 'none'; object-src 'none', font-src 'none'")
         );
     }

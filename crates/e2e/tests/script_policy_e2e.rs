@@ -80,6 +80,20 @@ fn csp_values(r: &reqwest::Response) -> Vec<String> {
         .collect()
 }
 
+/// A policy without the `'sha256-...'` source Argus adds for the inline script friendly frames run
+/// (see `inject::frame_script`); the hash changes with every build.
+fn no_frame_hash(policy: &str) -> String {
+    let mut out = String::new();
+    let mut rest = policy;
+    while let Some(i) = rest.find(" 'sha256-") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 2..];
+        rest = tail.find('\'').map_or("", |e| &tail[e + 1..]);
+    }
+    out.push_str(rest);
+    out
+}
+
 e2e_test!(disabled_policy_is_a_zero_cost_path, rules = [], |env| {
     let (_, control) = env.proxy.script_control();
     env.origin.route("/p", MockResponse::html(PAGE));
@@ -125,7 +139,15 @@ e2e_test!(
         let r = page(&env, &c_of(&env), "app.test", "/p").await;
         let v = csp_values(&r);
         assert_eq!(v.len(), 2, "{v:?}");
-        assert_eq!(v[0], site, "the site's header is never edited");
+        // The script policy never edits it; the only addition is Argus's own: a `script-src-elem`
+        // that keeps the site's `'self'` and adds the hash of the inline script friendly frames
+        // run (see `inject::frame_script`).
+        assert_eq!(
+            no_frame_hash(&v[0]),
+            format!("{site}; script-src-elem 'self'"),
+            "the site's header is never edited by the policy"
+        );
+        assert!(v[0].contains("'sha256-"), "{}", v[0]);
         assert!(v[1].contains("script-src"), "{}", v[1]);
         assert!(v[1].contains("'nonce-"), "{}", v[1]);
         assert!(v[1].contains("report-uri /__adblock__/pv?d="), "{}", v[1]);

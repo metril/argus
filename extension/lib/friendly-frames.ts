@@ -30,7 +30,9 @@ export function findRuntime(win: any): { frame: (w: any) => void } | null {
 
 /**
  * Runs inside a frame (page world): ask the nearest ancestor that carries Argus's runtime
- * (its `frame`, set by the boot script) to inject into this window. Returns whether
+ * (its `frame`, set by the boot script) to inject into this window. A frame's own runtime has
+ * no `frame` (the script nonce stays in the root realm, which injects every depth), so a nested
+ * frame walks up to the root's. Returns whether
  * an ancestor took it. A no-op for ordinary documents and for cross-origin parents.
  */
 export function attachFriendlyFrame(win: any = globalThis): boolean {

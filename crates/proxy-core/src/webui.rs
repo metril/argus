@@ -125,13 +125,13 @@ impl web_api::ExtBridge for crate::ext_bridge::ExtHub {
         crate::ext_bridge::ExtHub::menu(self, session, store, mdoc)
     }
 
-    fn trigger(
+    async fn trigger(
         &self,
         session: u64,
         store: &str,
         req: &api_types::ExtTriggerRequest,
     ) -> Result<bool, api_types::ExtError> {
-        crate::ext_bridge::ExtHub::trigger(self, session, store, req)
+        crate::ext_bridge::ExtHub::trigger(self, session, store, req).await
     }
 
     fn session_profile(&self, session: u64) -> (Option<u64>, api_types::ExtProfileHow) {

@@ -35,6 +35,7 @@ export function App() {
   const [tab, setTab] = useState<Tab | null | undefined>(undefined);
   const [lookup, setLookup] = useState<Lookup>();
   const [inter, setInter] = useState<Route>();
+  const [on, setOn] = useState<boolean>();
   const [stats, setStats] = useState<TabStats>();
   const [menu, setMenu] = useState<MenuState>({ kind: 'none' });
   const [live, setLive] = useState(false);
@@ -91,23 +92,34 @@ export function App() {
     if (tab === undefined || !signed) return;
     // Everything below is for this tab and URL; a response for an earlier one is dropped.
     let cancelled = false;
-    setLookup(undefined); setInter(undefined); setStats(undefined); setMenu({ kind: 'none' });
+    setLookup(undefined); setInter(undefined); setOn(undefined); setStats(undefined); setMenu({ kind: 'none' });
     let timer: ReturnType<typeof setInterval> | undefined;
     const host = hostOf(tabUrl);
     if (host) void cachedLookup(host).then((l) => { if (!cancelled) setLookup(l); });
     if (tabId !== undefined) {
       const ask = () => {
-        void browser.runtime.sendMessage({ type: 'interception', tabId }).then((i) => { if (!cancelled) setInter((i as { route?: Route } | undefined)?.route); }, () => {});
+        void browser.runtime.sendMessage({ type: 'interception', tabId, storeId: tab?.cookieStoreId }).then((i) => {
+          if (cancelled) return;
+          const r = i as { route?: Route; on?: boolean } | undefined;
+          setInter(r?.route); setOn(r?.on !== false);
+        }, () => { if (!cancelled) setOn(true); });
         void browser.runtime.sendMessage({ type: 'tab-stats', tabId }).then((r) => { if (!cancelled) setStats((r as { stats?: TabStats } | undefined)?.stats); }, () => {});
       };
       ask();
       // The toggle can change while the popup is open: re-read this tab's routing and counts.
       timer = setInterval(ask, 2000);
     }
-    void loadMenu(tab ?? undefined).then((m) => { if (!cancelled) setMenu(m); });
     void browser.runtime.sendMessage({ type: 'bridge-status' }).then((b) => { if (!cancelled) setLive(!!(b as { connected?: boolean } | undefined)?.connected); }, () => {});
     return () => { cancelled = true; if (timer) clearInterval(timer); };
   }, [tabId, tabUrl, signed, s?.token, n]);
+  // The commands depend on whether Argus serves this tab: reload them when the toggle flips.
+  // Not before `on` is known, so a tab that is off neither fetches twice nor flashes the list.
+  useEffect(() => {
+    if (tab === undefined || !signed || on === undefined) return;
+    let cancelled = false;
+    void loadMenu(tab ?? undefined).then((m) => { if (!cancelled) setMenu(m); });
+    return () => { cancelled = true; };
+  }, [tabId, tabUrl, signed, s?.token, n, on]);
 
   const siteKey = registrableDomain(plainHost(tabUrl));
   const sr = useSiteRules(signed ? s : null, siteKey, () => setNeedScope(true));

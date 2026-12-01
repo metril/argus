@@ -134,6 +134,40 @@ describe('per-site switch', () => {
   });
 });
 
+describe('userscript commands while Argus is off for the tab', () => {
+  const NOTE = 'Switch Argus on and reload this page to use its commands.';
+  it('shows the note and no command buttons, and lists commands again once it is on', async () => {
+    let on = false;
+    const b: any = fakeBrowser;
+    b.scripting = { executeScript: async () => [{ result: 'mdoc1' }] };
+    const base = b.runtime.sendMessage;
+    b.runtime.sendMessage = async (m: { type: string }) => {
+      if (m.type === 'interception') return { route: 'argus', on };
+      if (m.type === 'bridge-status') return { connected: true, sid: 'sid' };
+      return base(m);
+    };
+    const fetch0 = (globalThis as any).fetch;
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname.endsWith('/ext/menu')) {
+        return Promise.resolve(json(200, { commands: [{ script: 's', script_name: 'S', cmd: 'c', name: 'Do it', auto_close: false }], grants: [] }));
+      }
+      return fetch0(url, init);
+    });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      await mount();
+      for (let i = 0; i < 5; i++) await tick();
+      expect(root.textContent).toContain(NOTE);
+      expect(root.textContent).not.toContain('Do it');
+      on = true;
+      await act(async () => { vi.advanceTimersByTime(2100); });
+      for (let i = 0; i < 5; i++) await tick();
+      expect(root.textContent).not.toContain(NOTE);
+      expect(root.textContent).toContain('Do it');
+    } finally { vi.useRealTimers(); }
+  });
+});
+
 describe('following the active tab', () => {
   it('re-derives the site, cert and stats when the tab navigates, and drops a stale lookup', async () => {
     hold.add('www.a.example');
@@ -208,7 +242,7 @@ describe('per-domain grid and site rules', () => {
 
   it('arms the picker for the active tab', async () => {
     const sent: any[] = [];
-    (fakeBrowser.runtime as any).sendMessage = async (m: any) => { sent.push(m); return m.type === 'picker-arm' ? { ok: true } : m.type === 'tab-stats' ? { stats: tabStats[1] } : { route: 'argus' }; };
+    (fakeBrowser.runtime as any).sendMessage = async (m: any) => { sent.push(m); return m.type === 'picker-arm' ? { ok: true } : m.type === 'tab-stats' ? { stats: tabStats[1] } : m.type === 'interception' ? { route: 'argus' } : undefined; };
     await mount();
     await act(async () => { root.querySelector<HTMLButtonElement>('[data-testid="pick"]')!.click(); }); await tick();
     expect(sent).toContainEqual({ type: 'picker-arm', tabId: 1, mode: 'picker' });
