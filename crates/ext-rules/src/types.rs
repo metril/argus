@@ -227,6 +227,8 @@ pub struct ResponsePlan<'a> {
     pub html_removals: Vec<&'a HtmlRemoval>,
     /// Script / procedural-CSS injections for the page.
     pub injections: Vec<&'a Injection>,
+    /// How many of the last entries of [`Self::injections`] come from a profile's own rules.
+    pub injections_own: usize,
     /// The procedural-CSS injections of `injections` that some rule with a host or location of its
     /// own gave (the others are generic): a page's own rule counts as site-specific even when a
     /// generic rule has the same text.
@@ -239,6 +241,9 @@ pub struct ResponsePlan<'a> {
     /// (`@@||x^$elemhide`, `$specifichide`, `$jsinject`, `$content`, `$document`...). Besides
     /// masking this index's own rules, a caller applies them to other engines' output.
     pub disabled: u32,
+    /// The part of [`Self::disabled`] that exceptions of a profile's own rules gave: what reaches
+    /// the own layer's output (a list's exceptions never cancel an own rule).
+    pub disabled_own: u32,
     /// Userscripts the page's `$extension` exceptions switch off (all, or by name).
     pub userscripts_off: crate::extension::UserscriptOff,
     /// Which `Set-Cookie` lines `$cookie` rules removed or changed, and by which rule.

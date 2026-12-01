@@ -162,6 +162,7 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
         }
     }
     plan.disabled = off[0] | off[1];
+    plan.disabled_own = off[1];
     plan.userscripts_off = userscripts_off(ids.iter().map(|&i| l.rule(i)));
     // What reaches a rule of each layer: the lists' rules see both layers' exceptions, an own
     // rule only its own layer's.
@@ -192,7 +193,9 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
     let mut referrer: [Option<(bool, String, bool)>; 2] = [None, None];
     // Where the own layer's `$csp` entries start.
     let mut csp_from = 0;
+    let mut inj_from = 0;
     let mut own_started = false;
+    let mut inj_started = false;
     // The lists' HTML filters, for dropping an own one that is written the same.
     let mut html_base: Vec<&str> = Vec::new();
     for id in live {
@@ -290,13 +293,19 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
                 }
             }
             Action::Inject(i) => {
+                if layer == 1 && !inj_started {
+                    inj_started = true;
+                    inj_from = plan.injections.len();
+                }
                 if matches!(i, Injection::ProceduralCss { .. })
                     && !r.is_generic_cosmetic()
                     && !plan.site_procedural.contains(&i)
                 {
                     plan.site_procedural.push(i);
                 }
-                if !plan.injections.contains(&i) {
+                // Identical injections count once per layer: the proxy drops the repeat after
+                // it has applied a list-engine exception that reaches only the lists' copy.
+                if !plan.injections[inj_from..].contains(&i) {
                     plan.injections.push(i)
                 }
             }
@@ -314,11 +323,12 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
             plan.matched.push(id);
         }
     }
-    plan.csp_own = if own_started {
-        plan.csp.len() - csp_from
-    } else {
-        0
-    };
+    if own_started {
+        plan.csp_own = plan.csp.len() - csp_from;
+    }
+    if inj_started {
+        plan.injections_own = plan.injections.len() - inj_from;
+    }
     // An own `$referrerpolicy` wins over the lists'.
     let [base_ref, own_ref] = referrer;
     plan.referrer_own = own_ref.is_some();

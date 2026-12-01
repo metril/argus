@@ -137,6 +137,8 @@ pub struct SharedEngine {
     /// Generated scriptlet code per call (empty when the library has no such scriptlet); cleared
     /// whenever the library changes. See [`Self::scriptlet_script`].
     scriptlet_cache: Mutex<std::collections::HashMap<String, Arc<str>>>,
+    /// The `site#@#+js(x)` exceptions of an overlay, for cancelling another engine's scriptlets.
+    script_exc: std::sync::OnceLock<ScriptletExceptions>,
     /// What a host with no rules of its own gets (see [`Self::generic_cosmetics`]), with the id
     /// of the generation it was computed from.
     generic_cache: ArcSwap<Option<(u64, Arc<std::collections::HashSet<String>>)>>,
@@ -324,6 +326,36 @@ pub fn overlay_from_rules_shared(
     })
 }
 
+/// The scriptlet exceptions (`hosts#@#+js(args)`) of an overlay's text. A scriptlet exception
+/// can only cancel a scriptlet of its own engine inside adblock-rust, so the overlay keeps them
+/// to cancel the lists' engine's too: a probe engine holds one marker hide rule per exception
+/// (the engine's own host matching decides which apply to a page).
+struct ScriptletExceptions {
+    probe: Arc<SharedEngine>,
+    /// The exception's scriptlet text (`name, arg, ...`; empty: every scriptlet of the page).
+    args: Vec<String>,
+}
+
+fn scriptlet_exceptions_of(rules: &str) -> Option<ScriptletExceptions> {
+    let mut args = Vec::new();
+    let mut probe = String::new();
+    for line in rules.lines().map(str::trim) {
+        let Some((hosts, rest)) = line.split_once("#@#+js(") else {
+            continue;
+        };
+        let Some(inner) = rest.strip_suffix(')') else {
+            continue;
+        };
+        probe.push_str(&format!("{hosts}##[argus-sx-{}]\n", args.len()));
+        args.push(inner.trim().to_string());
+    }
+    if args.is_empty() {
+        return None;
+    }
+    let probe = overlay_from_rules(&probe).ok().flatten()?;
+    Some(ScriptletExceptions { probe, args })
+}
+
 fn overlay_with(
     rules: &str,
     make: impl FnOnce() -> SharedEngine,
@@ -371,6 +403,9 @@ fn overlay_with(
         Arc::new(built.domains),
         Arc::new(built.origins),
     );
+    if let Some(x) = scriptlet_exceptions_of(rules) {
+        let _ = engine.script_exc.set(x);
+    }
     Ok(Some(Arc::new(engine)))
 }
 
@@ -425,6 +460,7 @@ impl SharedEngine {
             resource_report: ArcSwap::new(Arc::new(ResourceReport::default())),
             redirect_store: ArcSwap::new(Arc::new(None)),
             scriptlet_cache: Mutex::default(),
+            script_exc: std::sync::OnceLock::new(),
             generic_cache: ArcSwap::new(Arc::new(None)),
             overlap_cache: ArcSwap::new(Arc::new(None)),
             write_lock: Mutex::new(()),
@@ -908,6 +944,25 @@ impl SharedEngine {
                 exceptions: res.exceptions.into_iter().collect(),
             }
         })
+    }
+
+    /// The scriptlet text (`name, arg, ...`) of every `#@#+js(...)` exception in this overlay's
+    /// rules that covers the page at `url`; an empty text excepts every scriptlet. Nothing is
+    /// allocated for an overlay without such exceptions.
+    pub fn scriptlet_exceptions(&self, url: &str) -> Vec<&str> {
+        let Some(x) = self.script_exc.get() else {
+            return Vec::new();
+        };
+        let hides = x.probe.cosmetic_for(url).hide_selectors;
+        x.args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                let m = format!("[argus-sx-{i}]");
+                hides.contains(&m)
+            })
+            .map(|(_, a)| a.as_str())
+            .collect()
     }
 
     /// The hide selectors and procedural actions a host with no rules of its own gets: the

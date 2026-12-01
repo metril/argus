@@ -208,6 +208,17 @@ impl ExtGens {
         )
     }
 
+    /// The own index alone (when it acts on requests), for what only the own layer's exceptions
+    /// decide.
+    pub fn own_layers(&self) -> ExtLayers<'_> {
+        ExtLayers::pair(None, self.own_index().filter(|_| self.own_req))
+    }
+
+    /// The lists' index alone.
+    pub fn lists_layers(&self) -> ExtLayers<'_> {
+        ExtLayers::pair(self.base.aux::<ExtIndex>(), None)
+    }
+
     /// The same for judging a response (and the page it carries).
     pub fn response_layers(&self) -> ExtLayers<'_> {
         ExtLayers::pair(
@@ -692,6 +703,7 @@ impl TransformSource for ExtTransformSource {
         }
         let mut t = ResponseTransforms {
             disabled: plan.disabled,
+            disabled_own: plan.disabled_own,
             userscripts_off: plan.userscripts_off.clone(),
             block: plan.block.map(|id| {
                 idx.rule(id)
@@ -784,7 +796,9 @@ impl TransformSource for ExtTransformSource {
                 });
             }
         }
-        for inj in &plan.injections {
+        let own_from = plan.injections.len() - plan.injections_own;
+        for (n, inj) in plan.injections.iter().enumerate() {
+            let own = n >= own_from;
             match inj {
                 ext_rules::Injection::ProceduralCss {
                     selector,
@@ -796,6 +810,7 @@ impl TransformSource for ExtTransformSource {
                         t.procedural_site.push(item.clone());
                     }
                     t.procedural.push(item);
+                    t.procedural_own += own as usize;
                 }
                 ext_rules::Injection::Scriptlet {
                     name,
@@ -803,10 +818,12 @@ impl TransformSource for ExtTransformSource {
                     trusted,
                 } => {
                     t.scriptlets.push((name.clone(), args.clone(), *trusted));
+                    t.scriptlets_own += own as usize;
                 }
                 other => {
                     if let Some(js) = other.script_body() {
                         t.scripts.push(js);
+                        t.scripts_own += own as usize;
                     }
                 }
             }

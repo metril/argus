@@ -10,12 +10,11 @@ mapping uses the built-in `default` profile.
 - **Rules**: custom rules text, compiled as a small overlay checked after the lists. An overlay
   exception beats a list block; an overlay block beats a list allow. Cosmetics are merged from
   both engines: an overlay `site#@#.selector` cancels the list's hide of that selector on that
-  site, and an overlay `@@||site^$generichide` stops class/id generic hiding there, including
-  the dynamic hiding the page asks for. Limits of the underlying engine: a bare (site-less)
+  site, and an overlay `@@||site^$generichide` stops generic hiding there (the lists' too),
+  including the dynamic hiding the page asks for. Limits of the underlying engine: a bare (site-less)
   `#@#.selector` in the overlay only affects the overlay's own rules; an overlay exception does
-  not cancel a list's procedural filter (`:has-text`, `:remove()`, ...); `$generichide` cannot
-  remove the non-class/id generic selectors already in the list's static stylesheet; and
-  `$elemhide` is not supported (in lists or overlay). A `$genericblock` exception in the overlay
+  not cancel a list's procedural filter (`:has-text`, `:remove()`, ...); and `$elemhide` is
+  not supported (in lists or overlay). A `$genericblock` exception in the overlay
   does work (it and the lists' exceptions each switch off the generic blocking rules of both
   engines for that page), and so do `$csp`, `$inline-script` / `$inline-font` and
   `$referrerpolicy` rules and their exceptions: they are judged together with the lists' (an
@@ -103,9 +102,11 @@ layers act on one request or response:
   injections (scriptlets, `#%#`, `#$#`, procedural cosmetics) are the lists' then the own, each
   once; `$extension` exceptions of either layer switch userscripts off.
 
-This differs from uBO and AdGuard, where user filters are one more list. One limit remains: the
-cosmetic engine's own output (plain `##` hides) is masked by a page-level exception of either
-layer, as the overlay engine's cosmetics are merged with the lists' before the exceptions apply.
+This differs from uBO and AdGuard, where user filters are one more list. The same holds for the
+cosmetic engines and the page-level exceptions: a list's `@@$elemhide`, `$specifichide`,
+`$generichide`, `$jsinject` or `@@$document` switches off the lists' hides and scriptlets, never the
+profile's; the profile's own switches off both. An own `site#@#+js(name, args)` also cancels the
+lists' scriptlet of that call (`#@#+js()` all of them).
 
 ## `$extension` exceptions: any list can switch userscripts off
 

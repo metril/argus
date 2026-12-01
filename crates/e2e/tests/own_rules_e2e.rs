@@ -835,3 +835,225 @@ e2e_test!(
         assert!(s.contains("detect_adblock"));
     }
 );
+
+// ---- page-level exceptions across the layers ----------------------------------------------------
+//
+// A list's exception never cancels an own rule; an own exception cancels both layers' rules.
+
+const DOC: &str = "<html><head></head><body>x</body></html>";
+
+async fn page(env: &TestEnv, c: &TestClient, host: &str) -> String {
+    text_of(send(env, c, host, "/p", "document", &[], None).await).await
+}
+
+/// The text of the inline bundles (`/__adblock__/s/..js`) a page references.
+async fn bundles_of(env: &TestEnv, c: &TestClient, host: &str, html: &str) -> String {
+    let mut all = String::new();
+    let mut rest = html;
+    while let Some(i) = rest.find("src=\"/__adblock__/s/") {
+        let r = &rest[i + 5..];
+        let path = &r[..r.find('"').unwrap()];
+        let b = c
+            .request(reqwest::Method::GET, &env.origin.https_url(host, path))
+            .send()
+            .await
+            .unwrap();
+        all.push_str(&b.text().await.unwrap());
+        rest = &r[1..];
+    }
+    all
+}
+
+/// `html` plus its bundles, to look for what a page runs.
+async fn page_and_bundles(env: &TestEnv, c: &TestClient, host: &str) -> String {
+    let html = page(env, c, host).await;
+    let b = bundles_of(env, c, host, &html).await;
+    format!("{html}\n{b}")
+}
+
+e2e_test!(
+    a_list_elemhide_exception_keeps_an_own_hide_and_an_own_one_clears_both,
+    rules = [],
+    |env| {
+        env.origin.route("/p", MockResponse::html(DOC));
+        let list = ["pl.test##.list-ad", "@@||pl.test^$elemhide"];
+        let c = own_over(&env, &list, "pl.test##.own-ad").await;
+        let h = page(&env, &c, "pl.test").await;
+        assert!(h.contains(".own-ad") && !h.contains(".list-ad"), "{h}");
+        // The other way round: an own exception switches off both layers' hides.
+        let list = ["po.test##.list-ad"];
+        let c = own_nth(&env, 1, &list, "po.test##.own-ad\n@@||po.test^$elemhide").await;
+        let h = page(&env, &c, "po.test").await;
+        assert!(!h.contains(".own-ad") && !h.contains(".list-ad"), "{h}");
+    }
+);
+
+e2e_test!(
+    a_list_jsinject_exception_keeps_an_own_script_and_scriptlet_and_an_own_one_clears_both,
+    rules = [],
+    |env| {
+        env.origin.route("/p", MockResponse::html(DOC));
+        let own_rules = "pj.test#%#window.__own=1;\n\
+            pj.test#%#//scriptlet('prevent-element-src-loading', 'script', 'own.example')";
+        let list = [
+            "pj.test#%#window.__lst=1;",
+            "pj.test#%#//scriptlet('prevent-element-src-loading', 'script', 'lst.example')",
+            "@@||pj.test^$jsinject",
+        ];
+        let c = own_over(&env, &list, own_rules).await;
+        let h = page_and_bundles(&env, &c, "pj.test").await;
+        assert!(
+            h.contains("window.__own=1;") && h.contains("own.example"),
+            "{h}"
+        );
+        assert!(
+            !h.contains("window.__lst=1;") && !h.contains("lst.example"),
+            "{h}"
+        );
+        // An own exception switches both layers off.
+        let list = ["po2.test#%#window.__lst=1;"];
+        let rules = format!(
+            "{}\n@@||po2.test^$jsinject",
+            own_rules.replace("pj.", "po2.")
+        );
+        let c = own_nth(&env, 1, &list, &rules).await;
+        let h = page_and_bundles(&env, &c, "po2.test").await;
+        assert!(
+            !h.contains("window.__own=1;") && !h.contains("window.__lst=1;"),
+            "{h}"
+        );
+    }
+);
+
+e2e_test!(
+    a_list_generichide_exception_keeps_an_own_generic_hide_and_an_own_one_clears_both,
+    rules = [],
+    |env| {
+        env.origin.route("/p", MockResponse::html(DOC));
+        let list = ["##div[data-list-gen]", "@@||pg.test^$generichide"];
+        let c = own_over(&env, &list, "##div[data-own-gen]").await;
+        let h = page(&env, &c, "pg.test").await;
+        assert!(
+            h.contains("data-own-gen") && !h.contains("data-list-gen"),
+            "{h}"
+        );
+        let c = own_nth(
+            &env,
+            1,
+            &["##div[data-list-gen]"],
+            "##div[data-own-gen]\n@@||pg2.test^$generichide",
+        )
+        .await;
+        let h = page(&env, &c, "pg2.test").await;
+        assert!(
+            !h.contains("data-own-gen") && !h.contains("data-list-gen"),
+            "{h}"
+        );
+    }
+);
+
+e2e_test!(
+    a_list_document_exception_keeps_an_own_procedural_rule_script_and_referrer_policy,
+    rules = [],
+    |env| {
+        env.origin.route("/p", MockResponse::html(DOC));
+        let own_rules = "[$path=/p]pd.test#?#.own-proc:has-text(Ad)\n\
+            pd.test#%#window.__own=1;\n\
+            ||pd.test^$referrerpolicy=origin";
+        let list = [
+            "[$path=/p]pd.test#?#.list-proc:has-text(Ad)",
+            "pd.test#%#window.__lst=1;",
+            "@@||pd.test^$document",
+        ];
+        let c = own_over(&env, &list, own_rules).await;
+        let r = send(&env, &c, "pd.test", "/p", "document", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["referrer-policy"], "origin");
+        let html = r.text().await.unwrap();
+        let h = format!("{html}\n{}", bundles_of(&env, &c, "pd.test", &html).await);
+        assert!(
+            h.contains(".own-proc") && h.contains("window.__own=1;"),
+            "{h}"
+        );
+        assert!(
+            !h.contains(".list-proc") && !h.contains("window.__lst=1;"),
+            "{h}"
+        );
+        // An own `@@$document` switches off both layers.
+        let rules = "[$path=/p]pd2.test#?#.own-proc:has-text(Ad)\npd2.test#%#window.__own=1;\n\
+            @@||pd2.test^$document";
+        let list = [
+            "[$path=/p]pd2.test#?#.list-proc:has-text(Ad)",
+            "pd2.test#%#window.__lst=1;",
+        ];
+        let c = own_nth(&env, 1, &list, rules).await;
+        let html = page(&env, &c, "pd2.test").await;
+        let h = format!("{html}\n{}", bundles_of(&env, &c, "pd2.test", &html).await);
+        assert!(!h.contains(".own-proc") && !h.contains(".list-proc"), "{h}");
+        assert!(
+            !h.contains("window.__own=1;") && !h.contains("window.__lst=1;"),
+            "{h}"
+        );
+    }
+);
+
+e2e_test!(
+    own_hls_xmlprune_permissions_and_referrerpolicy_apply,
+    rules = [],
+    |env| {
+        let pl = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nhttps://cdn.ow.test/c1.ts\n#EXTINF:4,\nhttps://ads.ow.test/ad1.ts\n#EXT-X-ENDLIST\n";
+        env.origin.route(
+            "/v.m3u8",
+            MockResponse::ok(pl).header("content-type", "application/vnd.apple.mpegurl"),
+        );
+        env.origin.route(
+            "/vast",
+            MockResponse::ok("<VAST><Ad sequence=\"1\"/><Ad sequence=\"2\"/></VAST>")
+                .header("content-type", "text/xml"),
+        );
+        env.origin.route("/p", MockResponse::html(DOC));
+        let c = own(
+            &env,
+            ".m3u8$hls=/ads\\.ow\\.test/\n/vast^$xmlprune=//Ad[@sequence='1']\n\
+             ||ow.test^$permissions=geolocation=()\n||ow.test^$referrerpolicy=origin",
+        )
+        .await;
+        let out = text_of(send(&env, &c, "ow.test", "/v.m3u8", "empty", &[], None).await).await;
+        assert!(!out.contains("ad1.ts") && out.contains("c1.ts"), "{out}");
+        let out = text_of(send(&env, &c, "ow.test", "/vast", "empty", &[], None).await).await;
+        assert!(
+            !out.contains("sequence=\"1\"") && out.contains("sequence=\"2\""),
+            "{out}"
+        );
+        let r = send(&env, &c, "ow.test", "/p", "document", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["permissions-policy"], "geolocation=()");
+        assert_eq!(r.headers()["referrer-policy"], "origin");
+        // The default profile has none of them.
+        let d = send(&env, &env.client(), "ow.test", "/p", "document", &[], None)
+            .await
+            .unwrap();
+        assert!(d.headers().get("permissions-policy").is_none());
+        assert!(d.headers().get("referrer-policy").is_none());
+    }
+);
+
+e2e_test!(
+    the_same_csp_policy_from_both_layers_is_one_header,
+    rules = [],
+    |env| {
+        env.origin.route("/p", MockResponse::html(PAGE));
+        let rule = "||cd.test^$csp=img-src 'none'";
+        let c = own_over(&env, &[rule], rule).await;
+        let r = send(&env, &c, "cd.test", "/p", "document", &[], None)
+            .await
+            .unwrap();
+        let n = csp_lines(&r)
+            .iter()
+            .filter(|l| l.contains("img-src 'none'"))
+            .count();
+        assert_eq!(n, 1, "{:?}", csp_lines(&r));
+    }
+);

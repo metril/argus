@@ -387,7 +387,8 @@ fn injections_are_the_lists_then_the_own_without_repeats() {
     };
     let (l, o) = ("a.test#%#console.log(1)", "a.test#%#console.log(2)");
     assert_eq!(inj(&[l], &[o]), 2);
-    assert_eq!(inj(&[l], &[l]), 1);
+    // (the proxy drops the repeat once it has applied a list-engine exception to the lists' copy)
+    assert_eq!(inj(&[l], &[l]), 2);
     // `@@$jsinject` of the own layer cancels the list's script; a list's never the own one.
     assert_eq!(inj(&[l], &["@@||a.test^$jsinject"]), 0);
     assert_eq!(inj(&["@@||a.test^$jsinject"], &[o]), 1);
@@ -477,4 +478,83 @@ fn an_empty_own_layer_changes_nothing() {
         },
     );
     assert_eq!(a, format!("{p:?}"));
+}
+
+const PROC_BASE: &str = "[$path=/]a.test#?#.list-p:has-text(Ad)";
+const PROC_OWN: &str = "[$path=/]a.test#?#.own-p:has-text(Ad)";
+
+fn injected(plan: &ResponsePlan<'_>) -> Vec<String> {
+    plan.injections.iter().map(|i| format!("{i:?}")).collect()
+}
+
+#[test]
+fn page_level_exceptions_reach_by_layer_in_both_directions() {
+    for exc in ["$elemhide", "$jsinject", "$document", "$content"] {
+        let rule = format!("@@||a.test^{exc}");
+        // The list's exception: its own rules go, the own ones stay, and the plan says which
+        // bits only the lists gave.
+        let (b, o) = (
+            build(&[PROC_BASE, "a.test#%#window.l=1;", &rule]),
+            build(&[PROC_OWN, "a.test#%#window.o=1;"]),
+        );
+        let p = doc(&b, &o, "https://a.test/");
+        let s = injected(&p).join(" ");
+        let procedural = !matches!(exc, "$jsinject" | "$content");
+        let scripts = !matches!(exc, "$elemhide" | "$content");
+        assert_eq!(p.disabled_own, 0, "{exc}");
+        assert!(p.disabled != 0, "{exc}");
+        assert!(s.contains("own-p"), "{exc}: {s}");
+        assert!(s.contains("o=1"), "{exc}: {s}");
+        assert_eq!(s.contains("list-p"), !procedural, "{exc}: {s}");
+        assert_eq!(s.contains("l=1"), !scripts, "{exc}: {s}");
+        // The own exception: both layers' rules of that kind go.
+        let (b, o) = (
+            build(&[PROC_BASE, "a.test#%#window.l=1;"]),
+            build(&[PROC_OWN, "a.test#%#window.o=1;", &rule]),
+        );
+        let p = doc(&b, &o, "https://a.test/");
+        let s = injected(&p).join(" ");
+        assert_eq!(p.disabled_own, p.disabled, "{exc}");
+        assert_eq!(s.contains("own-p"), !procedural, "{exc}: {s}");
+        assert_eq!(s.contains("list-p"), !procedural, "{exc}: {s}");
+        assert_eq!(s.contains("o=1"), !scripts, "{exc}: {s}");
+        assert_eq!(s.contains("l=1"), !scripts, "{exc}: {s}");
+    }
+}
+
+#[test]
+fn a_list_specifichide_leaves_the_own_procedural_rules() {
+    let (b, o) = (
+        build(&[PROC_BASE, "@@||a.test^$specifichide"]),
+        build(&[PROC_OWN]),
+    );
+    let s = injected(&doc(&b, &o, "https://a.test/")).join(" ");
+    assert!(s.contains("own-p") && !s.contains("list-p"), "{s}");
+    let (b, o) = (
+        build(&[PROC_BASE]),
+        build(&[PROC_OWN, "@@||a.test^$specifichide"]),
+    );
+    let s = injected(&doc(&b, &o, "https://a.test/")).join(" ");
+    assert!(!s.contains("own-p") && !s.contains("list-p"), "{s}");
+}
+
+#[test]
+fn injections_know_which_are_the_own_layers() {
+    let (l, o) = ("a.test#%#console.log(1)", "a.test#%#console.log(2)");
+    let (b, ow) = (build(&[l]), build(&[o]));
+    let p = doc(&b, &ow, "https://a.test/");
+    assert_eq!((p.injections.len(), p.injections_own), (2, 1));
+    // The same text in both layers is kept once per layer (the proxy drops the repeat).
+    let (b, ow) = (build(&[l]), build(&[l]));
+    let p = doc(&b, &ow, "https://a.test/");
+    assert_eq!((p.injections.len(), p.injections_own), (2, 1));
+    let (b, ow) = (build(&[l]), build(&[]));
+    let p = ExtLayers::for_responses(Some(&b), Some(&ow)).response_plan(
+        &RequestInfo::new("https://a.test/", "GET", ResourceType::Document),
+        &ResponseInfo {
+            status: 200,
+            headers: &HTML,
+        },
+    );
+    assert_eq!((p.injections.len(), p.injections_own), (1, 0));
 }
