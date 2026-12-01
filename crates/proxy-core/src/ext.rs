@@ -152,6 +152,10 @@ pub struct DecisionCtx<'a> {
     /// A `$genericblock` exception covers the page that issued the request (and how far it
     /// reaches): the index leaves its generic `Block` rules out.
     pub generic_block_off: Option<filter_engine::GenericOff>,
+    /// A page-level `$urlblock` / `$document` exception covers the page that issued the request:
+    /// the blocks, redirects, `$removeparam` and `$urltransform` rules it reaches do not apply,
+    /// `$important` ones included.
+    pub page_off: ext_rules::PageOff,
     /// The tab's top page, when the proxy resolved it (only needed while the index has `top=`
     /// rules); a navigation is its own top page.
     pub top: Option<&'a str>,
@@ -259,6 +263,7 @@ pub fn request_decision(
         cookie_drops,
         budget,
         generic_block_off,
+        page_off,
         top,
     } = ctx;
     if !idx.has_request_rules() {
@@ -287,6 +292,7 @@ pub fn request_decision(
     info.want_cookie_drops = cookie_drops;
     info.budget = budget;
     info.generic_block_off = generic_block_off;
+    info.page_off = page_off;
     info.top_url = if rtype == RequestType::Document {
         Some(&url)
     } else {
@@ -470,11 +476,17 @@ pub struct IpCheck {
     /// The network engine's `@@` exception matched the request (and whose): ext blocks it
     /// outranks are suppressed.
     pub exception: Excepted,
+    /// The reach of the page-level `$urlblock` / `$document` exception that covers the page that
+    /// made the request: it lifts `$ipaddress` blocks (not `$network` ones, which judge the
+    /// endpoint alone, whatever page asks).
+    pub page_off: ext_rules::PageOff,
 }
 
 impl IpCheck {
     /// Arm a check when a live `$ipaddress` rule can apply to this request at all; `None` (and
-    /// nothing allocated) otherwise.
+    /// nothing allocated) otherwise. `page_off` resolves the page-level exception of the page that
+    /// made the request; it is asked only when an `$ipaddress` rule can apply.
+    #[allow(clippy::too_many_arguments)]
     pub fn arm(
         gens: &ExtGens,
         url: &str,
@@ -482,6 +494,7 @@ impl IpCheck {
         source: &str,
         rtype: RequestType,
         exception: Excepted,
+        page_off: &dyn Fn() -> ext_rules::PageOff,
     ) -> Option<Self> {
         let idx = gens.layers();
         if !(idx.has_ip_rules() || idx.has_network_rules()) {
@@ -491,13 +504,19 @@ impl IpCheck {
         let mut info = RequestInfo::new(&u, method, resource_type(rtype));
         info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
         // `$network` rules judge the endpoint alone: any request can meet one.
-        (idx.has_network_rules() || idx.ip_candidate(&info)).then(|| Self {
+        let ip_candidate = idx.ip_candidate(&info);
+        (idx.has_network_rules() || ip_candidate).then(|| Self {
             gens: gens.clone(),
             url: url.to_string(),
             method: method.to_string(),
             source: source.to_string(),
             rtype,
             exception,
+            page_off: if ip_candidate && rtype != RequestType::Document {
+                page_off()
+            } else {
+                ext_rules::PageOff::No
+            },
         })
     }
 
@@ -520,6 +539,7 @@ impl IpCheck {
         let mut info = RequestInfo::new(&u, &self.method, resource_type(self.rtype));
         info.source_url = (self.rtype != RequestType::Document && !self.source.is_empty())
             .then_some(&*self.source);
+        info.page_off = self.page_off;
         idx.ip_decision(&info, ip, self.exception)
     }
 }
@@ -709,6 +729,7 @@ impl TransformSource for ExtTransformSource {
                 idx.rule(id)
                     .map_or_else(|| "$header".to_string(), |r| r.raw.clone())
             }),
+            block_own: plan.block.is_some_and(ExtLayers::is_own),
             csp_own: plan.csp_own,
             referrer_own: plan.referrer_own,
             ..Default::default()
@@ -1163,7 +1184,11 @@ mod enforce_tests {
             Default::default(),
         );
         let g = ExtGens::new(eng.generation(), None, false);
-        let arm = |u: &str, exc| IpCheck::arm(&g, u, "GET", "", RequestType::Script, exc);
+        let arm = |u: &str, exc| {
+            IpCheck::arm(&g, u, "GET", "", RequestType::Script, exc, &|| {
+                ext_rules::PageOff::No
+            })
+        };
         assert!(arm("https://b.example/y", Excepted::No).is_none());
         let c = arm("https://a.example/x", Excepted::No).unwrap();
         let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
@@ -1205,6 +1230,7 @@ mod enforce_tests {
                 "",
                 RequestType::Script,
                 exc,
+                &|| ext_rules::PageOff::No,
             )
             .and_then(|c| c.verdict(at("10.0.0.1:443")))
         };

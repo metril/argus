@@ -142,6 +142,7 @@ pub(crate) fn apply_overlay_from(
 }
 
 /// Does any of the profile's own indexes hold a `$genericblock` exception?
+#[cfg(test)]
 fn profile_has_genericblock(profile: &Profile) -> bool {
     let has = ext_rules::generation_has_genericblock;
     profile.engine.with_generation(has)
@@ -161,13 +162,200 @@ pub(crate) struct NetworkHit {
 /// Does the profile need the top page of requests: a `$genericblock` exception in any of its
 /// indexes, or a `top=` rule (uBO) in its engine's? Without either nothing is kept or looked up.
 fn profile_tracks_pages(profile: &Profile) -> bool {
-    let top = ext_rules::generation_has_top_rules;
-    profile_has_genericblock(profile)
-        || profile.engine.with_generation(top)
+    let needs = |g: &filter_engine::Generation| {
+        ext_rules::generation_has_genericblock(g)
+            || ext_rules::generation_has_top_rules(g)
+            || has_page_exceptions(g)
+    };
+    profile.engine.with_generation(needs)
         || profile
             .overlay
             .as_ref()
-            .is_some_and(|o| o.is_enabled() && o.with_generation(top))
+            .is_some_and(|o| o.is_enabled() && o.with_generation(needs))
+}
+
+/// Does the build hold a page-level exception (`@@...$urlblock` or `@@...$document`, in the
+/// extended-rule index or the engine)? Without one a block is never lifted by the page that made
+/// the request, and nothing about the page is looked up.
+fn has_page_exceptions(g: &filter_engine::Generation) -> bool {
+    ext_rules::generation_has_page_exceptions(g) || g.has_document_exceptions()
+}
+
+/// The exception that lifted a request's block: its rule text and the list it came from.
+struct PageHit {
+    rule: String,
+    list: Option<String>,
+}
+
+/// The page-level exceptions that cover the page a request was made from, one per layer.
+#[derive(Default)]
+struct PageExc {
+    /// The lists' (or custom rules') exception.
+    base: Option<PageHit>,
+    /// The profile's own.
+    own: Option<PageHit>,
+}
+
+impl PageExc {
+    /// How far the exceptions reach over the rules that act on the page's requests.
+    fn level(&self) -> ext_rules::PageOff {
+        if self.own.is_some() {
+            ext_rules::PageOff::Own
+        } else if self.base.is_some() {
+            ext_rules::PageOff::Base
+        } else {
+            ext_rules::PageOff::No
+        }
+    }
+
+    /// The exception that lifts what a rule of the own layer (`own_only`: nothing of the lists')
+    /// did: the profile's own lifts everything, a list's the lists' rules only.
+    fn lifting(&self, own_only: bool) -> Option<&PageHit> {
+        if own_only {
+            self.own.as_ref()
+        } else {
+            self.base.as_ref().or(self.own.as_ref())
+        }
+    }
+}
+
+/// Log a request a page-level exception let through: an allowed event naming the exception.
+fn log_page_lift(
+    rctx: &RequestCtx,
+    method: &str,
+    url: &str,
+    source: &str,
+    rtype: RequestType,
+    hit: &PageHit,
+) {
+    let profile = rctx.profile.load();
+    profile.engine.record_request(&filter_engine::EventRef {
+        action: filter_engine::EventAction::Allowed,
+        method,
+        url,
+        source_host: filter_engine::RequestMatcher::host_of(source),
+        request_type: rtype.as_str(),
+        rule: &hit.rule,
+        list_id: hit.list.as_deref(),
+        client: Some(profile.label.as_ref()),
+        status: None,
+        mode: event_mode(rctx),
+        error_kind: None,
+        cert_fp: None,
+        outcome: None,
+        session: rctx.ext,
+    });
+}
+
+/// The page-level exceptions covering the page of one request, resolved at most once. It borrows
+/// nothing from the request, so the URL stays free to be rewritten while it is kept.
+#[derive(Default)]
+struct PageLift {
+    exc: std::sync::OnceLock<PageExc>,
+}
+
+/// What resolves [`PageLift`] for a request of a device and its profile.
+#[derive(Clone, Copy)]
+struct PageCtx<'a> {
+    pages: &'a crate::pages::PageTracker,
+    dev: &'a str,
+    profile: &'a Profile,
+    lift: &'a PageLift,
+}
+
+impl<'a> PageCtx<'a> {
+    /// The page-level `$urlblock` / `$document` exceptions that cover the page that made the
+    /// request (`source`, its `Referer`) and the tab's top page, per layer: the extended-rule
+    /// indexes' (`layers`) and the engines' own. Looked up on first use only, and not at all for a
+    /// profile with no such exception: callers ask after something blocked or rewrote the
+    /// request.
+    fn exceptions(
+        &self,
+        layers: ext_rules::ExtLayers<'_>,
+        source: &str,
+        rtype: RequestType,
+    ) -> &'a PageExc {
+        let profile = self.profile;
+        self.lift.exc.get_or_init(|| {
+            let mut exc = PageExc::default();
+            let in_engine = profile
+                .engine
+                .with_generation(filter_engine::Generation::has_document_exceptions);
+            let overlay = profile.overlay.as_ref().filter(|o| o.is_enabled());
+            let own_engine = overlay.is_some_and(|o| {
+                o.with_generation(filter_engine::Generation::has_document_exceptions)
+            });
+            let hit_of = |id| {
+                layers.rule(id).map(|r| PageHit {
+                    rule: r.raw.clone(),
+                    list: (!r.list.is_empty()).then(|| r.list.clone()),
+                })
+            };
+            let engine_hit = |e: &SharedEngine, page: &str| {
+                e.document_exception(page)
+                    .0
+                    .map(|(rule, list)| PageHit { rule, list })
+            };
+            let gb = GbPage::lookup(self.pages, self.dev, profile, source, rtype);
+            let top = gb.url();
+            for (i, page) in [source, top].into_iter().enumerate() {
+                if page.is_empty() || (i == 1 && top == source) {
+                    continue;
+                }
+                let e = layers.page_exceptions(page);
+                if exc.base.is_none() {
+                    exc.base = e.base.and_then(hit_of);
+                }
+                if exc.own.is_none() {
+                    exc.own = e.own.and_then(hit_of);
+                }
+                if in_engine && exc.base.is_none() {
+                    exc.base = engine_hit(&profile.engine, page);
+                }
+                if own_engine && exc.own.is_none() {
+                    exc.own = overlay.and_then(|o| engine_hit(o, page));
+                }
+            }
+            exc
+        })
+    }
+}
+
+/// [`ext::request_decision`] with the page-level exceptions applied lazily: the request is judged
+/// without them first, and only a decision that blocks, redirects or rewrites it asks which
+/// exception covers the page it was made from (once per request, see [`GbPage::exceptions`]) and
+/// is judged again under it. The second answer comes with the exception that changed it.
+#[allow(clippy::too_many_arguments)]
+fn decide_lifted<'g>(
+    idx: ext_rules::ExtLayers<'_>,
+    url: &str,
+    method: &str,
+    source: &str,
+    rtype: RequestType,
+    headers: &HeaderMap,
+    ctx: ext::DecisionCtx<'_>,
+    pc: PageCtx<'g>,
+) -> (Option<ext_rules::RequestDecision>, Option<&'g PageHit>) {
+    let first = ext::request_decision(idx, url, method, source, rtype, headers, ctx);
+    let Some(d) = first.as_ref().filter(|_| rtype != RequestType::Document) else {
+        return (first, None);
+    };
+    if d.deciding().next().is_none() {
+        return (first, None);
+    }
+    let exc = pc.exceptions(idx, source, rtype);
+    let level = exc.level();
+    if level == ext_rules::PageOff::No {
+        return (first, None);
+    }
+    let own_only = d.deciding().all(ext_rules::ExtLayers::is_own);
+    let ctx = ext::DecisionCtx {
+        page_off: level,
+        ..ctx
+    };
+    let again = ext::request_decision(idx, url, method, source, rtype, headers, ctx);
+    let hit = (again != first).then(|| exc.lifting(own_only)).flatten();
+    (again, hit)
 }
 
 /// The page a request is judged by where the tab's top document matters: generic blocking rules
@@ -1069,11 +1257,31 @@ impl ProxyContext {
         let (v, own_engine) = apply_overlay_from(&profile, profile.engine.check_deferred_q(&q), &q);
         let gens = gens_of(&profile, profile.engine.generation(), own_engine);
         let idx = gens.layers();
-        let Some(r) = ext::pop_verdict(idx, chk.kind, &chk.target, &chk.opener, gens.excepted(&v))
-            .and_then(|id| idx.rule(id))
+        let Some((id, r)) =
+            ext::pop_verdict(idx, chk.kind, &chk.target, &chk.opener, gens.excepted(&v))
+                .and_then(|id| idx.rule(id).map(|r| (id, r)))
         else {
             return none;
         };
+        // A page-level `$urlblock` / `$document` exception of the page that opened the window
+        // (the opener, and the page a pop-under left) lifts the block: the lists' exception the
+        // lists' rule, the profile's own either's. (An engine-held `@@$document` ended the check
+        // above.)
+        let own_block = ext_rules::ExtLayers::is_own(id);
+        if [Some(chk.opener.as_str()), was]
+            .into_iter()
+            .flatten()
+            .any(|page| {
+                let e = idx.page_exceptions(page);
+                if own_block {
+                    e.own.is_some()
+                } else {
+                    !e.is_none()
+                }
+            })
+        {
+            return none;
+        }
         // A pop-under closes only when the extension had its click guard on the opener and the
         // opener did not navigate by the user's own hand.
         let close = chk.kind == ext::PopKind::Popup
@@ -1207,6 +1415,15 @@ impl ProxyContext {
         );
         let (mut verdict, replayed) =
             judge_on(&profile, &replay, source, rtype.as_str(), &gb).await;
+        let lift = PageLift::default();
+        let pc = PageCtx {
+            pages: &self.internal.pages,
+            dev: dev.as_deref().unwrap_or_default(),
+            profile: &profile,
+            lift: &lift,
+        };
+        // Whose block it is (the profile's own rules, or the lists'), for a page-level exception.
+        let mut block_own = verdict.blocked && replayed.own_verdict();
         // Extended `$cname` rules: an `@@...$cname` exception exempts the uncloaked request (even
         // from the network engine's own block); a `$cname` block rule judges the canonical name.
         if let Some(g) = gens {
@@ -1220,13 +1437,28 @@ impl ProxyContext {
                     return None;
                 }
             }
-            if let (false, Some(r)) = (verdict.blocked, cd.block.and_then(|id| idx.rule(id))) {
+            if let (false, Some((id, r))) = (
+                verdict.blocked,
+                cd.block.and_then(|id| idx.rule(id).map(|r| (id, r))),
+            ) {
                 verdict = filter_engine::MatchResult::blocked(r.raw.clone());
                 verdict.list_id = (!r.list.is_empty()).then(|| r.list.clone());
+                block_own = ext_rules::ExtLayers::is_own(id);
             }
         }
         if !verdict.blocked {
             return None;
+        }
+        // A page-level `$urlblock` / `$document` exception on the page that made the request
+        // lifts the canonical name's block too.
+        if rtype != RequestType::Document {
+            if let Some(hit) = pc
+                .exceptions(replayed.layers(), source, rtype)
+                .lifting(block_own)
+            {
+                log_page_lift(rctx, method.as_str(), url, source, rtype, hit);
+                return None;
+            }
         }
         debug!("Blocked {url} ({}) by CNAME {cn}", rtype.as_str());
         let block_mode = self.block_response();
@@ -1923,7 +2155,26 @@ impl ProxyContext {
             source_url,
             RequestType::Websocket,
         );
-        let (v, generation) = judge_on(&profile, url, source_url, resource_type, &gb).await;
+        let (mut v, generation) = judge_on(&profile, url, source_url, resource_type, &gb).await;
+        let lift = PageLift::default();
+        let pc = PageCtx {
+            pages: &self.internal.pages,
+            dev: dev.as_deref().unwrap_or_default(),
+            profile: &profile,
+            lift: &lift,
+        };
+        // A page-level `$urlblock` / `$document` exception on the page that opens the socket lifts
+        // an engine block, as for any other request.
+        if v.blocked {
+            if let Some(hit) = pc
+                .exceptions(generation.layers(), source_url, RequestType::Websocket)
+                .lifting(generation.own_verdict())
+            {
+                log_page_lift(rctx, "GET", url, source_url, RequestType::Websocket, hit);
+                v = filter_engine::MatchResult::allowed_by_exception(hit.rule.clone());
+                v.list_id = hit.list.clone();
+            }
+        }
         let excepted = generation.excepted(&v);
         let outcome = Some(log_outcome(self.block_response(), RequestType::Websocket));
         let blocked = profile
@@ -1947,7 +2198,7 @@ impl ProxyContext {
             Some(generation.layers())
                 .filter(|i| i.has_request_rules())
                 .and_then(|idx| {
-                    ext::request_decision(
+                    let (d, lifted_by) = decide_lifted(
                         idx,
                         url,
                         "GET",
@@ -1960,7 +2211,12 @@ impl ProxyContext {
                             generic_block_off: gb.level(&profile),
                             ..Default::default()
                         },
-                    )
+                        pc,
+                    );
+                    if let Some(hit) = lifted_by {
+                        log_page_lift(rctx, "GET", url, source_url, RequestType::Websocket, hit);
+                    }
+                    d
                 })
                 .and_then(|d| d.block)
         };
@@ -1993,6 +2249,10 @@ impl ProxyContext {
                     source_url,
                     RequestType::Websocket,
                     excepted,
+                    &|| {
+                        pc.exceptions(generation.layers(), source_url, RequestType::Websocket)
+                            .level()
+                    },
                 )
             })
             .flatten()
@@ -2620,6 +2880,13 @@ impl ProxyContext {
                     }
                 }
                 let gb = GbPage::of(&self.internal.pages, &dev, &profile, &url, source, rtype);
+                let lift = PageLift::default();
+                let pc = PageCtx {
+                    pages: &self.internal.pages,
+                    dev: &dev,
+                    profile: &profile,
+                    lift: &lift,
+                };
                 let (mut verdict, gen_) =
                     judge_on(&profile, &url, source, rtype.as_str(), &gb).await;
                 if gen_.layers().has_top_rules() {
@@ -2630,6 +2897,22 @@ impl ProxyContext {
                     let (sv, _) =
                         judge_on(&profile, &url, source, RequestType::Script.as_str(), &gb).await;
                     verdict = verdict.with_sibling_stub(&url, &sv);
+                }
+                // A page-level `$urlblock` / `$document` exception on the page that made the
+                // request lifts what the engine decided against it: a block (an `$important` one
+                // too), a redirect, a `$removeparam` rewrite. Asked only for such a verdict.
+                if rtype != RequestType::Document
+                    && (verdict.blocked || verdict.rewritten_url.is_some())
+                {
+                    if let Some(hit) = pc
+                        .exceptions(gen_.layers(), source, rtype)
+                        .lifting(gen_.own_verdict())
+                    {
+                        log_page_lift(rctx, method.as_str(), &url, source, rtype, hit);
+                        verdict =
+                            filter_engine::MatchResult::allowed_by_exception(hit.rule.clone());
+                        verdict.list_id = hit.list.clone();
+                    }
                 }
                 let is_nav_get =
                     rtype == RequestType::Document && (method == hyper::Method::GET || is_head);
@@ -2796,7 +3079,7 @@ impl ProxyContext {
                 // Extended rules run after the engine verdict (see `crate::ext` for precedence).
                 if let Some(idx) = ext_idx {
                     let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
-                    let decision = ext::request_decision(
+                    let (decision, lifted_by) = decide_lifted(
                         idx,
                         &url,
                         method.as_str(),
@@ -2816,8 +3099,13 @@ impl ProxyContext {
                             } else {
                                 None
                             },
+                            ..Default::default()
                         },
+                        pc,
                     );
+                    if let Some(hit) = lifted_by {
+                        log_page_lift(rctx, method.as_str(), &url, source, rtype, hit);
+                    }
                     // `$urlskip`: a navigation goes to the URL the rule extracts, unless it is
                     // blocked and the rule lacks `-blocked`.
                     if skip_nav && idx.has_urlskip_rules() {
@@ -2968,13 +3256,15 @@ impl ProxyContext {
                     }
                 }
                 if let Some(g) = &generation {
+                    let src = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
                     ip_check = ext::IpCheck::arm(
                         g,
                         &url,
                         method.as_str(),
-                        source_url_hinted(&headers, &url, rtype, page_hint.as_deref()),
+                        src,
                         rtype,
                         engine_exc,
+                        &|| pc.exceptions(g.layers(), src, rtype).level(),
                     )
                     // Behind an upstream proxy the connected address is the proxy's: the connect
                     // gate itself skips such connections (`UpstreamRequest::ip_gate`).
@@ -3699,10 +3989,32 @@ impl ProxyContext {
             }
         }
         if let Some(rule) = transforms.block.take() {
-            // A `$header` rule matched the response: answer with the block response instead.
-            debug!("Blocked {} by response rule {}", url, rule);
-            let v = filter_engine::MatchResult::blocked(rule);
-            return block_outcome(self.block_response(), rtype, &v, &url).into_result();
+            // A page-level `$urlblock` / `$document` exception on the page that made the request
+            // lifts a `$header` block of its response too (asked only for a response a rule
+            // blocks).
+            let lifted = rtype != RequestType::Document && {
+                let prof = rctx.profile.load();
+                let src = src_of(&orig_referer, &headers, &url, rtype, page_hint.as_deref());
+                let lift = PageLift::default();
+                let pc = PageCtx {
+                    pages: &self.internal.pages,
+                    dev: &dev,
+                    profile: &prof,
+                    lift: &lift,
+                };
+                generation.as_ref().is_some_and(|g| {
+                    pc.exceptions(g.layers(), src, rtype)
+                        .lifting(transforms.block_own)
+                        .map(|hit| log_page_lift(rctx, method.as_str(), &url, src, rtype, hit))
+                        .is_some()
+                })
+            };
+            if !lifted {
+                // A `$header` rule matched the response: answer with the block response instead.
+                debug!("Blocked {} by response rule {}", url, rule);
+                let v = filter_engine::MatchResult::blocked(rule);
+                return block_outcome(self.block_response(), rtype, &v, &url).into_result();
+            }
         }
         // Cookie provenance: names and attributes of every `Set-Cookie`, never values; only for
         // a connection bound to an extension session and only while the setting is on.
@@ -5974,5 +6286,276 @@ mod genericblock_tests {
             RequestType::Subdocument,
         );
         assert!(pages.top_of("d", "https://frame.test/").is_none());
+    }
+}
+
+#[cfg(test)]
+mod page_exception_tests {
+    use super::{decide_lifted, judge_on, profile_tracks_pages, GbPage, PageCtx, PageLift};
+    use crate::pages::PageTracker;
+    use crate::request_ctx::Profile;
+    use crate::request_type::RequestType;
+    use ext_rules::{ExtIndex, PageOff};
+    use filter_engine::{build_set, ListFormat, ListInput, SharedEngine};
+    use std::sync::Arc;
+
+    /// An engine with the lists' rules and the extended-rule index (as the list service installs
+    /// it).
+    fn engine(rules: &str) -> Arc<SharedEngine> {
+        let e = Arc::new(SharedEngine::new());
+        let built = build_set(&[ListInput {
+            id: "l".into(),
+            content: rules.into(),
+            format: ListFormat::Abp,
+            ..Default::default()
+        }]);
+        let idx = Arc::new(ExtIndex::build(&built.ext));
+        let live = filter_engine::build_engine(&built.blob, &e.resources());
+        e.install_set_full(
+            Arc::new(built.blob),
+            Arc::new(built.specific),
+            live,
+            Some(idx),
+            Arc::new(built.ext),
+            Arc::new(built.ip),
+            Arc::new(built.domains),
+            Arc::new(built.origins),
+        );
+        e
+    }
+
+    fn overlay(rules: &str) -> Arc<SharedEngine> {
+        let ov = filter_engine::overlay_from_rules(rules).unwrap().unwrap();
+        crate::ext::index_overlay(&ov);
+        ov
+    }
+
+    /// The reach of the exceptions that cover a request made by `source` (a script of `a.test`).
+    fn level(p: &Profile, pages: &PageTracker, source: &str) -> PageOff {
+        let lift = PageLift::default();
+        let pc = PageCtx {
+            pages,
+            dev: "d",
+            profile: p,
+            lift: &lift,
+        };
+        let g = crate::ext::ExtGens::new(
+            p.engine.generation(),
+            p.overlay
+                .as_ref()
+                .filter(|o| o.is_enabled())
+                .map(|o| o.generation()),
+            false,
+        );
+        pc.exceptions(g.layers(), source, RequestType::Script)
+            .level()
+    }
+
+    #[test]
+    fn an_extended_urlblock_exception_covers_the_page_that_made_the_request() {
+        let p = Profile::new(0, 0, engine("||a.test^\n@@||page.example^$urlblock\n"));
+        let pages = PageTracker::default();
+        assert!(profile_tracks_pages(&p));
+        assert_eq!(level(&p, &pages, "https://page.example/x"), PageOff::Base);
+        assert_eq!(level(&p, &pages, "https://other.example/"), PageOff::No);
+        assert_eq!(level(&p, &pages, ""), PageOff::No);
+    }
+
+    /// An engine-held `@@...$document` (adblock-rust takes it as a request type only, the
+    /// extended index never sees it) covers the page too, and names itself and its list.
+    #[test]
+    fn an_engine_document_exception_covers_the_page_and_names_itself() {
+        let p = Profile::new(0, 0, engine("||a.test^\n@@||page.example^$document\n"));
+        let pages = PageTracker::default();
+        assert!(p.engine.with_generation(|g| g.has_document_exceptions()));
+        assert!(profile_tracks_pages(&p));
+        assert_eq!(level(&p, &pages, "https://page.example/"), PageOff::Base);
+        assert_eq!(level(&p, &pages, "https://other.example/"), PageOff::No);
+        let lift = PageLift::default();
+        let pc = PageCtx {
+            pages: &pages,
+            dev: "d",
+            profile: &p,
+            lift: &lift,
+        };
+        let g = crate::ext::ExtGens::new(p.engine.generation(), None, false);
+        let exc = pc.exceptions(g.layers(), "https://page.example/", RequestType::Script);
+        let hit = exc.lifting(false).expect("base exception");
+        assert_eq!(hit.rule, "@@||page.example^$document");
+        assert_eq!(hit.list.as_deref(), Some("l"));
+        assert!(
+            exc.lifting(true).is_none(),
+            "a list's never lifts an own rule"
+        );
+    }
+
+    #[test]
+    fn the_own_layers_exception_is_own_and_lifts_what_the_lists_cannot() {
+        // Engine-held own `@@$document`, and an extended own `@@$urlblock`.
+        for own in ["@@||page.example^$document", "@@||page.example^$urlblock"] {
+            let p =
+                Profile::new(0, 0, engine("||a.test^\n")).with(|p| p.overlay = Some(overlay(own)));
+            let pages = PageTracker::default();
+            assert!(profile_tracks_pages(&p), "{own}");
+            assert_eq!(
+                level(&p, &pages, "https://page.example/"),
+                PageOff::Own,
+                "{own}"
+            );
+            assert_eq!(
+                level(&p, &pages, "https://other.example/"),
+                PageOff::No,
+                "{own}"
+            );
+        }
+    }
+
+    /// A frame's request is judged by the tab's top page: the frame's own site has no exception,
+    /// the page that framed it does.
+    #[test]
+    fn a_frames_request_is_covered_by_its_top_page_when_it_is_known() {
+        for rules in [
+            "||a.test^\n@@||page.example^$urlblock\n",
+            "||a.test^\n@@||page.example^$document\n",
+        ] {
+            let p = Profile::new(0, 0, engine(rules));
+            let pages = PageTracker::default();
+            assert_eq!(
+                level(&p, &pages, "https://frame.test/"),
+                PageOff::No,
+                "{rules}"
+            );
+            // The covered page frames frame.test (tracked because the profile has page
+            // exceptions), and the frame frames deep.test.
+            for (frame, parent) in [
+                ("https://frame.test/f.html", "https://page.example/"),
+                ("https://deep.test/", "https://frame.test/f.html"),
+            ] {
+                let _ = GbPage::of(&pages, "d", &p, frame, parent, RequestType::Subdocument);
+            }
+            assert_eq!(
+                level(&p, &pages, "https://frame.test/"),
+                PageOff::Base,
+                "{rules}"
+            );
+            assert_eq!(
+                level(&p, &pages, "https://deep.test/"),
+                PageOff::Base,
+                "{rules}"
+            );
+            // Another page framing it is not covered.
+            let _ = GbPage::of(
+                &pages,
+                "d",
+                &p,
+                "https://frame.test/f.html",
+                "https://other.example/",
+                RequestType::Subdocument,
+            );
+            assert_eq!(
+                level(&p, &pages, "https://frame.test/"),
+                PageOff::No,
+                "{rules}"
+            );
+        }
+    }
+
+    /// Nothing is kept or looked up for a profile with no such exception, and the exception
+    /// is resolved once however many callers ask.
+    #[test]
+    fn nothing_is_tracked_without_a_page_exception_and_the_lookup_is_made_once() {
+        let p = Profile::new(0, 0, engine("||a.test^\n@@||b.test^\n@@||c.test^$script\n"));
+        let pages = PageTracker::default();
+        assert!(!profile_tracks_pages(&p));
+        let _ = GbPage::of(
+            &pages,
+            "d",
+            &p,
+            "https://frame.test/f.html",
+            "https://page.example/",
+            RequestType::Subdocument,
+        );
+        assert!(pages.top_of("d", "https://frame.test/").is_none());
+        assert_eq!(level(&p, &pages, "https://b.test/"), PageOff::No);
+
+        let p = Profile::new(0, 0, engine("||a.test^\n@@||page.example^$urlblock\n"));
+        let lift = PageLift::default();
+        let pc = PageCtx {
+            pages: &pages,
+            dev: "d",
+            profile: &p,
+            lift: &lift,
+        };
+        let g = crate::ext::ExtGens::new(p.engine.generation(), None, false);
+        let first = pc.exceptions(g.layers(), "https://page.example/", RequestType::Script);
+        // A later ask (another source) gets the memo, whatever it passes.
+        let again = pc.exceptions(g.layers(), "https://other.example/", RequestType::Script);
+        assert!(std::ptr::eq(first, again));
+        assert_eq!(again.level(), PageOff::Base);
+    }
+
+    /// `decide_lifted`: an extended block is judged again under the page's exception only when it
+    /// would act, and the exception that changed the answer comes back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_extended_block_is_lifted_by_the_page_exception_and_by_no_other() {
+        let url = "https://x.test/a?z=1";
+        let p = Profile::new(
+            0,
+            0,
+            engine("||x.test^$denyallow=cdn.test\n@@||page.example^$urlblock\n"),
+        );
+        let pages = PageTracker::default();
+        let headers = hyper::HeaderMap::new();
+        for (source, lifted) in [
+            ("https://page.example/", true),
+            ("https://other.example/", false),
+        ] {
+            let gb = GbPage::of(&pages, "d", &p, url, source, RequestType::Script);
+            let (v, g) = judge_on(&p, url, source, "script", &gb).await;
+            assert!(!v.blocked, "{v:?}");
+            let lift = PageLift::default();
+            let pc = PageCtx {
+                pages: &pages,
+                dev: "d",
+                profile: &p,
+                lift: &lift,
+            };
+            let (d, by) = decide_lifted(
+                g.layers(),
+                url,
+                "GET",
+                source,
+                RequestType::Script,
+                &headers,
+                crate::ext::DecisionCtx::default(),
+                pc,
+            );
+            assert_eq!(d.is_some_and(|d| d.block.is_some()), !lifted, "{source}");
+            assert_eq!(
+                by.map(|h| h.rule.as_str()),
+                lifted.then_some("@@||page.example^$urlblock")
+            );
+        }
+        // A navigation is its own page: no page-level lift is asked for it.
+        let gb = GbPage::of(&pages, "d", &p, url, url, RequestType::Document);
+        let (_, g) = judge_on(&p, url, url, "document", &gb).await;
+        let lift = PageLift::default();
+        let pc = PageCtx {
+            pages: &pages,
+            dev: "d",
+            profile: &p,
+            lift: &lift,
+        };
+        let (d, by) = decide_lifted(
+            g.layers(),
+            url,
+            "GET",
+            url,
+            RequestType::Document,
+            &headers,
+            crate::ext::DecisionCtx::default(),
+            pc,
+        );
+        assert!(by.is_none(), "{d:?}");
     }
 }

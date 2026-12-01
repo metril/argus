@@ -144,6 +144,9 @@ pub struct ResponseTransforms {
     pub disabled_own: u32,
     /// Replace the response with the block response (a `$header` rule matched).
     pub block: Option<String>,
+    /// The `$header` rule behind `block` is one of the profile's own: a list's page-level
+    /// exception does not lift it.
+    pub block_own: bool,
     /// JavaScript from trusted rules (`#%#`, scriptlets, snippets), run before page scripts.
     pub scripts: Vec<String>,
     /// Scriptlet calls (name, arguments) to resolve against the resource library: uBO code when

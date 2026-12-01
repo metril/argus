@@ -53,6 +53,60 @@ impl ResourceType {
     }
 }
 
+/// How far a page-level `@@...$urlblock` / `@@...$document` exception reaches over the rules that
+/// act on the requests the page makes (see [`crate::ExtIndex::page_exceptions`]). The lists'
+/// exception lifts the lists' rules only; the profile's own exception lifts both layers'.
+/// `$important` rules do not outrank it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum PageOff {
+    /// No page-level exception covers the page.
+    #[default]
+    No,
+    /// The lists' (or custom rules') exception: lifts the lists' rules.
+    Base,
+    /// The profile's own exception: lifts the lists' rules and its own.
+    Own,
+}
+
+impl PageOff {
+    /// Does an exception of this reach lift a rule of `layer` (0 the lists', 1 the own layer)?
+    #[inline]
+    pub fn suppresses(self, layer: u8) -> bool {
+        match self {
+            PageOff::No => false,
+            PageOff::Base => layer == 0,
+            PageOff::Own => true,
+        }
+    }
+}
+
+/// The page-level exceptions that cover one page, per layer (ids as the view that found them
+/// resolves them, see [`crate::ExtLayers::rule`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PageExceptions {
+    /// An exception of the lists' layer.
+    pub base: Option<RuleId>,
+    /// An exception of the profile's own layer.
+    pub own: Option<RuleId>,
+}
+
+impl PageExceptions {
+    pub fn is_none(&self) -> bool {
+        self.base.is_none() && self.own.is_none()
+    }
+
+    /// The reach of these exceptions.
+    pub fn level(&self) -> PageOff {
+        if self.own.is_some() {
+            PageOff::Own
+        } else if self.base.is_some() {
+            PageOff::Base
+        } else {
+            PageOff::No
+        }
+    }
+}
+
 /// What the proxy knows about a request.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestInfo<'a> {
@@ -91,6 +145,10 @@ pub struct RequestInfo<'a> {
     /// [`crate::ExtIndex::genericblock`], which gives the reach): generic blocking rules do not
     /// apply; generic `$important` ones too at [`filter_engine::GenericOff::Important`].
     pub generic_block_off: Option<filter_engine::GenericOff>,
+    /// A page-level `$urlblock` / `$document` exception covers the page that issued the request
+    /// (see [`crate::ExtLayers::page_exceptions`]): the blocks, redirects, `$removeparam` and
+    /// `$urltransform` rules it reaches do not apply, `$important` ones included.
+    pub page_off: PageOff,
     /// The allowance of backtracking-regex and lazy-compile work to spend. Every evaluation of one
     /// request that is handed the same [`crate::SharedBudget`] draws on one time and attempt
     /// bound, not one each; `None`: this evaluation gets its own.
@@ -112,6 +170,7 @@ impl<'a> RequestInfo<'a> {
             headers: &[],
             want_cookie_drops: false,
             generic_block_off: None,
+            page_off: PageOff::No,
             budget: None,
         }
     }
@@ -175,6 +234,16 @@ impl RequestDecision {
             && self.header_edits.is_empty()
             && self.redirect.is_none()
             && self.redirect_rule.is_none()
+    }
+
+    /// The rules that decided to block, redirect or rewrite the request (what a page-level
+    /// exception lifts, see [`PageOff`]).
+    pub fn deciding(&self) -> impl Iterator<Item = RuleId> + '_ {
+        self.block
+            .into_iter()
+            .chain(self.redirect.iter().map(|(_, id)| *id))
+            .chain(self.cleaned_url.iter().map(|(_, id)| *id))
+            .chain(self.rewrite_url.iter().map(|(_, id)| *id))
     }
 }
 

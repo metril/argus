@@ -19,6 +19,8 @@ pub struct RuleOrigins {
     overlap: Vec<String>,
     /// Hosts the user's own rules switch Argus off for (see [`site_off_host`]), sorted.
     site_off: Vec<String>,
+    /// The build's `@@...$document` exception rules (see [`Self::document_exceptions`]), sorted.
+    document_exceptions: Vec<String>,
 }
 
 /// List ids whose text is the user's own: the custom rules and a profile's overlay.
@@ -94,9 +96,14 @@ impl RuleOrigins {
     pub fn build<'a>(ids: Vec<String>, rules: impl Iterator<Item = (usize, &'a str)>) -> Self {
         let mut generic: std::collections::HashSet<&'a str> = Default::default();
         let mut scoped: Vec<(&'a str, &'a str)> = Vec::new();
+        let mut document_exceptions: Vec<String> = Vec::new();
         let mut v: Vec<(u64, u16)> = rules
             .filter(|(l, _)| *l <= u16::MAX as usize)
             .map(|(l, r)| {
+                let t = r.trim();
+                if t.starts_with("@@") && crate::shared::rule_has_document_option(t) {
+                    document_exceptions.push(t.to_string());
+                }
                 if let Some((at, sel)) = cosmetic_parts(r.trim()) {
                     // adblock-rust keeps a generic selector that starts with `.` or `#` apart (the
                     // page asks for it by class or id, `hidden_class_id_selectors`) and a generic
@@ -119,6 +126,8 @@ impl RuleOrigins {
             .collect();
         overlap.sort_unstable();
         overlap.dedup();
+        document_exceptions.sort_unstable();
+        document_exceptions.dedup();
         // First list wins on a (cross-list duplicate) hash, as the build's own dedupe does.
         v.sort_by_key(|(k, _)| *k);
         v.dedup_by_key(|(k, _)| *k);
@@ -128,7 +137,21 @@ impl RuleOrigins {
             lists: v.iter().map(|(_, l)| *l).collect(),
             overlap,
             site_off: Vec::new(),
+            document_exceptions,
         }
+    }
+
+    /// Does the build hold an `@@...$document` exception (the option itself, as
+    /// [`crate::shared::rule_has_document_option`] reads it)? Without one no page needs the
+    /// engine asked whether it is excepted.
+    pub fn has_document_exceptions(&self) -> bool {
+        !self.document_exceptions.is_empty()
+    }
+
+    /// The build's `@@...$document` exception rules as written (what the page-level lookup builds
+    /// its small engine from, so an `$important` rule of the lists cannot hide them).
+    pub fn document_exceptions(&self) -> &[String] {
+        &self.document_exceptions
     }
 
     /// Record the hosts the user's own rules switch Argus off for (from every user-source list's
@@ -202,7 +225,7 @@ impl RuleOrigins {
     }
 
     /// Serialized form: `n_ids u32 | (len u32, bytes)* | n u64 | keys u64* | lists u16* |
-    /// n_overlap u32 | (len u32, bytes)*`.
+    /// n_overlap u32 | (len u32, bytes)* | n_site_off u32 | (len u32, bytes)* | n_doc u32 | (len u32, bytes)*`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut o = Vec::with_capacity(16 + self.keys.len() * 10);
         o.extend_from_slice(&(self.ids.len() as u32).to_le_bytes());
@@ -224,6 +247,11 @@ impl RuleOrigins {
         }
         o.extend_from_slice(&(self.site_off.len() as u32).to_le_bytes());
         for r in &self.site_off {
+            o.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            o.extend_from_slice(r.as_bytes());
+        }
+        o.extend_from_slice(&(self.document_exceptions.len() as u32).to_le_bytes());
+        for r in &self.document_exceptions {
             o.extend_from_slice(&(r.len() as u32).to_le_bytes());
             o.extend_from_slice(r.as_bytes());
         }
@@ -276,6 +304,14 @@ impl RuleOrigins {
                 String::from_utf8(take(&mut b, n)?.to_vec()).map_err(|_| "bad site-off host")?,
             );
         }
+        let n_doc = u32::from_le_bytes(take(&mut b, 4)?.try_into().unwrap()) as usize;
+        let mut document_exceptions = Vec::new();
+        for _ in 0..n_doc {
+            let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().unwrap()) as usize;
+            document_exceptions.push(
+                String::from_utf8(take(&mut b, n)?.to_vec()).map_err(|_| "bad document rule")?,
+            );
+        }
         if !b.is_empty() {
             return Err("bad rule origins length".into());
         }
@@ -288,6 +324,7 @@ impl RuleOrigins {
             lists,
             overlap,
             site_off,
+            document_exceptions,
         })
     }
 }
@@ -339,6 +376,24 @@ mod tests {
         assert!(o.site_is_off("a.test") && o.site_is_off("x.a.test") && o.site_is_off("b.test"));
         assert!(!o.site_is_off("c.test") && !o.site_is_off("ba.test") && !o.site_is_off("test"));
         assert_eq!(RuleOrigins::from_bytes(&o.to_bytes()).unwrap(), o);
+    }
+
+    #[test]
+    fn a_document_exception_is_noted_and_survives_the_round_trip() {
+        let build = |rules: &[&str]| {
+            RuleOrigins::build(vec!["l".into()], rules.iter().map(|r| (0usize, *r)))
+        };
+        assert!(build(&["||a.test^", "@@||b.test^$document"]).has_document_exceptions());
+        assert!(build(&["@@||b.test^$doc,domain=c.test"]).has_document_exceptions());
+        assert!(
+            !build(&["||a.test^$document", "@@||b.test^", "@@||b.test^$script"])
+                .has_document_exceptions()
+        );
+        let o = build(&["@@||b.test^$document", "@@||b.test^$document"]);
+        assert_eq!(o.document_exceptions(), ["@@||b.test^$document"]);
+        let back = RuleOrigins::from_bytes(&o.to_bytes()).unwrap();
+        assert!(back.has_document_exceptions());
+        assert_eq!(back, o);
     }
 
     #[test]

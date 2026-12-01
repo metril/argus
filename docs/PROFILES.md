@@ -19,7 +19,11 @@ mapping uses the built-in `default` profile.
   engines for that page), and so do `$csp`, `$inline-script` / `$inline-font` and
   `$referrerpolicy` rules and their exceptions: they are judged together with the lists' (an
   own exception cancels a list's policy, a list's never cancels an own one, `@@$document` /
-  `@@$urlblock` work across them, the profile's own `$referrerpolicy` wins). Every extended rule is applied from
+  `@@$urlblock` work across them, the profile's own `$referrerpolicy` wins). `@@$urlblock` and
+  `@@$document` also lift the blocking of the requests the covered page makes: an own exception
+  lifts the lists' rules and the own ones, a list's exception the lists' only, so a list never
+  switches off an own block (`$important` rules do not outrank the exception; `$network` rules and
+  the per-site switches stay). Every extended rule is applied from
   the overlay too, as it is from a list (see "Rule limits").
 - **Userscripts and script policy**: stored under the profile's storage namespace (installed
   scripts, GM values and cookies, site and source rules, temporary grants, panel settings and PIN).

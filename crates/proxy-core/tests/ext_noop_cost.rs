@@ -165,7 +165,10 @@ fn ext_noop_cost() {
                     );
                 }
                 sink += usize::from(
-                    ext::IpCheck::arm(&gens, u, "GET", s, *t, ext_rules::Excepted::No).is_some(),
+                    ext::IpCheck::arm(&gens, u, "GET", s, *t, ext_rules::Excepted::No, &|| {
+                        ext_rules::PageOff::No
+                    })
+                    .is_some(),
                 );
             }
         }

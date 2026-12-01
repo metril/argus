@@ -814,6 +814,17 @@ impl ParsedRule {
             && matches!(self.action, Action::Disable { .. })
     }
 
+    /// Is this a page-level blocking exception (`@@...$urlblock`, or `@@...$document`, which
+    /// includes it)? Such an exception switches off the blocking rules for the requests the page
+    /// makes (and `$csp`): the only exceptions whose scope holds both the block and the `$csp`
+    /// bits (a plain `@@` exception covers the block alone, `@@$csp` the policy alone).
+    pub fn is_page_exception(&self) -> bool {
+        const BOTH: u32 = target::BLOCK | target::CSP;
+        self.exception
+            && self.value.is_empty()
+            && matches!(&self.action, Action::Disable { mask } if mask & BOTH == BOTH)
+    }
+
     /// A `$csp`, `$inline-*` or `$referrerpolicy` rule, or an exception of one (also
     /// `@@$urlblock`, which switches the `$csp` rules off).
     pub fn is_header_policy(&self) -> bool {

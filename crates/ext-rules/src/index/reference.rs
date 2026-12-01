@@ -163,6 +163,24 @@ impl ExtIndex {
             })
             .max()
     }
+    /// The page-level `$urlblock` / `$document` exceptions covering the page at `url` (linear
+    /// scan twin of [`ExtIndex::page_exceptions`]; one layer, so only `base`).
+    pub(super) fn ref_page_exceptions(&self, rf: &RefIdx, url: &str) -> PageExceptions {
+        let mut out = PageExceptions::default();
+        let info = RequestInfo::new(url, "GET", ResourceType::Document);
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(&info, &own) else {
+            return out;
+        };
+        out.base = self.ref_net_ids(rf, &rf.resp, &ctx).into_iter().find(|&i| {
+            let r = &self.rules[i as usize];
+            r.exception
+                && r.value.is_empty()
+                && matches!(&r.action, Action::Disable { mask }
+                    if mask & (target::BLOCK | target::CSP) == target::BLOCK | target::CSP)
+        });
+        out
+    }
     pub(super) fn ref_net_ids(&self, rf: &RefIdx, idx: &OldNet, ctx: &Ctx<'_>) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if idx.len == 0 {
@@ -286,7 +304,7 @@ impl ExtIndex {
         let rp: Vec<(u32, &crate::RemoveParam)> = live
             .iter()
             .filter_map(|&id| match &self.rules[id as usize].action {
-                Action::RemoveParam(s) => Some((id, s)),
+                Action::RemoveParam(s) if req.page_off == PageOff::No => Some((id, s)),
                 _ => None,
             })
             .collect();
@@ -302,6 +320,17 @@ impl ExtIndex {
         let mut cookies: Vec<&CookieSpec> = Vec::new();
         let mut cookie_ids: Vec<u32> = Vec::new();
         for id in live {
+            // A page-level `$urlblock` / `$document` exception lifts blocks, redirects and
+            // URL rewrites (one layer: whatever its reach, it covers this layer's rules).
+            if req.page_off != PageOff::No
+                && match &self.rules[id as usize].action {
+                    Action::Block | Action::Redirect { .. } | Action::UrlTransform(_) => true,
+                    Action::Header(h) => h.request,
+                    _ => false,
+                }
+            {
+                continue;
+            }
             // A generic blocking rule (see `is_generic_block`) is left out on a `$genericblock` page.
             let r = &self.rules[id as usize];
             if req.generic_block_off.is_some()
@@ -441,7 +470,9 @@ impl ExtIndex {
             .into_iter()
             .find(|&i| {
                 let r = &self.rules[i as usize];
-                matches!(r.action, Action::Block) && r.net.as_ref().is_some_and(|n| n.ip.is_some())
+                matches!(r.action, Action::Block)
+                    && r.net.as_ref().is_some_and(|n| n.ip.is_some())
+                    && req.page_off == PageOff::No
             })
     }
 
