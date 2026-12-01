@@ -19,14 +19,14 @@ function setup() {
 describe('snapshots', () => {
   it('saves, lists newest first, loads and deletes; cookie values are never stored in the clear', async () => {
     const { area, snaps } = setup();
-    const a = await snaps.save('first', [mk({ name: 'sid', value: 'TOPSECRET', domain: 'example.com' })], { site: 'example.com' });
+    const a = await snaps.save('first', [mk({ name: 'session.id', value: 'TOP.SECRET', domain: 'example.com' })], { site: 'example.com' });
     const b = await snaps.save('  ', [mk({ name: 'x', domain: 'other.com' })]);
     expect(a).toMatchObject({ id: 's1', name: 'first', count: 1, site: 'example.com' });
     expect(b.name).toBe('Snapshot');
     expect((await snaps.list()).map((m) => m.id)).toEqual(['s2', 's1']);
-    expect(JSON.stringify(area.data)).not.toContain('TOPSECRET');
-    expect(JSON.stringify(area.data)).not.toContain('sid');
-    expect((await snaps.load('s1'))[0]).toMatchObject({ name: 'sid', value: 'TOPSECRET' });
+    expect(JSON.stringify(area.data)).not.toContain('TOP.SECRET');
+    expect(JSON.stringify(area.data)).not.toContain('session.id');
+    expect((await snaps.load('s1'))[0]).toMatchObject({ name: 'session.id', value: 'TOP.SECRET' });
     expect(await snaps.delete('s1')).toBe(true);
     expect(await snaps.delete('s1')).toBe(false);
     await expect(snaps.load('s1')).rejects.toMatchObject({ code: 'not-found' });
