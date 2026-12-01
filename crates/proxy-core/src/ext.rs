@@ -152,9 +152,16 @@ pub struct DecisionCtx<'a> {
     /// A `$genericblock` exception covers the page that issued the request (and how far it
     /// reaches): the index leaves its generic `Block` rules out.
     pub generic_block_off: Option<filter_engine::GenericOff>,
-    /// The tab's top page, when the proxy resolved it (only needed while the index has `top=`
-    /// rules); a navigation is its own top page.
-    pub top: Option<&'a str>,
+    /// A page-level `$urlblock` / `$document` exception covers the page that issued the request:
+    /// the blocks, redirects, `$removeparam` and `$urltransform` rules it reaches do not apply,
+    /// `$important` ones included.
+    pub page_off: ext_rules::PageOff,
+    /// The tab's top pages the request may belong to, when the proxy resolved them (only needed
+    /// while the index has `top=` rules); a navigation is its own top page. Several when the
+    /// request is a shared frame's and the proxy cannot tell its tabs apart: it is judged under
+    /// each (see [`ExtLayers::request_decision_tops`]). Empty: none is known (never the page's
+    /// own URL in its place).
+    pub tops: &'a [&'a str],
 }
 
 /// The extended-rule indexes one request and its response are judged by: the lists' generation
@@ -259,7 +266,8 @@ pub fn request_decision(
         cookie_drops,
         budget,
         generic_block_off,
-        top,
+        page_off,
+        tops,
     } = ctx;
     if !idx.has_request_rules() {
         return None;
@@ -287,15 +295,17 @@ pub fn request_decision(
     info.want_cookie_drops = cookie_drops;
     info.budget = budget;
     info.generic_block_off = generic_block_off;
-    info.top_url = if rtype == RequestType::Document {
-        Some(&url)
+    info.page_off = page_off;
+    info.top_url = (rtype == RequestType::Document).then_some(&*url);
+    let tops: &[&str] = if rtype == RequestType::Document {
+        &[]
     } else {
-        top
+        tops
     };
     // The network engine's `@@` exception wins over an ext block or `$redirect` it outranks (as
     // uBO does for `$denyallow`, `$to`, `$method`); modifier edits are paired with their own
     // exceptions in the index.
-    let d = idx.request_decision(&info, engine_exception);
+    let d = idx.request_decision_tops(&info, tops, engine_exception);
     (!d.is_noop()).then_some(d)
 }
 
@@ -470,11 +480,21 @@ pub struct IpCheck {
     /// The network engine's `@@` exception matched the request (and whose): ext blocks it
     /// outranks are suppressed.
     pub exception: Excepted,
+    /// Is an `$ipaddress` block of this request lifted by a page-level `$urlblock` / `$document`
+    /// exception of the page that made it? Asked (with `true` when the block is the own layer's)
+    /// only when such a rule blocks the connection; `$network` rules judge the endpoint alone,
+    /// whatever page asks, and are not lifted.
+    page_lift: Option<IpLift>,
 }
+
+/// See [`IpCheck::page_lift`]: `own_only` says the block that is to be lifted is an own rule.
+pub type IpLift = Arc<dyn Fn(bool) -> bool + Send + Sync>;
 
 impl IpCheck {
     /// Arm a check when a live `$ipaddress` rule can apply to this request at all; `None` (and
-    /// nothing allocated) otherwise.
+    /// nothing allocated) otherwise. `lift` makes the page-level lookup of the request; it is
+    /// called only when an `$ipaddress` rule can apply.
+    #[allow(clippy::too_many_arguments)]
     pub fn arm(
         gens: &ExtGens,
         url: &str,
@@ -482,6 +502,7 @@ impl IpCheck {
         source: &str,
         rtype: RequestType,
         exception: Excepted,
+        lift: &dyn Fn() -> IpLift,
     ) -> Option<Self> {
         let idx = gens.layers();
         if !(idx.has_ip_rules() || idx.has_network_rules()) {
@@ -491,13 +512,15 @@ impl IpCheck {
         let mut info = RequestInfo::new(&u, method, resource_type(rtype));
         info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
         // `$network` rules judge the endpoint alone: any request can meet one.
-        (idx.has_network_rules() || idx.ip_candidate(&info)).then(|| Self {
+        let ip_candidate = idx.ip_candidate(&info);
+        (idx.has_network_rules() || ip_candidate).then(|| Self {
             gens: gens.clone(),
             url: url.to_string(),
             method: method.to_string(),
             source: source.to_string(),
             rtype,
             exception,
+            page_lift: (ip_candidate && rtype != RequestType::Document).then(lift),
         })
     }
 
@@ -520,7 +543,11 @@ impl IpCheck {
         let mut info = RequestInfo::new(&u, &self.method, resource_type(self.rtype));
         info.source_url = (self.rtype != RequestType::Document && !self.source.is_empty())
             .then_some(&*self.source);
-        idx.ip_decision(&info, ip, self.exception)
+        let id = idx.ip_decision(&info, ip, self.exception)?;
+        match &self.page_lift {
+            Some(lift) if lift(ExtLayers::is_own(id)) => None,
+            _ => Some(id),
+        }
     }
 }
 
@@ -680,10 +707,11 @@ impl TransformSource for ExtTransformSource {
         req.source_url = (info.request_type != RequestType::Document
             && !info.source_url.is_empty())
         .then_some(info.source_url);
-        req.top_url = if info.request_type == RequestType::Document {
-            Some(&url)
+        req.top_url = (info.request_type == RequestType::Document).then_some(&*url);
+        let tops: &[&str] = if info.request_type == RequestType::Document {
+            &[]
         } else {
-            (!info.top_url.is_empty()).then_some(info.top_url)
+            info.top_urls
         };
         let headers: Vec<(&str, &str)> = info
             .response_headers
@@ -693,11 +721,12 @@ impl TransformSource for ExtTransformSource {
         // The response's one allowance (a clock read and an allocation only if a rule uses it).
         let budget = ext_rules::SharedBudget::default();
         req.budget = Some(&budget);
+        req.page_mask = info.page_mask;
         let resp = ext_rules::ResponseInfo {
             status: info.status.as_u16(),
             headers: &headers,
         };
-        let plan = idx.response_plan(&req, &resp);
+        let plan = idx.response_plan_tops(&req, tops, &resp);
         if plan.is_noop() && plan.disabled == 0 && plan.userscripts_off.is_empty() {
             return None;
         }
@@ -709,6 +738,7 @@ impl TransformSource for ExtTransformSource {
                 idx.rule(id)
                     .map_or_else(|| "$header".to_string(), |r| r.raw.clone())
             }),
+            block_own: plan.block.is_some_and(ExtLayers::is_own),
             csp_own: plan.csp_own,
             referrer_own: plan.referrer_own,
             ..Default::default()
@@ -1163,7 +1193,11 @@ mod enforce_tests {
             Default::default(),
         );
         let g = ExtGens::new(eng.generation(), None, false);
-        let arm = |u: &str, exc| IpCheck::arm(&g, u, "GET", "", RequestType::Script, exc);
+        let arm = |u: &str, exc| {
+            IpCheck::arm(&g, u, "GET", "", RequestType::Script, exc, &|| {
+                std::sync::Arc::new(|_| false)
+            })
+        };
         assert!(arm("https://b.example/y", Excepted::No).is_none());
         let c = arm("https://a.example/x", Excepted::No).unwrap();
         let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
@@ -1172,6 +1206,68 @@ mod enforce_tests {
         assert!(c.verdict(at("10.0.0.2:443")).is_none());
         let c = arm("https://a.example/x", Excepted::Base).unwrap();
         assert!(c.verdict(at("10.0.0.1:443")).is_none(), "engine exception");
+    }
+
+    /// The page-level lookup of an `$ipaddress` request is made only when a rule blocks the
+    /// connection: not at arming, and not for an address no rule matches.
+    #[test]
+    fn the_page_lookup_of_an_ip_check_waits_for_a_block() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let index = Arc::new(idx(&["||a.example/x^$ipaddress=10.0.0.1"], false));
+        let eng = filter_engine::SharedEngine::new();
+        eng.install_set_with(
+            Arc::new(Vec::new()),
+            filter_engine::build_engine(&[], &[]),
+            Some(index),
+            Arc::new(Vec::new()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let g = ExtGens::new(eng.generation(), None, false);
+        let (made, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let lifted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (m, a, l) = (made.clone(), asked.clone(), lifted.clone());
+        let c = IpCheck::arm(
+            &g,
+            "https://a.example/x",
+            "GET",
+            "https://p.example/",
+            RequestType::Script,
+            Excepted::No,
+            &move || {
+                m.fetch_add(1, Ordering::Relaxed);
+                let (a, l) = (a.clone(), l.clone());
+                Arc::new(move |_| {
+                    a.fetch_add(1, Ordering::Relaxed);
+                    l.load(Ordering::Relaxed)
+                })
+            },
+        )
+        .unwrap();
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        // An address no rule matches never asks the page.
+        assert!(c.verdict(at("10.0.0.2:443")).is_none());
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+        // A blocking address asks once; a page exception that lifts the block lets it through.
+        assert!(c.verdict(at("10.0.0.1:443")).is_some());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        lifted.store(true, Ordering::Relaxed);
+        assert!(c.verdict(at("10.0.0.1:443")).is_none());
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        // A request no `$ipaddress` rule can meet makes no lookup at all.
+        let before = made.load(Ordering::Relaxed);
+        assert!(IpCheck::arm(
+            &g,
+            "https://b.example/y",
+            "GET",
+            "https://p.example/",
+            RequestType::Script,
+            Excepted::No,
+            &|| panic!("no rule can match"),
+        )
+        .is_none());
+        assert_eq!(made.load(Ordering::Relaxed), before);
     }
 
     /// The network engines' exception by layer: the own engine's outranks the lists' `$ipaddress`
@@ -1205,6 +1301,7 @@ mod enforce_tests {
                 "",
                 RequestType::Script,
                 exc,
+                &|| Arc::new(|_| false),
             )
             .and_then(|c| c.verdict(at("10.0.0.1:443")))
         };

@@ -174,6 +174,46 @@ browser_test!(
     }
 );
 
+dual_test!(
+    a_page_level_exception_lets_the_page_load_what_is_blocked_elsewhere,
+    [
+        "||blk.test^",
+        "@@||page.test^$urlblock",
+        "@@||doc.test^$document"
+    ],
+    |s, br| {
+        let b = s.base("blk.test");
+        s.origin.route(
+            "/ad.png",
+            MockResponse::ok(TEST_GIF).header("content-type", "image/gif"),
+        );
+        s.origin.route(
+            "/",
+            MockResponse::html(format!(
+                "<!doctype html><img id=ad src='{b}/ad.png' onload='window.__ok=1' onerror='window.__err=1'>"
+            )),
+        );
+        // The covered page loads the image.
+        s.goto(&s.url("page.test", "/")).await;
+        s.wait_for("image loaded", "document.getElementById('ad').complete")
+            .await;
+        assert_eq!(
+            s.eval("document.getElementById('ad').naturalWidth").await,
+            1,
+            "{br}"
+        );
+        assert_eq!(s.origin.requests_for("/ad.png").len(), 1, "{br}");
+        // Another page asking for the same image is blocked: the origin never sees the request.
+        s.goto(&s.url("csp.test", "/")).await;
+        s.wait_for(
+            "blocked image settled",
+            "window.__err === 1 || window.__ok === 1 || document.getElementById('ad').complete",
+        )
+        .await;
+        assert_eq!(s.origin.requests_for("/ad.png").len(), 1, "{br}");
+    }
+);
+
 // ---- cosmetics ------------------------------------------------------------------------------
 
 browser_test!(cosmetic_hidden_before_first_paint, [COSMETIC], |s| {

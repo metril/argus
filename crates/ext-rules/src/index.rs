@@ -24,7 +24,8 @@ use crate::pattern::{for_each_token, token_hash};
 use crate::re::Budget;
 use crate::replace::is_textual_content_type;
 use crate::types::{
-    BodyTransform, RequestDecision, RequestInfo, ResourceType, ResponseInfo, ResponsePlan, RuleId,
+    BodyTransform, PageExceptions, PageOff, RequestDecision, RequestInfo, ResourceType,
+    ResponseInfo, ResponsePlan, RuleId,
 };
 use crate::util::{host_range, lower, suffixes, FxMap};
 
@@ -398,6 +399,9 @@ struct Ctx<'a> {
     src_host: Cow<'a, str>,
     /// Hostname of the top document (`top=`); empty when unknown.
     top_host: Cow<'a, str>,
+    /// The caller knows a top page. Without one a rule or exception with a `top=` condition that
+    /// is an exception does not apply (no exception lifts for a page nothing says).
+    top_known: bool,
     has_source: bool,
     source_url: Option<&'a str>,
     rt: u16,
@@ -435,6 +439,7 @@ impl<'a> Ctx<'a> {
             .unwrap_or(Cow::Borrowed(""));
         Some(Ctx {
             top_host,
+            top_known: r.top_url.is_some(),
             url: r.url,
             src_host: src.unwrap_or_else(|| host.clone()),
             host,
@@ -501,7 +506,9 @@ impl<'a> Ctx<'a> {
     /// A pop-up check is answered only by rules carrying `$popup` / `$popunder`; exceptions keep
     /// their reach.
     fn kind_ok(&self, r: &ParsedRule, n: &NetMatch) -> bool {
-        !self.popup_check || r.exception || n.popup || n.popunder
+        (!self.popup_check || r.exception || n.popup || n.popunder)
+            // An exception that depends on the top page does not lift when no top is known.
+            && (self.top_known || !r.exception || n.top.is_unrestricted())
     }
 
     fn matches(&self, n: &NetMatch) -> bool {
@@ -631,6 +638,9 @@ pub struct ExtIndex {
     acts: bool,
     /// [`Self::acts_on_responses`], worked out once when the index is built.
     acts_resp: bool,
+    /// Does the index hold a page-level `$urlblock` / `$document` exception
+    /// (see [`ParsedRule::is_page_exception`])?
+    page_exceptions: bool,
 }
 
 /// A rule whose regular expression compiles to more than half of [`crate::cache_cap`]: two such
@@ -779,6 +789,7 @@ impl ExtIndex {
             req_hdr_blocks: false,
             acts: false,
             acts_resp: false,
+            page_exceptions: false,
         };
         // A `$header` exception also has to cancel `$requestheader` blocks (uBO keeps both in one
         // realm): it joins the request stage, but only when such a block exists.
@@ -885,6 +896,7 @@ impl ExtIndex {
     fn insert(&mut self, p: ParsedRule) {
         let id = self.rules.len() as u32;
         self.present |= p.target_mask();
+        self.page_exceptions |= p.is_page_level_exception();
         if let Some(n) = &p.net {
             self.top_rules += !n.top.is_unrestricted() as usize;
             self.ip_rules += n.ip.is_some() as usize;
@@ -1088,6 +1100,18 @@ impl ExtIndex {
     /// Does the index hold any `$genericblock` exception (a page can need the second engine)?
     pub fn has_genericblock(&self) -> bool {
         self.present & target::GENERICBLOCK != 0
+    }
+    /// The page-level `@@...$urlblock` / `@@...$document` exceptions that cover the page at `url`
+    /// (`$domain=` judged against the page itself): what lifts the blocks, redirects,
+    /// `$removeparam` and `$urltransform` rules for the requests that page makes (pass
+    /// [`PageExceptions::level`] as [`RequestInfo::page_off`]). One flag test when the index has
+    /// no such exception.
+    pub fn page_exceptions(&self, url: &str) -> PageExceptions {
+        layers::page_exceptions_in(layers::One(self), url)
+    }
+    /// Does the index hold any page-level `$urlblock` / `$document` exception?
+    pub fn has_page_exceptions(&self) -> bool {
+        self.page_exceptions
     }
     /// For input rule `i`: `("backtracking", times a match was given up)` when one of its
     /// regular expressions runs on the backtracking engine (look-around, back-references).

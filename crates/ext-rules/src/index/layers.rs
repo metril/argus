@@ -76,6 +76,8 @@ pub(super) trait Lookup<'a>: Copy {
     fn present(self) -> u32;
     fn ip_rules(self) -> usize;
     fn cname_rules(self) -> usize;
+    /// Any page-level `$urlblock` / `$document` exception?
+    fn has_page_exceptions(self) -> bool;
 }
 
 /// One index: the whole judgement as it was before layers existed.
@@ -123,6 +125,10 @@ impl<'a> Lookup<'a> for One<'a> {
     #[inline]
     fn cname_rules(self) -> usize {
         self.0.cname_rules
+    }
+    #[inline]
+    fn has_page_exceptions(self) -> bool {
+        self.0.page_exceptions
     }
 }
 
@@ -209,6 +215,9 @@ impl<'a> Lookup<'a> for Two<'a> {
     }
     fn cname_rules(self) -> usize {
         self.own.cname_rules + self.base.map_or(0, |b| b.cname_rules)
+    }
+    fn has_page_exceptions(self) -> bool {
+        self.own.page_exceptions || self.base.is_some_and(|b| b.page_exceptions)
     }
 }
 
@@ -344,6 +353,7 @@ pub(super) fn ip_decision_in<'a, L: Lookup<'a>>(
             matches!(r.action, Action::Block)
                 && r.net.as_ref().is_some_and(|n| n.ip.is_some())
                 && !exc.suppresses(l.layer(i), r.important)
+                && !req.page_off.suppresses(l.layer(i))
         }),
     )
 }
@@ -462,6 +472,62 @@ pub(super) fn genericblock_in<'a, L: Lookup<'a>>(l: L, url: &str) -> Option<Gene
         .max()
 }
 
+/// The page-level exceptions covering the page at `url`, one per layer (see
+/// [`ExtIndex::page_exceptions`]).
+pub(super) fn page_exceptions_in<'a, L: Lookup<'a>>(l: L, url: &str) -> PageExceptions {
+    page_exceptions_covering_in(l, &[url])
+}
+
+/// The page-level exceptions that cover every one of `urls`: the same rule must cover them all.
+pub(super) fn page_exceptions_covering_in<'a, L: Lookup<'a>>(
+    l: L,
+    urls: &[&str],
+) -> PageExceptions {
+    let mut out = PageExceptions::default();
+    if !l.has_page_exceptions() || urls.is_empty() {
+        return out;
+    }
+    let mut ids = page_exceptions(l, urls[0]);
+    for u in &urls[1..] {
+        let other = page_exceptions(l, u);
+        ids.retain(|i| other.contains(i));
+    }
+    for id in ids {
+        let r = l.rule(id);
+        if !r.is_page_level_exception() {
+            continue;
+        }
+        let own = l.layer(id) == 1;
+        let (slot, any, mask) = if own {
+            (&mut out.own, &mut out.own_any, &mut out.own_mask)
+        } else {
+            (&mut out.base, &mut out.base_any, &mut out.base_mask)
+        };
+        if r.is_page_exception() {
+            slot.get_or_insert(id);
+        }
+        any.get_or_insert(id);
+        *mask |= r.target_mask();
+    }
+    out
+}
+
+/// Does a page-level exception lift a rule that does this? The blocks (`$requestheader` ones
+/// too), `$redirect`, `$removeparam` and `$urltransform`.
+fn lifted_by_page(a: &Action) -> bool {
+    match a {
+        Action::Block
+        | Action::Redirect { .. }
+        | Action::RemoveParam(_)
+        | Action::UrlTransform(_) => true,
+        // AdGuard KB: `$urlblock` / `$document` also disable `$cookie` and `$removeheader`.
+        Action::Cookie(_) => true,
+        Action::RemoveHeader { request, .. } => *request,
+        Action::Header(h) => h.request,
+        _ => false,
+    }
+}
+
 /// Extra network verdict for a request, see [`ExtIndex::request_decision`]. `exc`: the network
 /// engine's `@@` exception, which suppresses the blocks and `$redirect`s it outranks.
 pub(super) fn request_decision_in<'a, L: Lookup<'a>>(
@@ -499,7 +565,7 @@ pub(super) fn request_decision_in<'a, L: Lookup<'a>>(
     let rp: Vec<(u32, &crate::RemoveParam)> = live
         .iter()
         .filter_map(|&id| match &l.rule(id).action {
-            Action::RemoveParam(s) => Some((id, s)),
+            Action::RemoveParam(s) if !req.page_off.suppresses(l.layer(id)) => Some((id, s)),
             _ => None,
         })
         .collect();
@@ -532,6 +598,13 @@ pub(super) fn request_decision_in<'a, L: Lookup<'a>>(
         if req
             .generic_block_off
             .is_some_and(|lvl| r.is_generic_block(lvl))
+        {
+            continue;
+        }
+        // The page's own `$urlblock` / `$document` exception, `$important` or not.
+        if req.page_off != PageOff::No
+            && req.page_off.suppresses(l.layer(id))
+            && lifted_by_page(&r.action)
         {
             continue;
         }
@@ -757,6 +830,10 @@ impl<'a> ExtLayers<'a> {
     pub fn has_genericblock(&self) -> bool {
         self.any(ExtIndex::has_genericblock)
     }
+    /// Any page-level `$urlblock` / `$document` exception?
+    pub fn has_page_exceptions(&self) -> bool {
+        self.any(ExtIndex::has_page_exceptions)
+    }
     /// Does any request-side rule read request headers?
     pub fn needs_request_headers(&self) -> bool {
         self.any(ExtIndex::needs_request_headers)
@@ -769,6 +846,38 @@ impl<'a> ExtLayers<'a> {
     /// See [`ExtIndex::request_decision`]; `exc` is the network engine's exception, if any.
     pub fn request_decision(&self, req: &RequestInfo<'_>, exc: Excepted) -> RequestDecision {
         view!(self, l => request_decision_in(l, req, exc), RequestDecision::default())
+    }
+    /// [`Self::request_decision`] for a request that may belong to any of several tabs, one top
+    /// page per tab (`tops`; empty: none is known, judged as `req.top_url` says). The request is
+    /// judged once per top and gets the strongest decision (see [`RequestDecision::strongest`]):
+    /// a blocking or rewriting rule that depends on the top applies if ANY top satisfies it, and
+    /// an exception that depends on the top lifts only the tops it covers, so the request stays
+    /// blocked unless it is lifted for EVERY top. One top (or no rule with a `top=` condition) is
+    /// a single judgement, as always.
+    pub fn request_decision_tops(
+        &self,
+        req: &RequestInfo<'_>,
+        tops: &[&str],
+        exc: Excepted,
+    ) -> RequestDecision {
+        if tops.len() < 2 || !self.has_top_rules() {
+            let req = RequestInfo {
+                top_url: tops.first().copied().or(req.top_url),
+                ..*req
+            };
+            return self.request_decision(&req, exc);
+        }
+        RequestDecision::strongest(
+            tops.iter()
+                .map(|t| {
+                    let req = RequestInfo {
+                        top_url: Some(t),
+                        ..*req
+                    };
+                    self.request_decision(&req, exc)
+                })
+                .collect(),
+        )
     }
     /// See [`ExtIndex::stealth_off`].
     pub fn stealth_off(&self, req: &RequestInfo<'_>) -> u32 {
@@ -804,6 +913,16 @@ impl<'a> ExtLayers<'a> {
     pub fn generichide(&self, url: &str) -> bool {
         view!(self, l => generichide_in(l, url), false)
     }
+    /// The page-level exceptions that cover every one of `urls` (one rule covering them all).
+    pub fn page_exceptions_covering(&self, urls: &[&str]) -> PageExceptions {
+        view!(self, l => page_exceptions_covering_in(l, urls), PageExceptions::default())
+    }
+    /// See [`ExtIndex::page_exceptions`]: the exceptions of each layer that cover the page. The
+    /// ids are this view's (see [`Self::rule`]); the own one reaches both layers' rules, the
+    /// lists' one the lists' only (see [`PageOff`]).
+    pub fn page_exceptions(&self, url: &str) -> PageExceptions {
+        view!(self, l => page_exceptions_in(l, url), PageExceptions::default())
+    }
     /// See [`ExtIndex::genericblock`]: the wider reach of the two layers.
     pub fn genericblock(&self, url: &str) -> Option<GenericOff> {
         view!(self, l => genericblock_in(l, url), None)
@@ -817,6 +936,130 @@ impl<'a> ExtLayers<'a> {
         resp: &ResponseInfo<'_>,
     ) -> ResponsePlan<'a> {
         view!(self, l => response::response_plan_in(l, req, resp), ResponsePlan::default())
+    }
+    /// [`Self::response_plan`] for a response that may belong to any of several tabs (see
+    /// [`Self::request_decision_tops`]; `tops` newest first): judged once per top. A plan that
+    /// blocks the response wins. Otherwise the plans are united the way the two layers' rules
+    /// merge: header edits, cookie changes (the newest top's for one line), `$csp` policies, body
+    /// rewrites, HTML filters and injections of every top apply, and `disabled` is what every
+    /// top disables. The outputs that cannot be united are the newest top's: the one
+    /// `$referrerpolicy` and the userscripts a `$extension` exception switches off.
+    pub fn response_plan_tops(
+        &self,
+        req: &RequestInfo<'_>,
+        tops: &[&str],
+        resp: &ResponseInfo<'_>,
+    ) -> ResponsePlan<'a> {
+        if tops.len() < 2 || !self.any(ExtIndex::has_top_rules) {
+            let req = RequestInfo {
+                top_url: tops.first().copied().or(req.top_url),
+                ..*req
+            };
+            return self.response_plan(&req, resp);
+        }
+        let mut plans = tops.iter().map(|t| {
+            let req = RequestInfo {
+                top_url: Some(t),
+                ..*req
+            };
+            self.response_plan(&req, resp)
+        });
+        let mut base = plans.next().unwrap_or_default();
+        for other in plans {
+            if base.block.is_some() {
+                break;
+            }
+            base = self.unite(base, other);
+        }
+        base
+    }
+
+    /// `base` (the newest top's plan) with what `other` adds (see [`Self::response_plan_tops`]).
+    fn unite(&self, mut base: ResponsePlan<'a>, other: ResponsePlan<'a>) -> ResponsePlan<'a> {
+        fn add_ptr<'x, T>(into: &mut Vec<&'x T>, from: Vec<&'x T>) {
+            for x in from {
+                if !into.iter().any(|y| std::ptr::eq(*y, x)) {
+                    into.push(x);
+                }
+            }
+        }
+        // `[lists' ..., own ...]` with the own entries counted at the end: unite each part.
+        fn add_layered<T: PartialEq>(
+            into: &mut Vec<T>,
+            into_own: &mut usize,
+            from: Vec<T>,
+            from_own: usize,
+        ) {
+            let (own_a, lists_a) = {
+                let at = into.len() - *into_own;
+                let own = into.split_off(at);
+                (own, std::mem::take(into))
+            };
+            let at = from.len() - from_own;
+            let mut from = from;
+            let own_b = from.split_off(at);
+            let (mut lists, mut own) = (lists_a, own_a);
+            for x in from {
+                if !lists.contains(&x) {
+                    lists.push(x);
+                }
+            }
+            for x in own_b {
+                if !own.contains(&x) {
+                    own.push(x);
+                }
+            }
+            *into_own = own.len();
+            lists.extend(own);
+            *into = lists;
+        }
+        if other.block.is_some() {
+            return other;
+        }
+        base.requires_decoded_body |= other.requires_decoded_body;
+        for e in other.header_edits {
+            if !base.header_edits.contains(&e) {
+                base.header_edits.push(e);
+            }
+        }
+        add_layered(&mut base.csp, &mut base.csp_own, other.csp, other.csp_own);
+        add_ptr(&mut base.html_removals, other.html_removals);
+        // Injections: the lists' first, the own after (ptr-united within each part).
+        let (inj_own_a, inj_own_b) = (base.injections_own, other.injections_own);
+        let split = |v: &mut Vec<&'a Injection>, own: usize| v.split_off(v.len() - own);
+        let mut own_a = split(&mut base.injections, inj_own_a);
+        let mut other_inj = other.injections;
+        let own_b = split(&mut other_inj, inj_own_b);
+        add_ptr(&mut base.injections, other_inj);
+        add_ptr(&mut own_a, own_b);
+        base.injections_own = own_a.len();
+        base.injections.extend(own_a);
+        add_ptr(&mut base.site_procedural, other.site_procedural);
+        for t in other.cookie_touches {
+            if !base.cookie_touches.iter().any(|b| b.index == t.index) {
+                base.cookie_touches.push(t);
+            }
+        }
+        base.matched.extend(other.matched);
+        base.matched.sort_unstable();
+        base.matched.dedup();
+        if !base.body.is_empty() || !other.body.is_empty() {
+            let ids: Vec<RuleId> = base
+                .matched
+                .iter()
+                .copied()
+                .filter(|&i| self.is_body_rule(i))
+                .collect();
+            base.body = self.body_transforms_for(&ids);
+        }
+        base.disabled &= other.disabled;
+        base.disabled_own &= other.disabled_own;
+        if base.referrer_policy.is_none() {
+            base.referrer_policy = other.referrer_policy;
+            base.referrer_tighten = other.referrer_tighten;
+            base.referrer_own = other.referrer_own;
+        }
+        base
     }
     /// See [`ExtIndex::body_transforms_for`].
     pub fn body_transforms_for(&self, ids: &[RuleId]) -> Vec<BodyTransform<'a>> {

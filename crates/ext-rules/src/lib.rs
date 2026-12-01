@@ -78,8 +78,8 @@ pub use replace::{
 };
 pub use style::{is_safe_media_query, is_safe_style};
 pub use types::{
-    BodyTransform, CookieTouch, RequestDecision, RequestInfo, ResourceType, ResponseInfo,
-    ResponsePlan, RuleId,
+    BodyTransform, CookieTouch, PageExceptions, PageOff, RequestDecision, RequestInfo,
+    ResourceType, ResponseInfo, ResponsePlan, RuleId,
 };
 pub use urlskip::UrlSkip;
 pub use xmlprune::{apply_xmlprune, XmlPrune, MAX_XML_BYTES};
@@ -93,4 +93,10 @@ pub fn generation_has_top_rules(g: &filter_engine::Generation) -> bool {
 /// build's second engine)?
 pub fn generation_has_genericblock(g: &filter_engine::Generation) -> bool {
     g.aux::<ExtIndex>().is_some_and(|i| i.has_genericblock())
+}
+
+/// Does the extended-rule index of `g` hold a page-level `@@...$urlblock` / `@@...$document`
+/// exception (so a block of the page's subrequests can be lifted)?
+pub fn generation_has_page_exceptions(g: &filter_engine::Generation) -> bool {
+    g.aux::<ExtIndex>().is_some_and(|i| i.has_page_exceptions())
 }

@@ -181,6 +181,9 @@ pub struct Generation {
     specific: std::sync::OnceLock<Option<Arc<AdblockEngine>>>,
     /// The thread that built [`Self::specific`] (a diagnostic: tests check it was not a worker).
     specific_by: std::sync::OnceLock<std::thread::ThreadId>,
+    /// An engine of just this build's `@@...$document` exceptions, built on first use (see
+    /// [`SharedEngine::document_exception`]).
+    doc_engine: std::sync::OnceLock<Option<Arc<AdblockEngine>>>,
     /// Strictly increasing per install; equal ids mean the same build.
     pub id: u64,
 }
@@ -194,6 +197,9 @@ impl Drop for Generation {
         if let Some(Some(e)) = self.specific.take() {
             crate::reaper::retire(e);
         }
+        if let Some(Some(e)) = self.doc_engine.take() {
+            crate::reaper::retire(e);
+        }
         // A shared empty engine takes the real one's place so it can move out of `self`.
         static EMPTY: std::sync::OnceLock<Arc<AdblockEngine>> = std::sync::OnceLock::new();
         let empty = EMPTY.get_or_init(|| build_engine(&[], &[])).clone();
@@ -202,6 +208,30 @@ impl Drop for Generation {
 }
 
 impl Generation {
+    /// Does this build hold an `@@...$document` exception? Without one no page is excepted by
+    /// the engine (see [`SharedEngine::document_exception`]).
+    pub fn has_document_exceptions(&self) -> bool {
+        self.origins.has_document_exceptions()
+    }
+
+    /// The engine of this build's `@@...$document` exceptions alone: the main engine reports no
+    /// exception when an `$important` rule of the lists matches the page, which must not hide a
+    /// page-level exception (AdGuard: `$important` is ignored on a document-level exception).
+    fn doc_engine(&self) -> Option<&Arc<AdblockEngine>> {
+        self.doc_engine
+            .get_or_init(|| {
+                let rules = self.origins.document_exceptions();
+                if rules.is_empty() {
+                    return None;
+                }
+                // `true` keeps the rule text: the lookup reports the exception by its raw rule.
+                let mut set = adblock::lists::FilterSet::new(true);
+                set.add_filters(rules, adblock::lists::ParseOptions::default());
+                Some(Arc::new(AdblockEngine::from_filter_set(set, true)))
+            })
+            .as_ref()
+    }
+
     /// Does this build have generic blocking rules to leave out on a `$genericblock` page?
     pub fn has_specific(&self) -> bool {
         !self.specific_blob.is_empty()
@@ -446,6 +476,7 @@ impl SharedEngine {
                 specific_blob: Arc::default(),
                 specific_by: std::sync::OnceLock::new(),
                 specific: std::sync::OnceLock::new(),
+                doc_engine: std::sync::OnceLock::new(),
                 id: 0,
             })),
             next_gen: std::sync::atomic::AtomicU64::new(1),
@@ -511,6 +542,7 @@ impl SharedEngine {
             specific_blob: cur.specific_blob.clone(),
             specific: std::sync::OnceLock::new(),
             specific_by: std::sync::OnceLock::new(),
+            doc_engine: std::sync::OnceLock::new(),
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
         info!("Loaded {n} scriptlet/redirect resources");
@@ -787,6 +819,7 @@ impl SharedEngine {
             specific_blob: specific,
             specific: std::sync::OnceLock::new(),
             specific_by: std::sync::OnceLock::new(),
+            doc_engine: std::sync::OnceLock::new(),
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
         crate::reaper::retire(self.ext_rules.swap(ext));
@@ -900,6 +933,7 @@ impl SharedEngine {
             specific_blob: cur.specific_blob.clone(),
             specific,
             specific_by,
+            doc_engine: std::sync::OnceLock::new(),
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
     }
@@ -1081,16 +1115,38 @@ impl SharedEngine {
     /// cover the document at `url`? Also returns the generation judged, so a caller can consult
     /// its ext index without a race.
     pub fn document_excepted(&self, url: &str) -> (bool, Arc<Generation>) {
+        let (rule, g) = self.document_exception(url);
+        (rule.is_some(), g)
+    }
+
+    /// [`Self::document_excepted`] naming the exception: its rule text and the list it came from
+    /// (when known).
+    pub fn document_exception(
+        &self,
+        url: &str,
+    ) -> (Option<(String, Option<String>)>, Arc<Generation>) {
         let guard = self.engine.load();
-        let hit = self.enabled.load(Ordering::Relaxed)
-            && adblock::request::Request::new(url, url, "document").is_ok_and(|r| {
-                guard
-                    .engine
-                    .check_network_request_subset(&r, true, true)
-                    .exception
-                    .as_deref()
-                    .is_some_and(rule_has_document_option)
-            });
+        let hit = if self.enabled.load(Ordering::Relaxed) {
+            adblock::request::Request::new(url, url, "document")
+                .ok()
+                .and_then(|r| {
+                    // A build with no rule table (an engine installed from a bare blob) has
+                    // no list of its exceptions: ask the engine itself.
+                    let e = if guard.origins.is_empty() {
+                        &guard.engine
+                    } else {
+                        guard.doc_engine()?
+                    };
+                    e.check_network_request_subset(&r, true, true).exception
+                })
+                .filter(|e| rule_has_document_option(e))
+                .map(|e| {
+                    let list = guard.origins.lookup(&e).map(str::to_string);
+                    (e, list)
+                })
+        } else {
+            None
+        };
         (hit, arc_swap::Guard::into_inner(guard))
     }
 

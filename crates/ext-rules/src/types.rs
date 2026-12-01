@@ -53,6 +53,92 @@ impl ResourceType {
     }
 }
 
+/// How far a page-level `@@...$urlblock` / `@@...$document` exception reaches over the rules that
+/// act on the requests the page makes (see [`crate::ExtIndex::page_exceptions`]). The lists'
+/// exception lifts the lists' rules only; the profile's own exception lifts both layers'.
+/// `$important` rules do not outrank it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum PageOff {
+    /// No page-level exception covers the page.
+    #[default]
+    No,
+    /// The lists' (or custom rules') exception: lifts the lists' rules.
+    Base,
+    /// The profile's own exception: lifts the lists' rules and its own.
+    Own,
+}
+
+impl PageOff {
+    /// Does an exception of this reach lift a rule of `layer` (0 the lists', 1 the own layer)?
+    #[inline]
+    pub fn suppresses(self, layer: u8) -> bool {
+        match self {
+            PageOff::No => false,
+            PageOff::Base => layer == 0,
+            PageOff::Own => true,
+        }
+    }
+}
+
+/// The page-level exceptions that cover one page, per layer (ids as the view that found them
+/// resolves them, see [`crate::ExtLayers::rule`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PageExceptions {
+    /// A `$urlblock` / `$document` exception of the lists' layer.
+    pub base: Option<RuleId>,
+    /// A `$urlblock` / `$document` exception of the profile's own layer.
+    pub own: Option<RuleId>,
+    /// The first page-level exception of the lists' layer of either kind (`$urlblock`,
+    /// `$content`, `$document`), to name in a log.
+    pub base_any: Option<RuleId>,
+    /// The same for the profile's own.
+    pub own_any: Option<RuleId>,
+    /// What the lists' page-level exceptions (`$urlblock`, `$content`, `$document`) switch off
+    /// ([`crate::target`] bits).
+    pub base_mask: u32,
+    /// The same for the profile's own.
+    pub own_mask: u32,
+}
+
+impl PageExceptions {
+    pub fn is_none(&self) -> bool {
+        self.base_any.is_none()
+            && self.own_any.is_none()
+            && self.base_mask == 0
+            && self.own_mask == 0
+    }
+
+    /// The reach of the `$urlblock` / `$document` exceptions over the request-side rules.
+    pub fn level(&self) -> PageOff {
+        if self.own.is_some() {
+            PageOff::Own
+        } else if self.base.is_some() {
+            PageOff::Base
+        } else {
+            PageOff::No
+        }
+    }
+
+    /// What both `self` and `other` say: a layer's exception stays only where `other` has one of
+    /// the same kind too (what covers the page and a probe URL of its origin covers the origin).
+    pub fn both(self, other: Self) -> Self {
+        Self {
+            base: self.base.filter(|_| other.base.is_some()),
+            own: self.own.filter(|_| other.own.is_some()),
+            base_any: self.base_any.filter(|_| other.base_any.is_some()),
+            own_any: self.own_any.filter(|_| other.own_any.is_some()),
+            base_mask: self.base_mask & other.base_mask,
+            own_mask: self.own_mask & other.own_mask,
+        }
+    }
+
+    /// What the exceptions switch off for a rule of each layer (index 0 the lists', 1 the own):
+    /// the own exception reaches both layers, the lists' only the lists'.
+    pub fn masks(&self) -> [u32; 2] {
+        [self.base_mask | self.own_mask, self.own_mask]
+    }
+}
+
 /// What the proxy knows about a request.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestInfo<'a> {
@@ -63,9 +149,12 @@ pub struct RequestInfo<'a> {
     /// navigations (then the request counts as first-party and domain options match its own host).
     pub source_url: Option<&'a str>,
     /// URL of the top document of the tab the request belongs to (uBO `top=` reads its host):
-    /// the request's own URL for a navigation, else the page the caller resolved. `None` when
-    /// unknown, which reads as uBO's empty `$topHostname`: no positive `top=` entry matches and
-    /// every `~` entry does.
+    /// the request's own URL for a navigation, else a top page the caller knows the request
+    /// belongs to. `None` when none is known (never the page's own URL in its place): no
+    /// positive `top=` entry matches, every `~` entry of a blocking rule does (uBO's empty
+    /// `$topHostname`), and an exception with a `top=` condition does not apply. A request that
+    /// may belong to several tabs is judged once per top (see
+    /// [`crate::ExtLayers::request_decision_tops`]).
     pub top_url: Option<&'a str>,
     pub resource_type: ResourceType,
     /// Precomputed third-party flag (e.g. from the network engine); computed lazily when `None`.
@@ -91,6 +180,13 @@ pub struct RequestInfo<'a> {
     /// [`crate::ExtIndex::genericblock`], which gives the reach): generic blocking rules do not
     /// apply; generic `$important` ones too at [`filter_engine::GenericOff::Important`].
     pub generic_block_off: Option<filter_engine::GenericOff>,
+    /// A page-level `$urlblock` / `$document` exception covers the page that issued the request
+    /// (see [`crate::ExtLayers::page_exceptions`]): the blocks, redirects, `$removeparam` and
+    /// `$urltransform` rules it reaches do not apply, `$important` ones included.
+    pub page_off: PageOff,
+    /// What the page-level exceptions that cover the page switch off for a rule of each layer
+    /// (see [`PageExceptions::masks`]); the response plan leaves out the rules they reach.
+    pub page_mask: [u32; 2],
     /// The allowance of backtracking-regex and lazy-compile work to spend. Every evaluation of one
     /// request that is handed the same [`crate::SharedBudget`] draws on one time and attempt
     /// bound, not one each; `None`: this evaluation gets its own.
@@ -112,6 +208,8 @@ impl<'a> RequestInfo<'a> {
             headers: &[],
             want_cookie_drops: false,
             generic_block_off: None,
+            page_off: PageOff::No,
+            page_mask: [0; 2],
             budget: None,
         }
     }
@@ -168,6 +266,33 @@ pub struct RequestDecision {
 }
 
 impl RequestDecision {
+    /// How much a decision does to the request: a block, a redirect, a rewrite or edit, nothing.
+    fn strength(&self) -> u8 {
+        if self.block.is_some() {
+            3
+        } else if self.redirect.is_some() {
+            2
+        } else if !self.is_noop() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// The decision a request gets when it may belong to any of several tabs (one decision per
+    /// top page): what uBO would do in the tab where it does the most: a block beats a redirect,
+    /// which beats a rewrite or an edit, which beats nothing; the first of equals (callers list
+    /// the tops newest first, so a tie goes to the most recently seen top).
+    pub fn strongest(decisions: Vec<RequestDecision>) -> RequestDecision {
+        let mut best: Option<RequestDecision> = None;
+        for d in decisions {
+            if best.as_ref().is_none_or(|b| d.strength() > b.strength()) {
+                best = Some(d);
+            }
+        }
+        best.unwrap_or_default()
+    }
+
     pub fn is_noop(&self) -> bool {
         self.block.is_none()
             && self.rewrite_url.is_none()
@@ -175,6 +300,16 @@ impl RequestDecision {
             && self.header_edits.is_empty()
             && self.redirect.is_none()
             && self.redirect_rule.is_none()
+    }
+
+    /// The rules that decided to block, redirect or rewrite the request (what a page-level
+    /// exception lifts, see [`PageOff`]).
+    pub fn deciding(&self) -> impl Iterator<Item = RuleId> + '_ {
+        self.block
+            .into_iter()
+            .chain(self.redirect.iter().map(|(_, id)| *id))
+            .chain(self.cleaned_url.iter().map(|(_, id)| *id))
+            .chain(self.rewrite_url.iter().map(|(_, id)| *id))
     }
 }
 

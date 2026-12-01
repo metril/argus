@@ -92,7 +92,10 @@ pub use iplist::{IpRange, IpSet};
 /// states change from unsupported to enforced), `$header` / `$requestheader` values of uBO lists
 /// are substring-and-glob matches instead of whole-value ones (stored rule text is unchanged, the
 /// decisions are not), and `requestheader` rules are classed with the other header rules.
-pub const CONVERTER_VERSION: u32 = 20;
+///
+/// 21: the rule-origins table also records whether the build holds an `@@...$document` exception
+/// (a page it covers may have the blocking of its requests lifted).
+pub const CONVERTER_VERSION: u32 = 21;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

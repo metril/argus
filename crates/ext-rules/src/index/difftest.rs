@@ -431,6 +431,10 @@ struct Req {
     drops: bool,
     /// Judge it as made by a page a `$genericblock` exception covers, and how far it reaches.
     gb: Option<filter_engine::GenericOff>,
+    /// Judge it as made by a page a `$urlblock` / `$document` exception covers.
+    po: PageOff,
+    /// What the page-level exceptions of the page switch off (the response side).
+    pm: u32,
 }
 
 fn random_cookie_header(r: &mut StdRng, names: &[String]) -> Vec<(String, String)> {
@@ -525,6 +529,17 @@ fn random_req(r: &mut StdRng, hosts: &[String], paths: &[String], names: &[Strin
             2..=3 => Some(filter_engine::GenericOff::Important),
             _ => None,
         },
+        po: match r.gen_range(0..10) {
+            0 => PageOff::Base,
+            1 => PageOff::Own,
+            _ => PageOff::No,
+        },
+        pm: match r.gen_range(0..12) {
+            0 => target::REPLACE | target::JSONPRUNE | target::HTML | target::HLS,
+            1 => target::COOKIE | target::REMOVEHEADER | target::PERMISSIONS,
+            2 => target::ALL,
+            _ => 0,
+        },
     }
 }
 
@@ -542,6 +557,8 @@ fn info<'a>(q: &'a Req, h: &'a [(&'a str, &'a str)]) -> RequestInfo<'a> {
         headers: h,
         want_cookie_drops: q.drops,
         generic_block_off: q.gb,
+        page_off: q.po,
+        page_mask: [q.pm; 2],
         top_url: q.top.as_deref(),
         ..RequestInfo::new(&q.url, q.method, q.rt)
     }
@@ -601,6 +618,9 @@ pub(super) struct Harness {
     resp_map: HashMap<u32, String>,
     pub compared: usize,
     pub nontrivial: usize,
+    /// Requests made from a page a `$urlblock` / `$document` exception covers whose decision that
+    /// exception changed.
+    pub lifted: usize,
     /// Responses that got a `$csp` / `$inline-*` policy, and one that got a `$referrerpolicy`.
     pub csp_plans: usize,
     pub referrer_plans: usize,
@@ -618,6 +638,7 @@ impl Harness {
             resp_map,
             compared: 0,
             nontrivial: 0,
+            lifted: 0,
             csp_plans: 0,
             referrer_plans: 0,
         }
@@ -654,6 +675,15 @@ impl Harness {
         same!("decision", &n2, &o2);
         if !new.is_noop() || !new.matched.is_empty() {
             self.nontrivial += 1;
+        }
+        if q.po != PageOff::No {
+            let plain = RequestInfo {
+                page_off: PageOff::No,
+                ..info
+            };
+            if format!("{:?}", self.idx.request_decision(&plain)) != format!("{new:?}") {
+                self.lifted += 1;
+            }
         }
         same!(
             "stealth_off",
@@ -699,6 +729,11 @@ impl Harness {
             );
         }
         if q.rt == ResourceType::Document {
+            same!(
+                "page_exceptions",
+                self.idx.page_exceptions(&q.url),
+                self.idx.ref_page_exceptions(&self.rf, &q.url)
+            );
             same!(
                 "genericblock",
                 self.idx.genericblock(&q.url),
@@ -1018,6 +1053,8 @@ fn map_cookie_rules_still_act() {
             top: None,
             drops: true,
             gb: None,
+            po: PageOff::No,
+            pm: 0,
         };
         h.check_request(&qq).unwrap();
         h.check_response(
@@ -1135,8 +1172,8 @@ fn real_lists_decide_like_the_reference() {
             "no real match was ever produced: the check is vacuous"
         );
         eprintln!(
-        "real (half untrusted: {half_untrusted}): {} decisions compared over {n} requests + responses, {} non-trivial",
-        h.compared, h.nontrivial
+        "real (half untrusted: {half_untrusted}): {} decisions compared over {n} requests + responses, {} non-trivial, {} changed by a page exception",
+        h.compared, h.nontrivial, h.lifted
     );
     }
 }

@@ -144,6 +144,9 @@ pub struct ResponseTransforms {
     pub disabled_own: u32,
     /// Replace the response with the block response (a `$header` rule matched).
     pub block: Option<String>,
+    /// The `$header` rule behind `block` is one of the profile's own: a list's page-level
+    /// exception does not lift it.
+    pub block_own: bool,
     /// JavaScript from trusted rules (`#%#`, scriptlets, snippets), run before page scripts.
     pub scripts: Vec<String>,
     /// Scriptlet calls (name, arguments) to resolve against the resource library: uBO code when
@@ -213,6 +216,32 @@ pub struct CookieSource {
 }
 
 impl ResponseTransforms {
+    /// Does this plan rewrite something a page-level exception could switch off (headers, cookies,
+    /// bodies, HTML)? Without it nothing needs the page looked up.
+    pub fn has_rewrites(&self) -> bool {
+        !self.header_edits.is_empty()
+            || self.body.is_some()
+            || !self.cookie_touches.is_empty()
+            || self.dom_filters.is_some()
+            || !self.element_filters.is_empty()
+            || !self.remove_selectors.is_empty()
+            || !self.text_replacements.is_empty()
+    }
+
+    /// A cheap fingerprint of what [`Self::has_rewrites`] looks at, to tell whether judging the
+    /// response again changed it.
+    pub fn rewrite_key(&self) -> [usize; 7] {
+        [
+            self.header_edits.len(),
+            usize::from(self.body.is_some()),
+            self.cookie_touches.len(),
+            usize::from(self.dom_filters.is_some()),
+            self.element_filters.len(),
+            self.remove_selectors.len(),
+            self.text_replacements.len(),
+        ]
+    }
+
     pub fn is_empty(&self) -> bool {
         self.block.is_none()
             && self.dom_filters.is_none()
@@ -249,13 +278,17 @@ pub struct ResponseInfo<'a> {
     pub method: &'a str,
     /// Page the request came from (`""` when unknown).
     pub source_url: &'a str,
-    /// The tab's top page (`""` when unknown or when no rule needs it), for `top=` rules.
-    pub top_url: &'a str,
+    /// The tab's top pages the response may belong to (several for a frame shared by tabs the
+    /// proxy cannot tell apart; empty when unknown or when no rule needs them), for `top=` rules.
+    pub top_urls: &'a [&'a str],
     pub url: &'a str,
     pub request_type: RequestType,
     pub status: StatusCode,
     pub request_headers: &'a HeaderMap,
     pub response_headers: &'a HeaderMap,
+    /// What the page-level exceptions of the page that made the request switch off for a rule of
+    /// each layer ([`ext_rules::target`] bits; 0: nothing). The rules they reach do not apply.
+    pub page_mask: [u32; 2],
 }
 
 /// Supplies [`ResponseTransforms`] per response (implemented by the extended-rules crate).

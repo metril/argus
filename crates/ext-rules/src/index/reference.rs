@@ -163,6 +163,36 @@ impl ExtIndex {
             })
             .max()
     }
+    /// The page-level `$urlblock` / `$document` exceptions covering the page at `url` (linear
+    /// scan twin of [`ExtIndex::page_exceptions`]; one layer, so only `base`).
+    pub(super) fn ref_page_exceptions(&self, rf: &RefIdx, url: &str) -> PageExceptions {
+        let mut out = PageExceptions::default();
+        let info = RequestInfo::new(url, "GET", ResourceType::Document);
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(&info, &own) else {
+            return out;
+        };
+        const URLBLOCK: u32 = target::BLOCK | target::CSP;
+        const CONTENT: u32 =
+            target::REPLACE | target::HTML | target::HLS | target::JSONPRUNE | target::XMLPRUNE;
+        for i in self.ref_net_ids(rf, &rf.resp, &ctx) {
+            let r = &self.rules[i as usize];
+            let Action::Disable { mask } = &r.action else {
+                continue;
+            };
+            if !r.exception || !r.value.is_empty() {
+                continue;
+            }
+            if mask & URLBLOCK == URLBLOCK {
+                out.base.get_or_insert(i);
+            }
+            if mask & URLBLOCK == URLBLOCK || mask & CONTENT == CONTENT {
+                out.base_any.get_or_insert(i);
+                out.base_mask |= mask;
+            }
+        }
+        out
+    }
     pub(super) fn ref_net_ids(&self, rf: &RefIdx, idx: &OldNet, ctx: &Ctx<'_>) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if idx.len == 0 {
@@ -286,7 +316,7 @@ impl ExtIndex {
         let rp: Vec<(u32, &crate::RemoveParam)> = live
             .iter()
             .filter_map(|&id| match &self.rules[id as usize].action {
-                Action::RemoveParam(s) => Some((id, s)),
+                Action::RemoveParam(s) if req.page_off == PageOff::No => Some((id, s)),
                 _ => None,
             })
             .collect();
@@ -302,6 +332,21 @@ impl ExtIndex {
         let mut cookies: Vec<&CookieSpec> = Vec::new();
         let mut cookie_ids: Vec<u32> = Vec::new();
         for id in live {
+            // A page-level `$urlblock` / `$document` exception lifts blocks, redirects and
+            // URL rewrites (one layer: whatever its reach, it covers this layer's rules).
+            if req.page_off != PageOff::No
+                && match &self.rules[id as usize].action {
+                    Action::Block
+                    | Action::Redirect { .. }
+                    | Action::UrlTransform(_)
+                    | Action::Cookie(_) => true,
+                    Action::RemoveHeader { request, .. } => *request,
+                    Action::Header(h) => h.request,
+                    _ => false,
+                }
+            {
+                continue;
+            }
             // A generic blocking rule (see `is_generic_block`) is left out on a `$genericblock` page.
             let r = &self.rules[id as usize];
             if req.generic_block_off.is_some()
@@ -441,7 +486,9 @@ impl ExtIndex {
             .into_iter()
             .find(|&i| {
                 let r = &self.rules[i as usize];
-                matches!(r.action, Action::Block) && r.net.as_ref().is_some_and(|n| n.ip.is_some())
+                matches!(r.action, Action::Block)
+                    && r.net.as_ref().is_some_and(|n| n.ip.is_some())
+                    && req.page_off == PageOff::No
             })
     }
 
@@ -579,6 +626,8 @@ impl ExtIndex {
         }
         let mime = mime_raw.to_ascii_lowercase();
         let mut live = self.ref_survivors(rf, &ids, target::ALL, Some(resp.headers));
+        // The page-level exception of the page that made the request.
+        live.retain(|&i| self.rules[i as usize].target_mask() & req.page_mask[0] == 0);
         if plan.disabled & target::GENERICHIDE != 0 {
             live.retain(|&i| !self.rules[i as usize].is_generic_cosmetic());
         }
