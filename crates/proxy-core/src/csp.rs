@@ -342,6 +342,10 @@ pub struct Adapted {
 pub struct Nonces<'a> {
     pub script: &'a str,
     pub style: &'a str,
+    /// The `'sha256-...'` source of the inline script friendly frames run (see
+    /// `inject::frame_script`): frames inherit the page's policy, and the script carries no
+    /// nonce, so the policy admits its hash.
+    pub frame: Option<&'a str>,
 }
 
 /// Add what `needs` requires to one policy.
@@ -364,16 +368,27 @@ pub fn adapt(
     if needs.script && kind != PolicyKind::Meta && !blocks_scripts {
         if let Some(name) = p.effective(SCRIPT_ELEM) {
             let list = p.get(name).cloned().unwrap_or_default();
+            let unsafe_inline_relied = list.iter().any(|t| is_kw(t, "unsafe-inline"))
+                && !list.iter().any(|t| is_nonce_or_hash(t))
+                && !list.iter().any(|t| is_kw(t, "strict-dynamic"));
             if !allows_url(&list, origin, &our_path, true) {
-                let unsafe_inline_relied = list.iter().any(|t| is_kw(t, "unsafe-inline"))
-                    && !list.iter().any(|t| is_nonce_or_hash(t))
-                    && !list.iter().any(|t| is_kw(t, "strict-dynamic"));
                 let add = if unsafe_inline_relied {
                     &host_tok
                 } else {
                     &nonce_tok
                 };
                 grant(&mut p, SCRIPT_ELEM, name, add);
+            }
+            // Frames (about:blank, srcdoc, blob:) get an inline script that inherits this policy:
+            // it needs its hash unless inline code already runs (`'unsafe-inline'` with no
+            // nonce, hash or `'strict-dynamic'`, which adding a hash would switch off).
+            if let (Some(h), false) = (nonces.frame, unsafe_inline_relied) {
+                if let Some(name) = p.effective(SCRIPT_ELEM) {
+                    let list = p.get(name).cloned().unwrap_or_default();
+                    if !list.iter().any(|t| t == h) {
+                        grant(&mut p, SCRIPT_ELEM, name, h);
+                    }
+                }
             }
         }
         // Trusted Types: name our policy if the directive restricts names.
@@ -523,6 +538,7 @@ mod tests {
     const NN: Nonces<'static> = Nonces {
         script: "N0nce",
         style: "S7yle",
+        frame: None,
     };
 
     fn origin() -> PageOrigin {
@@ -617,6 +633,59 @@ mod tests {
                 "input: {input}"
             );
         }
+    }
+
+    #[test]
+    fn frame_script_hash_is_admitted_where_inline_code_is_not_already() {
+        const H: &str = "'sha256-FRAMEHASH='";
+        let nn = Nonces {
+            frame: Some(H),
+            ..NN
+        };
+        let run = |p: &str| adapt(p, PolicyKind::Header, &origin(), nn, ALL).text;
+        // Nonce-only policies get the nonce for our tags and the hash for frames.
+        let t = run("script-src 'nonce-abc'");
+        assert!(
+            t.contains("'nonce-abc' 'nonce-N0nce' 'sha256-FRAMEHASH='"),
+            "{t}"
+        );
+        // `'self'` admits our script file, but not an inline script: the hash alone is added.
+        let t = run("script-src 'self'");
+        assert!(
+            t.contains("'self' 'sha256-FRAMEHASH='") && !t.contains("nonce-N0nce"),
+            "{t}"
+        );
+        // `'unsafe-inline'` already admits it; a hash would switch that off.
+        let t = run("script-src 'unsafe-inline' 'self'");
+        assert!(!t.contains("sha256"), "{t}");
+        // `'none'` / default-src fallbacks: the narrow directive holds both.
+        let t = run("default-src 'none'");
+        assert!(
+            t.contains("script-src-elem 'nonce-N0nce' 'sha256-FRAMEHASH='"),
+            "{t}"
+        );
+        // `'strict-dynamic'` honours hashes.
+        let t = run("script-src 'strict-dynamic' 'nonce-abc'");
+        assert!(t.contains("'nonce-N0nce' 'sha256-FRAMEHASH='"), "{t}");
+        // No script policy: nothing.
+        assert_eq!(
+            run("img-src *"),
+            "img-src *; style-src-elem 'nonce-S7yle'"
+                .split("; ")
+                .next()
+                .unwrap()
+        );
+        // Report-only gets it as well; a meta policy does not (our tags precede it).
+        let ro = adapt(
+            "script-src 'self'",
+            PolicyKind::ReportOnly,
+            &origin(),
+            nn,
+            ALL,
+        );
+        assert!(ro.text.contains("sha256-FRAMEHASH"), "{}", ro.text);
+        let meta = adapt("script-src 'self'", PolicyKind::Meta, &origin(), nn, ALL);
+        assert!(!meta.text.contains("sha256-FRAMEHASH"), "{}", meta.text);
     }
 
     #[test]

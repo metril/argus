@@ -120,6 +120,20 @@ fn walks(env: &TestEnv) -> u64 {
         .walks()
 }
 
+/// A policy without the `'sha256-...'` source Argus adds for the inline script friendly frames run
+/// (see `inject::frame_script`); the hash changes with every build.
+fn no_frame_hash(policy: &str) -> String {
+    let mut out = String::new();
+    let mut rest = policy;
+    while let Some(i) = rest.find(" 'sha256-") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 2..];
+        rest = tail.find('\'').map_or("", |e| &tail[e + 1..]);
+    }
+    out.push_str(rest);
+    out
+}
+
 e2e_test!(
     no_scripting_blocks_script_despite_exception,
     rules = ["@@||rw.test^$script", "@@||cdn.test^$script"],
@@ -568,8 +582,12 @@ e2e_test!(
         // Argus's scriptlet and runtime tags carry the document's nonce, and only that nonce
         // is admitted: no inline script, no host source, no `strict-dynamic`
         let n = injected_nonce(&html);
+        assert!(
+            v[0].contains("'sha256-"),
+            "frames are admitted by hash: {v:?}"
+        );
         assert_eq!(
-            v,
+            v.iter().map(|p| no_frame_hash(p)).collect::<Vec<_>>(),
             vec![format!("script-src 'nonce-{n}'; object-src 'none'")],
             "{html}"
         );

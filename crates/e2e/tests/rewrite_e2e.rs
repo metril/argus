@@ -61,6 +61,20 @@ fn csp_values(r: &reqwest::Response) -> Vec<String> {
 
 // ---- injection basics ---------------------------------------------------------------------
 
+/// A policy without the `'sha256-...'` source Argus adds for the inline script friendly frames run
+/// (see `inject::frame_script`); the hash changes with every build.
+fn no_frame_hash(policy: &str) -> String {
+    let mut out = String::new();
+    let mut rest = policy;
+    while let Some(i) = rest.find(" 'sha256-") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 2..];
+        rest = tail.find('\'').map_or("", |e| &tail[e + 1..]);
+    }
+    out.push_str(rest);
+    out
+}
+
 e2e_test!(
     injects_after_head_and_keeps_doctype_first,
     rules = AD,
@@ -637,7 +651,12 @@ e2e_test!(multiple_and_report_only_policies, rules = AD, |env| {
     assert!(!ro.contains("'none' 'nonce"), "{ro}");
     let c = csp_values(&r);
     assert_eq!(c.len(), 2);
-    assert_eq!(c[0], "script-src 'self'");
+    assert!(
+        c[0].contains("'sha256-"),
+        "frames are admitted by hash: {}",
+        c[0]
+    );
+    assert_eq!(no_frame_hash(&c[0]), "script-src 'self'");
     assert!(c[1].starts_with("script-src 'nonce-a' 'nonce-"), "{}", c[1]);
 });
 
@@ -772,9 +791,13 @@ e2e_test!(
         // script elements admit only Argus's tags: a narrower `script-src-elem` holds the nonce
         // (`'none'` is never extended: that would make the browser ignore it).
         assert_eq!(
-            csp[1],
+            no_frame_hash(&csp[1]),
             format!("script-src 'none'; script-src-elem 'nonce-{nonce}'"),
             "{csp:?}"
+        );
+        assert!(
+            csp[1].contains("'sha256-"),
+            "frames are admitted by hash: {csp:?}"
         );
     }
 );
@@ -787,7 +810,13 @@ e2e_test!(
         let (h, html) = headers_of(&env, "/csp-inline", "document").await;
         let csp = csp_of(&h);
         // `script-src 'unsafe-eval' * blob: data:` already lets our external script run.
-        assert_eq!(csp, ["script-src 'unsafe-eval' * blob: data:"]);
+        // Inline code is not admitted by it, so the frame script's hash is added.
+        assert_eq!(csp.len(), 1, "{csp:?}");
+        assert!(csp[0].contains("'sha256-"), "{csp:?}");
+        assert_eq!(
+            no_frame_hash(&csp[0]),
+            "script-src 'unsafe-eval' * blob: data:"
+        );
         assert!(html.contains("/__adblock__/boot."));
     }
 );
@@ -1024,7 +1053,11 @@ e2e_test!(
         assert!(csp("/ov-frame").await.is_empty());
         assert_eq!(csp_of(&get("/ov-frame", "iframe").await).len(), 1);
         assert_eq!(
-            csp("/ov-inline").await,
+            csp("/ov-inline")
+                .await
+                .iter()
+                .map(|p| no_frame_hash(p))
+                .collect::<Vec<_>>(),
             ["script-src 'unsafe-eval' * blob: data:"]
         );
         let h = get("/ov-ref", "document").await;

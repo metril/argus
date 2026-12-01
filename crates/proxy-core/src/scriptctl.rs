@@ -34,10 +34,20 @@ pub struct DocEntry {
 
 impl DocEntry {
     /// The CSP header for one document.
-    pub fn csp_for(&self, nonce: &str, doc_token: &str) -> Option<String> {
-        self.csp
-            .as_ref()
-            .map(|t| t.replace(NONCE_MARK, nonce).replace(DOC_MARK, doc_token))
+    ///
+    /// Where the policy admits our script tags by nonce it also admits the frame script by
+    /// its hash (`frame`, see `inject::frame_script`).
+    pub fn csp_for(&self, nonce: &str, frame: Option<&str>, doc_token: &str) -> Option<String> {
+        self.csp.as_ref().map(|t| {
+            let mark = format!("'nonce-{NONCE_MARK}'");
+            let with = match frame {
+                Some(h) => format!("'nonce-{nonce}' {h}"),
+                None => format!("'nonce-{nonce}'"),
+            };
+            t.replace(&mark, &with)
+                .replace(NONCE_MARK, nonce)
+                .replace(DOC_MARK, doc_token)
+        })
     }
 }
 
@@ -422,6 +432,25 @@ mod tests {
         store.set_settings(P, s).unwrap();
         let c = ScriptControl::new(store.clone(), P);
         (dir, store, c)
+    }
+
+    #[test]
+    fn csp_for_admits_the_frame_script_by_hash_next_to_the_nonce() {
+        let e = DocEntry {
+            csp: Some(format!(
+                "script-src 'self' 'nonce-{NONCE_MARK}'; report-uri /pv?d={DOC_MARK}"
+            )),
+            permissions: None,
+            html: None,
+        };
+        assert_eq!(
+            e.csp_for("N1", Some("'sha256-H='"), "T").unwrap(),
+            "script-src 'self' 'nonce-N1' 'sha256-H='; report-uri /pv?d=T"
+        );
+        assert_eq!(
+            e.csp_for("N1", None, "T").unwrap(),
+            "script-src 'self' 'nonce-N1'; report-uri /pv?d=T"
+        );
     }
 
     fn script_from(page: &str) -> HeaderMap {

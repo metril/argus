@@ -254,6 +254,27 @@ jobs:
           name: argus-extension
           path: extension/.output/*.zip
 
+  extension-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+      - name: Generated API types
+        run: npm run gen:api
+      - name: Type check
+        run: npx wxt prepare && npx tsc --noEmit
+      - name: Extension unit tests (vitest)
+        run: npm test
+
   js-engine:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -299,7 +320,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [fmt, clippy, build, test, wreq-patches, e2e, browser, kernel, extension, ext-e2e, js-engine]
+    needs: [fmt, clippy, build, test, wreq-patches, e2e, browser, kernel, extension, extension-tests, ext-e2e, js-engine]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

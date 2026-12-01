@@ -3,6 +3,7 @@
 // function). Kept next to the extension tests because that is where a JS runner lives.
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { Window as HWindow } from 'happy-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const asset = (n: string) => readFileSync(resolve(process.cwd(), '../crates/proxy-core/assets', n), 'utf8');
@@ -22,6 +23,27 @@ for (const k of ['documentElement', 'head', 'currentScript', 'defaultView']) {
   }
 }
 
+// The scriptlet and extended-rule bundles hand their text to the runtime while they are the current script, tagged with the runtime's name.
+let current: any = null;
+Object.defineProperty(Document.prototype, 'currentScript', { get: () => current, configurable: true });
+function bundle(rt: any, parts: { sl?: any; xs?: string }) {
+  const tag = document.createElement('script');
+  tag.setAttribute('data-r', RT);
+  current = tag;
+  try {
+    if (parts.sl) rt.sl = parts.sl;
+    if (parts.xs !== undefined) rt.xs = parts.xs;
+  } finally {
+    current = null;
+  }
+}
+
+// happy-dom's `defaultView` getter answers with the window its class was made for; a frame's document must name its own window, as in a browser.
+const docWindows = new WeakMap<object, any>();
+{
+  const orig = Object.getOwnPropertyDescriptor(Document.prototype, 'defaultView')!;
+  Object.defineProperty(Document.prototype, 'defaultView', { get(this: any) { return docWindows.get(this) ?? orig.get!.call(this); }, configurable: true });
+}
 if (!Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'textContent')) {
   for (let o: any = document.createElement('script'); o; o = Object.getPrototypeOf(o)) {
     const d = Object.getOwnPropertyDescriptor(o, 'textContent');
@@ -210,16 +232,17 @@ describe('AdGuard-only scriptlets', () => {
 });
 
 describe('friendly frames', () => {
-  // A frame is a real (detached) document: the boot reaches it through the natives it captured, so a hand-made fake document cannot take part.
+  // A frame is a real window (its own happy-dom Window): the boot reaches it through the natives it captured, and accepts nothing that is not a window showing its document.
   // `appendChild` is recorded before the boot captures it: the text of the script is what it held when it was inserted (the boot clears it right after).
-  const recorded = new Map<any, { el: any; text: string; nonce: string; r: string }>();
+  type Rec = { el: any; text: string; nonce: string; hasNonceAttr: boolean; r: string; c: string };
+  const recorded = new Map<any, Rec>();
   const origAppend = Node.prototype.appendChild;
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn(async () => ok([])));
     recorded.clear();
     Node.prototype.appendChild = function (this: any, n: any) {
       if (n?.tagName === 'SCRIPT' && n.ownerDocument !== document) {
-        recorded.set(n.ownerDocument, { el: n, text: n.textContent, nonce: n.getAttribute('nonce') ?? '', r: n.getAttribute('data-r') ?? '' });
+        recorded.set(n.ownerDocument, { el: n, text: n.textContent, nonce: n.nonce ?? '', hasNonceAttr: n.hasAttribute('nonce'), r: n.getAttribute('data-r') ?? '', c: n.getAttribute('data-c') ?? '' });
         return n;
       }
       return origAppend.call(this, n);
@@ -227,85 +250,131 @@ describe('friendly frames', () => {
   });
   afterEach(() => { Node.prototype.appendChild = origAppend; });
 
-  function fakeFrame(href: string) {
-    const doc: any = new DOMParser().parseFromString('<!doctype html><html><head></head><body></body></html>', 'text/html');
-    const win: any = { document: doc, location: { href } };
-    let view: any = null;
-    const injected = () => {
-      const r = recorded.get(doc);
-      return r ? (view ||= { textContent: r.text, nonce: r.nonce, 'data-r': r.r }) : null;
-    };
-    return { win, injected, left: () => recorded.get(doc)?.el.textContent };
+  function frame(href: string) {
+    const win: any = new HWindow({ url: 'about:blank' });
+    Object.defineProperty(win.location, 'href', { get: () => href, configurable: true });
+    const doc = win.document;
+    docWindows.set(doc, win);
+    const injected = () => recorded.get(doc) ?? null;
+    return { win, doc, injected, left: () => recorded.get(doc)?.el.textContent };
   }
+  const config = (r: Rec) => JSON.parse(r.c) as [any, string, string, string];
 
-  it('injects scriptlets, boot and the page config into about:blank, srcdoc and blob: documents', () => {
+  it('injects scriptlets, boot and the page config into about:blank, srcdoc and blob: documents, with no nonce anywhere', () => {
     document.head.innerHTML = '<style id="__adblock_cosmetic">.ad{display:none!important}</style>';
     boot({ f: 1, p: [{ s: '.x', a: 'hide' }], k: [0, 0, 0, 0, 'KeyX'], pn: '/__adblock__/panel.js', sw: 1 }, 'N0NCE');
-    w[RT].sl = new Function('return function(){window.__sl=1}')();
-    w[RT].xs = 'window.__xs=1;';
+    bundle(w[RT], { sl: new Function('return function(){window.__sl=1}')(), xs: 'window.__xs=1;' });
+    const texts = new Set<string>();
     for (const href of ['about:blank', 'about:srcdoc', 'blob:https://page.test/1']) {
-      const { win, injected, left } = fakeFrame(href);
+      const { win, injected, left } = frame(href);
       w[RT].frame(win);
-      const s = injected();
+      const s = injected()!;
       expect(s, href).toBeTruthy();
-      expect(left(), 'the token is not left in the tag').toBe('');
-      const code: string = s.textContent;
-      expect(() => new Function(code), href).not.toThrow();
-      expect(code).toContain('function argusBoot(cfg0,nonce0,base0,css0)');
-      expect(code).toContain('window.__sl=1');
-      expect(code).toContain('window.__xs=1;');
-      // The script nonce stays in the root realm: the frame's boot gets an empty one and no `f`.
-      expect(code).not.toContain('N0NCE');
-      expect(code).toMatch(/\)\(\{[^\n]*\},"",/);
-      expect(code).not.toContain('"f":');
-      expect(s.nonce, 'the tag itself carries it, made with the root natives').toBe('N0NCE');
-      expect(code).toContain('.ad{display:none!important}');
+      expect(left(), 'the text is not left in the tag').toBe('');
+      texts.add(s.text);
+      expect(() => new Function(s.text), href).not.toThrow();
+      expect(s.text).toContain('function argusBoot(cfg0,nonce0,base0,css0)');
+      expect(s.text).toContain('window.__sl=1');
+      expect(s.text.endsWith('window.__xs=1;\n')).toBe(true);
+      // The script nonce is nowhere in a frame: not in the text, not on the tag, not in the arguments.
+      expect(JSON.stringify([s.text, s.c, s.nonce, s.hasNonceAttr])).not.toContain('N0NCE');
+      expect(s.nonce).toBe('');
+      expect(s.hasNonceAttr).toBe(false);
+      const [fc, nonce0, , css] = config(s);
+      expect(nonce0).toBe('');
+      expect(fc.f).toBeUndefined();
+      expect(css).toContain('.ad{display:none!important}');
       // The panel hotkey and the service-worker cleanup are the page's alone.
-      expect(code).not.toContain('/__adblock__/panel.js');
-      expect(code).not.toContain('"sw"');
-      expect(code).toContain('"u":"https://page.test/p"');
-      // The boot makes the runtime first; the bundles that follow find it by the frame's own name.
-      expect(code.indexOf('window.__sl=1')).toBeGreaterThan(code.indexOf('function argusBoot'));
-      expect(code.lastIndexOf('window.__xs=1;')).toBeGreaterThan(code.indexOf('window.__sl=1'));
+      expect(s.c).not.toContain('/__adblock__/panel.js');
+      expect(fc.sw).toBeUndefined();
+      expect(fc.u).toBe('https://page.test/p');
       // A name of the frame's own, in its config and in the script's `data-r`; never the page's.
-      expect(s['data-r']).toMatch(/^[a-z][a-z0-9]{10}$/);
-      expect(s['data-r']).not.toBe(RT);
-      expect(code).toContain(`"r":"${s['data-r']}"`);
-      expect(code).not.toContain(RT);
+      expect(s.r).toMatch(/^[a-z][a-z0-9]{10}$/);
+      expect(s.r).not.toBe(RT);
+      expect(fc.r).toBe(s.r);
+      expect(s.text).not.toContain(RT);
+    }
+    // One text for every frame (its hash is in the page's policy); only the data differs.
+    expect(texts.size).toBe(1);
+  });
+
+  it('hands the frame script what the bundles gave once, never what a page puts on the runtime later', () => {
+    boot({ f: 1 });
+    // A page script that runs before the bundles (it is not their tag) cannot take the slot; once the bundles have handed theirs over, no one can replace it.
+    w[RT].xs = 'window.__pwn=0;';
+    bundle(w[RT], { sl: new Function('return function(){window.__sl=1}')(), xs: 'window.__xs=1;' });
+    w[RT].sl = new Function('return function(){window.__pwn=1}')();
+    w[RT].xs = 'window.__pwn=2;';
+    bundle(w[RT], { sl: new Function('return function(){window.__pwn=3}')(), xs: 'window.__pwn=4;' });
+    expect(w[RT].sl).toBeUndefined();
+    const a = frame('about:blank');
+    w[RT].frame(a.win);
+    expect(a.injected()!.text).toContain('window.__sl=1');
+    expect(a.injected()!.text).toContain('window.__xs=1;');
+    expect(a.injected()!.text).not.toContain('__pwn');
+  });
+
+  it('a patched JSON.stringify cannot write into the frame script', () => {
+    boot({ f: 1 });
+    const js = JSON.stringify;
+    JSON.stringify = ((v: any) => '0);window.__pwn=1;(0') as any;
+    try {
+      const a = frame('about:blank');
+      w[RT].frame(a.win);
+      expect(a.injected()!.text).not.toContain('__pwn');
+      expect(a.injected()!.c).not.toContain('__pwn');
+    } finally {
+      JSON.stringify = js;
     }
   });
 
-  it('a child runtime has no `frame`, and the root hooks the frame realm itself, so a nested frame gets an empty nonce', () => {
+  it('a child runtime has no `frame`, and the root hooks the frame realm itself', () => {
     boot({ f: 1 }, 'N0NCE');
-    // A frame realm: its own iframe prototype with native-looking getters and a document that takes listeners.
-    const mk = (href: string) => {
-      const f = fakeFrame(href);
-      const gwNative = function (this: any) { return this.__w; };
-      const proto: any = {};
-      Object.defineProperty(proto, 'contentWindow', { get: gwNative, configurable: true, enumerable: true });
-      Object.defineProperty(proto, 'contentDocument', { get() { return this.__w?.document; }, configurable: true, enumerable: true });
-      f.win.HTMLIFrameElement = { prototype: proto };
-      return { ...f, proto };
-    };
-    const a = mk('about:srcdoc');
+    const a = frame('about:srcdoc');
     w[RT].frame(a.win);
-    const code: string = a.injected().textContent;
-    expect(code).not.toContain('N0NCE');
+    const s = a.injected()!;
+    expect(s.text).not.toContain('N0NCE');
     // The root installed its hooks into the frame realm (the frame's own boot has no `f`).
-    expect(Object.getOwnPropertyDescriptor(a.proto, 'contentWindow')!.get!.toString()).toContain('native code');
-    const inner = mk('about:srcdoc');
-    const el: any = Object.create(a.proto);
-    el.__w = inner.win;
-    void el.contentWindow;
-    const innerCode: string = inner.injected().textContent;
-    expect(innerCode).not.toContain('N0NCE');
-    expect(innerCode).toMatch(/\)\(\{[^\n]*\},"",/);
+    const P = a.win.HTMLIFrameElement.prototype;
+    expect(Object.getOwnPropertyDescriptor(P, 'contentWindow')!.get!.toString()).toContain('native code');
     // The child's boot, run for real, makes a runtime that cannot take frames.
-    const fc = JSON.parse(/\)\((\{[^\n]*\}),"",/.exec(code)![1]!);
+    const [fc] = config(s);
     expect(fc.f).toBeUndefined();
     argusBoot(fc, '');
     expect(typeof w[fc.r].run).toBe('function');
     expect(w[fc.r].frame).toBeUndefined();
+  });
+
+  it('a getter the page put into the frame realm first is replaced, and what it would return is not injected', () => {
+    boot({ f: 1 });
+    const fake = new HWindow({ url: 'about:blank' }) as any;
+    const a = frame('about:srcdoc');
+    // The page patches the frame realm before the root hooks it.
+    Object.defineProperty(a.win.HTMLIFrameElement.prototype, 'contentWindow', { get: () => fake, configurable: true });
+    w[RT].frame(a.win);
+    const iframe = a.win.document.createElement('iframe');
+    a.win.document.body.appendChild(iframe);
+    void iframe.contentWindow;
+    expect(recorded.get(fake.document)).toBeUndefined();
+  });
+
+  it('accepts only a real window showing its document', () => {
+    boot({ f: 1 });
+    // An inert document (no window), a made-up window, and a window with another document.
+    const inert = document.implementation.createHTMLDocument('');
+    w[RT].frame({ document: inert, location: { href: 'about:blank' } });
+    w[RT].frame({ document: { documentElement: {} }, location: { href: 'about:blank' } });
+    const other = frame('about:blank');
+    w[RT].frame({ document: other.doc, location: { href: 'about:blank' }, name: 'x' });
+    expect(recorded.get(inert)).toBeUndefined();
+    // The last one has a real document: the window the document names is used, not the object handed over.
+    expect(other.injected()).toBeTruthy();
+    const b = frame('about:blank');
+    const c = frame('about:blank');
+    w[RT].frame({ document: b.doc, location: c.win.location });
+    expect(recorded.get(b.doc)).toBeTruthy();
+    expect(recorded.get(c.doc)).toBeUndefined();
+    expect(() => w[RT].frame(null)).not.toThrow();
   });
 
   it('ignores a runtime forged by DOM clobbering', () => {
@@ -316,24 +385,18 @@ describe('friendly frames', () => {
     w[RT] = forged;
     boot({ f: 1 });
     expect(w[RT]).not.toBe(forged);
-    const a = fakeFrame('about:blank');
+    const a = frame('about:blank');
     w[RT].frame(a.win);
-    expect(a.injected().textContent).not.toContain('__pwn');
+    expect(a.injected()!.text).not.toContain('__pwn');
   });
 
-  it('re-injects a reused window whose document was replaced, under the window\'s one name', () => {
+  it('keeps a window\'s one runtime name for all of its documents, another window gets another', () => {
     boot({ f: 1 });
-    const a = fakeFrame('about:blank');
+    const a = frame('about:blank');
     w[RT].frame(a.win);
-    const b = fakeFrame('about:srcdoc');
-    a.win.document = b.win.document;
-    w[RT].frame(a.win);
-    expect(b.injected()).toBeTruthy();
-    // The window keeps its name (the scriptlets' once-per-window guard is keyed by it); another window gets another.
-    expect(b.injected()['data-r']).toBe(a.injected()['data-r']);
-    const c = fakeFrame('about:blank');
-    w[RT].frame(c.win);
-    expect(c.injected()['data-r']).not.toBe(a.injected()['data-r']);
+    const b = frame('about:blank');
+    w[RT].frame(b.win);
+    expect(b.injected()!.r).not.toBe(a.injected()!.r);
   });
 
   it('reads the page config once and removes it; the runtime is a non-enumerable property of the given name', () => {
@@ -349,12 +412,14 @@ describe('friendly frames', () => {
 
   it('does each document once and leaves ordinary documents alone', () => {
     boot({ f: 1 });
-    const a = fakeFrame('about:blank');
+    const a = frame('about:blank');
     w[RT].frame(a.win);
     const first = a.injected();
+    recorded.delete(a.doc);
     w[RT].frame(a.win);
-    expect(a.injected()).toBe(first);
-    const real = fakeFrame('https://ads.example/frame.html');
+    expect(a.injected(), 'the document is done once').toBeNull();
+    expect(first).toBeTruthy();
+    const real = frame('https://ads.example/frame.html');
     w[RT].frame(real.win);
     expect(real.injected()).toBeNull();
     const cross: any = { get document() { throw new Error('SecurityError'); } };
