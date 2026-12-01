@@ -294,6 +294,11 @@ export class ProxyController {
     return this.byToken.get(token);
   }
 
+  /** Does the browser send this store's traffic through Argus right now? (toggle, release and store switch) */
+  routesViaArgus(storeId: string | undefined): boolean {
+    return this.state.enabled && !this.released && this.storeEnabled(storeId);
+  }
+
   storeEnabled(storeId: string | undefined): boolean {
     return this.state.stores[storeId ?? DEFAULT_STORE] !== false;
   }

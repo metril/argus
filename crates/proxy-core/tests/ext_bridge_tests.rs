@@ -473,15 +473,21 @@ async fn menu_sync_list_trigger_and_wait_are_bound_to_the_session() {
         script: f.id.clone(),
         cmd: cmd.into(),
     };
-    assert_eq!(hub.trigger(other, "", &req("a1")), Err(ExtError::Forbidden));
-    assert_eq!(hub.trigger(sess, "", &req("zzz")), Err(ExtError::NotFound));
     assert_eq!(
-        hub.trigger(sess, "", &req("a1")),
+        hub.trigger(other, "", &req("a1")).await,
+        Err(ExtError::Forbidden)
+    );
+    assert_eq!(
+        hub.trigger(sess, "", &req("zzz")).await,
+        Err(ExtError::NotFound)
+    );
+    assert_eq!(
+        hub.trigger(sess, "", &req("a1")).await,
         Ok(false),
         "nobody is waiting yet"
     );
 
-    // the page's poll picks the queued command up at once
+    // the undelivered command was taken back: the page's poll finds nothing queued
     let w = hub
         .menu_wait(
             Some((sess, "")),
@@ -489,11 +495,11 @@ async fn menu_sync_list_trigger_and_wait_are_bound_to_the_session() {
             ORIGIN,
             &f.id,
             plan.mdoc.as_ref().unwrap(),
-            Duration::from_secs(5),
+            Duration::from_millis(30),
         )
         .await
         .unwrap();
-    assert_eq!(w, Wait::Fire(vec!["a1".into()]));
+    assert_eq!(w, Wait::Fire(vec![]));
     // a parked poll is woken by a trigger and reports delivery
     let h2 = hub.clone();
     let (id, mdoc) = (f.id.clone(), plan.mdoc.clone().unwrap());
@@ -509,7 +515,7 @@ async fn menu_sync_list_trigger_and_wait_are_bound_to_the_session() {
         .await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(hub.trigger(sess, "", &req("b1")), Ok(true));
+    assert_eq!(hub.trigger(sess, "", &req("b1")).await, Ok(true));
     assert_eq!(
         parked.await.unwrap().unwrap(),
         Wait::Fire(vec!["b1".into()])
@@ -934,7 +940,10 @@ async fn documents_and_menus_are_scoped_to_the_cookie_store() {
         script: f.id.clone(),
         cmd: "x".into(),
     };
-    assert_eq!(hub.trigger(sess, "", &req(&bm)), Err(ExtError::Forbidden));
+    assert_eq!(
+        hub.trigger(sess, "", &req(&bm)).await,
+        Err(ExtError::Forbidden)
+    );
     assert_eq!(
         route(&f, &s, def.mdoc.as_deref(), false, "api.test"),
         Route::Ext(sess)
@@ -1564,4 +1573,139 @@ async fn the_noted_profile_resets_when_the_profile_table_changes() {
     epoch.store(3, Ordering::Relaxed);
     hub.bound_document(s, "https://d.test/", &profile_slot(7), 3);
     assert_eq!(hub.session_profile(s), (Some(7), ExtProfileHow::Seen));
+}
+
+/// A bound document with one synced command `a1`, ready for trigger tests.
+struct TrigFx {
+    f: Fx,
+    hub: Arc<ExtHub>,
+    sess: u64,
+    mdoc: String,
+}
+
+fn trig_fx() -> TrigFx {
+    let f = fx(true);
+    let hub = f.gm.ext().clone();
+    let (sess, sid, rx) = hub.open(ident("t1"));
+    std::mem::forget(rx);
+    let plan = plan_for(&f, hub.authenticate(&sid));
+    let mdoc = plan.mdoc.unwrap();
+    assert_eq!(sync(&f, &mdoc, json!([cmd("a1")])).0, 200);
+    TrigFx { f, hub, sess, mdoc }
+}
+
+impl TrigFx {
+    fn req(&self) -> ExtTriggerRequest {
+        ExtTriggerRequest {
+            mdoc: self.mdoc.clone(),
+            script: self.f.id.clone(),
+            cmd: "a1".into(),
+        }
+    }
+    fn poll(&self, secs: u64) -> tokio::task::JoinHandle<Wait> {
+        let (hub, id, mdoc, sess) = (
+            self.hub.clone(),
+            self.f.id.clone(),
+            self.mdoc.clone(),
+            self.sess,
+        );
+        tokio::spawn(async move {
+            hub.menu_wait(
+                Some((sess, "")),
+                "default",
+                ORIGIN,
+                &id,
+                &mdoc,
+                Duration::from_secs(secs),
+            )
+            .await
+            .unwrap()
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn trigger_with_no_poll_ever_is_not_delivered_and_leaves_nothing_queued() {
+    let t = trig_fx();
+    assert_eq!(t.hub.trigger(t.sess, "", &t.req()).await, Ok(false));
+    // a poll arriving later gets nothing
+    assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn trigger_with_a_parked_poll_is_delivered_to_it() {
+    let t = trig_fx();
+    let p = t.poll(30);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(t.hub.trigger(t.sess, "", &t.req()).await, Ok(true));
+    assert_eq!(p.await.unwrap(), Wait::Fire(vec!["a1".into()]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn trigger_between_two_polls_is_delivered_when_the_next_one_comes_soon() {
+    let t = trig_fx();
+    assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
+    let (hub, sess, req) = (t.hub.clone(), t.sess, t.req());
+    let trig = tokio::spawn(async move { hub.trigger(sess, "", &req).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let p = t.poll(30);
+    assert_eq!(trig.await.unwrap(), Ok(true));
+    assert_eq!(p.await.unwrap(), Wait::Fire(vec!["a1".into()]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn trigger_after_a_poll_with_no_next_poll_is_not_delivered_and_taken_back() {
+    let t = trig_fx();
+    assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
+    let started = tokio::time::Instant::now();
+    assert_eq!(t.hub.trigger(t.sess, "", &t.req()).await, Ok(false));
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    // the command is gone: a later poll gets nothing
+    assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trigger_dropped_by_queue_overflow_is_not_delivered() {
+    let t = trig_fx();
+    assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
+    // 17 triggers wait for the next poll (one returned just now); the queue holds 16, so the first is dropped
+    let mut tasks = Vec::new();
+    for _ in 0..17 {
+        let (hub, sess, req) = (t.hub.clone(), t.sess, t.req());
+        tasks.push(tokio::spawn(
+            async move { hub.trigger(sess, "", &req).await },
+        ));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let p = t.poll(30);
+    let Wait::Fire(got) = p.await.unwrap() else {
+        panic!("a poll fires")
+    };
+    assert_eq!(got.len(), 16);
+    let mut results = Vec::new();
+    for h in tasks {
+        results.push(h.await.unwrap());
+    }
+    assert_eq!(results[0], Ok(false), "the dropped one");
+    assert!(results[1..].iter().all(|r| *r == Ok(true)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_concurrent_triggers_drained_by_one_poll_are_both_delivered() {
+    let t = trig_fx();
+    assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let (hub, sess, req) = (t.hub.clone(), t.sess, t.req());
+        tasks.push(tokio::spawn(
+            async move { hub.trigger(sess, "", &req).await },
+        ));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let p = t.poll(30);
+    assert_eq!(p.await.unwrap(), Wait::Fire(vec!["a1".into(), "a1".into()]));
+    for h in tasks {
+        assert_eq!(h.await.unwrap(), Ok(true));
+    }
 }

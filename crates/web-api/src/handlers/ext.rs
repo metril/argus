@@ -494,7 +494,7 @@ pub async fn profile(
     security(("bearer_auth" = ["userscripts:bridge"])),
     request_body = ExtTriggerRequest,
     responses(
-        (status = 200, description = "Queued for the page", body = ExtTriggerResponse),
+        (status = 200, description = "Whether a poll of the page took the command", body = ExtTriggerResponse),
         (status = 403, description = "No session, or the document is bound to another one"),
         (status = 404, description = "Unknown document or command")
     )
@@ -508,6 +508,7 @@ pub async fn trigger(
     let session = session_of(&state, &p, &headers)?;
     let delivered = bridge(&state)?
         .trigger(session, &store_of(&headers), &req)
+        .await
         .map_err(map_err)?;
     Ok(Json(ExtTriggerResponse { delivered }))
 }

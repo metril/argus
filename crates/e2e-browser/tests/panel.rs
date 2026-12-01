@@ -846,7 +846,7 @@ panel_test!(
             cmd: c.cmd.clone(),
         };
         for _ in 0..100 {
-            let _ = hub.trigger(sess, "", &req);
+            let _ = hub.trigger(sess, "", &req).await;
             if s.eval("window.__c1 >= 1").await == true {
                 break;
             }
