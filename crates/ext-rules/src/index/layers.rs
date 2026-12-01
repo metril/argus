@@ -475,11 +475,24 @@ pub(super) fn genericblock_in<'a, L: Lookup<'a>>(l: L, url: &str) -> Option<Gene
 /// The page-level exceptions covering the page at `url`, one per layer (see
 /// [`ExtIndex::page_exceptions`]).
 pub(super) fn page_exceptions_in<'a, L: Lookup<'a>>(l: L, url: &str) -> PageExceptions {
+    page_exceptions_covering_in(l, &[url])
+}
+
+/// The page-level exceptions that cover every one of `urls`: the same rule must cover them all.
+pub(super) fn page_exceptions_covering_in<'a, L: Lookup<'a>>(
+    l: L,
+    urls: &[&str],
+) -> PageExceptions {
     let mut out = PageExceptions::default();
-    if !l.has_page_exceptions() {
+    if !l.has_page_exceptions() || urls.is_empty() {
         return out;
     }
-    for id in page_exceptions(l, url) {
+    let mut ids = page_exceptions(l, urls[0]);
+    for u in &urls[1..] {
+        let other = page_exceptions(l, u);
+        ids.retain(|i| other.contains(i));
+    }
+    for id in ids {
         let r = l.rule(id);
         if !r.is_page_level_exception() {
             continue;
@@ -834,6 +847,38 @@ impl<'a> ExtLayers<'a> {
     pub fn request_decision(&self, req: &RequestInfo<'_>, exc: Excepted) -> RequestDecision {
         view!(self, l => request_decision_in(l, req, exc), RequestDecision::default())
     }
+    /// [`Self::request_decision`] for a request that may belong to any of several tabs, one top
+    /// page per tab (`tops`; empty: none is known, judged as `req.top_url` says). The request is
+    /// judged once per top and gets the strongest decision (see [`RequestDecision::strongest`]):
+    /// a blocking or rewriting rule that depends on the top applies if ANY top satisfies it, and
+    /// an exception that depends on the top lifts only the tops it covers, so the request stays
+    /// blocked unless it is lifted for EVERY top. One top (or no rule with a `top=` condition) is
+    /// a single judgement, as always.
+    pub fn request_decision_tops(
+        &self,
+        req: &RequestInfo<'_>,
+        tops: &[&str],
+        exc: Excepted,
+    ) -> RequestDecision {
+        if tops.len() < 2 || !self.has_top_rules() {
+            let req = RequestInfo {
+                top_url: tops.first().copied().or(req.top_url),
+                ..*req
+            };
+            return self.request_decision(&req, exc);
+        }
+        RequestDecision::strongest(
+            tops.iter()
+                .map(|t| {
+                    let req = RequestInfo {
+                        top_url: Some(t),
+                        ..*req
+                    };
+                    self.request_decision(&req, exc)
+                })
+                .collect(),
+        )
+    }
     /// See [`ExtIndex::stealth_off`].
     pub fn stealth_off(&self, req: &RequestInfo<'_>) -> u32 {
         view!(self, l => stealth_off_in(l, req), 0)
@@ -868,6 +913,10 @@ impl<'a> ExtLayers<'a> {
     pub fn generichide(&self, url: &str) -> bool {
         view!(self, l => generichide_in(l, url), false)
     }
+    /// The page-level exceptions that cover every one of `urls` (one rule covering them all).
+    pub fn page_exceptions_covering(&self, urls: &[&str]) -> PageExceptions {
+        view!(self, l => page_exceptions_covering_in(l, urls), PageExceptions::default())
+    }
     /// See [`ExtIndex::page_exceptions`]: the exceptions of each layer that cover the page. The
     /// ids are this view's (see [`Self::rule`]); the own one reaches both layers' rules, the
     /// lists' one the lists' only (see [`PageOff`]).
@@ -887,6 +936,37 @@ impl<'a> ExtLayers<'a> {
         resp: &ResponseInfo<'_>,
     ) -> ResponsePlan<'a> {
         view!(self, l => response::response_plan_in(l, req, resp), ResponsePlan::default())
+    }
+    /// [`Self::response_plan`] for a response that may belong to any of several tabs (see
+    /// [`Self::request_decision_tops`]): judged once per top; the plan that blocks the response
+    /// wins, else the first that does anything.
+    pub fn response_plan_tops(
+        &self,
+        req: &RequestInfo<'_>,
+        tops: &[&str],
+        resp: &ResponseInfo<'_>,
+    ) -> ResponsePlan<'a> {
+        if tops.len() < 2 || !self.any(ExtIndex::has_top_rules) {
+            let req = RequestInfo {
+                top_url: tops.first().copied().or(req.top_url),
+                ..*req
+            };
+            return self.response_plan(&req, resp);
+        }
+        let mut best: Option<ResponsePlan<'a>> = None;
+        for t in tops {
+            let req = RequestInfo {
+                top_url: Some(t),
+                ..*req
+            };
+            let plan = self.response_plan(&req, resp);
+            let rank =
+                |p: &ResponsePlan<'_>| u8::from(p.block.is_some()) * 2 + u8::from(!p.is_noop());
+            if best.as_ref().is_none_or(|b| rank(&plan) > rank(b)) {
+                best = Some(plan);
+            }
+        }
+        best.unwrap_or_default()
     }
     /// See [`ExtIndex::body_transforms_for`].
     pub fn body_transforms_for(&self, ids: &[RuleId]) -> Vec<BodyTransform<'a>> {

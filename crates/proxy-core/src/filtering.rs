@@ -226,6 +226,37 @@ impl PageExc {
         }
     }
 
+    /// What covers a request that may belong to any of several tabs, one per entry of `list`:
+    /// a layer's exception counts only when every one of them has it, and the masks are what
+    /// every one of them switches off (no entries: nothing).
+    fn all(list: Vec<PageExc>) -> PageExc {
+        let mut it = list.into_iter();
+        let Some(mut acc) = it.next() else {
+            return PageExc::default();
+        };
+        for e in it {
+            acc.base = acc.base.filter(|_| e.base.is_some());
+            acc.own = acc.own.filter(|_| e.own.is_some());
+            acc.base_any = acc.base_any.filter(|_| e.base_any.is_some());
+            acc.own_any = acc.own_any.filter(|_| e.own_any.is_some());
+            acc.base_mask &= e.base_mask;
+            acc.own_mask &= e.own_mask;
+        }
+        acc
+    }
+
+    /// What `self` or `other` covers.
+    fn or(self, other: PageExc) -> PageExc {
+        PageExc {
+            base: self.base.or(other.base),
+            own: self.own.or(other.own),
+            base_any: self.base_any.or(other.base_any),
+            own_any: self.own_any.or(other.own_any),
+            base_mask: self.base_mask | other.base_mask,
+            own_mask: self.own_mask | other.own_mask,
+        }
+    }
+
     /// What they switch off for a rule of each layer (see
     /// [`ext_rules::PageExceptions::masks`]).
     fn masks(&self) -> [u32; 2] {
@@ -325,7 +356,6 @@ impl<'a> PageCtx<'a> {
     ) -> &'a PageExc {
         let profile = self.profile;
         self.lift.exc.get_or_init(|| {
-            let mut exc = PageExc::default();
             let in_engine = profile
                 .engine
                 .with_generation(filter_engine::Generation::has_document_exceptions);
@@ -339,77 +369,85 @@ impl<'a> PageCtx<'a> {
                     list: (!r.list.is_empty()).then(|| r.list.clone()),
                 })
             };
+            // The exception of an engine that covers `page` (and, for an origin-only page, the
+            // same rule `probe`).
             let engine_hit = |e: &SharedEngine, page: &str, probe: Option<&str>| {
-                let hit = |p: &str| e.document_exception(p).0;
-                let h = hit(page)?;
-                if probe.is_some_and(|p| hit(p).is_none()) {
-                    return None;
+                let h = e.document_exception(page).0?;
+                if let Some(p) = probe {
+                    if e.document_exception(p).0.map(|x| x.0) != Some(h.0.clone()) {
+                        return None;
+                    }
                 }
                 Some(PageHit {
                     rule: h.0,
                     list: h.1,
                 })
             };
-            // The pages to ask about, and whether only the origin of each is known.
-            let mut cands: Vec<(String, bool)> = Vec::new();
-            if rtype == RequestType::Document {
-                cands.push((url.to_string(), false));
-            } else {
-                let gb = GbPage::lookup(self.pages, self.dev, profile, page_src, rtype);
-                let top = gb.url();
-                for page in [page_src, top] {
-                    if page.is_empty() || cands.iter().any(|(c, _)| c == page) {
-                        continue;
-                    }
-                    if crate::pages::is_origin_form(page) {
+            // What covers one page (a navigation's own URL, a `Referer`, a top page).
+            let eval_page = |page: &str| -> PageExc {
+                let mut exc = PageExc::default();
+                if page.is_empty() {
+                    return exc;
+                }
+                // A cross-origin `Referer` names only the origin: the page the tracker knows
+                // the origin shows, else only a rule that covers the whole origin counts.
+                let (target, origin_only) =
+                    if rtype != RequestType::Document && crate::pages::is_origin_form(page) {
                         match self.pages.page_of(self.dev, page) {
-                            Some(full) => cands.push((full, false)),
-                            None => cands.push((page.to_string(), true)),
+                            Some(full) => (full, false),
+                            None => (page.to_string(), true),
                         }
                     } else {
-                        cands.push((page.to_string(), false));
-                    }
-                }
-            }
-            for (page, origin_only) in cands {
-                let probe = origin_only.then(|| origin_probe(&page)).flatten();
-                let mut e = layers.page_exceptions(&page);
-                if origin_only {
+                        (page.to_string(), false)
+                    };
+                let probe = origin_only.then(|| origin_probe(&target)).flatten();
+                let e = if origin_only {
                     match probe.as_deref() {
-                        Some(p) => e = e.both(layers.page_exceptions(p)),
-                        None => continue,
+                        Some(p) => layers.page_exceptions_covering(&[&target, p]),
+                        None => return exc,
                     }
-                }
-                if exc.base.is_none() {
-                    exc.base = e.base.and_then(hit_of);
-                }
-                if exc.own.is_none() {
-                    exc.own = e.own.and_then(hit_of);
-                }
-                if exc.base_any.is_none() {
-                    exc.base_any = e.base_any.and_then(hit_of);
-                }
-                if exc.own_any.is_none() {
-                    exc.own_any = e.own_any.and_then(hit_of);
-                }
-                exc.base_mask |= e.base_mask;
-                exc.own_mask |= e.own_mask;
+                } else {
+                    layers.page_exceptions(&target)
+                };
+                exc.base = e.base.and_then(hit_of);
+                exc.own = e.own.and_then(hit_of);
+                exc.base_any = e.base_any.and_then(hit_of);
+                exc.own_any = e.own_any.and_then(hit_of);
+                exc.base_mask = e.base_mask;
+                exc.own_mask = e.own_mask;
                 // An engine-held `@@...$document` is every page-level kind at once.
                 if in_engine {
-                    if let Some(h) = engine_hit(&profile.engine, &page, probe.as_deref()) {
+                    if let Some(h) = engine_hit(&profile.engine, &target, probe.as_deref()) {
                         exc.base_mask |= ext_rules::target::ALL;
                         exc.base_any.get_or_insert_with(|| h.clone());
                         exc.base.get_or_insert(h);
                     }
                 }
                 if own_engine {
-                    if let Some(h) = overlay.and_then(|o| engine_hit(o, &page, probe.as_deref())) {
+                    if let Some(h) = overlay.and_then(|o| engine_hit(o, &target, probe.as_deref()))
+                    {
                         exc.own_mask |= ext_rules::target::ALL;
                         exc.own_any.get_or_insert_with(|| h.clone());
                         exc.own.get_or_insert(h);
                     }
                 }
-            }
+                exc
+            };
+            let exc = if rtype == RequestType::Document {
+                eval_page(url)
+            } else {
+                // The page that made the request lifts it on its own. The tab's top page may be
+                // several (one per tab the proxy cannot tell apart): then the request is lifted
+                // only when every one of them is covered.
+                let gb = GbPage::lookup(self.pages, self.dev, profile, page_src, rtype);
+                let tops = gb.tops();
+                let from_tops = if tops.is_empty() {
+                    PageExc::default()
+                } else {
+                    PageExc::all(tops.iter().map(|t| eval_page(t)).collect())
+                };
+                eval_page(page_src).or(from_tops)
+            };
             exc
         })
     }
@@ -498,7 +536,7 @@ fn decide_lifted<'g>(
 struct GbPage<'a> {
     source: &'a str,
     tops: Option<(&'a crate::pages::PageTracker, &'a str)>,
-    top: std::sync::OnceLock<Option<String>>,
+    top: std::sync::OnceLock<Vec<String>>,
 }
 
 impl<'a> GbPage<'a> {
@@ -585,33 +623,50 @@ impl<'a> GbPage<'a> {
         }
     }
 
-    fn url(&self) -> &str {
-        self.top
-            .get_or_init(|| {
-                self.tops
-                    .and_then(|(pages, dev)| pages.top_of(dev, self.source))
-            })
-            .as_deref()
-            .unwrap_or(self.source)
+    /// The tab's top pages this request may belong to: the top pages the proxy saw a frame of
+    /// the issuing page's origin under (several when it is a frame shared by tabs it cannot tell
+    /// apart, none live when they all lapsed), else the issuing page itself (a top page is its
+    /// own top: its `Referer`, or for a navigation its own URL). Empty: nothing is known.
+    fn tops(&self) -> &[String] {
+        self.top.get_or_init(|| {
+            if self.source.is_empty() {
+                return Vec::new();
+            }
+            match self
+                .tops
+                .and_then(|(pages, dev)| pages.tops_of(dev, self.source))
+            {
+                Some(t) => t,
+                None => vec![self.source.to_string()],
+            }
+        })
     }
 
     /// The reach of the `$genericblock` exception of `g` or the profile's overlay on this page.
     fn level(&self, profile: &Profile) -> Option<filter_engine::GenericOff> {
-        let page = self.url();
         // Borrowed from the two live generations: no reference counts touched.
-        let over = |bg: &filter_engine::Generation, og: Option<&filter_engine::Generation>| {
-            ext_rules::ExtLayers::new(
-                bg.aux::<ext_rules::ExtIndex>(),
-                og.and_then(|g| g.aux::<ext_rules::ExtIndex>()),
-            )
-            .genericblock(page)
+        let over =
+            |bg: &filter_engine::Generation, og: Option<&filter_engine::Generation>, page: &str| {
+                ext_rules::ExtLayers::new(
+                    bg.aux::<ext_rules::ExtIndex>(),
+                    og.and_then(|g| g.aux::<ext_rules::ExtIndex>()),
+                )
+                .genericblock(page)
+            };
+        let at = |page: &str| {
+            profile.engine.with_generation(|bg| {
+                match profile.overlay.as_ref().filter(|o| o.is_enabled()) {
+                    Some(o) => o.with_generation(|og| over(bg, Some(og), page)),
+                    None => over(bg, None, page),
+                }
+            })
         };
-        profile.engine.with_generation(|bg| {
-            match profile.overlay.as_ref().filter(|o| o.is_enabled()) {
-                Some(o) => o.with_generation(|og| over(bg, Some(og))),
-                None => over(bg, None),
-            }
-        })
+        // Generic blocking rules are off only where every top the request may belong to is
+        // covered (`None` is the smallest reach); with no top known the page itself is asked.
+        match self.tops() {
+            [] => at(self.source),
+            tops => tops.iter().map(|t| at(t)).min().flatten(),
+        }
     }
 }
 
@@ -2337,6 +2392,11 @@ impl ProxyContext {
             Some(generation.layers())
                 .filter(|i| i.has_request_rules())
                 .and_then(|idx| {
+                    let ws_tops: Vec<&str> = if idx.has_top_rules() {
+                        gb.tops().iter().map(String::as_str).collect()
+                    } else {
+                        Vec::new()
+                    };
                     let (d, lifted_by) = decide_lifted(
                         idx,
                         url,
@@ -2346,7 +2406,7 @@ impl ProxyContext {
                         headers,
                         ext::DecisionCtx {
                             engine_exception: excepted,
-                            top: Some(gb.url()).filter(|_| idx.has_top_rules()),
+                            tops: &ws_tops,
                             generic_block_off: gb.level(&profile),
                             ..Default::default()
                         },
@@ -2909,7 +2969,7 @@ impl ProxyContext {
         // `$ipaddress` rules that can apply to this request, judged on the connected address.
         let mut ip_check: Option<Arc<ext::IpCheck>> = None;
         // The tab's top page, for `top=` rules (empty: none needs it, or it is unknown).
-        let mut top_page = String::new();
+        let mut top_pages: Vec<String> = Vec::new();
         let mut defer_allowed = false;
         {
             let profile = rctx.profile.load();
@@ -3045,8 +3105,9 @@ impl ProxyContext {
                 let (mut verdict, gen_) =
                     judge_on(&profile, &url, source, rtype.as_str(), &gb).await;
                 if gen_.layers().has_top_rules() {
-                    top_page = gb.url().to_string();
+                    top_pages = gb.tops().to_vec();
                 }
+                let top_refs: Vec<&str> = top_pages.iter().map(String::as_str).collect();
                 // A `fetch` of a URL whose `$script` rule serves a stub gets that stub too.
                 if verdict.blocked && verdict.redirect.is_none() && rtype == RequestType::Xhr {
                     let (sv, _) =
@@ -3106,7 +3167,7 @@ impl ProxyContext {
                                 &headers,
                                 ext::DecisionCtx {
                                     budget: Some(&ext_budget),
-                                    top: Some(top_page.as_str()).filter(|t| !t.is_empty()),
+                                    tops: &top_refs,
                                     ..Default::default()
                                 },
                             ) {
@@ -3254,7 +3315,7 @@ impl ProxyContext {
                             cookie_drops: rctx.ext.is_some()
                                 && self.cookie_provenance.load(Ordering::Relaxed),
                             budget: Some(&ext_budget),
-                            top: Some(top_page.as_str()).filter(|t| !t.is_empty()),
+                            tops: &top_refs,
                             generic_block_off: if idx.has_request_rules() {
                                 GbPage::lookup(&self.internal.pages, &dev, &profile, source, rtype)
                                     .level(&profile)
@@ -4120,6 +4181,7 @@ impl ProxyContext {
             Some(r) if rtype != RequestType::Document => r.as_str(),
             _ => page_source(&headers, page_hint.as_deref()).unwrap_or(""),
         };
+        let top_refs: Vec<&str> = top_pages.iter().map(String::as_str).collect();
         let judge_response = |mask: [u32; 2]| -> ResponseTransforms {
             source
                 .as_ref()
@@ -4138,7 +4200,7 @@ impl ProxyContext {
                         url: &url,
                         request_type: rtype,
                         status,
-                        top_url: &top_page,
+                        top_urls: &top_refs,
                         request_headers: &headers,
                         response_headers: &resp_headers,
                         page_mask: mask,
@@ -6479,7 +6541,7 @@ mod genericblock_tests {
         let pages = PageTracker::default();
         let top_of = |url: &'static str, source: &'static str, t: RequestType| {
             let gb = GbPage::of(&pages, "d", &p, url, source, t);
-            gb.url().to_string()
+            gb.tops().join(" ")
         };
         // A navigation is its own page.
         assert_eq!(
@@ -6557,7 +6619,7 @@ mod genericblock_tests {
                 RequestType::Subdocument,
             );
             assert!(
-                pages.top_of("d", "https://frame.test/").is_none(),
+                pages.tops_of("d", "https://frame.test/").is_none(),
                 "{rules}"
             );
         }
@@ -6575,7 +6637,7 @@ mod genericblock_tests {
             "https://page.example/",
             RequestType::Subdocument,
         );
-        assert!(pages.top_of("d", "https://frame.test/").is_none());
+        assert!(pages.tops_of("d", "https://frame.test/").is_none());
     }
 }
 
@@ -6775,7 +6837,7 @@ mod page_exception_tests {
             "https://page.example/",
             RequestType::Subdocument,
         );
-        assert!(pages.top_of("d", "https://frame.test/").is_none());
+        assert!(pages.tops_of("d", "https://frame.test/").is_none());
         assert_eq!(level(&p, &pages, "https://b.test/"), PageOff::No);
 
         let p = Profile::new(0, 0, engine("||a.test^\n@@||page.example^$urlblock\n"));
@@ -7054,5 +7116,70 @@ mod page_exception_tests {
             .with(|p| p.overlay = Some(overlay("@@||page.example^$document")));
         let m = ask(&own);
         assert!(m[0] & REPLACE != 0 && m[1] & REPLACE != 0);
+    }
+
+    fn frame(pages: &PageTracker, p: &Profile, frame: &str, parent: &str) {
+        let _ = GbPage::of(pages, "d", p, frame, parent, RequestType::Subdocument);
+    }
+
+    /// The tops a request of a frame may belong to: the pages that framed it (live ones), the
+    /// page itself for a page nobody framed, none for a request that names no page.
+    #[test]
+    fn a_requests_tops_are_the_live_pages_that_framed_its_origin() {
+        let p = Profile::new(0, 0, engine("||a.test^\n@@||p1.example^$urlblock\n"));
+        let pages = PageTracker::default();
+        let tops = |src: &'static str| {
+            let gb = GbPage::lookup(&pages, "d", &p, src, RequestType::Script);
+            let mut t = gb.tops().to_vec();
+            t.sort();
+            t
+        };
+        assert_eq!(tops("https://free.test/x"), ["https://free.test/x"]);
+        assert!(tops("").is_empty());
+        frame(&pages, &p, "https://frame.test/f", "https://p1.example/");
+        assert_eq!(tops("https://frame.test/"), ["https://p1.example/"]);
+        frame(&pages, &p, "https://frame.test/f", "https://p2.example/");
+        assert_eq!(
+            tops("https://frame.test/"),
+            ["https://p1.example/", "https://p2.example/"]
+        );
+        // The frame's own page is never one of its tops.
+        assert!(!tops("https://frame.test/")
+            .iter()
+            .any(|t| t.contains("frame.test")));
+    }
+
+    /// A page exception lifts a shared frame's request only when every top is covered (or the
+    /// page that made the request is itself); `$genericblock` the same.
+    #[test]
+    fn a_shared_frame_is_lifted_only_when_every_top_is_covered() {
+        let p = Profile::new(
+            0,
+            0,
+            engine("||a.test^\n@@||p1.example^$urlblock\n@@||p2.example^$urlblock\n@@||p1.example^$genericblock\n@@||p2.example^$genericblock\n"),
+        );
+        let pages = PageTracker::default();
+        let lvl = |src: &str| level(&p, &pages, src);
+        let generic =
+            |src: &'static str| GbPage::lookup(&pages, "d", &p, src, RequestType::Script).level(&p);
+        frame(&pages, &p, "https://frame.test/f", "https://p1.example/");
+        assert_eq!(
+            (lvl("https://frame.test/"), generic("https://frame.test/")),
+            (PageOff::Base, Some(filter_engine::GenericOff::Normal))
+        );
+        frame(&pages, &p, "https://frame.test/f", "https://p2.example/");
+        assert_eq!(
+            lvl("https://frame.test/"),
+            PageOff::Base,
+            "both tops covered"
+        );
+        assert!(generic("https://frame.test/").is_some());
+        frame(&pages, &p, "https://frame.test/f", "https://other.example/");
+        assert_eq!(lvl("https://frame.test/"), PageOff::No, "one top is not");
+        assert_eq!(generic("https://frame.test/"), None);
+        // The page that made the request is covered on its own, whatever its tops.
+        assert_eq!(lvl("https://p1.example/x"), PageOff::Base);
+        // A request that names no page lifts nothing.
+        assert_eq!(lvl(""), PageOff::No);
     }
 }

@@ -149,9 +149,12 @@ pub struct RequestInfo<'a> {
     /// navigations (then the request counts as first-party and domain options match its own host).
     pub source_url: Option<&'a str>,
     /// URL of the top document of the tab the request belongs to (uBO `top=` reads its host):
-    /// the request's own URL for a navigation, else the page the caller resolved. `None` when
-    /// unknown, which reads as uBO's empty `$topHostname`: no positive `top=` entry matches and
-    /// every `~` entry does.
+    /// the request's own URL for a navigation, else a top page the caller knows the request
+    /// belongs to. `None` when none is known (never the page's own URL in its place): no
+    /// positive `top=` entry matches, every `~` entry of a blocking rule does (uBO's empty
+    /// `$topHostname`), and an exception with a `top=` condition does not apply. A request that
+    /// may belong to several tabs is judged once per top (see
+    /// [`crate::ExtLayers::request_decision_tops`]).
     pub top_url: Option<&'a str>,
     pub resource_type: ResourceType,
     /// Precomputed third-party flag (e.g. from the network engine); computed lazily when `None`.
@@ -263,6 +266,32 @@ pub struct RequestDecision {
 }
 
 impl RequestDecision {
+    /// How much a decision does to the request: a block, a redirect, a rewrite or edit, nothing.
+    fn strength(&self) -> u8 {
+        if self.block.is_some() {
+            3
+        } else if self.redirect.is_some() {
+            2
+        } else if !self.is_noop() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// The decision a request gets when it may belong to any of several tabs (one decision per
+    /// top page): what uBO would do in the tab where it does the most: a block beats a redirect,
+    /// which beats a rewrite or an edit, which beats nothing; the first of equals.
+    pub fn strongest(decisions: Vec<RequestDecision>) -> RequestDecision {
+        let mut best: Option<RequestDecision> = None;
+        for d in decisions {
+            if best.as_ref().is_none_or(|b| d.strength() > b.strength()) {
+                best = Some(d);
+            }
+        }
+        best.unwrap_or_default()
+    }
+
     pub fn is_noop(&self) -> bool {
         self.block.is_none()
             && self.rewrite_url.is_none()

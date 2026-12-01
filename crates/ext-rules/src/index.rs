@@ -399,6 +399,9 @@ struct Ctx<'a> {
     src_host: Cow<'a, str>,
     /// Hostname of the top document (`top=`); empty when unknown.
     top_host: Cow<'a, str>,
+    /// The caller knows a top page. Without one a rule or exception with a `top=` condition that
+    /// is an exception does not apply (no exception lifts for a page nothing says).
+    top_known: bool,
     has_source: bool,
     source_url: Option<&'a str>,
     rt: u16,
@@ -436,6 +439,7 @@ impl<'a> Ctx<'a> {
             .unwrap_or(Cow::Borrowed(""));
         Some(Ctx {
             top_host,
+            top_known: r.top_url.is_some(),
             url: r.url,
             src_host: src.unwrap_or_else(|| host.clone()),
             host,
@@ -502,7 +506,9 @@ impl<'a> Ctx<'a> {
     /// A pop-up check is answered only by rules carrying `$popup` / `$popunder`; exceptions keep
     /// their reach.
     fn kind_ok(&self, r: &ParsedRule, n: &NetMatch) -> bool {
-        !self.popup_check || r.exception || n.popup || n.popunder
+        (!self.popup_check || r.exception || n.popup || n.popunder)
+            // An exception that depends on the top page does not lift when no top is known.
+            && (self.top_known || !r.exception || n.top.is_unrestricted())
     }
 
     fn matches(&self, n: &NetMatch) -> bool {

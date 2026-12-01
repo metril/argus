@@ -627,3 +627,55 @@ e2e_test!(
         );
     }
 );
+
+// ---- a frame shared by tabs the proxy cannot tell apart ---------------------------------------
+
+e2e_test!(
+    a_shared_frame_is_judged_under_each_top_page_it_may_belong_to,
+    rules = [
+        "/tb.js$script,top=p1.test",
+        "/tn.js$script,top=~p1.test",
+        "||ads.test^",
+        "@@||e1.test^$urlblock",
+        "@@||e2.test^$urlblock",
+    ],
+    |env| {
+        js(&env, &["/tb.js", "/tn.js", "/a.js"]);
+        env.origin
+            .route("/f.html", MockResponse::html("<html><body>f</body></html>"));
+        let c = env.client();
+        let frame_in = |frame: &'static str, parent: &'static str| {
+            let (env, c) = (&env, &c);
+            async move {
+                fetch(env, c, frame, "/f.html", Some(parent), "iframe").await;
+            }
+        };
+        let ask = |frame: &'static str, host: &'static str, path: &'static str| {
+            let (env, c) = (&env, &c);
+            let page = authority(env, frame);
+            async move { fetch(env, c, host, path, Some(&page), "script").await }
+        };
+        // One top (q): as ever. `top=p1.test` does not match, `top=~p1.test` does.
+        frame_in("shared.test", "q.test").await;
+        assert_eq!(ask("shared.test", "x.test", "/tb.js").await, Out::Passed);
+        assert_eq!(ask("shared.test", "x.test", "/tn.js").await, Out::Blocked);
+        // A second tab (p1) frames the same origin: the request may belong to either. A block
+        // rule that either top satisfies applies: `top=p1.test` for the p1 tab, `top=~p1.test`
+        // for the q tab.
+        frame_in("shared.test", "p1.test").await;
+        assert_eq!(ask("shared.test", "x.test", "/tb.js").await, Out::Blocked);
+        assert_eq!(ask("shared.test", "x.test", "/tn.js").await, Out::Blocked);
+        // One top (p1) alone: `top=p1.test` blocks, `top=~p1.test` does not.
+        frame_in("solo.test", "p1.test").await;
+        assert_eq!(ask("solo.test", "x.test", "/tb.js").await, Out::Blocked);
+        assert_eq!(ask("solo.test", "x.test", "/tn.js").await, Out::Passed);
+
+        // A page exception lifts a shared frame's request only when every top is excepted.
+        frame_in("ex.test", "e1.test").await;
+        assert_eq!(ask("ex.test", "ads.test", "/a.js").await, Out::Passed);
+        frame_in("ex.test", "e2.test").await;
+        assert_eq!(ask("ex.test", "ads.test", "/a.js").await, Out::Passed);
+        frame_in("ex.test", "p3.test").await;
+        assert_eq!(ask("ex.test", "ads.test", "/a.js").await, Out::Blocked);
+    }
+);

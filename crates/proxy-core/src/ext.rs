@@ -156,9 +156,12 @@ pub struct DecisionCtx<'a> {
     /// the blocks, redirects, `$removeparam` and `$urltransform` rules it reaches do not apply,
     /// `$important` ones included.
     pub page_off: ext_rules::PageOff,
-    /// The tab's top page, when the proxy resolved it (only needed while the index has `top=`
-    /// rules); a navigation is its own top page.
-    pub top: Option<&'a str>,
+    /// The tab's top pages the request may belong to, when the proxy resolved them (only needed
+    /// while the index has `top=` rules); a navigation is its own top page. Several when the
+    /// request is a shared frame's and the proxy cannot tell its tabs apart: it is judged under
+    /// each (see [`ExtLayers::request_decision_tops`]). Empty: none is known (never the page's
+    /// own URL in its place).
+    pub tops: &'a [&'a str],
 }
 
 /// The extended-rule indexes one request and its response are judged by: the lists' generation
@@ -264,7 +267,7 @@ pub fn request_decision(
         budget,
         generic_block_off,
         page_off,
-        top,
+        tops,
     } = ctx;
     if !idx.has_request_rules() {
         return None;
@@ -293,15 +296,16 @@ pub fn request_decision(
     info.budget = budget;
     info.generic_block_off = generic_block_off;
     info.page_off = page_off;
-    info.top_url = if rtype == RequestType::Document {
-        Some(&url)
+    info.top_url = (rtype == RequestType::Document).then_some(&*url);
+    let tops: &[&str] = if rtype == RequestType::Document {
+        &[]
     } else {
-        top
+        tops
     };
     // The network engine's `@@` exception wins over an ext block or `$redirect` it outranks (as
     // uBO does for `$denyallow`, `$to`, `$method`); modifier edits are paired with their own
     // exceptions in the index.
-    let d = idx.request_decision(&info, engine_exception);
+    let d = idx.request_decision_tops(&info, tops, engine_exception);
     (!d.is_noop()).then_some(d)
 }
 
@@ -703,10 +707,11 @@ impl TransformSource for ExtTransformSource {
         req.source_url = (info.request_type != RequestType::Document
             && !info.source_url.is_empty())
         .then_some(info.source_url);
-        req.top_url = if info.request_type == RequestType::Document {
-            Some(&url)
+        req.top_url = (info.request_type == RequestType::Document).then_some(&*url);
+        let tops: &[&str] = if info.request_type == RequestType::Document {
+            &[]
         } else {
-            (!info.top_url.is_empty()).then_some(info.top_url)
+            info.top_urls
         };
         let headers: Vec<(&str, &str)> = info
             .response_headers
@@ -721,7 +726,7 @@ impl TransformSource for ExtTransformSource {
             status: info.status.as_u16(),
             headers: &headers,
         };
-        let plan = idx.response_plan(&req, &resp);
+        let plan = idx.response_plan_tops(&req, tops, &resp);
         if plan.is_noop() && plan.disabled == 0 && plan.userscripts_off.is_empty() {
             return None;
         }

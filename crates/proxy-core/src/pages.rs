@@ -58,8 +58,8 @@ pub struct PageTracker {
     /// every device, bounded in bytes.
     frames: moka::sync::Cache<String, Entry>,
     cleared: Arc<Cleared>,
-    /// `dev\0frame origin` -> the top page URL that framed it (transitively).
-    tops: moka::sync::Cache<String, Claim>,
+    /// `dev\0frame origin` -> the top pages that framed it (transitively), a few at a time.
+    tops: moka::sync::Cache<String, TopSet>,
     /// `dev\0origin` -> the full URL of the top-level document last loaded from that origin (a
     /// cross-origin `Referer` carries only the origin).
     docs: moka::sync::Cache<String, Claim>,
@@ -68,6 +68,47 @@ pub struct PageTracker {
 /// How long two claims about one key must have stopped contradicting each other before a new
 /// claim replaces them (see [`Claim`]).
 const CLAIM_WINDOW: Duration = Duration::from_secs(120);
+
+/// How many top pages are remembered for one frame origin.
+const MAX_TOPS: usize = 4;
+
+/// How long a top page stays the claim of a frame origin without being seen again (its frame
+/// loading, or the origin's requests: a read counts as seeing).
+const TOP_LIVE: Duration = Duration::from_secs(30 * 60);
+
+/// A read refreshes the last-seen time of the tops only when it is older than this.
+const TOP_TOUCH: Duration = Duration::from_secs(60);
+
+/// The top pages a frame origin was framed by, each with when it was last seen. The proxy cannot
+/// tell the tabs of a browser apart, so a shared frame origin (an ad host) can sit in several at
+/// once: all the live tops are kept (at most [`MAX_TOPS`], the least recently seen go first) and a
+/// request of the frame origin is judged under each of them (see
+/// `ExtLayers::request_decision_tops`): a rule applies if any top satisfies it, an exception lifts
+/// only if every top is covered by it. Tops idle for [`TOP_LIVE`] are dropped.
+#[derive(Clone, Debug, Default)]
+struct TopSet {
+    tops: Vec<(String, std::time::Instant)>,
+}
+
+impl TopSet {
+    fn live(&self, now: std::time::Instant) -> impl Iterator<Item = &(String, std::time::Instant)> {
+        self.tops
+            .iter()
+            .filter(move |(_, at)| now.duration_since(*at) < TOP_LIVE)
+    }
+
+    /// The set after `top` was seen.
+    fn seen(&self, top: &str, now: std::time::Instant) -> TopSet {
+        let mut tops: Vec<(String, std::time::Instant)> =
+            self.live(now).filter(|(t, _)| t != top).cloned().collect();
+        tops.push((top.to_string(), now));
+        while tops.len() > MAX_TOPS {
+            let oldest = (0..tops.len()).min_by_key(|&i| tops[i].1).unwrap_or(0);
+            tops.remove(oldest);
+        }
+        TopSet { tops }
+    }
+}
 
 /// What the proxy has learned about a key (`device + origin`) from the traffic: the value and
 /// whether two different values were seen for it.
@@ -491,29 +532,53 @@ impl PageTracker {
     }
 
     /// A frame document of `frame_url` was requested by `parent` (its `Referer`): remember the top
-    /// page it sits under (the parent's own, when the parent is a frame we know). A frame of the
-    /// top page's own origin is not kept: its requests already name that origin. Two different top
-    /// pages framing one origin make it unknown (see [`Claim`]).
+    /// page it sits under (the parent's own tops, when the parent is a frame we know). A frame of
+    /// the top page's own origin is not kept: its requests already name that origin. Several top
+    /// pages may frame one origin (see [`TopSet`]).
     pub fn note_frame_top(&self, dev: &str, frame_url: &str, parent: &str) {
         let Some(fo) = origin_key(frame_url) else {
             return;
         };
-        let top = self
-            .top_of(dev, parent)
-            .unwrap_or_else(|| cut(parent).to_string());
-        if origin_key(&top).as_deref() == Some(fo.as_str()) {
-            return;
+        let parents = match self.tops_of(dev, parent) {
+            Some(t) if !t.is_empty() => t,
+            _ => vec![cut(parent).to_string()],
+        };
+        let key = format!("{dev}\0{fo}");
+        let now = std::time::Instant::now();
+        for top in parents {
+            if origin_key(&top).as_deref() == Some(fo.as_str()) {
+                continue;
+            }
+            self.tops.entry(key.clone()).and_compute_with(|cur| {
+                use moka::ops::compute::Op;
+                let set = cur.map(|c| c.into_value()).unwrap_or_default();
+                Op::Put(set.seen(&top, now))
+            });
         }
-        observe(&self.tops, format!("{dev}\0{fo}"), &top);
     }
 
-    /// The top page a frame of `page_url`'s origin was last seen under (`None`: not a known frame,
-    /// or framed by different pages, so the proxy cannot say which one this request belongs to).
-    pub fn top_of(&self, dev: &str, page_url: &str) -> Option<String> {
-        self.tops
-            .get(&format!("{dev}\0{}", origin_key(page_url)?))?
-            .value()
-            .map(str::to_string)
+    /// The top pages a frame of `page_url`'s origin is live under: `None` when the origin is no
+    /// known frame (the page is its own top), `Some(empty)` when it was a frame but no top is live
+    /// any more (no top is known: the page's own URL is no stand-in). Reading counts as seeing.
+    pub fn tops_of(&self, dev: &str, page_url: &str) -> Option<Vec<String>> {
+        let key = format!("{dev}\0{}", origin_key(page_url)?);
+        let set = self.tops.get(&key)?;
+        let now = std::time::Instant::now();
+        let live: Vec<(String, std::time::Instant)> = set.live(now).cloned().collect();
+        if live
+            .iter()
+            .any(|(_, at)| now.duration_since(*at) > TOP_TOUCH)
+        {
+            // Atomic: a top noted meanwhile is kept.
+            self.tops.entry(key).and_compute_with(|cur| {
+                use moka::ops::compute::Op;
+                let cur = cur.map(|c| c.into_value()).unwrap_or_default();
+                Op::Put(TopSet {
+                    tops: cur.live(now).map(|(t, _)| (t.clone(), now)).collect(),
+                })
+            });
+        }
+        Some(live.into_iter().map(|(t, _)| t).collect())
     }
 
     /// A top-level navigation to `url`: its origin is a top page now, not a frame.
@@ -579,6 +644,14 @@ impl PageTracker {
 mod tests {
     use super::*;
 
+    /// The only live top of `url`'s origin (`None`: no known frame, none live, or several).
+    fn only(t: &PageTracker, dev: &str, url: &str) -> Option<String> {
+        match t.tops_of(dev, url) {
+            Some(v) if v.len() == 1 => v.into_iter().next(),
+            _ => None,
+        }
+    }
+
     /// A chain of frames (top > a > b > c, each named by the `Referer` of the next): every level
     /// resolves to the top page, a frame of the top page's own origin is no frame, and a
     /// navigation that names no parent drops what was known of that origin.
@@ -590,36 +663,72 @@ mod tests {
         t.note_frame_top("d", "https://c.test/x", "https://b.test/x");
         for f in ["https://a.test/", "https://b.test/y", "https://c.test/"] {
             assert_eq!(
-                t.top_of("d", f).as_deref(),
+                only(&t, "d", f).as_deref(),
                 Some("https://top.test/p"),
                 "{f}"
             );
         }
         assert_eq!(
-            t.top_of("d", "https://top.test/p"),
+            t.tops_of("d", "https://top.test/p"),
             None,
             "the top page is no frame"
         );
         // the top page framing a document of its own origin records nothing
         t.note_frame_top("d", "https://top.test/other", "https://top.test/p");
-        assert_eq!(t.top_of("d", "https://top.test/"), None);
-        // another page framing the same origin contradicts the claim: the proxy cannot tell the
-        // tabs apart, so b has no known top page (for either), and neither has what hangs below
+        assert_eq!(t.tops_of("d", "https://top.test/"), None);
+        // another page framing the same origin adds a second live top (a tab the proxy cannot
+        // tell from the first), and what hangs below b gets it too once it is framed again
         t.note_frame_top("d", "https://b.test/x", "https://other.test/");
-        assert_eq!(t.top_of("d", "https://b.test/"), None);
-        t.note_frame_top("d", "https://b.test/x", "https://top.test/p");
-        assert_eq!(t.top_of("d", "https://b.test/"), None, "still contradicted");
+        let mut b = t.tops_of("d", "https://b.test/").unwrap();
+        b.sort();
+        assert_eq!(b, ["https://other.test/", "https://top.test/p"]);
+        t.note_frame_top("d", "https://c.test/x", "https://b.test/x");
+        let mut c = t.tops_of("d", "https://c.test/").unwrap();
+        c.sort();
+        assert_eq!(c, ["https://other.test/", "https://top.test/p"]);
         // a navigation to b of its own forgets what was known of it, and it starts afresh
         t.forget_top("d", "https://b.test/x");
-        assert_eq!(t.top_of("d", "https://b.test/"), None);
+        assert_eq!(t.tops_of("d", "https://b.test/"), None);
         t.note_frame_top("d", "https://b.test/x", "https://other.test/");
         assert_eq!(
-            t.top_of("d", "https://b.test/").as_deref(),
+            only(&t, "d", "https://b.test/").as_deref(),
             Some("https://other.test/")
         );
+    }
+
+    /// The tops of a frame origin are a bounded set of live pages: the least recently seen go
+    /// when it is full, and one idle for the live time lapses; nothing live reads as `Some(empty)`
+    /// (a frame whose tops lapsed), never as the frame's own page.
+    #[test]
+    fn the_tops_of_a_frame_origin_are_bounded_and_lapse_when_idle() {
+        let t0 = std::time::Instant::now();
+        let mut set = TopSet::default();
+        for i in 0..MAX_TOPS + 2 {
+            set = set.seen(
+                &format!("https://t{i}.test/"),
+                t0 + Duration::from_secs(i as u64),
+            );
+        }
+        let now = t0 + Duration::from_secs(10);
+        let live: Vec<&str> = set.live(now).map(|(t, _)| t.as_str()).collect();
+        assert_eq!(live.len(), MAX_TOPS, "capped");
+        assert!(
+            !live.contains(&"https://t0.test/") && !live.contains(&"https://t1.test/"),
+            "the oldest went first: {live:?}"
+        );
+        // Seeing a top again refreshes it instead of adding a second one.
+        let again = set.seen("https://t3.test/", now);
+        assert_eq!(again.live(now).count(), MAX_TOPS);
+        // Idle tops lapse; the one seen last stays.
+        let later = now + TOP_LIVE - Duration::from_secs(1);
+        let live: Vec<&str> = again.live(later).map(|(t, _)| t.as_str()).collect();
+        assert_eq!(live, ["https://t3.test/"]);
+        assert_eq!(set.seen("https://t9.test/", later).live(later).count(), 1);
+        assert_eq!(set.live(now + TOP_LIVE * 2).count(), 0);
         assert_eq!(
-            t.top_of("d", "https://c.test/").as_deref(),
-            Some("https://top.test/p")
+            again.live(now + TOP_LIVE).count(),
+            0,
+            "idle for the whole live time"
         );
     }
 
@@ -630,21 +739,21 @@ mod tests {
         let t = PageTracker::default();
         t.note_frame_top("d", "https://f.test/x.html", "https://top.test/p");
         assert_eq!(
-            t.top_of("d", "https://F.test/y?q=1").as_deref(),
+            only(&t, "d", "https://F.test/y?q=1").as_deref(),
             Some("https://top.test/p")
         );
-        assert_eq!(t.top_of("e", "https://f.test/"), None, "per device");
+        assert_eq!(t.tops_of("e", "https://f.test/"), None, "per device");
         t.note_frame_top("d", "https://g.test/", "https://f.test/x.html");
         assert_eq!(
-            t.top_of("d", "https://g.test/").as_deref(),
+            only(&t, "d", "https://g.test/").as_deref(),
             Some("https://top.test/p")
         );
         // A frame of the top page's own origin is no news.
         t.note_frame_top("d", "https://top.test/frame", "https://top.test/p");
-        assert_eq!(t.top_of("d", "https://top.test/"), None);
+        assert_eq!(t.tops_of("d", "https://top.test/"), None);
         t.forget_top("d", "https://f.test/other");
-        assert_eq!(t.top_of("d", "https://f.test/"), None);
-        assert!(t.top_of("d", "https://g.test/").is_some());
+        assert_eq!(t.tops_of("d", "https://f.test/"), None);
+        assert!(t.tops_of("d", "https://g.test/").is_some());
     }
     use hyper::header::HeaderValue;
 

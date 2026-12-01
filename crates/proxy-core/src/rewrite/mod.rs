@@ -278,8 +278,9 @@ pub struct ResponseInfo<'a> {
     pub method: &'a str,
     /// Page the request came from (`""` when unknown).
     pub source_url: &'a str,
-    /// The tab's top page (`""` when unknown or when no rule needs it), for `top=` rules.
-    pub top_url: &'a str,
+    /// The tab's top pages the response may belong to (several for a frame shared by tabs the
+    /// proxy cannot tell apart; empty when unknown or when no rule needs them), for `top=` rules.
+    pub top_urls: &'a [&'a str],
     pub url: &'a str,
     pub request_type: RequestType,
     pub status: StatusCode,
