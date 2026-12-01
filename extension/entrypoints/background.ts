@@ -319,7 +319,7 @@ export default defineBackground(() => {
       const route = routes.route(msg.tabId, enabled);
       // Argus serves the tab when the extension routes its store, or an OS-level proxy still
       // carries its traffic there (the page's polls reach Argus either way).
-      return Promise.resolve({ route, enabled, on: route === 'system' || (enabled && proxy.storeEnabled(msg.storeId)) });
+      return Promise.resolve({ route, enabled, on: route === 'system' || proxy.routesViaArgus(msg.storeId) });
     }
     if (msg?.type === 'tab-stats' && msg.tabId !== undefined) {
       if (sender?.id !== browser.runtime.id) return undefined;

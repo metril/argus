@@ -512,6 +512,8 @@ struct ScriptMenu {
     /// Queued commands: `(seq, command, queued at)`. Times are tokio's so tests can pause them.
     queue: VecDeque<(u64, String, tokio::time::Instant)>,
     next_seq: u64,
+    /// Seqs a poll took, for triggers still waiting to learn it (bounded; a trigger removes its own).
+    taken: VecDeque<u64>,
     wake: Arc<Notify>,
     /// Signalled when a poll takes the queue.
     took: Arc<Notify>,
@@ -1811,7 +1813,14 @@ impl ExtHub {
                 }
                 m.queue.retain(|(_, _, t)| t.elapsed() < FIRE_TTL);
                 if !m.queue.is_empty() {
-                    let out: Vec<String> = m.queue.drain(..).map(|(_, c, _)| c).collect();
+                    let mut out = Vec::new();
+                    for (seq, c, _) in m.queue.drain(..) {
+                        if m.taken.len() >= 64 {
+                            m.taken.pop_front();
+                        }
+                        m.taken.push_back(seq);
+                        out.push(c);
+                    }
                     m.took.notify_waiters();
                     return Ok(Wait::Fire(out));
                 }
@@ -1851,7 +1860,15 @@ impl ExtHub {
             .map(|s| s.perms.clone())
             .unwrap_or_default();
         let d = Self::bound_doc(&mut g, session, store, mdoc)?;
-        let mut out = ExtMenuResponse::default();
+        // Direct proof the page can take a command: one of its polls is parked or just returned.
+        let polling = d
+            .menus
+            .values()
+            .any(|m| m.parked > 0 || m.last_wait.is_some_and(|t| t.elapsed() < TRIGGER_WAIT));
+        let mut out = ExtMenuResponse {
+            polling,
+            ..Default::default()
+        };
         for (sid, name) in &d.scripts {
             if let Some(m) = d.menus.get(sid) {
                 for c in &m.cmds {
@@ -1906,7 +1923,7 @@ impl ExtHub {
         Ok(out)
     }
 
-    /// Queue a command for the page and report whether a poll actually took it. Waits up to
+    /// Queue a command for the page and report whether one of the page's polls took it (taken, not necessarily received). Waits up to
     /// `TRIGGER_WAIT` and only when a poll is parked or was seen within that time; otherwise (or
     /// when none takes it) the command is taken back out of the queue and `false` is returned.
     pub async fn trigger(
@@ -1952,8 +1969,13 @@ impl ExtHub {
                 else {
                     return Ok(false);
                 };
-                if !m.queue.iter().any(|(q, _, _)| *q == seq) {
+                if let Some(i) = m.taken.iter().position(|q| *q == seq) {
+                    m.taken.remove(i);
                     return Ok(true);
+                }
+                // Neither taken nor queued: dropped (queue overflow or expiry), never delivered.
+                if !m.queue.iter().any(|(q, _, _)| *q == seq) {
+                    return Ok(false);
                 }
             }
             tokio::select! {
@@ -1967,9 +1989,12 @@ impl ExtHub {
                     else {
                         return Ok(false);
                     };
-                    let before = m.queue.len();
                     m.queue.retain(|(q, _, _)| *q != seq);
-                    return Ok(m.queue.len() == before);
+                    if let Some(i) = m.taken.iter().position(|q| *q == seq) {
+                        m.taken.remove(i);
+                        return Ok(true);
+                    }
+                    return Ok(false);
                 }
             }
         }

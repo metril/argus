@@ -568,7 +568,21 @@ async fn the_real_extension_binds_pages_relays_with_real_cookies_and_goes_direct
         "chrome.storage.local.set({ argusProxy: { enabled: true, stores: {} } })",
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // wait until Argus sees the page poll again (so the check below cannot pass vacuously)
+    until("the page to poll through Argus again", async || {
+        let (st, m) = argus
+            .bridge(
+                "GET",
+                &format!("/api/v1/ext/menu?mdoc={mdoc}"),
+                &sid,
+                None,
+                None,
+            )
+            .await;
+        st == 200 && m["polling"] == true
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         cdp_eval(
             &ws_url,

@@ -34,6 +34,6 @@ export interface ProxyMsg { t: 'proxy'; host?: string | null; port?: number | nu
 
 export interface MenuCommand { script: string; scriptName: string; cmd: string; name: string; accessKey?: string; title?: string; autoClose?: boolean }
 export interface MenuGrant { script: string; scriptName: string; host: string; patterns: string[] }
-export interface MenuData { commands: MenuCommand[]; grants: MenuGrant[] }
+export interface MenuData { commands: MenuCommand[]; grants: MenuGrant[]; polling?: boolean }
 
 export const T = { META: 0, HEAD: 1, DATA: 2, END: 3, ERROR: 4, CANCEL: 5 } as const;

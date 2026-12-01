@@ -101,8 +101,8 @@ export function App() {
         void browser.runtime.sendMessage({ type: 'interception', tabId, storeId: tab?.cookieStoreId }).then((i) => {
           if (cancelled) return;
           const r = i as { route?: Route; on?: boolean } | undefined;
-          setInter(r?.route); setOn(r?.on);
-        }, () => {});
+          setInter(r?.route); setOn(r?.on !== false);
+        }, () => { if (!cancelled) setOn(true); });
         void browser.runtime.sendMessage({ type: 'tab-stats', tabId }).then((r) => { if (!cancelled) setStats((r as { stats?: TabStats } | undefined)?.stats); }, () => {});
       };
       ask();
@@ -113,13 +113,13 @@ export function App() {
     return () => { cancelled = true; if (timer) clearInterval(timer); };
   }, [tabId, tabUrl, signed, s?.token, n]);
   // The commands depend on whether Argus serves this tab: reload them when the toggle flips.
-  const off = on === false;
+  // Not before `on` is known, so a tab that is off neither fetches twice nor flashes the list.
   useEffect(() => {
-    if (tab === undefined || !signed) return;
+    if (tab === undefined || !signed || on === undefined) return;
     let cancelled = false;
     void loadMenu(tab ?? undefined).then((m) => { if (!cancelled) setMenu(m); });
     return () => { cancelled = true; };
-  }, [tabId, tabUrl, signed, s?.token, n, off]);
+  }, [tabId, tabUrl, signed, s?.token, n, on]);
 
   const siteKey = registrableDomain(plainHost(tabUrl));
   const sr = useSiteRules(signed ? s : null, siteKey, () => setNeedScope(true));

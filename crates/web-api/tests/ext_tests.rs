@@ -65,6 +65,7 @@ impl ExtBridge for Fake {
         match (session, mdoc) {
             (7, "bound") if !store.is_empty() => Err(ExtError::Forbidden),
             (7, "bound") => Ok(ExtMenuResponse {
+                polling: false,
                 commands: vec![ExtMenuCommand {
                     script: "s".into(),
                     script_name: "S".into(),

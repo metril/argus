@@ -156,11 +156,12 @@ describe('userscript commands while Argus is off for the tab', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       await mount();
+      for (let i = 0; i < 5; i++) await tick();
       expect(root.textContent).toContain(NOTE);
       expect(root.textContent).not.toContain('Do it');
       on = true;
       await act(async () => { vi.advanceTimersByTime(2100); });
-      await tick(); await tick();
+      for (let i = 0; i < 5; i++) await tick();
       expect(root.textContent).not.toContain(NOTE);
       expect(root.textContent).toContain('Do it');
     } finally { vi.useRealTimers(); }

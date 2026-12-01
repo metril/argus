@@ -1663,3 +1663,49 @@ async fn trigger_after_a_poll_with_no_next_poll_is_not_delivered_and_taken_back(
     // the command is gone: a later poll gets nothing
     assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_trigger_dropped_by_queue_overflow_is_not_delivered() {
+    let t = trig_fx();
+    assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
+    // 17 triggers wait for the next poll (one returned just now); the queue holds 16, so the first is dropped
+    let mut tasks = Vec::new();
+    for _ in 0..17 {
+        let (hub, sess, req) = (t.hub.clone(), t.sess, t.req());
+        tasks.push(tokio::spawn(
+            async move { hub.trigger(sess, "", &req).await },
+        ));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let p = t.poll(30);
+    let Wait::Fire(got) = p.await.unwrap() else {
+        panic!("a poll fires")
+    };
+    assert_eq!(got.len(), 16);
+    let mut results = Vec::new();
+    for h in tasks {
+        results.push(h.await.unwrap());
+    }
+    assert_eq!(results[0], Ok(false), "the dropped one");
+    assert!(results[1..].iter().all(|r| *r == Ok(true)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_concurrent_triggers_drained_by_one_poll_are_both_delivered() {
+    let t = trig_fx();
+    assert_eq!(t.poll(1).await.unwrap(), Wait::Fire(vec![]));
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let (hub, sess, req) = (t.hub.clone(), t.sess, t.req());
+        tasks.push(tokio::spawn(
+            async move { hub.trigger(sess, "", &req).await },
+        ));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let p = t.poll(30);
+    assert_eq!(p.await.unwrap(), Wait::Fire(vec!["a1".into(), "a1".into()]));
+    for h in tasks {
+        assert_eq!(h.await.unwrap(), Ok(true));
+    }
+}

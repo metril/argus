@@ -43,6 +43,9 @@ pub struct ExtGrant {
 pub struct ExtMenuResponse {
     pub commands: Vec<ExtMenuCommand>,
     pub grants: Vec<ExtGrant>,
+    /// One of the page's polls is parked, or returned within the last 3 seconds: the page can take a command now.
+    #[serde(default)]
+    pub polling: bool,
 }
 
 /// Trigger one command.
@@ -57,7 +60,7 @@ pub struct ExtTriggerRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct ExtTriggerResponse {
-    /// A poll of the page took the command. When none did within 3 seconds, the command is taken back out of the queue and this is false.
+    /// One of the page's polls took the command. When none did within 3 seconds, the command is taken back out of the queue and this is false.
     pub delivered: bool,
 }
 
