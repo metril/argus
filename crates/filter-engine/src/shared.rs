@@ -299,9 +299,10 @@ fn apply_resources(mut engine: AdblockEngine, user_resources: &[Resource]) -> Ar
 /// `rules` has no rules. The text is treated as trusted custom rules, exactly like the global
 /// custom rules. CPU-bound: call from `spawn_blocking`.
 ///
-/// Only network, cosmetic and exception rules are supported. Extended rules (`$replace`,
-/// `$urltransform`, `#%#` scripts, snippets, scriptlets needing the extended index) from an
-/// overlay are out of scope: they are not applied.
+/// The engine runs network, cosmetic and exception rules. Extended rules (`$replace`,
+/// `$urltransform`, `#%#` scripts, snippets, scriptlets needing the extended index) are kept in
+/// [`SharedEngine::ext_rules`] for the caller to index (the proxy gives the overlay an extended-rule
+/// index of its own); the engine does not apply them.
 ///
 /// The result has its own statistics and no block log; the caller records matches itself.
 pub fn overlay_from_rules(rules: &str) -> Result<Option<Arc<SharedEngine>>, String> {
@@ -327,11 +328,13 @@ fn overlay_with(
     rules: &str,
     make: impl FnOnce() -> SharedEngine,
 ) -> Result<Option<Arc<SharedEngine>>, String> {
-    let has_rules = rules
+    // Cheap guard for text with nothing in it (blank lines, `!` comments); whether a `#` line is a
+    // rule (`#%#`, `#$#`, `#?#`, `#@#` as well as `##`) or a comment is the parser's to say.
+    if !rules
         .lines()
         .map(str::trim)
-        .any(|l| !l.is_empty() && (l.starts_with("##") || !l.starts_with(['!', '#'])));
-    if !has_rules {
+        .any(|l| !l.is_empty() && !l.starts_with('!'))
+    {
         return Ok(None);
     }
     let built = crate::build_set(&[crate::ListInput {
@@ -343,6 +346,14 @@ fn overlay_with(
         includes: Default::default(),
         source_url: None,
     }]);
+    // Nothing the parser took as a rule: no overlay.
+    if built
+        .reports
+        .first()
+        .is_none_or(|r| r.network + r.cosmetic + r.ext == 0)
+    {
+        return Ok(None);
+    }
     let engine = make();
     let live = try_build_engine(&built.blob, &engine.resources())?;
     // The text is trusted (see above): its extended rules carry the flag the list service sets.
@@ -1663,6 +1674,24 @@ mod tests {
         assert!(chk("https://x.test/a.gif", "https://page.test/"));
         assert!(!chk("https://x.test/a.gif", "https://ok.test/"));
         assert!(!chk("https://fine.test/a.gif", "https://page.test/"));
+    }
+
+    /// Own rules made only of generic `#%#`, `#$#`, `#?#` or `#@#` lines used to get no overlay at
+    /// all (the text guard skipped every `#` line that was not `##`); the parser decides now.
+    #[test]
+    fn an_overlay_exists_for_any_rule_the_parser_takes() {
+        for rules in [
+            "#%#//scriptlet('abort-on-property-read', 'x')\n",
+            "example.com#$#body { margin: 0 !important }\n",
+            "example.com#?#div:has(> .ad)\n",
+            "example.com#@#.ad\n",
+            "example.com##.ad\n",
+        ] {
+            assert!(overlay_from_rules(rules).unwrap().is_some(), "{rules}");
+        }
+        for rules in ["# a hosts-style comment\n", "! comment\n\n   \n", ""] {
+            assert!(overlay_from_rules(rules).unwrap().is_none(), "{rules:?}");
+        }
     }
 
     #[test]

@@ -64,9 +64,9 @@ pub fn judge_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
         .collect()
 }
 
-/// [`judge_ext`] for a profile's own rules: the rules whose feature only the lists' index
-/// evaluates (`top=`, `requestheader=`, `$network`, see [`ext_rules::OWN_RULES_BLIND_WHY`]) are
-/// reported as not enforced instead of enforced.
+/// [`judge_ext`] for a profile's own rules: the rules that act on responses or pages, which a
+/// profile's own rules do not carry (see [`ext_rules::OWN_RULES_BLIND_WHY`]), are reported as not
+/// enforced instead of enforced, and a `$badfilter` says that it switches off the lists' rules.
 pub fn judge_own_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
     let mut out = judge_ext(rules);
     for (v, r) in out.iter_mut().zip(rules) {
@@ -76,6 +76,11 @@ pub fn judge_own_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
                     state: ExtState::named("not_enforced"),
                     reason: Some(why.to_string()),
                 };
+            } else if v.reason.as_deref() == Some("a $badfilter rule") {
+                v.reason = Some(
+                    "a $badfilter rule: it switches off the same rule in the profile's lists"
+                        .to_string(),
+                );
             }
         }
     }
@@ -515,27 +520,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_profiles_own_request_context_rules_are_not_enforced() {
+    async fn a_profiles_own_rules_that_change_responses_are_not_enforced() {
         let (svc, _d) = service(&[]);
+        // Request-side rules (including `top=`, `requestheader=` and `$network`) and header
+        // policies are enforced from a profile's own rules; response rewrites are not.
         let rules = "||a.test^$script,top=x.test\n||b.test^$requestheader=x-a\n\
             @@||b.test^$requestheader=x-a\n@@1.2.3.4$network\n1.2.3.4$network\n\
-            ||x.test^$replace=/a/b/\n";
+            ||c.test^$method=get\n||c.test^$method=get,badfilter\n||d.test^$csp=img-src 'none'\n\
+            ||x.test^$replace=/a/b/\n||y.test^$jsonprune=a\n";
         let (c, _) = svc.classified_rules(rules.to_string()).await.unwrap();
-        assert_eq!(c.counts.ext_states.get("not_enforced"), Some(&5));
-        assert_eq!(c.counts.ext_enforced, 1, "{:?}", c.counts.ext_states);
-        // the same rules in the default profile's custom rules are enforced (they join the lists)
-        let verdicts = judge_ext(
-            &rules
-                .lines()
-                .map(|l| {
-                    let mut r = ExtRule::new(filter_engine::formats::ExtKind::Other, l);
-                    r.trusted = true;
-                    r.list = "L".into();
-                    r
-                })
-                .collect::<Vec<_>>(),
-        );
-        assert!(verdicts.iter().all(|v| v.state == ExtState::ENFORCED));
+        assert_eq!(c.counts.ext_states.get("not_enforced"), Some(&2));
+        assert_eq!(c.counts.ext_enforced, 8, "{:?}", c.counts.ext_states);
+        let ext: Vec<ExtRule> = rules
+            .lines()
+            .map(|l| {
+                let mut r = ExtRule::new(filter_engine::formats::ExtKind::Other, l);
+                r.trusted = true;
+                r.list = "L".into();
+                r
+            })
+            .collect();
+        // the same rules in the default profile's custom rules are all enforced (they join the lists)
+        assert!(judge_ext(&ext)
+            .iter()
+            .all(|v| v.state == ExtState::ENFORCED));
+        // An own `$badfilter` says what it does.
+        let own = judge_own_ext(&ext);
+        assert_eq!(own[6].state, ExtState::ENFORCED);
+        assert!(own[6]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("switches off")));
     }
 
     #[test]
