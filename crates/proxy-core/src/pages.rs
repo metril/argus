@@ -72,12 +72,24 @@ const CLAIM_WINDOW: Duration = Duration::from_secs(120);
 /// How many top pages are remembered for one frame origin.
 const MAX_TOPS: usize = 4;
 
-/// How long a top page stays the claim of a frame origin without being seen again (its frame
-/// loading, or the origin's requests: a read counts as seeing).
-const TOP_LIVE: Duration = Duration::from_secs(30 * 60);
+/// How long a top page stays the claim of a frame origin without a new claim that names it (a
+/// frame of that origin requested under it, as its `Referer` chain shows). Reading does not
+/// refresh it, so a closed tab's top lapses on its own schedule instead of living as long as
+/// another tab uses the frame origin. Short on purpose: a live page's ad frames load and reload
+/// within minutes (each load is a claim), and a frame that does not is a quiet one whose requests
+/// then have no known top (positive `top=` rules do not match, exceptions do not lift) rather than
+/// a closed tab's.
+const TOP_LIVE: Duration = Duration::from_secs(10 * 60);
 
-/// A read refreshes the last-seen time of the tops only when it is older than this.
-const TOP_TOUCH: Duration = Duration::from_secs(60);
+/// Memory the `tops` map may hold, as before the set (16384 entries of one URL of at most 2 KiB):
+/// entries are weighed by the bytes of their key and tops.
+const TOPS_BUDGET: u64 = 32 * 1024 * 1024;
+
+#[allow(clippy::ptr_arg)]
+fn weigh_tops(k: &String, v: &TopSet) -> u32 {
+    let n = k.len() + 48 + v.tops.iter().map(|(t, _)| t.len() + 48).sum::<usize>();
+    n.min(u32::MAX as usize) as u32
+}
 
 /// The top pages a frame origin was framed by, each with when it was last seen. The proxy cannot
 /// tell the tabs of a browser apart, so a shared frame origin (an ad host) can sit in several at
@@ -444,7 +456,8 @@ impl PageTracker {
                 .build(),
             cleared: Arc::new(cleared),
             tops: moka::sync::Cache::builder()
-                .max_capacity(16_384)
+                .weigher(weigh_tops)
+                .max_capacity(TOPS_BUDGET)
                 .time_to_idle(ttl)
                 .build(),
             docs: moka::sync::Cache::builder()
@@ -539,12 +552,21 @@ impl PageTracker {
         let Some(fo) = origin_key(frame_url) else {
             return;
         };
-        let parents = match self.tops_of(dev, parent) {
-            Some(t) if !t.is_empty() => t,
-            _ => vec![cut(parent).to_string()],
-        };
         let key = format!("{dev}\0{fo}");
         let now = std::time::Instant::now();
+        let parents = match self.tops_of(dev, parent) {
+            Some(t) => t,
+            None => vec![cut(parent).to_string()],
+        };
+        if parents.is_empty() {
+            // The parent is a frame whose tops lapsed: no top is known for this one either (it
+            // is a frame, not a page of its own), and the parent's URL is no stand-in.
+            self.tops.entry(key).and_compute_with(|cur| {
+                use moka::ops::compute::Op;
+                Op::Put(cur.map(|c| c.into_value()).unwrap_or_default())
+            });
+            return;
+        }
         for top in parents {
             if origin_key(&top).as_deref() == Some(fo.as_str()) {
                 continue;
@@ -557,27 +579,17 @@ impl PageTracker {
         }
     }
 
-    /// The top pages a frame of `page_url`'s origin is live under: `None` when the origin is no
-    /// known frame (the page is its own top), `Some(empty)` when it was a frame but no top is live
-    /// any more (no top is known: the page's own URL is no stand-in). Reading counts as seeing.
+    /// The top pages a frame of `page_url`'s origin is live under, the most recently claimed
+    /// first: `None` when the origin is no known frame (the page is its own top), `Some(empty)`
+    /// when it was a frame but no top is live any more (no top is known: the page's own URL is no
+    /// stand-in). Reading does not refresh a top.
     pub fn tops_of(&self, dev: &str, page_url: &str) -> Option<Vec<String>> {
-        let key = format!("{dev}\0{}", origin_key(page_url)?);
-        let set = self.tops.get(&key)?;
-        let now = std::time::Instant::now();
-        let live: Vec<(String, std::time::Instant)> = set.live(now).cloned().collect();
-        if live
-            .iter()
-            .any(|(_, at)| now.duration_since(*at) > TOP_TOUCH)
-        {
-            // Atomic: a top noted meanwhile is kept.
-            self.tops.entry(key).and_compute_with(|cur| {
-                use moka::ops::compute::Op;
-                let cur = cur.map(|c| c.into_value()).unwrap_or_default();
-                Op::Put(TopSet {
-                    tops: cur.live(now).map(|(t, _)| (t.clone(), now)).collect(),
-                })
-            });
-        }
+        let set = self
+            .tops
+            .get(&format!("{dev}\0{}", origin_key(page_url)?))?;
+        let mut live: Vec<(String, std::time::Instant)> =
+            set.live(std::time::Instant::now()).cloned().collect();
+        live.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
         Some(live.into_iter().map(|(t, _)| t).collect())
     }
 
@@ -1219,5 +1231,111 @@ mod tests {
         ] {
             assert!(!is_origin_form(u), "{u}");
         }
+    }
+
+    fn key(dev: &str, origin: &str) -> String {
+        format!("{dev}\0{origin}")
+    }
+
+    fn ago(secs: u64) -> std::time::Instant {
+        std::time::Instant::now() - Duration::from_secs(secs)
+    }
+
+    /// Reading a frame origin's tops does not refresh them: a top lapses TOP_LIVE after the last
+    /// claim that named it, whoever else uses the frame origin; the most recent comes first.
+    #[test]
+    fn reading_does_not_refresh_a_top_and_the_newest_comes_first() {
+        let t = PageTracker::default();
+        let k = key("d", "https://f.test/");
+        t.tops.insert(
+            k.clone(),
+            TopSet {
+                tops: vec![
+                    ("https://old.test/".into(), ago(TOP_LIVE.as_secs() - 30)),
+                    ("https://new.test/".into(), ago(1)),
+                    ("https://mid.test/".into(), ago(60)),
+                ],
+            },
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                t.tops_of("d", "https://f.test/x").unwrap(),
+                [
+                    "https://new.test/",
+                    "https://mid.test/",
+                    "https://old.test/"
+                ]
+            );
+        }
+        let stamps: Vec<_> = t
+            .tops
+            .get(&k)
+            .unwrap()
+            .tops
+            .iter()
+            .map(|(_, at)| *at)
+            .collect();
+        assert!(
+            stamps[0].elapsed() >= Duration::from_secs(TOP_LIVE.as_secs() - 30),
+            "the oldest stamp is untouched by the reads"
+        );
+        // Past the live time the top is gone without anything having refreshed it.
+        t.tops.insert(
+            k,
+            TopSet {
+                tops: vec![("https://gone.test/".into(), ago(TOP_LIVE.as_secs() + 1))],
+            },
+        );
+        assert_eq!(t.tops_of("d", "https://f.test/"), Some(vec![]));
+    }
+
+    /// A frame under a parent whose tops lapsed has no known top: not the parent's URL, and not
+    /// "a page of its own" either.
+    #[test]
+    fn a_frame_under_a_parent_with_no_live_top_has_no_top() {
+        let t = PageTracker::default();
+        t.tops.insert(
+            key("d", "https://parent.test/"),
+            TopSet {
+                tops: vec![("https://top.test/".into(), ago(TOP_LIVE.as_secs() + 5))],
+            },
+        );
+        assert_eq!(t.tops_of("d", "https://parent.test/"), Some(vec![]));
+        t.note_frame_top("d", "https://child.test/f", "https://parent.test/p");
+        assert_eq!(
+            t.tops_of("d", "https://child.test/"),
+            Some(vec![]),
+            "a frame with no known top"
+        );
+        // A parent that is no frame is the top page itself.
+        t.note_frame_top("d", "https://child2.test/f", "https://page.test/p");
+        assert_eq!(
+            t.tops_of("d", "https://child2.test/"),
+            Some(vec!["https://page.test/p".to_string()])
+        );
+    }
+
+    /// The map of tops is bounded in bytes, as it was before it held a set per origin.
+    #[test]
+    fn the_tops_map_is_bounded_in_bytes() {
+        let long = format!("https://t.test/{}", "x".repeat(2000));
+        let set = (0..MAX_TOPS).fold(TopSet::default(), |s, i| {
+            s.seen(&format!("{long}{i}"), std::time::Instant::now())
+        });
+        let w = weigh_tops(&"d\0https://f.test/".to_string(), &set) as u64;
+        assert!(w > 8000 && w < 9000, "{w}");
+        let t = PageTracker::default();
+        let n = (TOPS_BUDGET / w) as usize + 2000;
+        for i in 0..n {
+            t.tops
+                .insert(key("d", &format!("https://f{i}.test/")), set.clone());
+        }
+        t.tops.run_pending_tasks();
+        assert!(
+            t.tops.weighted_size() <= TOPS_BUDGET,
+            "{}",
+            t.tops.weighted_size()
+        );
+        assert!(t.tops.entry_count() < n as u64, "entries were evicted");
     }
 }

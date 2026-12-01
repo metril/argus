@@ -938,8 +938,12 @@ impl<'a> ExtLayers<'a> {
         view!(self, l => response::response_plan_in(l, req, resp), ResponsePlan::default())
     }
     /// [`Self::response_plan`] for a response that may belong to any of several tabs (see
-    /// [`Self::request_decision_tops`]): judged once per top; the plan that blocks the response
-    /// wins, else the first that does anything.
+    /// [`Self::request_decision_tops`]; `tops` newest first): judged once per top. A plan that
+    /// blocks the response wins. Otherwise the plans are united the way the two layers' rules
+    /// merge: header edits, cookie changes (the newest top's for one line), `$csp` policies, body
+    /// rewrites, HTML filters and injections of every top apply, and `disabled` is what every
+    /// top disables. The outputs that cannot be united are the newest top's: the one
+    /// `$referrerpolicy` and the userscripts a `$extension` exception switches off.
     pub fn response_plan_tops(
         &self,
         req: &RequestInfo<'_>,
@@ -953,20 +957,109 @@ impl<'a> ExtLayers<'a> {
             };
             return self.response_plan(&req, resp);
         }
-        let mut best: Option<ResponsePlan<'a>> = None;
-        for t in tops {
+        let mut plans = tops.iter().map(|t| {
             let req = RequestInfo {
                 top_url: Some(t),
                 ..*req
             };
-            let plan = self.response_plan(&req, resp);
-            let rank =
-                |p: &ResponsePlan<'_>| u8::from(p.block.is_some()) * 2 + u8::from(!p.is_noop());
-            if best.as_ref().is_none_or(|b| rank(&plan) > rank(b)) {
-                best = Some(plan);
+            self.response_plan(&req, resp)
+        });
+        let mut base = plans.next().unwrap_or_default();
+        for other in plans {
+            if base.block.is_some() {
+                break;
+            }
+            base = self.unite(base, other);
+        }
+        base
+    }
+
+    /// `base` (the newest top's plan) with what `other` adds (see [`Self::response_plan_tops`]).
+    fn unite(&self, mut base: ResponsePlan<'a>, other: ResponsePlan<'a>) -> ResponsePlan<'a> {
+        fn add_ptr<'x, T>(into: &mut Vec<&'x T>, from: Vec<&'x T>) {
+            for x in from {
+                if !into.iter().any(|y| std::ptr::eq(*y, x)) {
+                    into.push(x);
+                }
             }
         }
-        best.unwrap_or_default()
+        // `[lists' ..., own ...]` with the own entries counted at the end: unite each part.
+        fn add_layered<T: PartialEq>(
+            into: &mut Vec<T>,
+            into_own: &mut usize,
+            from: Vec<T>,
+            from_own: usize,
+        ) {
+            let (own_a, lists_a) = {
+                let at = into.len() - *into_own;
+                let own = into.split_off(at);
+                (own, std::mem::take(into))
+            };
+            let at = from.len() - from_own;
+            let mut from = from;
+            let own_b = from.split_off(at);
+            let (mut lists, mut own) = (lists_a, own_a);
+            for x in from {
+                if !lists.contains(&x) {
+                    lists.push(x);
+                }
+            }
+            for x in own_b {
+                if !own.contains(&x) {
+                    own.push(x);
+                }
+            }
+            *into_own = own.len();
+            lists.extend(own);
+            *into = lists;
+        }
+        if other.block.is_some() {
+            return other;
+        }
+        base.requires_decoded_body |= other.requires_decoded_body;
+        for e in other.header_edits {
+            if !base.header_edits.contains(&e) {
+                base.header_edits.push(e);
+            }
+        }
+        add_layered(&mut base.csp, &mut base.csp_own, other.csp, other.csp_own);
+        add_ptr(&mut base.html_removals, other.html_removals);
+        // Injections: the lists' first, the own after (ptr-united within each part).
+        let (inj_own_a, inj_own_b) = (base.injections_own, other.injections_own);
+        let split = |v: &mut Vec<&'a Injection>, own: usize| v.split_off(v.len() - own);
+        let mut own_a = split(&mut base.injections, inj_own_a);
+        let mut other_inj = other.injections;
+        let own_b = split(&mut other_inj, inj_own_b);
+        add_ptr(&mut base.injections, other_inj);
+        add_ptr(&mut own_a, own_b);
+        base.injections_own = own_a.len();
+        base.injections.extend(own_a);
+        add_ptr(&mut base.site_procedural, other.site_procedural);
+        for t in other.cookie_touches {
+            if !base.cookie_touches.iter().any(|b| b.index == t.index) {
+                base.cookie_touches.push(t);
+            }
+        }
+        base.matched.extend(other.matched);
+        base.matched.sort_unstable();
+        base.matched.dedup();
+        if !base.body.is_empty() || !other.body.is_empty() {
+            let ids: Vec<RuleId> = base
+                .matched
+                .iter()
+                .copied()
+                .filter(|&i| self.is_body_rule(i))
+                .collect();
+            base.body = self.body_transforms_for(&ids);
+        }
+        base.disabled &= other.disabled;
+        base.disabled_own &= other.disabled_own;
+        if base.referrer_policy.is_none() {
+            base.referrer_policy = other.referrer_policy;
+            base.referrer_tighten = other.referrer_tighten;
+            base.referrer_own = other.referrer_own;
+        }
+        base
     }
     /// See [`ExtIndex::body_transforms_for`].
     pub fn body_transforms_for(&self, ids: &[RuleId]) -> Vec<BodyTransform<'a>> {

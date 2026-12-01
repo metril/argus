@@ -152,3 +152,97 @@ fn one_rule_must_cover_the_page_and_its_origin_probe() {
     let l = ExtLayers::one(&b);
     assert!(l.page_exceptions_covering(&[page, probe]).base.is_some());
 }
+
+/// A tie between tops that each rewrite the request goes to the first listed (the newest).
+#[test]
+fn a_tie_between_tops_goes_to_the_first_listed() {
+    let b = build(&[
+        "||a.test^$urltransform=/x.js/one.js/,top=t1.test",
+        "||a.test^$urltransform=/x.js/two.js/,top=t2.test",
+    ]);
+    let l = ExtLayers::one(&b);
+    let mut r = RequestInfo::new("https://a.test/x.js", "GET", ResourceType::Script);
+    r.source_url = Some("https://frame.test/");
+    let to = |tops: &[&str]| {
+        l.request_decision_tops(&r, tops, Excepted::No)
+            .rewrite_url
+            .map(|u| u.0)
+    };
+    assert_eq!(to(&[T1, T2]).as_deref(), Some("https://a.test/one.js"));
+    assert_eq!(to(&[T2, T1]).as_deref(), Some("https://a.test/two.js"));
+    assert_eq!(to(&[T3, T2]).as_deref(), Some("https://a.test/two.js"));
+}
+
+/// The response plans of several tops are united where the two layers' merge unites outputs;
+/// what cannot be united (the one `$referrerpolicy`, the userscripts switched off) is the first
+/// listed top's.
+#[test]
+fn the_response_plans_of_several_tops_are_united() {
+    let b = build(&[
+        "||a.test^$removeheader=x-one,top=t1.test",
+        "||a.test^$removeheader=x-two,top=t2.test",
+        "||a.test^$replace=/aa/bb/,top=t1.test",
+        "||a.test^$replace=/cc/dd/,top=t2.test",
+        "||a.test^$replace=/ee/ff/",
+    ]);
+    let l = ExtLayers::for_responses(Some(&b), None);
+    let rh = [
+        ("x-one", "1"),
+        ("x-two", "1"),
+        ("content-type", "text/plain"),
+    ];
+    let resp = ResponseInfo {
+        status: 200,
+        headers: &rh,
+    };
+    let mut r = RequestInfo::new("https://a.test/x.txt", "GET", ResourceType::Xhr);
+    r.source_url = Some("https://frame.test/");
+    let plan = |tops: &[&str]| l.response_plan_tops(&r, tops, &resp);
+    let names = |p: &ResponsePlan<'_>| {
+        let mut v: Vec<String> = p
+            .header_edits
+            .iter()
+            .map(|e| e.name().to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    // One top: its own rules only.
+    let one = plan(&[T1]);
+    assert_eq!(names(&one), ["x-one"]);
+    assert_eq!(one.body.len(), 2, "its replace and the top-less one");
+    // Two tops: both tabs' rules apply (a rule that applies in any of them), once each.
+    let both = plan(&[T1, T2]);
+    assert_eq!(names(&both), ["x-one", "x-two"]);
+    assert_eq!(both.body.len(), 3, "t1's, t2's and the shared replace once");
+    assert_eq!(
+        names(&plan(&[T2, T1])),
+        ["x-one", "x-two"],
+        "order does not matter"
+    );
+    // A third top no rule names adds nothing and drops nothing.
+    let three = plan(&[T3, T1, T2]);
+    assert_eq!(names(&three), ["x-one", "x-two"]);
+    assert_eq!(three.body.len(), 3);
+}
+
+#[test]
+fn a_blocking_response_plan_of_any_top_wins() {
+    let b = build(&[
+        "/blk$header=x-ad:yes,top=t1.test",
+        "||a.test^$referrerpolicy=origin,top=t1.test",
+        "||a.test^$referrerpolicy=no-referrer,top=t2.test",
+    ]);
+    let l = ExtLayers::for_responses(Some(&b), None);
+    let rh = [("x-ad", "yes"), ("content-type", "text/html")];
+    let resp = ResponseInfo {
+        status: 200,
+        headers: &rh,
+    };
+    let mut r = RequestInfo::new("https://a.test/blk", "GET", ResourceType::Document);
+    r.top_url = None;
+    let plan = |tops: &[&str]| l.response_plan_tops(&r, tops, &resp);
+    assert!(plan(&[T1, T2]).block.is_some());
+    assert!(plan(&[T2, T1]).block.is_some(), "a block of any top wins");
+    assert!(plan(&[T2, T3]).block.is_none());
+}

@@ -281,7 +281,8 @@ impl RequestDecision {
 
     /// The decision a request gets when it may belong to any of several tabs (one decision per
     /// top page): what uBO would do in the tab where it does the most: a block beats a redirect,
-    /// which beats a rewrite or an edit, which beats nothing; the first of equals.
+    /// which beats a rewrite or an edit, which beats nothing; the first of equals (callers list
+    /// the tops newest first, so a tie goes to the most recently seen top).
     pub fn strongest(decisions: Vec<RequestDecision>) -> RequestDecision {
         let mut best: Option<RequestDecision> = None;
         for d in decisions {
