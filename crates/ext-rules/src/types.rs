@@ -233,6 +233,8 @@ pub struct ResponsePlan<'a> {
     /// (`@@||x^$elemhide`, `$specifichide`, `$jsinject`, `$content`, `$document`...). Besides
     /// masking this index's own rules, a caller applies them to other engines' output.
     pub disabled: u32,
+    /// Userscripts the page's `$extension` exceptions switch off (all, or by name).
+    pub userscripts_off: crate::extension::UserscriptOff,
     /// Which `Set-Cookie` lines `$cookie` rules removed or changed, and by which rule.
     pub cookie_touches: Vec<CookieTouch>,
     /// `$csp` and `$inline-*` policies to add, one `Content-Security-Policy` header each, after

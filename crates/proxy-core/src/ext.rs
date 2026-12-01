@@ -535,9 +535,12 @@ impl crate::rewrite::BodyTransform for ExtBody {
     }
 }
 
-/// Selector fast path: no content predicate and no explicit length bounds.
-fn plain_selector(r: &ext_rules::HtmlRemoval) -> bool {
-    !r.needs_text() && r.min_len == 0 && r.max_len == ext_rules::DEFAULT_MAX_ELEMENT_LEN
+/// Does the streaming rewriter decide this rule? Not when it needs ancestor, sibling or
+/// whole-document context, or CSS `lol_html` cannot parse (`:has()`, `:is()`, sibling
+/// combinators...): those take the parsed-document path instead of being silently dropped. The
+/// answer was fixed when the rule was parsed.
+fn streams(r: &ext_rules::HtmlRemoval) -> bool {
+    !r.needs_document
 }
 
 /// The built-in [`TransformSource`]: turns [`ExtIndex::response_plan`] into pipeline work.
@@ -600,11 +603,12 @@ impl TransformSource for ExtTransformSource {
             );
             plan.header_edits.extend(joint.header_edits);
         }
-        if plan.is_noop() && plan.disabled == 0 {
+        if plan.is_noop() && plan.disabled == 0 && plan.userscripts_off.is_empty() {
             return None;
         }
         let mut t = ResponseTransforms {
             disabled: plan.disabled,
+            userscripts_off: plan.userscripts_off.clone(),
             block: plan.block.map(|id| {
                 idx.rule(id)
                     .map_or_else(|| "$header".to_string(), |r| r.raw.clone())
@@ -664,8 +668,20 @@ impl TransformSource for ExtTransformSource {
         }
         // The same allowance serves every element of this response.
         let text_budget = budget;
-        for r in &plan.html_removals {
-            if plain_selector(r) {
+        let dom_rules: Vec<ext_rules::HtmlRemoval> = plan
+            .html_removals
+            .iter()
+            .filter(|r| !streams(r))
+            .map(|r| (*r).clone())
+            .collect();
+        if !dom_rules.is_empty() {
+            t.dom_filters = Some(crate::rewrite::DomFilters {
+                rules: dom_rules,
+                budget: text_budget.clone(),
+            });
+        }
+        for r in plan.html_removals.iter().filter(|r| streams(r)) {
+            if r.is_plain() {
                 t.remove_selectors.push(r.css.clone());
             } else {
                 let r2 = (*r).clone();

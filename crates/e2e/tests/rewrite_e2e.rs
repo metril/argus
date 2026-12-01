@@ -1683,3 +1683,137 @@ e2e_test!(slow_stream_is_flushed_not_held_back, rules = AD, |env| {
         .unwrap();
     assert!(!first.is_empty());
 });
+
+// ---- HTML filters that need the parsed document -----------------------------------------------
+
+/// The real riteaid.com shape: climb from `<body>` to `<html>`, then into the head's scripts.
+const GTM_RULE: &str = "rw.test##^html > body:not(.catalogsearch-result-index):upward(1) > head > script:has-text(googletagmanager)";
+const GTM_PAGE: &str = "<!DOCTYPE html><html><head><script>var g='googletagmanager';</script><script>keep_me()</script></head><body class=\"home\"><p>hello</p></body></html>";
+
+e2e_test!(
+    ancestor_context_html_filter_removes_on_the_parsed_document,
+    rules = [GTM_RULE],
+    |env| {
+        env.origin.route("/p", MockResponse::html(GTM_PAGE));
+        env.origin.route(
+            "/search",
+            MockResponse::html(
+                GTM_PAGE.replace("class=\"home\"", "class=\"catalogsearch-result-index\""),
+            ),
+        );
+        for v in VERSIONS {
+            let html = body_text(get_doc(&env, v, "/p", &[]).await).await;
+            assert!(
+                !html.contains("googletagmanager") && html.contains("keep_me()"),
+                "{v:?}: {html}"
+            );
+            assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+            assert!(html.contains("<p>hello</p>"), "{html}");
+            // The `:not(.catalogsearch-result-index)` guard is part of the selector.
+            let kept = body_text(get_doc(&env, v, "/search", &[]).await).await;
+            assert!(kept.contains("googletagmanager"), "{v:?}: {kept}");
+        }
+    }
+);
+
+e2e_test!(
+    documents_without_such_a_rule_still_stream_unbuffered,
+    rules = ["[$path=/other]rw.test##^html > body:not(.x):upward(1) > head > script:has-text(a)"],
+    |env| {
+        const TOTAL: usize = 50 * 1024 * 1024;
+        env.origin.route(
+            "/big",
+            MockResponse::streaming(200, big_stream(TOTAL))
+                .header("content-type", "text/html; charset=utf-8"),
+        );
+        let docs = proxy_core::rewrite::pipeline::dom_documents_total();
+        proxy_core::rewrite::pipeline::reset_peak_buffered();
+        let r = get_doc(&env, HttpVersion::Http1, "/big", &[]).await;
+        let mut stream = r.bytes_stream();
+        let mut total = 0usize;
+        while let Some(chunk) = stream.next().await {
+            total += chunk.unwrap().len();
+        }
+        assert!(total >= TOTAL);
+        let peak = proxy_core::rewrite::pipeline::peak_buffered_bytes();
+        assert!(peak < 256 * 1024, "peak buffered {peak} bytes");
+        assert_eq!(proxy_core::rewrite::pipeline::dom_documents_total(), docs);
+    }
+);
+
+e2e_test!(
+    oversized_document_passes_through_with_the_skip_counted,
+    rules = [GTM_RULE],
+    |env| {
+        let pad = "<p>row</p>".repeat(320_000); // over 3 MiB
+        let page = GTM_PAGE.replace("<p>hello</p>", &pad);
+        env.origin.route("/big", MockResponse::html(page.clone()));
+        let skipped = proxy_core::rewrite::pipeline::dom_skipped_total();
+        let html = body_text(get_doc(&env, HttpVersion::Http1, "/big", &[]).await).await;
+        // The page is served whole (the proxy's own head additions aside) with its script in place.
+        assert!(
+            html.contains(&pad) && html.contains("googletagmanager") && html.contains("keep_me()")
+        );
+        assert!(proxy_core::rewrite::pipeline::dom_skipped_total() > skipped);
+    }
+);
+
+e2e_test!(
+    html_filter_exceptions_cancel_the_parsed_document_rules,
+    rules = [
+        GTM_RULE,
+        "rw.test#@#^html > body:not(.catalogsearch-result-index):upward(1) > head > script:has-text(googletagmanager)",
+    ],
+    |env| {
+        env.origin.route("/p", MockResponse::html(GTM_PAGE));
+        let html = body_text(get_doc(&env, HttpVersion::Http1, "/p", &[]).await).await;
+        assert!(html.contains("googletagmanager"), "{html}");
+    }
+);
+
+// ---- generic AdGuard `$$` rules the stream decides --------------------------------------------
+
+const GENERIC_PAGE: &str = "<!DOCTYPE html><html><head><script>var a='banner ads';</script><script>keep_me()</script></head><body><div>sponsored post</div><div>news</div><p>hello</p></body></html>";
+
+e2e_test!(
+    generic_dollar_dollar_rules_the_element_decides_run_on_every_site_without_buffering,
+    rules = [
+        // AdGuard's own example, a text condition on any tag, and one that needs ancestors.
+        "$$script[tag-content=\"banner\"]",
+        "$$div:contains(sponsored)",
+        "$$p[parent-elements=\"div\"]",
+    ],
+    |env| {
+        for host in ["rw.test", "other.test"] {
+            env.origin.route("/p", MockResponse::html(GENERIC_PAGE));
+            let docs = proxy_core::rewrite::pipeline::dom_documents_total();
+            for v in VERSIONS {
+                let r = env
+                    .client_with(v)
+                    .request(reqwest::Method::GET, &env.origin.https_url(host, "/p"))
+                    .header("sec-fetch-dest", "document")
+                    .header("sec-fetch-mode", "navigate")
+                    .header("accept", "text/html")
+                    .send()
+                    .await
+                    .unwrap();
+                let html = body_text(r).await;
+                assert!(
+                    !html.contains("banner ads") && html.contains("keep_me()"),
+                    "{host} {v:?}: {html}"
+                );
+                assert!(
+                    !html.contains("sponsored post") && html.contains("<div>news</div>"),
+                    "{host} {v:?}: {html}"
+                );
+                // The generic rule that needs ancestors is not enforced anywhere.
+                assert!(html.contains("<p>hello</p>"), "{host} {v:?}: {html}");
+            }
+            assert_eq!(
+                proxy_core::rewrite::pipeline::dom_documents_total(),
+                docs,
+                "{host}: no document was parsed"
+            );
+        }
+    }
+);

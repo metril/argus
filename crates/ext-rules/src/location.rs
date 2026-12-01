@@ -1,9 +1,11 @@
-//! Page-location scope of cosmetic / scriptlet / HTML-filter rules: AdGuard `[$path=…]` and
-//! `[$domain=…]` prefixes (the document's hostname and its path plus query).
+//! Page-location scope of cosmetic / scriptlet / HTML-filter rules: AdGuard `[$path=…]`,
+//! `[$domain=…]` and `[$url=…]` prefixes (the document's hostname, its path plus query, and its
+//! whole URL), and `[$app=…]` (the process, which a proxy cannot see).
 
 use crate::re::{JsFlags, JsRegex};
 
 use crate::parse::{unsupported_or_invalid, RuleError};
+use crate::pattern::Pattern;
 use crate::util::{compile_slash_regex, DomainSet, REGEX_SIZE_LIMIT};
 
 /// A `$path` condition.
@@ -53,10 +55,81 @@ impl PathCond {
             .map_err(|e| format!("unsupported path pattern: {e}"))
     }
 
+    /// uBO `:matches-path(arg)`: `/regex/` (flags `i`, `s`), else the text as a case-sensitive
+    /// substring of the path plus query.
+    pub fn from_matches_path(arg: &str) -> Result<Self, String> {
+        let a = arg.trim();
+        let regex_literal = a.starts_with('/')
+            && a.rfind('/')
+                .is_some_and(|i| i > 1 && a[i + 1..].chars().all(|c| "imu".contains(c)));
+        if regex_literal {
+            return compile_slash_regex(a, false).map(Self::Re);
+        }
+        JsRegex::new(&regex::escape(a), JsFlags::new(REGEX_SIZE_LIMIT))
+            .map(Self::Re)
+            .map_err(|e| format!("unsupported path pattern: {e}"))
+    }
+
     pub fn matches(&self, path_and_query: &str) -> bool {
         match self {
             Self::Main => path_and_query.split('?').next() == Some("/"),
             Self::Re(r) => r.is_match(path_and_query),
+        }
+    }
+}
+
+/// Why a rule scoped to an application cannot be judged.
+pub const APP_BLIND_WHY: &str = "`$app` names the application that sent the request; a proxy sees only the connection, so a rule limited to an application never applies here";
+
+/// How a `$app` value reads for a proxy. The syntax is the same for `$app` on a basic rule
+/// (AdGuard KB "$app"): `|`-separated names, `org.example.*` prefixes and `/regex/`; each entry may
+/// be negated with `~`, but negated and plain entries cannot be mixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppScope {
+    /// Only these applications: unknowable here, the rule never applies.
+    Only,
+    /// Every application but these: the proxied client is not one of them, so the rule applies as
+    /// if `$app` were absent.
+    Except,
+}
+
+impl AppScope {
+    pub fn parse(val: Option<&str>) -> Result<Self, RuleError> {
+        let v = val
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| RuleError::Invalid("`app` modifier needs a value".into()))?;
+        // `|` splits entries; `\|` is a literal bar inside a regular expression.
+        let mut entries: Vec<&str> = Vec::new();
+        let (mut start, b) = (0, v.as_bytes());
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 1,
+                b'|' => {
+                    entries.push(&v[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        entries.push(&v[start..]);
+        if entries.iter().any(|e| e.trim().is_empty() || *e == "~") {
+            return Err(RuleError::Invalid("empty `app` entry".into()));
+        }
+        let neg = entries
+            .iter()
+            .filter(|e| e.trim_start().starts_with('~'))
+            .count();
+        if neg == entries.len() {
+            Ok(Self::Except)
+        } else if neg == 0 {
+            Ok(Self::Only)
+        } else {
+            Err(RuleError::Invalid(
+                "`app` cannot mix negated and plain entries".into(),
+            ))
         }
     }
 }
@@ -66,11 +139,14 @@ impl PathCond {
 pub(crate) struct Location {
     pub path: Option<PathCond>,
     pub domain: Option<DomainSet>,
+    /// `[$url=…]`: a basic-rule pattern matched against the document's whole URL.
+    pub url: Option<Pattern>,
+    pub app: Option<AppScope>,
 }
 
 impl Location {
-    /// Parse the `[$…]` modifiers. `path` and `domain` are enforced; anything else (`app`, `url`,
-    /// unknown) makes the rule unsupported, never silently ignored.
+    /// Parse the `[$…]` modifiers. `path`, `domain`, `url` and `app` are understood; anything else
+    /// makes the rule unsupported, never silently ignored.
     pub fn parse(mods: &[&str]) -> Result<Self, RuleError> {
         let mut loc = Location::default();
         for m in mods {
@@ -95,6 +171,32 @@ impl Location {
                     })?;
                     loc.domain = Some(DomainSet::parse(v, '|').map_err(unsupported_or_invalid)?);
                 }
+                "url" => {
+                    if loc.url.is_some() {
+                        return Err(RuleError::Invalid("duplicate `url` modifier".into()));
+                    }
+                    let v = val
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| {
+                            RuleError::Invalid("`url` modifier needs a pattern".into())
+                        })?;
+                    // `\[`, `\]`, `\,` escape the prefix's own syntax; a regex keeps its escapes.
+                    let v = if v.starts_with('/') && v.len() > 1 && v.ends_with('/') {
+                        v.to_string()
+                    } else {
+                        v.replace("\\[", "[")
+                            .replace("\\]", "]")
+                            .replace("\\,", ",")
+                    };
+                    loc.url = Some(Pattern::parse(&v, false).map_err(unsupported_or_invalid)?);
+                }
+                "app" => {
+                    if loc.app.is_some() {
+                        return Err(RuleError::Invalid("duplicate `app` modifier".into()));
+                    }
+                    loc.app = Some(AppScope::parse(val)?);
+                }
                 other => {
                     return Err(RuleError::Unsupported(format!(
                         "unsupported cosmetic modifier `{other}`"
@@ -105,9 +207,24 @@ impl Location {
         Ok(loc)
     }
 
-    pub fn matches(&self, host: &str, path_and_query: &str) -> bool {
+    /// Does the rule's scope hold for the document at `url` (host `host`, path plus query `pq`)?
+    pub fn matches(&self, url: &str, host: &str, path_and_query: &str) -> bool {
         self.domain.as_ref().is_none_or(|d| d.matches(host))
             && self.path.as_ref().is_none_or(|p| p.matches(path_and_query))
+            && self
+                .url
+                .as_ref()
+                .is_none_or(|u| crate::util::host_range(url).is_some_and(|hr| u.matches(url, hr)))
+    }
+
+    /// Why the rule cannot be enforced, when it is limited to applications.
+    pub fn not_enforced(&self) -> Option<&'static str> {
+        (self.app == Some(AppScope::Only)).then_some(APP_BLIND_WHY)
+    }
+
+    /// Anything beyond what the rule's domain list already says?
+    pub fn is_scoped(&self) -> bool {
+        self.path.is_some() || self.domain.is_some() || self.url.is_some() || self.app.is_some()
     }
 }
 
@@ -150,11 +267,10 @@ mod tests {
     #[test]
     fn modifiers() {
         let l = Location::parse(&["domain=a.com|~b.a.com", "path=/x"]).unwrap();
-        assert!(
-            l.matches("a.com", "/x") && !l.matches("b.a.com", "/x") && !l.matches("a.com", "/y")
-        );
+        let m = |l: &Location, h: &str, pq: &str| l.matches(&format!("https://{h}{pq}"), h, pq);
+        assert!(m(&l, "a.com", "/x") && !m(&l, "b.a.com", "/x") && !m(&l, "a.com", "/y"));
         assert!(matches!(
-            Location::parse(&["app=x"]),
+            Location::parse(&["bogus=x"]),
             Err(RuleError::Unsupported(_))
         ));
         assert!(matches!(

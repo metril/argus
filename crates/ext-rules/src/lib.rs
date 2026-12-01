@@ -20,11 +20,15 @@
 //! request, the new tab's URL its source); only such a request matches `$popunder` rules.
 
 mod cookie;
+mod extension;
 mod headers;
 mod hls;
+pub mod htmlfilter;
 mod index;
 mod jsonprune;
 mod location;
+mod meter;
+pub use location::APP_BLIND_WHY;
 mod parse;
 mod pattern;
 mod permissions;
@@ -40,12 +44,14 @@ mod types;
 mod urlskip;
 mod util;
 mod xmlprune;
+mod xpath;
 
 pub use cookie::{
     apply_set_cookie, apply_set_cookie_traced, apply_set_cookie_traced_with, filter_request_cookie,
     filter_request_cookie_with, removed_request_cookies, removed_request_cookies_with, Applied,
     CookieName, CookieSpec, SameSite, SetCookie,
 };
+pub use extension::{UserscriptOff, UserscriptSpec};
 pub use filter_engine::formats::{ExtKind, ExtRule};
 pub use headers::{is_removable_header, HeaderEdit};
 pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};

@@ -181,14 +181,14 @@ impl ExtIndex {
     }
 
     /// Page-scoped rules (cosmetics, scriptlets, HTML filters) that apply to the document at
-    /// `host` with `pq` as its path plus query.
-    pub(super) fn ref_dom_ids(&self, rf: &RefIdx, host: &str, pq: &str) -> Vec<u32> {
+    /// `url` (host `host`, `pq` its path plus query).
+    pub(super) fn ref_dom_ids(&self, rf: &RefIdx, url: &str, host: &str, pq: &str) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if rf.dom.len == 0 {
             return out;
         }
         let mut check = |i: u32| {
-            if self.rules[i as usize].applies_to_page(host, pq) && !out.contains(&i) {
+            if self.rules[i as usize].applies_to_page(url, host, pq) && !out.contains(&i) {
                 out.push(i)
             }
         };
@@ -544,9 +544,10 @@ impl ExtIndex {
             .filter(|r| r.exception && r.value.is_empty())
             .filter(|r| matches!(r.action, Action::Disable { .. }))
             .fold(0, |m, r| m | r.target_mask());
+        plan.userscripts_off = super::userscripts_off(&self.rules, &ids);
         if is_html {
             let pq = crate::util::path_and_query(ctx.url);
-            ids.extend(self.ref_dom_ids(rf, &ctx.host, &pq));
+            ids.extend(self.ref_dom_ids(rf, ctx.url, &ctx.host, &pq));
         }
         if ids.is_empty() {
             return plan;

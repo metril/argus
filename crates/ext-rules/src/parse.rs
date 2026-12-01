@@ -54,6 +54,12 @@ pub mod target {
     pub const INLINE: u32 = 1 << 23;
     /// `$referrerpolicy=` (and its exceptions).
     pub const REFERRERPOLICY: u32 = 1 << 24;
+    /// Exception only: `$extension` switches off userscripts (all, or those its value names).
+    /// Not part of [`ALL`]: a `$document` exception does not reach userscripts here, because the
+    /// network engine, which takes most `$document` exceptions, cannot tell which list dialect
+    /// wrote one, and an EasyList `$document` exception must not silently disable the user's own
+    /// userscripts.
+    pub const USERSCRIPT: u32 = 1 << 25;
     pub const ALL: u32 = ((1 << 17) - 1)
         | REDIRECT
         | URLSKIP
@@ -197,24 +203,60 @@ impl HeaderMatch {
     }
 }
 
-/// Default cap on the length of an element a `$$` / `##^` filter may remove.
-// TODO(verify): the AdGuard KB documents `max-length` but states no default; 8192 is unverified.
+/// Default cap on the length of an element an AdGuard `$$` filter with a content condition may
+/// remove. The AdGuard KB documents `max-length` but states no default; the value is the one of
+/// AdGuard's own extension (`ContentFilterRule`: `this.maxLength = 8192`). uBO's `##^` has no
+/// such cap.
 pub const DEFAULT_MAX_ELEMENT_LEN: usize = 8192;
 
 #[derive(Debug, Clone)]
 pub enum TextPred {
+    /// Case-sensitive substring (AdGuard `tag-content`, `:contains`).
     Contains(String),
+    /// Case-insensitive substring, stored lowercased: a plain uBO `:has-text(text)`
+    /// (`regexFromString` makes it an `i` regex).
+    ContainsFold(String),
     Regex(JsRegex),
 }
 
 impl TextPred {
     /// `None`: the regex gave up.
-    fn matches_with(&self, s: &str, budget: &mut Budget) -> Option<bool> {
+    pub(crate) fn matches_with(&self, s: &str, budget: &mut Budget) -> Option<bool> {
         match self {
             Self::Contains(c) => Some(s.contains(c.as_str())),
+            Self::ContainsFold(c) => Some(if s.is_ascii() && c.is_ascii() {
+                s.to_ascii_lowercase().contains(c.as_str())
+            } else {
+                s.to_lowercase().contains(c.as_str())
+            }),
             Self::Regex(r) => r.try_match(s, budget),
         }
     }
+}
+
+/// Why a generic HTML filter that needs the parsed document is not enforced. uBO rejects every
+/// generic `##^` filter (`html-filtering.js`, `compile`: "Only exception filters are allowed to be
+/// global", and "Not allowed since it's equivalent to forbidden generic HTML filters" for a host
+/// list of only negations). AdGuard's `$$` takes an empty domain list (`[domains] "$$" selector`):
+/// those that the stream can decide from the element alone (its tag and attributes, its own text
+/// through `:contains()` / `:has-text()`, and `tag-content`, `wildcard` and the lengths of a
+/// `script` or `style`) are enforced on every site; one that needs more would make Argus buffer
+/// and parse every HTML page of every site, so it must name the sites it is for.
+fn generic_document_why(h: &HtmlRemoval) -> String {
+    let need = if !h.parent_elements.is_empty() {
+        "the element's ancestors (`parent-elements`)".to_string()
+    } else if !h.program.only_content_tasks() {
+        "ancestors, siblings or the rest of the document (an operator other than `:has-text()`)"
+            .to_string()
+    } else if !streams_css(&h.css) {
+        format!(
+            "ancestors or siblings (the selector `{}` is more than a streaming rewriter can run)",
+            h.css
+        )
+    } else {
+        "the element's markup (`tag-content`, `wildcard` and the lengths read it, which a stream only has for `script` and `style`; `:contains()` reads the element's text and is enforced)".to_string()
+    };
+    format!("a generic HTML filter that needs {need} would make Argus parse every page of every site; name the sites it is for (uBO rejects generic `##^` filters outright)")
 }
 
 /// An HTML element-removal filter (`##^`, AdGuard `$$`) as data for a streaming rewriter: select
@@ -230,8 +272,21 @@ pub struct HtmlRemoval {
     pub text: Vec<TextPred>,
     pub min_len: usize,
     pub max_len: usize,
-    /// AdGuard `parent-elements`: ancestor tag names (kept as data; the rewriter may ignore it).
+    /// AdGuard `parent-elements`: the ancestor tag names whose nearest match, within
+    /// `parent_search_level` levels, is removed instead of the element.
     pub parent_elements: Vec<String>,
+    pub parent_search_level: usize,
+    /// The whole rule as a selector plus task chain, for documents that are parsed (see
+    /// [`crate::htmlfilter`]).
+    pub program: std::sync::Arc<crate::htmlfilter::Program>,
+    /// The streaming rewriter cannot decide this rule (ancestor, sibling or whole-document
+    /// context, or CSS `lol_html` does not parse): the document must be parsed. Fixed when the rule
+    /// is parsed, so nothing is decided per response.
+    pub needs_document: bool,
+    /// The element's own text (and its tag and attributes) decides the rule, so a stream can run
+    /// it whatever the tag: no ancestor, sibling or markup condition, and a selector the stream
+    /// parses. What lets a generic rule (no domain) be enforced on every site.
+    pub element_text_decides: bool,
 }
 
 impl HtmlRemoval {
@@ -254,6 +309,12 @@ impl HtmlRemoval {
     /// Whether the rewriter must buffer the element's content to decide.
     pub fn needs_text(&self) -> bool {
         !self.text.is_empty()
+    }
+    /// A selector alone: no content condition and no length bound.
+    pub fn is_plain(&self) -> bool {
+        !self.needs_text()
+            && self.min_len == 0
+            && (self.max_len == DEFAULT_MAX_ELEMENT_LEN || self.max_len == usize::MAX)
     }
 }
 
@@ -551,15 +612,20 @@ pub struct ParsedRule {
     pub(crate) net: Option<NetMatch>,
     /// Page-domain scope of cosmetic rules.
     pub(crate) dom: Option<DomainSet>,
-    /// AdGuard `[$path=…]` / `[$domain=…]` prefix conditions of cosmetic rules (ANDed with `dom`).
+    /// AdGuard `[$path=…]` / `[$domain=…]` / `[$url=…]` prefix conditions of cosmetic rules (ANDed
+    /// with `dom`).
     pub(crate) loc: Option<Location>,
+    /// Why this rule is understood but cannot act here (`$app`: the process is invisible to a
+    /// proxy). Such a rule is not indexed.
+    pub(crate) not_enforced: Option<&'static str>,
 }
 
 impl ParsedRule {
-    /// Does this page-scoped rule apply to the document at `host` with path plus query `pq`?
-    pub(crate) fn applies_to_page(&self, host: &str, pq: &str) -> bool {
+    /// Does this page-scoped rule apply to the document at `url` (host `host`, path plus query
+    /// `pq`)?
+    pub(crate) fn applies_to_page(&self, url: &str, host: &str, pq: &str) -> bool {
         self.dom.as_ref().is_some_and(|d| d.matches(host))
-            && self.loc.as_ref().is_none_or(|l| l.matches(host, pq))
+            && self.loc.as_ref().is_none_or(|l| l.matches(url, host, pq))
     }
 
     /// A plain blocking network rule with no permitted `$domain=` / `from=` (AdGuard's "generic
@@ -731,6 +797,7 @@ fn blank(raw: &str, action: Action, exception: bool) -> ParsedRule {
         net: None,
         dom: None,
         loc: None,
+        not_enforced: None,
     }
 }
 
@@ -762,6 +829,8 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     let mut cname = false;
     let mut scope_mask = 0u32;
     let mut stealth_val = String::new();
+    let mut ext_val = String::new();
+    let mut app_only = false;
     let (mut inline_script, mut inline_font) = (false, false);
     // (target, value, compiled-lazily action builder input)
     let mut act: Option<(String, String)> = None;
@@ -883,6 +952,22 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                 incl |= 1 << 6;
                 act = Some(("redirect".to_string(), "noopmp4-1s".to_string()));
             }
+            "app" => {
+                if neg {
+                    return inv("$app cannot be negated");
+                }
+                // Only a list of applications cannot be judged; a list of exclusions applies.
+                app_only |=
+                    crate::location::AppScope::parse(val)? == crate::location::AppScope::Only;
+            }
+            "extension" => {
+                if neg || !exception {
+                    return inv("$extension only works on an exception (@@) without `~`");
+                }
+                crate::extension::UserscriptSpec::parse(val).map_err(RuleError::Invalid)?;
+                ext_val = val.unwrap_or("").trim().to_string();
+                scope_mask |= USERSCRIPT;
+            }
             "ipaddress" => {
                 if neg {
                     return inv("$ipaddress cannot be negated");
@@ -975,6 +1060,14 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
                 stage = STAGE_REQ | STAGE_RESP;
                 if mask & STEALTH != 0 {
                     value = stealth_val.clone();
+                }
+                if mask & USERSCRIPT != 0 && !ext_val.is_empty() {
+                    if mask != USERSCRIPT {
+                        return inv(
+                            "a named $extension cannot be combined with other exception modifiers",
+                        );
+                    }
+                    value = ext_val.clone();
                 }
                 Action::Disable { mask }
             } else {
@@ -1197,6 +1290,7 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
     r.stage = stage;
     r.key = key;
     r.net = Some(net);
+    r.not_enforced = app_only.then_some(crate::location::APP_BLIND_WHY);
     Ok(r)
 }
 
@@ -1297,176 +1391,236 @@ pub(crate) fn re_from(s: &str) -> Result<JsRegex, String> {
     .map_err(|e| format!("unsupported regex: {e}"))
 }
 
-/// uBO `script:has-text(...)`-style selector -> CSS + text predicates.
-fn parse_html_selector(body: &str) -> Result<HtmlRemoval, RuleError> {
-    let mut css = String::new();
-    let mut text = Vec::new();
-    let mut rest = body;
-    'outer: while !rest.is_empty() {
-        for pseudo in [":has-text(", ":contains("] {
-            if let Some(p) = rest.find(pseudo) {
-                let args = &rest[p + pseudo.len()..];
-                // find the matching ')' honouring nesting, quotes and regex literals
-                let (mut depth, mut end, mut esc) = (1i32, None, false);
-                for (i, c) in args.char_indices() {
-                    if esc {
-                        esc = false;
-                        continue;
-                    }
-                    match c {
-                        '\\' => esc = true,
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = Some(i);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let end =
-                    end.ok_or_else(|| RuleError::Invalid("unterminated :has-text(".into()))?;
-                let a = args[..end].trim();
-                text.push(if a.starts_with('/') && a.len() > 2 {
-                    TextPred::Regex(re_from(a).map_err(unsupported_or_invalid_rule)?)
-                } else {
-                    TextPred::Contains(unquote_arg(a))
-                });
-                css.push_str(&rest[..p]);
-                rest = &args[end + 1..];
-                continue 'outer;
-            }
-        }
-        css.push_str(rest);
-        break;
+/// `+js(call):matches-path(arg)` as `(+js(call), arg)`.
+fn split_js_path(body: &str) -> Option<(&str, &str)> {
+    if !body.starts_with("+js(") || !body.ends_with(')') {
+        return None;
     }
-    let css = css.trim().to_string();
-    if css.contains("responseheader(") {
-        return uns("responseheader() combined with other selectors");
-    }
-    let css = if css.is_empty() { "*".to_string() } else { css };
-    let tag = css
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+    let i = body.rfind("):matches-path(")?;
+    let arg = &body[i + "):matches-path(".len()..body.len() - 1];
+    (!arg.trim().is_empty()).then(|| (&body[..=i], arg))
+}
+
+/// Can the streaming rewriter (`lol_html`) run this selector? (`:has()`, `:is()` and sibling
+/// combinators it cannot.) Decided once, when the rule is parsed.
+fn streams_css(css: &str) -> bool {
+    css.parse::<lol_html::Selector>().is_ok()
+}
+
+/// Leading tag name of a selector (cheap pre-filter for the rewriter).
+fn leading_tag(css: &str) -> Option<String> {
+    css.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .next()
         .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase());
+        .map(|t| t.to_ascii_lowercase())
+}
+
+/// uBO `##^selector` (with its procedural operators) as a removal rule.
+fn parse_html_selector(body: &str) -> Result<HtmlRemoval, RuleError> {
+    if body.contains("responseheader(") {
+        return uns("responseheader() combined with other selectors");
+    }
+    let program = crate::htmlfilter::Program::compile(body)?;
+    let css = program.base_css().to_string();
+    // Only `:has-text` operators after the selector: the streaming rewriter decides those; any
+    // other operator needs the parsed document.
+    let streamed = program.text_only();
     Ok(HtmlRemoval {
+        tag: leading_tag(&css),
+        needs_document: streamed.is_none() || !streams_css(&css),
+        element_text_decides: false,
+        text: streamed.unwrap_or_default(),
         css,
-        tag,
-        text,
         min_len: 0,
-        max_len: DEFAULT_MAX_ELEMENT_LEN,
+        // uBO's HTML filtering has no length cap.
+        max_len: usize::MAX,
         parent_elements: vec![],
+        parent_search_level: 0,
+        program: std::sync::Arc::new(program),
     })
 }
 
-fn unsupported_or_invalid_rule(e: String) -> RuleError {
-    unsupported_or_invalid(e)
+/// Index of the `)` of the `:contains(` argument opened at `open`: the balanced one, else (the
+/// KB allows unbalanced parentheses in the text) the last `)` of the selector.
+fn contains_close(body: &str, open: usize) -> Option<usize> {
+    crate::htmlfilter::close_paren(body, open).or_else(|| body.rfind(')').filter(|&i| i > open))
 }
 
-/// AdGuard `$$tag[attr="v"][tag-content="x"][max-length="N"]`.
+/// AdGuard `$$` (KB "HTML filtering rules"): `tag[attr="v"]` with the special attributes
+/// `tag-content`, `wildcard`, `min-length`, `max-length` and the pseudo-class `:contains()`
+/// (`:-abp-contains()` and `:has-text()` are synonyms), plus `parent-elements` and
+/// `parent-search-level` of AdGuard's own extension. A plain `[attr="v"]` is a substring test, as
+/// in the KB's `script[data-src="banner"]` example; `[attr]` tests presence.
 fn parse_adguard_html(body: &str) -> Result<HtmlRemoval, RuleError> {
     let body = body.trim();
-    let p = body.find('[').unwrap_or(body.len());
-    let tag = body[..p].trim();
-    let mut out = HtmlRemoval {
-        css: String::new(),
-        tag: (!tag.is_empty()).then(|| tag.to_ascii_lowercase()),
-        text: vec![],
-        min_len: 0,
-        max_len: DEFAULT_MAX_ELEMENT_LEN,
-        parent_elements: vec![],
-    };
-    let mut css = if tag.is_empty() {
-        String::new()
-    } else {
-        tag.to_string()
-    };
     let b = body.as_bytes();
-    let mut i = p;
+    let mut css = String::new();
+    let mut content: Vec<TextPred> = Vec::new();
+    let (mut min_len, mut max_len, mut explicit) = (0usize, DEFAULT_MAX_ELEMENT_LEN, false);
+    // Markup conditions (`tag-content`, `wildcard`, the lengths), as against `:contains()` (text).
+    let mut markup = false;
+    let mut parents: Vec<String> = Vec::new();
+    let mut level = 3usize;
+    let mut i = 0;
     while i < b.len() {
-        if b[i] != b'[' {
-            return inv("unexpected text between attribute blocks");
-        }
-        // find closing ']' outside quotes (AdGuard escapes `"` as `""`)
-        let mut j = i + 1;
-        let mut inq = false;
-        while j < b.len() {
-            if b[j] == b'"' {
-                if inq && b.get(j + 1) == Some(&b'"') {
-                    j += 2;
+        match b[i] {
+            b'[' => {
+                // find closing ']' outside quotes (AdGuard escapes `"` as `""`)
+                let mut j = i + 1;
+                let mut inq = false;
+                while j < b.len() {
+                    if b[j] == b'"' {
+                        if inq && b.get(j + 1) == Some(&b'"') {
+                            j += 2;
+                            continue;
+                        }
+                        inq = !inq;
+                    } else if b[j] == b']' && !inq {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j >= b.len() {
+                    return inv("unterminated [ ]");
+                }
+                let inner = &body[i + 1..j];
+                i = j + 1;
+                let (name, val) = match inner.split_once('=') {
+                    Some((n, v)) => (n.trim(), Some(v.trim())),
+                    None => (inner.trim(), None),
+                };
+                let unq = |v: &str| -> String {
+                    let v = v.trim();
+                    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+                        v[1..v.len() - 1].replace("\"\"", "\"")
+                    } else {
+                        v.to_string()
+                    }
+                };
+                let plain = name.trim_end_matches(['*', '^', '$', '~', '|']);
+                let num = |v: &str, what: &str| -> Result<usize, RuleError> {
+                    unq(v)
+                        .parse()
+                        .map_err(|_| RuleError::Invalid(format!("bad {what}")))
+                };
+                match (plain, val) {
+                    ("tag-content", Some(v)) => {
+                        markup = true;
+                        content.push(TextPred::Contains(unq(v)))
+                    }
+                    ("wildcard", Some(v)) => {
+                        markup = true;
+                        let g = unq(v);
+                        let re = format!(
+                            "(?s)^{}$",
+                            g.split('*')
+                                .map(regex::escape)
+                                .collect::<Vec<_>>()
+                                .join(".*")
+                        );
+                        content.push(TextPred::Regex(
+                            JsRegex::new(&re, JsFlags::new(10 << 20).body())
+                                .map_err(RuleError::Invalid)?,
+                        ));
+                    }
+                    ("max-length", Some(v)) => {
+                        max_len = num(v, "max-length")?;
+                        explicit = true;
+                        markup = true;
+                    }
+                    ("min-length", Some(v)) => {
+                        min_len = num(v, "min-length")?;
+                        explicit = true;
+                        markup = true;
+                    }
+                    ("parent-elements", Some(v)) => {
+                        parents = unq(v)
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    }
+                    ("parent-search-level", Some(v)) => {
+                        level = num(v, "parent-search-level")?.max(1)
+                    }
+                    (_, Some(v)) if !unq(v).is_empty() => {
+                        let op = &name[plain.len()..];
+                        let op = if op.is_empty() { "*" } else { op };
+                        css.push_str(&format!(
+                            "[{plain}{op}=\"{}\"]",
+                            unq(v).replace('\\', "\\\\").replace('"', "\\\"")
+                        ));
+                    }
+                    (_, _) => css.push_str(&format!("[{plain}]")),
+                }
+            }
+            b':' => {
+                let st = i + 1;
+                let mut e = st;
+                while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'-') {
+                    e += 1;
+                }
+                let name = body[st..e].to_ascii_lowercase();
+                if b.get(e) != Some(&b'(') {
+                    css.push_str(&body[i..e.max(i + 1)]);
+                    i = e.max(i + 1);
                     continue;
                 }
-                inq = !inq;
-            } else if b[j] == b']' && !inq {
-                break;
+                if matches!(name.as_str(), "contains" | "-abp-contains" | "has-text") {
+                    let close = contains_close(body, e)
+                        .ok_or_else(|| RuleError::Invalid("unterminated :contains(".into()))?;
+                    content.push(crate::htmlfilter::text_needle(&body[e + 1..close], false)?);
+                    i = close + 1;
+                } else {
+                    let close = crate::htmlfilter::close_paren(body, e)
+                        .ok_or_else(|| RuleError::Invalid(format!("unterminated :{name}(")))?;
+                    css.push_str(&body[i..=close]);
+                    i = close + 1;
+                }
             }
-            j += 1;
-        }
-        if j >= b.len() {
-            return inv("unterminated [ ]");
-        }
-        let inner = &body[i + 1..j];
-        i = j + 1;
-        let (name, val) = match inner.split_once('=') {
-            Some((n, v)) => (n.trim(), Some(v.trim())),
-            None => (inner.trim(), None),
-        };
-        let unq = |v: &str| -> String {
-            let v = v.trim();
-            if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-                v[1..v.len() - 1].replace("\"\"", "\"")
-            } else {
-                v.to_string()
+            _ => {
+                let ch = body[i..].chars().next().expect("in range");
+                css.push(ch);
+                i += ch.len_utf8();
             }
-        };
-        let plain = name.trim_end_matches(['*', '^', '$', '~', '|']);
-        match (plain, val) {
-            ("tag-content", Some(v)) => out.text.push(TextPred::Contains(unq(v))),
-            ("wildcard", Some(v)) => {
-                let g = unq(v);
-                let re = format!(
-                    "(?s)^{}$",
-                    g.split('*')
-                        .map(regex::escape)
-                        .collect::<Vec<_>>()
-                        .join(".*")
-                );
-                out.text.push(TextPred::Regex(
-                    JsRegex::new(&re, JsFlags::new(10 << 20).body()).map_err(RuleError::Invalid)?,
-                ));
-            }
-            ("max-length", Some(v)) => {
-                out.max_len = unq(v)
-                    .parse()
-                    .map_err(|_| RuleError::Invalid("bad max-length".into()))?
-            }
-            ("min-length", Some(v)) => {
-                out.min_len = unq(v)
-                    .parse()
-                    .map_err(|_| RuleError::Invalid("bad min-length".into()))?
-            }
-            ("parent-elements", Some(v)) => {
-                out.parent_elements = unq(v)
-                    .split(',')
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            }
-            (_, Some(v)) => {
-                let op = &name[plain.len()..];
-                css.push_str(&format!(
-                    "[{plain}{op}=\"{}\"]",
-                    unq(v).replace('\\', "\\\\").replace('"', "\\\"")
-                ));
-            }
-            (_, None) => css.push_str(&format!("[{plain}]")),
         }
     }
-    out.css = if css.is_empty() { "*".into() } else { css };
-    Ok(out)
+    let css = css.trim().to_string();
+    let css = if css.is_empty() { "*".to_string() } else { css };
+    let bounded = explicit || !content.is_empty();
+    let program = crate::htmlfilter::Program::adguard(
+        &css,
+        content.clone(),
+        min_len,
+        max_len,
+        bounded,
+        parents.clone(),
+        level,
+    )?;
+    let tag = leading_tag(&css);
+    // The streaming rewriter reads an element's text nodes; `tag-content`, `wildcard` and the
+    // lengths are about its markup. They agree for raw-text elements (`script`, `style`: no child
+    // markup), so only those, with no ancestor or sibling context, stay on the streaming path.
+    let raw_text = matches!(tag.as_deref(), Some("script" | "style"))
+        && !css.contains([' ', '>', '+', '~', ',', ':']);
+    let needs_document = !parents.is_empty()
+        || !program.only_content_tasks()
+        || (bounded && !raw_text)
+        || !streams_css(&css);
+    let element_text_decides =
+        parents.is_empty() && program.only_content_tasks() && !markup && streams_css(&css);
+    Ok(HtmlRemoval {
+        tag,
+        css,
+        element_text_decides,
+        text: content,
+        min_len,
+        max_len,
+        parent_elements: parents,
+        parent_search_level: level,
+        program: std::sync::Arc::new(program),
+        needs_document,
+    })
 }
 
 fn is_media_block(body: &str) -> bool {
@@ -1531,6 +1685,25 @@ fn parse_cosmetic(
     mut loc: Option<Location>,
 ) -> Result<ParsedRule, RuleError> {
     use target::*;
+    // `##+js(...):matches-path(...)`: uBO writes a path restriction after the scriptlet call. Its
+    // own parser reads the suffix as part of the last scriptlet argument (so such a rule or
+    // exception never matches anything there); here it is the same path scope `[$path=]` gives.
+    let js_body;
+    let body = match (sep, split_js_path(body.trim())) {
+        ("##" | "#@#", Some((call, arg))) => {
+            let l = loc.get_or_insert_with(Location::default);
+            if l.path.is_some() {
+                return inv("`:matches-path()` and `[$path=]` on the same scriptlet rule");
+            }
+            l.path = Some(
+                crate::location::PathCond::from_matches_path(arg)
+                    .map_err(unsupported_or_invalid)?,
+            );
+            js_body = call.to_string();
+            js_body.as_str()
+        }
+        _ => body,
+    };
     let mut dom = DomainSet::parse(domains, ',').map_err(unsupported_or_invalid)?;
     // A `[$domain=…]` prefix is the rule's domain scope (bucketed like an ordinary domain list);
     // AdGuard rejects it together with a domain list.
@@ -1542,9 +1715,9 @@ fn parse_cosmetic(
             dom = d;
         }
     }
-    let loc = loc.filter(|l| l.path.is_some() || l.domain.is_some());
+    let loc = loc.filter(|l| l.is_scoped());
     let body_t = body.trim();
-    let (action, value) = match sep {
+    let (mut action, value) = match sep {
         "$$" => {
             let b = body.strip_prefix("@$").unwrap_or(body);
             if exception {
@@ -1742,10 +1915,21 @@ fn parse_cosmetic(
         }
         other => return uns(format!("cosmetic separator `{other}`")),
     };
+    if let Action::HtmlRemove(h) = &mut action {
+        if h.needs_document && dom.include.is_empty() {
+            if h.element_text_decides {
+                // Generic, and the element's text decides it: the stream runs it on every site.
+                h.needs_document = false;
+            } else {
+                return uns(generic_document_why(h));
+            }
+        }
+    }
     let mut r = blank(raw, action, exception);
     r.value = value;
     r.stage = 0;
     r.dom = Some(dom);
+    r.not_enforced = loc.as_ref().and_then(|l| l.not_enforced());
     r.loc = loc;
     Ok(r)
 }
@@ -1851,9 +2035,21 @@ mod tests {
     #[test]
     fn errors_are_structured() {
         assert!(matches!(
-            p("||a^$app=x.exe"),
+            p("||a^$bogus=x.exe"),
             Err(RuleError::Unsupported(_))
         ));
+        // `$app` parses; only a list of applications cannot be enforced by a proxy.
+        assert!(p("||a^$app=x.exe").unwrap().not_enforced.is_some());
+        assert!(p("@@||msn.com^$app=msedgewebview2.exe,removeparam=ocid")
+            .unwrap()
+            .not_enforced
+            .is_some());
+        assert!(p("||a^$app=~x.exe|~y.*").unwrap().not_enforced.is_none());
+        assert!(matches!(
+            p("||a^$app=x.exe|~y.exe"),
+            Err(RuleError::Invalid(_))
+        ));
+        assert!(matches!(p("||a^$app"), Err(RuleError::Invalid(_))));
         assert!(matches!(
             p("||a^$replace=/(?<=x+)y/z/"),
             Err(RuleError::Unsupported(_))
@@ -1887,7 +2083,8 @@ mod tests {
         let Action::HtmlRemove(h) = &r.action else {
             panic!()
         };
-        assert_eq!((h.css.as_str(), h.max_len), ("script[data-x=\"1\"]", 500));
+        // A plain `[attr="v"]` is a substring test (KB: `script[data-src="banner"]`).
+        assert_eq!((h.css.as_str(), h.max_len), ("script[data-x*=\"1\"]", 500));
         assert!(h.text_matches("... say \"hi\" ..."));
         let r = p("example.com#@#^script:has-text(x)").unwrap();
         assert!(r.exception && r.value == "script:has-text(x)");

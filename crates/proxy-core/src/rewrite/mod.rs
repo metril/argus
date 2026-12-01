@@ -110,9 +110,32 @@ impl std::fmt::Debug for ElementFilter {
     }
 }
 
+/// HTML filters (`##^` with operators, AdGuard `$$` with ancestor context) that need the parsed
+/// document: it is buffered (at most [`pipeline::MAX_DOM_DOCUMENT`] decoded bytes), parsed into a
+/// tree, filtered, and written back. Only a document that some such rule matched takes this path;
+/// every other HTML document is rewritten as a stream.
+#[derive(Clone)]
+pub struct DomFilters {
+    pub rules: Vec<ext_rules::HtmlRemoval>,
+    /// The response's allowance of regex work, shared with its other rules.
+    pub budget: Arc<ext_rules::SharedBudget>,
+}
+
+impl std::fmt::Debug for DomFilters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DomFilters")
+            .field("rules", &self.rules.len())
+            .finish()
+    }
+}
+
 /// Everything to do to one response, computed once from the request URL, type and headers.
 #[derive(Default, Clone)]
 pub struct ResponseTransforms {
+    /// Userscripts the page's `$extension` exceptions switch off.
+    pub userscripts_off: ext_rules::UserscriptOff,
+    /// Removals that need the parsed document.
+    pub dom_filters: Option<DomFilters>,
     /// `ext_rules::target` bits that URL-scoped exceptions (`$elemhide`, `$jsinject`, ...) switch
     /// off for this page; applied to the cosmetic engine's output too.
     pub disabled: u32,
@@ -180,6 +203,7 @@ pub struct CookieSource {
 impl ResponseTransforms {
     pub fn is_empty(&self) -> bool {
         self.block.is_none()
+            && self.dom_filters.is_none()
             && self.scripts.is_empty()
             && self.scriptlets.is_empty()
             && self.procedural.is_empty()
@@ -198,6 +222,7 @@ impl ResponseTransforms {
             || !self.scriptlets.is_empty()
             || !self.procedural.is_empty()
             || !self.element_filters.is_empty()
+            || self.dom_filters.is_some()
             || !self.remove_selectors.is_empty()
             || !self.text_replacements.is_empty()
             || !self.injections.is_empty()
@@ -250,6 +275,8 @@ pub struct HtmlPlan {
     pub replacements: Vec<TextReplacement>,
     /// Content-dependent removals (need the buffered document, see [`ElementFilter`]).
     pub element_filters: Vec<ElementFilter>,
+    /// Removals that need the parsed document (see [`DomFilters`]).
+    pub dom_filters: Option<DomFilters>,
     /// Adapts `<meta http-equiv="content-security-policy">` content; `None` return = unchanged.
     pub meta_csp: Option<MetaCsp>,
     /// `$referrerpolicy`: the `content` of `<meta name="referrer">` becomes this.
@@ -271,6 +298,7 @@ impl HtmlPlan {
             && self.remove_selectors.is_empty()
             && self.replacements.is_empty()
             && self.element_filters.is_empty()
+            && self.dom_filters.is_none()
             && self.meta_referrer.is_none()
             && !self.unwrap_noscript
             && self.policy.is_none()
