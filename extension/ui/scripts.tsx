@@ -13,7 +13,7 @@ export function Scripts({ state, reload }: { state: MenuState; reload: () => voi
   if (state.kind === 'offline') {
     return <Banner tone="warn" slim title="Offline" body="Commands unavailable." action="Reconnect" onAction={() => { void browser.runtime.sendMessage({ type: 'bridge-reconnect' }).finally(reload); }} />;
   }
-  if (state.kind === 'note') return <div class="note">{state.text}</div>;
+  if (state.kind === 'note') return <section class="sec"><div class="lbl">Userscripts</div><div class="note">{state.text}</div></section>;
   if (!state.commands.length && !grants.length) return null;
   return (
     <section class="sec">

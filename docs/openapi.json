@@ -3342,6 +3342,10 @@
               "$ref": "#/components/schemas/ExtGrant"
             },
             "type": "array"
+          },
+          "polling": {
+            "description": "One of the page's polls is parked, or returned within the last 3 seconds: the page can take a command now.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -3588,7 +3592,7 @@
       "ExtTriggerResponse": {
         "properties": {
           "delivered": {
-            "description": "The page's runtime was waiting (or the command was queued for it).",
+            "description": "One of the page's polls took the command. When none did within 3 seconds, the command is taken back out of the queue and this is false.",
             "type": "boolean"
           }
         },
@@ -15531,7 +15535,7 @@
                 }
               }
             },
-            "description": "Queued for the page"
+            "description": "Whether a poll of the page took the command"
           },
           "401": {
             "content": {

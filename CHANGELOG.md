@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Frames inside about:blank, srcdoc and blob: frames, and the frames themselves, no longer give the script nonce to a page that tampered with the frame's built-ins. Argus's script in a frame is now admitted by its hash (added to the page's `Content-Security-Policy`, and to the `no-scripting` and script-policy policies, wherever the nonce is) instead of the nonce, so under a nonce-only `script-src` a page script that patched the frame's `Reflect.apply`, `JSON`, `currentScript` or its iframe getters, replaced what Argus runs in frames, handed `rt.frame` a made-up window, or watched a made-up document can no longer learn it and run its own inline script. Frames nested at any depth are injected by the page's own boot, and a frame emptied by `document.open()` is injected again.
+- The extension popup no longer lists a page's userscript commands when Argus is off for that tab (the toggle or the Firefox container switch is off); it says "Switch Argus on and reload this page to use its commands." instead, and updates when the toggle changes. A command that the page does not pick up is now reported as not delivered and removed from the queue (before, it was reported as delivered while the page had gone direct, and could run later); `POST /ext/menu/trigger` waits up to 3 s for the page's poll. Extension unit tests now run in CI.
 
 ## 0.18.0 — 2026-12-01
 
