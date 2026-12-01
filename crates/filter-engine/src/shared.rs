@@ -345,12 +345,17 @@ fn overlay_with(
     }]);
     let engine = make();
     let live = try_build_engine(&built.blob, &engine.resources())?;
+    // The text is trusted (see above): its extended rules carry the flag the list service sets.
+    let mut ext = built.ext;
+    for e in &mut ext {
+        e.trusted = true;
+    }
     engine.install_set_full(
         Arc::new(built.blob),
         Arc::new(built.specific),
         live,
         None,
-        Arc::new(built.ext),
+        Arc::new(ext),
         Arc::new(built.ip),
         Arc::new(built.domains),
         Arc::new(built.origins),
@@ -872,14 +877,6 @@ impl SharedEngine {
     fn with_engine<R>(&self, f: impl FnOnce(&AdblockEngine) -> R) -> R {
         let guard = self.engine.load();
         f(&guard.engine)
-    }
-
-    /// Extra `Content-Security-Policy` directives (`$csp`) for a document/subdocument response.
-    pub fn csp_for(&self, url: &str, source_url: &str, resource_type: &str) -> Option<String> {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.with_engine(|e| RequestMatcher::csp_directives(e, url, source_url, resource_type))
     }
 
     /// Cosmetic resources (element-hiding CSS + scriptlet JS) for a page URL.
@@ -1978,16 +1975,6 @@ mod tests {
         );
         assert!(!r.blocked);
         assert_eq!(r.rewritten_url.as_deref(), Some("https://site.test/p?a=1"));
-    }
-
-    #[test]
-    fn csp_directives_returned_for_documents() {
-        let s = engine_with(&["||site.test^$csp=script-src 'none'"]);
-        let csp = s.csp_for("https://site.test/", "https://site.test/", "document");
-        assert_eq!(csp.as_deref(), Some("script-src 'none'"));
-        assert!(s
-            .csp_for("https://other.test/", "https://other.test/", "document")
-            .is_none());
     }
 
     #[test]
