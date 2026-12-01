@@ -513,11 +513,9 @@ fn cancel_scriptlets(
             cos.injected_script.clear();
             return;
         }
-        let mut parts = text.split(',').map(str::trim);
-        let name = parts.next().unwrap_or("");
-        let args: Vec<String> = parts.map(str::to_string).collect();
-        if let filter_engine::ExtScriptlet::Script(js) = engine.scriptlet_script(name, &args, true)
-        {
+        // Parsed by the engine itself, so quoting, escaped commas and aliases read as they do in
+        // the lists' rule.
+        if let Some(js) = engine.scriptlet_for_text(text) {
             // The call's block is the last `try { ... } catch` of what the engine emits for it.
             if let Some(i) = js.rfind("try {\n") {
                 cos.injected_script = cos.injected_script.replace(&js[i..], "");
@@ -5194,6 +5192,42 @@ mod cosmetic_merge_tests {
         let mut c = base.cosmetic_for(url);
         cancel_scriptlets(&mut c, &ex, &base);
         assert!(c.injected_script.is_empty());
+        // Quoted and escaped commas, and an alias against the canonical name, read as the lists'
+        // rule does.
+        let base = library_engine(
+            "example.com##+js(abort-on-property-read, a\\,b)\nexample.com##+js(set-constant, x, 'p,q')\nexample.com##+js(nofab)\n",
+        );
+        let n = |c: &filter_engine::Cosmetics| {
+            c.injected_script.matches("\n} catch ( e ) { }\n").count()
+        };
+        assert_eq!(
+            n(&base.cosmetic_for(url)),
+            3,
+            "{}",
+            base.cosmetic_for(url).injected_script
+        );
+        for (text, left) in [
+            ("abort-on-property-read, a\\,b", 2),
+            ("aopr, a\\,b", 2),
+            ("set-constant, x, 'p,q'", 2),
+            ("set-constant, x, \"p,q\"", 2),
+            ("nofab", 2),
+        ] {
+            let mut c = base.cosmetic_for(url);
+            cancel_scriptlets(&mut c, &[text], &base);
+            assert_eq!(n(&c), left, "{text}: {}", c.injected_script);
+        }
+        // A different argument is not the same call.
+        let mut c = base.cosmetic_for(url);
+        cancel_scriptlets(&mut c, &["set-constant, x, p"], &base);
+        assert_eq!(n(&c), 3);
+        // A disabled overlay cancels nothing.
+        let off = overlay_from_rules("example.com#@#+js(nofab)\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(off.scriptlet_exceptions(url), ["nofab"]);
+        off.set_enabled(false);
+        assert!(off.scriptlet_exceptions(url).is_empty());
         // No exceptions, nothing allocated or looked up.
         let none = overlay_from_rules("example.com##.x\n").unwrap().unwrap();
         assert!(none.scriptlet_exceptions(url).is_empty());

@@ -651,6 +651,28 @@ impl SharedEngine {
         ExtScriptlet::of(&js)
     }
 
+    /// The code the engine emits for the scriptlet call `text` (the inside of a rule's `+js(...)`,
+    /// as written), parsed by adblock-rust itself: its argument splitting, unquoting and alias
+    /// resolution, so the result is byte-for-byte what a list rule written the same way gets.
+    /// `None`: not a scriptlet the loaded library has.
+    pub fn scriptlet_for_text(&self, text: &str) -> Option<String> {
+        let mut set = adblock::lists::FilterSet::new(false);
+        set.add_filter(
+            &format!("argus-scriptlet.invalid##+js({text})"),
+            adblock::lists::ParseOptions {
+                permissions: crate::scriptlet_resources::TRUSTED_PERMISSION,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+        let mut e = AdblockEngine::from_filter_set(set, false);
+        e.use_resources(merged_resources(&self.resources.load()));
+        let js = e
+            .url_cosmetic_resources("https://argus-scriptlet.invalid/")
+            .injected_script;
+        (!js.is_empty()).then_some(js)
+    }
+
     /// What the loaded library lets lists run (see [`ScriptletPolicy`]); the same policy the
     /// builds and the extended-rule path apply.
     pub fn scriptlet_policy(&self) -> Arc<ScriptletPolicy> {
@@ -950,7 +972,7 @@ impl SharedEngine {
     /// rules that covers the page at `url`; an empty text excepts every scriptlet. Nothing is
     /// allocated for an overlay without such exceptions.
     pub fn scriptlet_exceptions(&self, url: &str) -> Vec<&str> {
-        let Some(x) = self.script_exc.get() else {
+        let Some(x) = self.script_exc.get().filter(|_| self.is_enabled()) else {
             return Vec::new();
         };
         let hides = x.probe.cosmetic_for(url).hide_selectors;
