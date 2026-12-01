@@ -1765,7 +1765,13 @@ e2e_test!(
                 &[],
             )
             .await;
-            assert_eq!(csd(&r), "\"cache\"");
+            assert_eq!(
+                csd(&r),
+                "\"cache\"",
+                "frame {i}: {} {:?}",
+                r.status(),
+                r.headers()
+            );
         }
         for h in ["a.test", "b.test", "victim.test"] {
             assert_eq!(csd(&doc(&env, h, "/p").await), "", "{h} again");
