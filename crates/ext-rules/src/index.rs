@@ -49,6 +49,7 @@ macro_rules! cand {
 }
 
 mod layers;
+mod response;
 pub use layers::{Excepted, ExtLayers};
 
 #[cfg(test)]
@@ -221,55 +222,6 @@ pub const IP_BLIND_WHY: &str = "ipaddress cannot be enforced while an upstream p
 
 /// Why `$network` rules cannot be judged while an upstream proxy carries the traffic.
 pub const NETWORK_BLIND_WHY: &str = "network cannot be enforced while an upstream proxy is configured: the remote endpoint's address is unknown to Argus (the proxy resolves and connects)";
-
-/// Why a response or page rule written in a profile's own rules does nothing: a profile's own
-/// rules are judged on the request side (blocks, redirects, `$removeparam`, `$urltransform`,
-/// request headers and cookies, `$network`, `$ipaddress`, `$cname`, `top=`, popups, switches and
-/// exceptions) and for their header policies; what rewrites a response or a page (bodies,
-/// response headers, cookies the server sets, HTML filters, injections) is applied from the lists
-/// and the default profile's custom rules only.
-pub const OWN_RULES_BLIND_WHY: &str = "this rule changes responses or pages, and a profile's own rules only apply to requests (and header policies); it is applied from lists and the default profile's custom rules only";
-
-/// `Some(why)` when `rule`, written in a profile's own rules, acts on responses or pages (apart
-/// from header policies): it parses, but nothing would act on it there. See
-/// [`OWN_RULES_BLIND_WHY`].
-pub fn own_rule_not_enforced(rule: &crate::ExtRule) -> Option<&'static str> {
-    let p = parse_rule(rule).ok()?;
-    // Header policies and `$genericblock` exceptions are applied from own rules in full; a
-    // `$badfilter` of one is not (the layers' `$badfilter` reaches request-side rules only).
-    if !p.badfilter && (p.is_header_policy() || p.is_genericblock_exception()) {
-        return None;
-    }
-    // (`$network` rules judge connections and have no stage.)
-    let response_only =
-        p.stage & crate::parse::STAGE_REQ == 0 && !matches!(p.action, Action::Network(_));
-    let page_scoped = p.dom.is_some();
-    // A `$cookie` rule also edits what the server sets, which is a response rewrite.
-    let cookie = matches!(p.action, Action::Cookie(_));
-    // An exception that reaches response outputs (`$content`, `$specifichide`, `$extension`,
-    // the response half of `$generichide`, `@@$document`, exceptions of `$replace` or HTML
-    // filters) cancels nothing there: the response plan reads the lists' index alone.
-    const RESPONSE_OUTPUTS: u32 = target::REPLACE
-        | target::JSONPRUNE
-        | target::XMLPRUNE
-        | target::HLS
-        | target::HTML
-        | target::SNIPPET
-        | target::SCRIPTLET
-        | target::SPECIFICHIDE
-        | target::GENERICHIDE
-        | target::USERSCRIPT
-        | target::COOKIE;
-    let exception_reaches = p.exception && p.target_mask() & RESPONSE_OUTPUTS != 0;
-    let header_policy_badfilter = p.badfilter && p.is_header_policy();
-    (response_only
-        || page_scoped
-        || cookie
-        || exception_reaches
-        || header_policy_badfilter
-        || (p.badfilter && p.is_genericblock_exception()))
-    .then_some(OWN_RULES_BLIND_WHY)
-}
 
 static ORIGIN_IP_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -677,6 +629,8 @@ pub struct ExtIndex {
     req_hdr_blocks: bool,
     /// [`Self::acts_on_requests`], worked out once when the index is built.
     acts: bool,
+    /// [`Self::acts_on_responses`], worked out once when the index is built.
+    acts_resp: bool,
 }
 
 /// A rule whose regular expression compiles to more than half of [`crate::cache_cap`]: two such
@@ -824,6 +778,7 @@ impl ExtIndex {
             hdr_exc: Vec::new(),
             req_hdr_blocks: false,
             acts: false,
+            acts_resp: false,
         };
         // A `$header` exception also has to cancel `$requestheader` blocks (uBO keeps both in one
         // realm): it joins the request stage, but only when such a block exists.
@@ -889,6 +844,7 @@ impl ExtIndex {
             || !idx.bad_keys.is_empty()
             || !idx.hdr_exc.is_empty()
             || idx.present & (target::GENERICHIDE | target::GENERICBLOCK) != 0;
+        idx.acts_resp = idx.has_response_rules() || !idx.bad_keys.is_empty();
         idx.stats = stats;
         idx.states = states;
         idx.order_buckets();
@@ -1072,6 +1028,12 @@ impl ExtIndex {
     pub fn acts_on_requests(&self) -> bool {
         self.acts
     }
+    /// Can this index, as a profile's own layer, change what a response or a page is judged as?
+    /// Response-stage and page-scoped rules (exceptions and header rules included) do, and so
+    /// does a `$badfilter` (it switches off the lists' rules of any kind). Decided at build.
+    pub fn acts_on_responses(&self) -> bool {
+        self.acts_resp
+    }
     /// Any `$cname` rule?
     pub fn has_cname_rules(&self) -> bool {
         self.cname_rules > 0
@@ -1243,22 +1205,6 @@ impl ExtIndex {
         out
     }
 
-    /// Positive rules in `ids` covered by `mask` and not disabled by an exception in `ids`.
-    ///
-    /// `hdrs`: the headers of the stage being judged (the request's for `$requestheader`, the
-    /// response's for `$header`) and the request's budget. A uBO `@@...$header=` exception then
-    /// cancels a header rule when the exception's own condition holds on them, whatever the
-    /// rule's value (uBO `matchHeaders`: the allow-realm `FilterOnHeaders` filters are run on
-    /// the same header list as the block ones); an AdGuard one pairs by value text.
-    fn survivors(
-        &self,
-        ids: &[u32],
-        mask: u32,
-        hdrs: Option<(&[(&str, &str)], &Ctx<'_>)>,
-    ) -> Vec<u32> {
-        layers::survivors(layers::One(self), ids, mask, hdrs)
-    }
-
     /// Does an exception that could cancel a block match the request? `Some(important)`: one
     /// does, `important` when any matching exception is `$important` (only those beat an
     /// `$important` block). For judging a block held by another index.
@@ -1327,81 +1273,14 @@ impl ExtIndex {
     /// The body transforms among `ids` (rule ids from [`ResponsePlan::matched`]), grouped like
     /// [`Self::response_plan`] groups them, so a caller can keep owned ids instead of borrows.
     pub fn body_transforms_for(&self, ids: &[RuleId]) -> Vec<BodyTransform<'_>> {
-        let mut out: Vec<BodyTransform<'_>> = Vec::new();
-        for &id in ids {
-            let Some(r) = self.rules.get(id as usize) else {
-                continue;
-            };
-            match &r.action {
-                Action::Replace(s) => out.push(BodyTransform::Replace(s)),
-                Action::JsonPrune(s) => match out.iter_mut().find_map(|t| match t {
-                    BodyTransform::JsonPrune(v) => Some(v),
-                    _ => None,
-                }) {
-                    Some(v) => v.push(s),
-                    None => out.push(BodyTransform::JsonPrune(vec![s])),
-                },
-                Action::XmlPrune(s) => match out.iter_mut().find_map(|t| match t {
-                    BodyTransform::XmlPrune(v) => Some(v),
-                    _ => None,
-                }) {
-                    Some(v) => v.push(s),
-                    None => out.push(BodyTransform::XmlPrune(vec![s])),
-                },
-                Action::Hls(s) => match out.iter_mut().find_map(|t| match t {
-                    BodyTransform::Hls(v) => Some(v),
-                    _ => None,
-                }) {
-                    Some(v) => v.push(s),
-                    None => out.push(BodyTransform::Hls(vec![s])),
-                },
-                _ => {}
-            }
-        }
-        out
+        response::body_transforms_in(layers::One(self), ids)
     }
 
     /// Is `id` a body-rewriting rule (`$replace`, `$jsonprune`, `$xmlprune`, `$hls`)?
     pub fn is_body_rule(&self, id: RuleId) -> bool {
-        self.rules.get(id as usize).is_some_and(|r| {
-            matches!(
-                r.action,
-                Action::Replace(_) | Action::JsonPrune(_) | Action::XmlPrune(_) | Action::Hls(_)
-            )
-        })
-    }
-
-    /// uBO judges `$inline-script` on the frame itself, never on the page that embeds it (its
-    /// `fctxt2.setDocOriginFromURL(fctxt.url)`, uBlock-issues #422): for a sub-frame the rules
-    /// and exceptions of that type are looked up again as for a top-level document. `lookup`
-    /// finds the ids that match a context.
-    fn rehome_inline_script(
-        &self,
-        req: &RequestInfo<'_>,
-        ids: &mut Vec<u32>,
-        lookup: impl FnOnce(&Ctx<'_>) -> Vec<u32>,
-    ) {
-        if req.resource_type != ResourceType::Subdocument || self.present & target::INLINE == 0 {
-            return;
-        }
-        let own = std::cell::OnceCell::new();
-        let top = RequestInfo {
-            resource_type: ResourceType::Document,
-            source_url: None,
-            third_party: None,
-            ..*req
-        };
-        let Some(ctx) = Ctx::new(&top, &own) else {
-            return;
-        };
-        ids.retain(|&i| !inline_script_rule(&self.rules[i as usize]));
-        ids.extend(
-            lookup(&ctx)
-                .into_iter()
-                .filter(|&i| inline_script_rule(&self.rules[i as usize])),
-        );
-        ids.sort_unstable();
-        ids.dedup();
+        self.rules
+            .get(id as usize)
+            .is_some_and(response::is_body_action)
     }
 
     /// Everything to do to a response. Compute once per response.
@@ -1410,222 +1289,7 @@ impl ExtIndex {
         req: &RequestInfo<'_>,
         resp: &ResponseInfo<'_>,
     ) -> ResponsePlan<'a> {
-        let mut plan = ResponsePlan::default();
-        if !self.has_response_rules() {
-            return plan;
-        }
-        let own = std::cell::OnceCell::new();
-        let Some(ctx) = Ctx::new(req, &own) else {
-            return plan;
-        };
-        let mime_raw = resp
-            .content_type()
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let is_doc = matches!(
-            req.resource_type,
-            ResourceType::Document | ResourceType::Subdocument
-        );
-        let is_html = is_doc
-            && (mime_raw.eq_ignore_ascii_case("text/html")
-                || mime_raw.eq_ignore_ascii_case("application/xhtml+xml"));
-        let mut ids =
-            self.net_ids_named(&self.resp, &ctx, |f| response_cookie_names(resp.headers, f));
-        self.rehome_inline_script(req, &mut ids, |c| self.net_ids_named(&self.resp, c, |_| {}));
-        plan.disabled = ids
-            .iter()
-            .map(|&i| &self.rules[i as usize])
-            .filter(|r| r.exception && r.value.is_empty())
-            .filter(|r| matches!(r.action, Action::Disable { .. }))
-            .fold(0, |m, r| m | r.target_mask());
-        plan.userscripts_off = userscripts_off(&self.rules, &ids);
-        if is_html {
-            let pq = crate::util::path_and_query(ctx.url);
-            ids.extend(self.dom_ids(ctx.url, &ctx.host, &pq));
-        }
-        if ids.is_empty() {
-            return plan;
-        }
-        let mime = mime_raw.to_ascii_lowercase();
-        let mut live = self.survivors(&ids, target::ALL, Some((resp.headers, &ctx)));
-        if plan.disabled & target::GENERICHIDE != 0 {
-            live.retain(|&i| !self.rules[i as usize].is_generic_cosmetic());
-        }
-        let clen = resp.content_length();
-        let mut set_cookies: Vec<&CookieSpec> = Vec::new();
-        let mut set_cookie_ids: Vec<u32> = Vec::new();
-        let (mut perm_restrict, mut perm_trusted): (Vec<&str>, Vec<&str>) =
-            (Vec::new(), Vec::new());
-        let mut referrer: Option<(bool, String, bool)> = None;
-        for id in live {
-            let r = &self.rules[id as usize];
-            let mut used = true;
-            match &r.action {
-                Action::Header(h) => {
-                    if h.matches_with(resp.headers, &mut crate::re::lock(ctx.budget())) {
-                        plan.block.get_or_insert(id);
-                    } else {
-                        used = false
-                    }
-                }
-                Action::RemoveHeader {
-                    name,
-                    request: false,
-                } => plan.header_edits.push(HeaderEdit::Remove(name.clone())),
-                Action::Cookie(c) => {
-                    set_cookies.push(c);
-                    set_cookie_ids.push(id);
-                }
-                Action::Permissions(v) if is_doc => {
-                    if r.trusted && !crate::permissions::is_restrictive(v) {
-                        perm_trusted.push(v)
-                    } else {
-                        perm_restrict.push(v)
-                    }
-                }
-                Action::Replace(s)
-                    if is_textual_content_type(&mime)
-                        && fits(clen, crate::replace::MAX_REPLACE_BYTES) =>
-                {
-                    plan.body.push(BodyTransform::Replace(s))
-                }
-                Action::JsonPrune(s)
-                    if mime.contains("json") && fits(clen, crate::jsonprune::MAX_JSON_BYTES) =>
-                {
-                    match plan.body.iter_mut().find_map(|t| {
-                        if let BodyTransform::JsonPrune(v) = t {
-                            Some(v)
-                        } else {
-                            None
-                        }
-                    }) {
-                        Some(v) => v.push(s),
-                        None => plan.body.push(BodyTransform::JsonPrune(vec![s])),
-                    }
-                }
-                Action::XmlPrune(s)
-                    if mime.contains("xml") && fits(clen, crate::xmlprune::MAX_XML_BYTES) =>
-                {
-                    match plan.body.iter_mut().find_map(|t| {
-                        if let BodyTransform::XmlPrune(v) = t {
-                            Some(v)
-                        } else {
-                            None
-                        }
-                    }) {
-                        Some(v) => v.push(s),
-                        None => plan.body.push(BodyTransform::XmlPrune(vec![s])),
-                    }
-                }
-                Action::Hls(s)
-                    if mime.contains("mpegurl") && fits(clen, crate::hls::MAX_HLS_BYTES) =>
-                {
-                    match plan.body.iter_mut().find_map(|t| {
-                        if let BodyTransform::Hls(v) = t {
-                            Some(v)
-                        } else {
-                            None
-                        }
-                    }) {
-                        Some(v) => v.push(s),
-                        None => plan.body.push(BodyTransform::Hls(vec![s])),
-                    }
-                }
-                Action::HtmlRemove(h) => plan.html_removals.push(h),
-                Action::Inject(i) => {
-                    if matches!(i, Injection::ProceduralCss { .. })
-                        && !r.is_generic_cosmetic()
-                        && !plan.site_procedural.contains(&i)
-                    {
-                        plan.site_procedural.push(i);
-                    }
-                    if !plan.injections.contains(&i) {
-                        plan.injections.push(i)
-                    }
-                }
-                Action::Csp(_) | Action::Inline { .. } | Action::ReferrerPolicy(_) if is_doc => {
-                    used = crate::index::collect_header_policy(r, &mut plan, &mut referrer)
-                }
-                _ => used = false,
-            }
-            if used {
-                plan.matched.push(id);
-            }
-        }
-        if let Some((_, v, tighten)) = referrer {
-            crate::index::finish_referrer(&mut plan, resp.headers.iter(), v, tighten);
-        }
-        if !perm_restrict.is_empty() || !perm_trusted.is_empty() {
-            let site: Vec<&str> = resp
-                .headers
-                .iter()
-                .filter(|(n, _)| n.eq_ignore_ascii_case("permissions-policy"))
-                .map(|(_, v)| *v)
-                .collect();
-            plan.header_edits.push(HeaderEdit::SetAll(
-                "permissions-policy".into(),
-                vec![crate::permissions::merge(
-                    &site,
-                    &perm_restrict,
-                    &perm_trusted,
-                )],
-            ));
-        }
-        if !set_cookies.is_empty() {
-            let old: Vec<&str> = resp
-                .headers
-                .iter()
-                .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
-                .map(|(_, v)| *v)
-                .collect();
-            let mut changed = false;
-            let mut new: Vec<String> = Vec::with_capacity(old.len());
-            for (index, line) in old.into_iter().enumerate() {
-                let ap = apply_set_cookie_traced_with(
-                    line,
-                    &set_cookies,
-                    &mut crate::re::lock(ctx.budget()),
-                );
-                let id = |i: usize| set_cookie_ids[i];
-                let touch = |stripped| {
-                    let max_age = ap.max_age.map(|(m, i)| (m, id(i)));
-                    let same_site = ap.same_site.map(|(s, i)| (s, id(i)));
-                    let rule = ap
-                        .by
-                        .map(id)
-                        .or(max_age.map(|x| x.1))
-                        .or(same_site.map(|x| x.1))?;
-                    Some(crate::types::CookieTouch {
-                        index,
-                        stripped,
-                        rule,
-                        max_age,
-                        same_site,
-                    })
-                };
-                match ap.action {
-                    SetCookie::Keep => new.push(line.to_string()),
-                    SetCookie::Remove => {
-                        changed = true;
-                        plan.cookie_touches.extend(touch(true));
-                    }
-                    SetCookie::Replace(s) => {
-                        changed = true;
-                        plan.cookie_touches.extend(touch(false));
-                        new.push(s)
-                    }
-                }
-            }
-            if changed {
-                plan.header_edits
-                    .push(HeaderEdit::SetAll("set-cookie".into(), new));
-            }
-        }
-        plan.requires_decoded_body = !plan.body.is_empty() && resp.is_encoded();
-        plan
+        response::response_plan_in(layers::One(self), req, resp)
     }
 
     /// Test hook: ids matching a request, via the index or by scanning every rule. Both must agree.
@@ -1688,93 +1352,6 @@ impl ExtIndex {
     }
 }
 
-/// The userscripts the `$extension` exceptions among `ids` switch off.
-pub(crate) fn userscripts_off(
-    rules: &[ParsedRule],
-    ids: &[u32],
-) -> crate::extension::UserscriptOff {
-    let mut off = crate::extension::UserscriptOff::default();
-    for &i in ids {
-        let r = &rules[i as usize];
-        if r.exception
-            && matches!(&r.action, Action::Disable { mask } if mask & target::USERSCRIPT != 0)
-        {
-            if let Ok(spec) = crate::extension::UserscriptSpec::parse(Some(&r.value)) {
-                off.add(&spec);
-            }
-        }
-    }
-    off
-}
-
-/// Does the exception `e` cancel the rule `r`? Same kind of rule, the same value or none, and an
-/// `$important` rule only to an `$important` exception or a document-level one.
-fn cancels(e: &ParsedRule, r: &ParsedRule) -> bool {
-    e.target_mask() & r.target_mask() != 0
-        && (e.value.is_empty() || same_value(e, r))
-        && (!r.important || e.important || document_level_for(e, r))
-}
-
-const HEADER_POLICY: u32 = target::CSP | target::INLINE | target::REFERRERPOLICY;
-
-impl ExtIndex {
-    /// Does this index hold a `$csp`, `$inline-*` or `$referrerpolicy` rule or exception?
-    pub fn has_header_policy_rules(&self) -> bool {
-        self.present & HEADER_POLICY != 0
-    }
-
-    /// The rules and exceptions about header policies that match a document or frame response.
-    fn header_policy_rules(&self, req: &RequestInfo<'_>) -> Vec<&ParsedRule> {
-        if self.present & HEADER_POLICY == 0 {
-            return Vec::new();
-        }
-        let own = std::cell::OnceCell::new();
-        let Some(ctx) = Ctx::new(req, &own) else {
-            return Vec::new();
-        };
-        let mut ids = self.net_ids_named(&self.resp, &ctx, |_| {});
-        self.rehome_inline_script(req, &mut ids, |c| self.net_ids_named(&self.resp, c, |_| {}));
-        ids.into_iter()
-            .map(|i| &self.rules[i as usize])
-            .filter(|r| r.target_mask() & HEADER_POLICY != 0)
-            .collect()
-    }
-}
-
-/// What `$csp`, `$inline-*` and `$referrerpolicy` rules ask of a document or frame response when
-/// they come from several indexes that judge as one set (the lists' and a profile's own rules,
-/// in that order): an exception of any layer cancels the rules of every layer, `$important` and
-/// the document-level exceptions work across them as they do inside one index. Only the plan's
-/// `csp`, `referrer_policy`, `referrer_tighten` and the `Referrer-Policy` edit are filled.
-pub fn layered_header_plan(
-    layers: &[&ExtIndex],
-    req: &RequestInfo<'_>,
-    resp: &ResponseInfo<'_>,
-) -> ResponsePlan<'static> {
-    let mut plan = ResponsePlan::default();
-    if !matches!(
-        req.resource_type,
-        ResourceType::Document | ResourceType::Subdocument
-    ) {
-        return plan;
-    }
-    let all: Vec<&ParsedRule> = layers
-        .iter()
-        .flat_map(|l| l.header_policy_rules(req))
-        .collect();
-    let excs: Vec<&ParsedRule> = all.iter().copied().filter(|r| r.exception).collect();
-    let mut referrer: Option<(bool, String, bool)> = None;
-    for r in all.iter().filter(|r| !r.exception) {
-        if !excs.iter().any(|e| cancels(e, r)) {
-            collect_header_policy(r, &mut plan, &mut referrer);
-        }
-    }
-    if let Some((_, v, tighten)) = referrer {
-        finish_referrer(&mut plan, resp.headers.iter(), v, tighten);
-    }
-    plan
-}
-
 /// Does the exception `e` switch off the header policy `r` even though `r` is `$important`? A
 /// document-level exception (`@@$document`, `@@$urlblock`) does: AdGuard's KB says it "disables
 /// all the `$csp` rules" on the page, with no carve-out for `$important`, and uBO treats the
@@ -1800,11 +1377,12 @@ pub(crate) fn collect_header_policy(
     r: &ParsedRule,
     plan: &mut ResponsePlan<'_>,
     referrer: &mut Option<(bool, String, bool)>,
+    csp_from: usize,
 ) -> bool {
     match &r.action {
         // One header per policy: the browser enforces the intersection of them all.
         Action::Csp(v) => {
-            if !plan.csp.contains(v) {
+            if !plan.csp[csp_from..].contains(v) {
                 plan.csp.push(v.clone());
             }
         }
@@ -1813,7 +1391,7 @@ pub(crate) fn collect_header_policy(
                 (*script, crate::parse::INLINE_SCRIPT_CSP),
                 (*font, crate::parse::INLINE_FONT_CSP),
             ] {
-                if on && !plan.csp.iter().any(|x| x == v) {
+                if on && !plan.csp[csp_from..].iter().any(|x| x == v) {
                     plan.csp.push(v.to_string());
                 }
             }

@@ -215,4 +215,36 @@ fn ext_noop_cost() {
         let c = t0.elapsed().as_nanos() as f64 / (reps * noop.len()) as f64;
         println!("NOOP {name}: request_decision {c:.0} ns (sink {sink})");
     }
+    // The response side: `response_plan` for responses no extended rule matches. An own layer
+    // with nothing a response can act on keeps the single-index path; five own response rules
+    // pay the two-layer path.
+    let req_only = own_rules("||a1.test^$removeparam=x\n||a2.test^$method=get\n");
+    let five_resp = own_rules(
+        "||a1.test^$replace=/a/b/\n||a2.test^$removeheader=x-a\n||a3.test^$csp=img-src 'none'\n\
+         ||a4.test^$cookie=c\na5.test##^script:has-text(x)\n",
+    );
+    let html = [("content-type", "text/html")];
+    let resp = ext_rules::ResponseInfo {
+        status: 200,
+        headers: &html,
+    };
+    for (name, own) in [
+        ("no own layer", None),
+        ("own rules that only act on requests", Some(req_only)),
+        ("five own response rules", Some(five_resp)),
+    ] {
+        let gens = ext::ExtGens::new(generation.clone(), own, false);
+        let l = gens.response_layers();
+        let t0 = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..reps {
+            for (u, t) in &noop {
+                let mut r = ext_rules::RequestInfo::new(u, "GET", ext::resource_type(*t));
+                r.source_url = (*t != RequestType::Document).then_some(src);
+                sink += usize::from(!l.response_plan(&r, &resp).is_noop());
+            }
+        }
+        let c = t0.elapsed().as_nanos() as f64 / (reps * noop.len()) as f64;
+        println!("NOOP response, {name}: response_plan {c:.0} ns (sink {sink})");
+    }
 }

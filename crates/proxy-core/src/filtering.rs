@@ -396,7 +396,7 @@ async fn judge_on(
 }
 
 /// The extended-rule snapshot of one judgement: the base generation it was made with, the
-/// profile's own overlay (when it holds something that acts on requests) and whether the verdict
+/// profile's own overlay (when it holds something that acts on requests or responses) and whether the verdict
 /// is the overlay engine's. Nothing is looked up for a profile without an overlay.
 fn gens_of(
     profile: &Profile,
@@ -493,6 +493,61 @@ pub(crate) fn mask_cosmetics(
     }
     if disabled & (JS | SCRIPTLET | SNIPPET) != 0 {
         cos.injected_script.clear();
+    }
+}
+
+/// Remove the scriptlets the overlay's `#@#+js(...)` exceptions name (`exceptions`: their texts)
+/// from the lists' engine output; an empty text removes them all. The scriptlet's call is
+/// resolved the way the engine resolves a rule's, so its block can be found in the output (the
+/// shared helper functions it pulled in stay, unused).
+fn cancel_scriptlets(
+    cos: &mut filter_engine::Cosmetics,
+    exceptions: &[&str],
+    engine: &filter_engine::SharedEngine,
+) {
+    if cos.injected_script.is_empty() {
+        return;
+    }
+    for text in exceptions {
+        if text.is_empty() {
+            cos.injected_script.clear();
+            return;
+        }
+        // Parsed by the engine itself, so quoting, escaped commas and aliases read as they do in
+        // the lists' rule.
+        if let Some(js) = engine.scriptlet_for_text(text) {
+            // The call's block is the last `try { ... } catch` of what the engine emits for it.
+            if let Some(i) = js.rfind("try {\n") {
+                cos.injected_script = cos.injected_script.replace(&js[i..], "");
+            }
+        }
+    }
+}
+
+/// Drop a layer's entries from a list the lists' came first in and the own layer's `own` entries
+/// close, then, when both layers' entries are left, the repeats (the same text from both layers
+/// is applied once). `own` is left as the count of the own entries that remain.
+fn clear_layers<T: PartialEq>(v: &mut Vec<T>, own: &mut usize, drop_lists: bool, drop_own: bool) {
+    if *own == 0 && !drop_lists && !drop_own {
+        return;
+    }
+    let mut split = v.len() - (*own).min(v.len());
+    if drop_own {
+        v.truncate(split);
+        *own = 0;
+    }
+    if drop_lists {
+        v.drain(..split.min(v.len()));
+        split = 0;
+    }
+    let mut i = split;
+    while i < v.len() {
+        if v[..i].contains(&v[i]) {
+            v.remove(i);
+            *own -= 1;
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -657,10 +712,17 @@ pub(crate) fn dynamic_selectors(
     classes: &[String],
     ids: &[String],
 ) -> Vec<String> {
-    if profile.ext_gens().layers().generichide(url) {
+    // A `$generichide` exception of the profile's own rules switches both engines' generic hides
+    // off; one of the lists' only the lists'.
+    let gens = profile.ext_gens();
+    if gens.own_layers().generichide(url) {
         return Vec::new();
     }
-    let mut out = profile.engine.dynamic_hide_selectors(url, classes, ids);
+    let mut out = if gens.lists_layers().generichide(url) {
+        Vec::new()
+    } else {
+        profile.engine.dynamic_hide_selectors(url, classes, ids)
+    };
     let Some(ov) = &profile.overlay else {
         return out;
     };
@@ -3557,32 +3619,24 @@ impl ProxyContext {
         let (enabled, cosmetics) = {
             let profile = rctx.profile.load();
             let enabled = profile.engine.is_enabled() && rctx.adblock_on() && !bypass_full;
+            // The lists' engine output and the profile's own are kept apart until the page-level
+            // exceptions are known: each is masked by what reaches it, then they are merged.
             let cos = (enabled && !page_off && kind == BodyKind::Html && body_allowed).then(|| {
-                let mut c = profile.engine.cosmetic_for(&url);
-                if let Some(ov) = &profile.overlay {
-                    merge_cosmetics(&mut c, ov.cosmetic_for(&url));
-                }
-                c
+                let c = profile.engine.cosmetic_for(&url);
+                let ov = profile.overlay.as_ref().map(|ov| ov.cosmetic_for(&url));
+                (c, ov)
             });
             (enabled, cos)
         };
         // Lock-free read (no refcount traffic); held only across the synchronous lookup.
         let source = self.transform_source.load();
-        let overlay_gen = rctx
-            .profile
-            .load()
-            .overlay
-            .as_ref()
-            .filter(|o| o.is_enabled())
-            .map(|o| o.generation());
         let mut transforms: ResponseTransforms = if enabled && !page_off {
             source
                 .as_ref()
                 .as_ref()
                 .and_then(|s| {
                     s.transforms_for(&ResponseInfo {
-                        generation: generation.as_ref().map(|g| &g.base),
-                        overlay: overlay_gen.as_ref(),
+                        gens: generation.as_ref(),
                         method: method.as_str(),
                         source_url: src_of(
                             &orig_referer,
@@ -3607,23 +3661,41 @@ impl ProxyContext {
             // `no-cosmetic-filtering`: what `$elemhide` does. Scriptlets and HTML filters stay on
             // (uBO does not gate them on this switch).
             transforms.disabled |= ext_rules::target::PCSS;
+            transforms.disabled_own |= ext_rules::target::PCSS;
         }
         // `@@...$document` (and `$urlblock`) exceptions the engine holds switch off every `$csp`
         // and `$referrerpolicy` rule of the page (AdGuard KB "$document"); the ones the extended
-        // index holds were applied by its own plan. Looked up only when such a rule matched.
+        // index holds were applied by its own plan. The profile's own engine's exception cancels
+        // the policies of both layers, the lists' only the lists' own. Looked up only when such a
+        // rule matched.
         if !transforms.csp.is_empty() || transforms.referrer_policy.is_some() {
-            let off = {
-                let prof = rctx.profile.load();
-                document_excepted(&prof.engine, &url)
-                    || prof
-                        .overlay
-                        .as_ref()
-                        .is_some_and(|ov| ov.is_enabled() && document_excepted(ov, &url))
-            };
-            if off {
+            let prof = rctx.profile.load();
+            let own_off = prof
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| ov.is_enabled() && document_excepted(ov, &url));
+            if own_off {
                 transforms.csp.clear();
                 transforms.referrer_policy = None;
                 transforms.referrer_header = None;
+            } else if document_excepted(&prof.engine, &url) {
+                let lists = transforms.csp.len() - transforms.csp_own;
+                transforms.csp.drain(..lists);
+                if !transforms.referrer_own {
+                    transforms.referrer_policy = None;
+                    transforms.referrer_header = None;
+                }
+            }
+            // The same policy from both layers is one header.
+            if transforms.csp_own > 0 {
+                let mut seen: Vec<String> = Vec::new();
+                transforms.csp.retain(|p| {
+                    let new = !seen.contains(p);
+                    if new {
+                        seen.push(p.clone());
+                    }
+                    new
+                });
             }
         }
         if let Some(rule) = transforms.block.take() {
@@ -3759,35 +3831,81 @@ impl ProxyContext {
                 // `script-src 'none'` must not stop the scripts Argus puts in this document.
                 csp_headers.extend(transforms.csp.iter().map(String::as_str));
                 let (blocks_scripts, opaque) = csp::sandbox_facts(&csp_headers);
-                let mut cos = cosmetics.unwrap_or_default();
+                let (mut cos, ov_cos) = cosmetics.unwrap_or_default();
                 // `$elemhide` / `$specifichide` / `$jsinject` exceptions (seen by the ext index) and
                 // `@@...$document` exceptions (accepted by adblock-rust itself, so the ext index
-                // never sees them) mask what the cosmetic engine produced too: it implements
-                // none of them.
-                let disabled = {
+                // never sees them) mask what the cosmetic engines produced too: they implement
+                // none of them. A list's exception reaches the lists' output only; the profile's
+                // own reaches both, so each engine's output is masked by what reaches it, and the
+                // extended plan's injections (which it already judged layer by layer) by the
+                // engine-held `@@$document` of the layer they came from.
+                let (doc_lists, doc_own) = {
                     let prof = rctx.profile.load();
-                    let doc = document_excepted(&prof.engine, &url)
-                        || prof
-                            .overlay
+                    (
+                        document_excepted(&prof.engine, &url),
+                        prof.overlay
                             .as_ref()
-                            .is_some_and(|ov| ov.is_enabled() && document_excepted(ov, &url));
-                    transforms.disabled | if doc { ext_rules::target::ALL } else { 0 }
+                            .is_some_and(|ov| ov.is_enabled() && document_excepted(ov, &url)),
+                    )
                 };
-                mask_cosmetics(&mut cos, disabled, || {
-                    let prof = rctx.profile.load();
-                    generic_hides(&prof.engine, prof.overlay.as_deref())
+                let all = ext_rules::target::ALL;
+                let switch = if sw_on & common::switches::bits::COSMETIC != 0 {
+                    ext_rules::target::PCSS
+                } else {
+                    0
+                };
+                let lists_off = if doc_lists || doc_own { all } else { 0 } | switch;
+                let own_off = if doc_own { all } else { 0 } | switch;
+                // The own engine's `@@$generichide` (which adblock-rust only applies to its own
+                // output) switches the lists' generic hides off too.
+                let own_generichide = ov_cos.as_ref().is_some_and(|o| o.generichide);
+                let ghide = if own_generichide {
+                    ext_rules::target::GENERICHIDE
+                } else {
+                    0
+                };
+                mask_cosmetics(&mut cos, transforms.disabled | lists_off | ghide, || {
+                    generic_hides(&rctx.profile.load().engine, None)
                 });
-                if disabled & (ext_rules::target::PCSS | ext_rules::target::SPECIFICHIDE) != 0 {
-                    transforms.procedural.clear();
+                if let Some(mut ov) = ov_cos {
+                    mask_cosmetics(&mut ov, transforms.disabled_own | own_off, || {
+                        let prof = rctx.profile.load();
+                        prof.overlay
+                            .as_ref()
+                            .map(|o| generic_hides(o, None))
+                            .unwrap_or_default()
+                    });
+                    // An own `site#@#+js(x)` also cancels the lists' scriptlet (adblock-rust can
+                    // only cancel one of its own engine's).
+                    {
+                        let prof = rctx.profile.load();
+                        if let Some(o) = prof.overlay.as_ref() {
+                            let ex = o.scriptlet_exceptions(&url);
+                            if !ex.is_empty() {
+                                cancel_scriptlets(&mut cos, &ex, &prof.engine);
+                            }
+                        }
+                    }
+                    merge_cosmetics(&mut cos, ov);
                 }
-                if disabled
-                    & (ext_rules::target::JS
-                        | ext_rules::target::SCRIPTLET
-                        | ext_rules::target::SNIPPET)
-                    != 0
                 {
-                    transforms.scripts.clear();
-                    transforms.scriptlets.clear();
+                    use ext_rules::target::{JS, PCSS, SCRIPTLET, SNIPPET, SPECIFICHIDE};
+                    let procedural = PCSS | SPECIFICHIDE;
+                    let scripts = JS | SCRIPTLET | SNIPPET;
+                    clear_layers(
+                        &mut transforms.procedural,
+                        &mut transforms.procedural_own,
+                        lists_off & procedural != 0,
+                        own_off & procedural != 0,
+                    );
+                    let (l, o) = (lists_off & scripts != 0, own_off & scripts != 0);
+                    clear_layers(&mut transforms.scripts, &mut transforms.scripts_own, l, o);
+                    clear_layers(
+                        &mut transforms.scriptlets,
+                        &mut transforms.scriptlets_own,
+                        l,
+                        o,
+                    );
                 }
                 if let Some(js) = &stealth_js {
                     // Runs first, before any page script (the scriptlet slot).
@@ -5020,6 +5138,109 @@ mod cosmetic_merge_tests {
         let e = SharedEngine::new();
         e.install(compile_engine(&[list.to_string()]));
         e
+    }
+
+    #[test]
+    fn clearing_layers_drops_one_layers_entries_and_the_repeat() {
+        use super::clear_layers;
+        // lists' [a, b], own [b, c]
+        let run = |l: bool, o: bool| {
+            let mut v = vec!["a", "b", "b", "c"];
+            let mut own = 2;
+            clear_layers(&mut v, &mut own, l, o);
+            (v, own)
+        };
+        assert_eq!(run(false, false), (vec!["a", "b", "c"], 1));
+        assert_eq!(run(true, false), (vec!["b", "c"], 2));
+        assert_eq!(run(false, true), (vec!["a", "b"], 0));
+        assert_eq!(run(true, true), (Vec::<&str>::new(), 0));
+        // No own entries and nothing to drop: untouched.
+        let mut v = vec!["a", "a"];
+        let mut own = 0;
+        clear_layers(&mut v, &mut own, false, false);
+        assert_eq!(v, ["a", "a"]);
+    }
+
+    fn library_engine(list: &str) -> SharedEngine {
+        let e = SharedEngine::new();
+        let lib = filter_engine::merge_resources_json(
+            filter_engine::BUNDLED_RESOURCES_JSON,
+            filter_engine::BUNDLED_REDIRECTS_JSON,
+        )
+        .unwrap();
+        e.set_resources_from_json(&lib).unwrap();
+        e.install(compile_engine(&[list.to_string()]));
+        e
+    }
+
+    #[test]
+    fn an_own_scriptlet_exception_cancels_the_lists_scriptlet() {
+        use super::cancel_scriptlets;
+        let base = library_engine("example.com##+js(nofab)\nexample.com##+js(noeval)\n");
+        let url = URL;
+        let calls = |c: &filter_engine::Cosmetics| c.injected_script.matches("try {\n").count();
+        let before = base.cosmetic_for(url);
+        assert_eq!(calls(&before), 2, "{}", before.injected_script);
+        let own = overlay_from_rules("example.com#@#+js(nofab)\n")
+            .unwrap()
+            .unwrap();
+        let ex = own.scriptlet_exceptions(url);
+        assert_eq!(ex, ["nofab"]);
+        let mut c = base.cosmetic_for(url);
+        cancel_scriptlets(&mut c, &ex, &base);
+        assert_eq!(calls(&c), 1, "{}", c.injected_script);
+        let mut only = base.cosmetic_for(url);
+        cancel_scriptlets(&mut only, &["noeval"], &base);
+        assert_ne!(only.injected_script, c.injected_script);
+        // Another site is not covered; a blanket exception removes every scriptlet.
+        assert!(own.scriptlet_exceptions("https://other.test/").is_empty());
+        let all = overlay_from_rules("example.com#@#+js()\n")
+            .unwrap()
+            .unwrap();
+        let ex = all.scriptlet_exceptions(url);
+        assert_eq!(ex, [""]);
+        let mut c = base.cosmetic_for(url);
+        cancel_scriptlets(&mut c, &ex, &base);
+        assert!(c.injected_script.is_empty());
+        // Quoted and escaped commas, and an alias against the canonical name, read as the lists'
+        // rule does.
+        let base = library_engine(
+            "example.com##+js(abort-on-property-read, a\\,b)\nexample.com##+js(set-constant, x, 'p,q')\nexample.com##+js(nofab)\n",
+        );
+        let n = |c: &filter_engine::Cosmetics| {
+            c.injected_script.matches("\n} catch ( e ) { }\n").count()
+        };
+        assert_eq!(
+            n(&base.cosmetic_for(url)),
+            3,
+            "{}",
+            base.cosmetic_for(url).injected_script
+        );
+        for (text, left) in [
+            ("abort-on-property-read, a\\,b", 2),
+            ("aopr, a\\,b", 2),
+            ("set-constant, x, 'p,q'", 2),
+            ("set-constant, x, \"p,q\"", 2),
+            ("nofab", 2),
+        ] {
+            let mut c = base.cosmetic_for(url);
+            cancel_scriptlets(&mut c, &[text], &base);
+            assert_eq!(n(&c), left, "{text}: {}", c.injected_script);
+        }
+        // A different argument is not the same call.
+        let mut c = base.cosmetic_for(url);
+        cancel_scriptlets(&mut c, &["set-constant, x, p"], &base);
+        assert_eq!(n(&c), 3);
+        // A disabled overlay cancels nothing.
+        let off = overlay_from_rules("example.com#@#+js(nofab)\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(off.scriptlet_exceptions(url), ["nofab"]);
+        off.set_enabled(false);
+        assert!(off.scriptlet_exceptions(url).is_empty());
+        // No exceptions, nothing allocated or looked up.
+        let none = overlay_from_rules("example.com##.x\n").unwrap().unwrap();
+        assert!(none.scriptlet_exceptions(url).is_empty());
     }
 
     #[test]

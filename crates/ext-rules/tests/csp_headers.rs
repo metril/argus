@@ -461,10 +461,9 @@ fn a_urlblock_exception_covers_documents_and_frames_only_unless_typed() {
 }
 
 /// Policies of two indexes (the lists' and a profile's own rules) judged as one set.
-fn layered(lists: &ExtIndex, own: &ExtIndex, url: &str) -> ResponsePlan<'static> {
+fn layered<'a>(lists: &'a ExtIndex, own: &'a ExtIndex, url: &str) -> ResponsePlan<'a> {
     let r = RequestInfo::new(url, "GET", Doc);
-    layered_header_plan(
-        &[lists, own],
+    ExtLayers::for_responses(Some(lists), Some(own)).response_plan(
         &r,
         &ResponseInfo {
             status: 200,
@@ -481,6 +480,7 @@ fn two_layers_meet_as_one_set() {
         "||imp.test^$csp=worker-src 'none',important",
         "@@||free.test^$csp",
         "||ref.test^$referrerpolicy=no-referrer",
+        "||both.test^$csp=img-src 'none'",
     ]);
     let own = build_trusted(&[
         "@@||a.test^$csp=font-src 'none'",
@@ -492,21 +492,28 @@ fn two_layers_meet_as_one_set() {
         "||ref.test^$referrerpolicy=origin",
         "||doc.test^$csp=frame-src 'none'",
         "@@||doc.test^$urlblock",
+        "||both.test^$csp=img-src 'none'",
     ]);
     let l = |u: &str| layered(&lists, &own, u).csp;
     // The profile's exception cancels the lists' policy of that value only.
     assert_eq!(l("https://a.test/"), ["base-uri 'none'"]);
-    // A plain exception of either layer leaves `$important` in force.
-    assert_eq!(l("https://imp.test/"), ["worker-src 'none'"]);
+    // An own exception beats a list's `$important` policy; inside the own layer, `$important`
+    // still beats a plain exception.
+    assert!(l("https://imp.test/").is_empty());
     assert_eq!(l("https://imp2.test/"), ["object-src 'none'"]);
-    // The lists' exception cancels the profile's policy.
-    assert!(l("https://free.test/").is_empty());
+    // A list's exception never cancels the profile's policy.
+    assert_eq!(l("https://free.test/"), ["img-src 'none'"]);
     assert_eq!(l("https://mine.test/"), ["media-src 'none'"]);
-    // A document-level exception cancels everything, important or not.
+    // A document-level exception of the own layer cancels everything, important or not.
     assert!(l("https://doc.test/").is_empty());
-    // The first `$referrerpolicy` in list order wins: the lists' before the profile's.
+    // The own `$referrerpolicy` wins over the lists'.
     let p = layered(&lists, &own, "https://ref.test/");
-    assert_eq!(p.referrer_policy.as_deref(), Some("no-referrer"));
+    assert_eq!(p.referrer_policy.as_deref(), Some("origin"));
+    assert!(p.referrer_own);
+    // The same policy from both layers is sent once per layer; the own ones are the last.
+    let p = layered(&lists, &own, "https://both.test/");
+    assert_eq!(p.csp, ["img-src 'none'", "img-src 'none'"]);
+    assert_eq!(p.csp_own, 1);
 }
 
 #[test]

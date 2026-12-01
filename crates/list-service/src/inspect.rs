@@ -64,24 +64,16 @@ pub fn judge_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
         .collect()
 }
 
-/// [`judge_ext`] for a profile's own rules: the rules that act on responses or pages, which a
-/// profile's own rules do not carry (see [`ext_rules::OWN_RULES_BLIND_WHY`]), are reported as not
-/// enforced instead of enforced, and a `$badfilter` says that it switches off the lists' request-side rules.
+/// [`judge_ext`] for a profile's own rules: every kind they hold is enforced as a list's rule is,
+/// and a `$badfilter` says that it switches off the lists' rule with the same text.
 pub fn judge_own_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
     let mut out = judge_ext(rules);
-    for (v, r) in out.iter_mut().zip(rules) {
-        if v.state == ExtState::ENFORCED {
-            if let Some(why) = ext_rules::own_rule_not_enforced(r) {
-                *v = ExtVerdict {
-                    state: ExtState::named("not_enforced"),
-                    reason: Some(why.to_string()),
-                };
-            } else if v.reason.as_deref() == Some("a $badfilter rule") {
-                v.reason = Some(
-                    "a $badfilter rule: it switches off the same request-side rule in the profile's lists (not response rewrites)"
-                        .to_string(),
-                );
-            }
+    for v in out.iter_mut() {
+        if v.state == ExtState::ENFORCED && v.reason.as_deref() == Some("a $badfilter rule") {
+            v.reason = Some(
+                "a $badfilter rule: it switches off the same rule in the profile's lists"
+                    .to_string(),
+            );
         }
     }
     out
@@ -520,17 +512,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_profiles_own_rules_that_change_responses_are_not_enforced() {
+    async fn every_kind_in_a_profiles_own_rules_is_enforced() {
         let (svc, _d) = service(&[]);
-        // Request-side rules (including `top=`, `requestheader=` and `$network`) and header
-        // policies are enforced from a profile's own rules; response rewrites are not.
+        // Request-side rules, header policies and response rewrites alike are enforced from a
+        // profile's own rules.
         let rules = "||a.test^$script,top=x.test\n||b.test^$requestheader=x-a\n\
             @@||b.test^$requestheader=x-a\n@@1.2.3.4$network\n1.2.3.4$network\n\
             ||c.test^$method=get\n||c.test^$method=get,badfilter\n||d.test^$csp=img-src 'none'\n\
             ||x.test^$replace=/a/b/\n||y.test^$jsonprune=a\n";
         let (c, _) = svc.classified_rules(rules.to_string()).await.unwrap();
-        assert_eq!(c.counts.ext_states.get("not_enforced"), Some(&2));
-        assert_eq!(c.counts.ext_enforced, 8, "{:?}", c.counts.ext_states);
+        assert_eq!(c.counts.ext_states.get("not_enforced"), None);
+        assert_eq!(c.counts.ext_enforced, 10, "{:?}", c.counts.ext_states);
         let ext: Vec<ExtRule> = rules
             .lines()
             .map(|l| {
