@@ -18,6 +18,7 @@
 //! Rule ids from the own layer carry [`TAG`], so they sort after the base's and "base, then own"
 //! falls out of the ascending order the evaluators already keep.
 
+use super::response;
 use super::*;
 
 /// Set on the ids of the own layer.
@@ -66,6 +67,11 @@ pub(super) trait Lookup<'a>: Copy {
     fn layer(self, id: u32) -> u8;
     /// Ascending ids of the matching rules of `stage` (`names`: see [`ExtIndex::net_ids_named`]).
     fn ids(self, stage: Stage, ctx: &Ctx<'_>, names: Names<'_>) -> Vec<u32>;
+    /// Ascending ids of the page-scoped rules (cosmetics, scriptlets, HTML filters) that apply to
+    /// the document at `url` (host `host`, `pq` its path plus query).
+    fn dom_ids(self, url: &str, host: &str, pq: &str) -> Vec<u32>;
+    /// Any rule that [`ExtIndex::response_plan`] could act on?
+    fn has_response(self) -> bool;
     fn req_len(self) -> usize;
     fn present(self) -> u32;
     fn ip_rules(self) -> usize;
@@ -93,6 +99,14 @@ impl<'a> Lookup<'a> for One<'a> {
             Stage::Resp => &i.resp,
         };
         i.net_ids_named(nx, ctx, |f| names(f))
+    }
+    #[inline]
+    fn dom_ids(self, url: &str, host: &str, pq: &str) -> Vec<u32> {
+        self.0.dom_ids(url, host, pq)
+    }
+    #[inline]
+    fn has_response(self) -> bool {
+        self.0.has_response_rules()
     }
     #[inline]
     fn req_len(self) -> usize {
@@ -169,6 +183,20 @@ impl<'a> Lookup<'a> for Two<'a> {
         }
         out.extend(mine.into_iter().map(|i| i | TAG));
         out
+    }
+    fn dom_ids(self, url: &str, host: &str, pq: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(b) = self.base {
+            out = b.dom_ids(url, host, pq);
+            if !self.own.bad_keys.is_empty() {
+                out.retain(|&i| !self.own.bad_keys.contains(&b.rules[i as usize].key));
+            }
+        }
+        out.extend(self.own.dom_ids(url, host, pq).into_iter().map(|i| i | TAG));
+        out
+    }
+    fn has_response(self) -> bool {
+        self.own.has_response_rules() || self.base.is_some_and(ExtIndex::has_response_rules)
     }
     fn req_len(self) -> usize {
         self.own.req.len + self.base.map_or(0, |b| b.req.len)
@@ -637,6 +665,16 @@ impl<'a> ExtLayers<'a> {
         }
     }
 
+    /// The view for judging a response: the own index counts only if it can act on one (see
+    /// [`ExtIndex::acts_on_responses`]), so a profile whose own rules only touch requests pays
+    /// nothing here.
+    pub fn for_responses(base: Option<&'a ExtIndex>, own: Option<&'a ExtIndex>) -> Self {
+        Self {
+            base,
+            own: own.filter(|o| o.acts_on_responses()),
+        }
+    }
+
     /// The two indexes as they are: the caller has already checked that `own` acts on requests
     /// (see [`ExtIndex::acts_on_requests`]).
     pub fn pair(base: Option<&'a ExtIndex>, own: Option<&'a ExtIndex>) -> Self {
@@ -711,6 +749,10 @@ impl<'a> ExtLayers<'a> {
     pub fn has_urlskip_rules(&self) -> bool {
         self.any(ExtIndex::has_urlskip_rules)
     }
+    /// Any rule that [`Self::response_plan`] could act on?
+    pub fn has_response_rules(&self) -> bool {
+        self.any(ExtIndex::has_response_rules)
+    }
     /// Any `$genericblock` exception?
     pub fn has_genericblock(&self) -> bool {
         self.any(ExtIndex::has_genericblock)
@@ -765,6 +807,24 @@ impl<'a> ExtLayers<'a> {
     /// See [`ExtIndex::genericblock`]: the wider reach of the two layers.
     pub fn genericblock(&self, url: &str) -> Option<GenericOff> {
         view!(self, l => genericblock_in(l, url), None)
+    }
+
+    /// Everything to do to a response, the lists' and the own rules judged as one set (see
+    /// [`ExtIndex::response_plan`]). Ids in the plan are this view's (see [`Self::rule`]).
+    pub fn response_plan(
+        &self,
+        req: &RequestInfo<'_>,
+        resp: &ResponseInfo<'_>,
+    ) -> ResponsePlan<'a> {
+        view!(self, l => response::response_plan_in(l, req, resp), ResponsePlan::default())
+    }
+    /// See [`ExtIndex::body_transforms_for`].
+    pub fn body_transforms_for(&self, ids: &[RuleId]) -> Vec<BodyTransform<'a>> {
+        view!(self, l => response::body_transforms_in(l, ids), Vec::new())
+    }
+    /// Is `id` a body-rewriting rule (`$replace`, `$jsonprune`, `$xmlprune`, `$hls`)?
+    pub fn is_body_rule(&self, id: RuleId) -> bool {
+        self.rule(id).is_some_and(response::is_body_action)
     }
 
     /// The `$network` verdict for a connection to `ip:port`: an own verdict (block or bypass)

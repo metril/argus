@@ -227,6 +227,8 @@ pub struct ResponsePlan<'a> {
     pub html_removals: Vec<&'a HtmlRemoval>,
     /// Script / procedural-CSS injections for the page.
     pub injections: Vec<&'a Injection>,
+    /// How many of the last entries of [`Self::injections`] come from a profile's own rules.
+    pub injections_own: usize,
     /// The procedural-CSS injections of `injections` that some rule with a host or location of its
     /// own gave (the others are generic): a page's own rule counts as site-specific even when a
     /// generic rule has the same text.
@@ -239,6 +241,9 @@ pub struct ResponsePlan<'a> {
     /// (`@@||x^$elemhide`, `$specifichide`, `$jsinject`, `$content`, `$document`...). Besides
     /// masking this index's own rules, a caller applies them to other engines' output.
     pub disabled: u32,
+    /// The part of [`Self::disabled`] that exceptions of a profile's own rules gave: what reaches
+    /// the own layer's output (a list's exceptions never cancel an own rule).
+    pub disabled_own: u32,
     /// Userscripts the page's `$extension` exceptions switch off (all, or by name).
     pub userscripts_off: crate::extension::UserscriptOff,
     /// Which `Set-Cookie` lines `$cookie` rules removed or changed, and by which rule.
@@ -247,6 +252,9 @@ pub struct ResponsePlan<'a> {
     /// the site's own. Not a [`HeaderEdit`]: the caller adapts them so that its own injected
     /// scripts survive (a `script-src 'none'` would otherwise stop them too).
     pub csp: Vec<String>,
+    /// How many of the last entries of [`Self::csp`] come from a profile's own rules (they follow
+    /// the lists'); a list's `@@$document` held by the engine cancels the others only.
+    pub csp_own: usize,
     /// `$referrerpolicy`: the one policy the response's `Referrer-Policy` becomes (also set in
     /// [`Self::header_edits`]; kept apart for `<meta name="referrer">`).
     pub referrer_policy: Option<String>,
@@ -254,6 +262,8 @@ pub struct ResponsePlan<'a> {
     /// the stricter of the site's policy and the rule's, and a `<meta name="referrer">` must be
     /// merged the same way ([`crate::referrer::stricter`]).
     pub referrer_tighten: bool,
+    /// The `$referrerpolicy` comes from a profile's own rules (see [`Self::csp_own`]).
+    pub referrer_own: bool,
 }
 
 /// One `Set-Cookie` header line a `$cookie` rule touched.

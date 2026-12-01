@@ -366,6 +366,8 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 (plain and MITM); WebSocket handshakes see the network engine, the extended blocks (`top=`, `requestheader=` on the handshake's own headers, and the like) and the `$ipaddress` / `$network` checks; `$redirect`, `$removeparam`, `$urltransform`, `$cookie` and `$removeheader` do not apply to them (there is no resource to serve or request to rewrite)
 (Argus never speaks HTTP/3 upstream and strips `Alt-Svc`, so there is no QUIC path).
 
+Every row below also applies from a profile's own rules (a non-default profile's "Rules"), as it does from a list: the own layer is judged with the profile's lists, overrides them where they disagree (an own `@@` exception beats a list rule even when it is `$important`, a list's exception never cancels an own rule, an own `$badfilter` switches off the list rule it names), and merges with them where both act (see `docs/PROFILES.md`).
+
 | Modifier / syntax | Status | Needs a trusted list |
 | --- | --- | --- |
 | Network rules, `@@`, `$important`, `$badfilter`, `$redirect`, `$removeparam`, `$generichide`, cosmetic `##` | enforced (engine) | no |
