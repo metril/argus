@@ -235,8 +235,12 @@ pub struct PageSpec<'a> {
     pub internal: &'a Internal,
     /// Host name the beacon token is bound to.
     pub host: &'a str,
-    /// Per-response nonce put on our tags.
+    /// Per-response nonce put on our script tags. Cleared from them once they have run.
     pub nonce: &'a str,
+    /// A second per-response nonce for our `<style>` tags (and the styles the boot script and the
+    /// userscript runtime add later). The `<style>` stays in the page, so page script can read its
+    /// nonce: it must be one that admits only styles (see [`crate::csp::Nonces`]).
+    pub style_nonce: &'a str,
     /// Scripts may be injected (no `sandbox` without `allow-scripts`).
     pub script_ok: bool,
     /// The class/id observer may call back (same-origin document, not generic-hide excepted).
@@ -278,6 +282,7 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
     let cos = spec.cosmetics;
     let mut head = PageHead::default();
     let nonce = spec.nonce;
+    let style_nonce = spec.style_nonce;
 
     // Plain CSS hides; procedural selectors need JS (mixed into CSS they would invalidate the
     // whole rule).
@@ -300,7 +305,7 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
             continue;
         }
         head.has_style = true;
-        let _ = write!(head.html, "<style id=\"{id}\" nonce=\"{nonce}\">");
+        let _ = write!(head.html, "<style id=\"{id}\" nonce=\"{style_nonce}\">");
         let mut css = String::new();
         // One rule per selector: the browser drops a whole rule when any selector in its list
         // fails to parse. (Measured in Chrome: no slower than batches up to 10k selectors.)
@@ -420,6 +425,7 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
                 cfg["k"] = k.clone();
                 cfg["pn"] = serde_json::Value::String(crate::internal::panel_path().to_string());
             }
+            cfg["sn"] = serde_json::Value::String(style_nonce.to_string());
             let json = json_ascii(&cfg.to_string());
             let _ = write!(
                 head.html,
@@ -453,7 +459,7 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
             };
             let _ = write!(
                 head.html,
-                "<script src=\"{}\" nonce=\"{nonce}\"{m}></script>",
+                "<script src=\"{}\" nonce=\"{nonce}\" data-sn=\"{style_nonce}\"{m}></script>",
                 crate::internal::gm_runtime_path()
             );
             head.has_script = true;
@@ -461,7 +467,7 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
         for src in spec.userscripts {
             let _ = write!(
                 head.html,
-                "<script src=\"{src}\" nonce=\"{nonce}\"></script>"
+                "<script src=\"{src}\" nonce=\"{nonce}\" data-sn=\"{style_nonce}\"></script>"
             );
             head.has_script = true;
         }
@@ -486,7 +492,7 @@ pub(crate) fn wrap_scriptlets(js: &str) -> String {
         "(function(){{\nvar s=Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document),n=(s&&s.getAttribute('data-r'))||'';\n\
 var sl=function(argusGuardId){{\nconst scriptletGlobals = {{}};\n{js}\n}};\n\
 try{{self[n].sl=sl;}}catch(e){{}}\n\
-try{{sl(n);}}finally{{try{{s.remove();}}catch(e){{}}}}\n}})();"
+try{{sl(n);}}finally{{try{{s.nonce='';s.removeAttribute('nonce');s.remove();}}catch(e){{}}}}\n}})();"
     )
 }
 
@@ -500,6 +506,7 @@ fn wrap_ext_script(js: &str) -> String {
     format!(
         "(function(){{var s=Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document),n=(s&&s.getAttribute('data-r'))||'';\
 try{{self[n].xs={text};}}catch(e){{}}\
+try{{s.nonce='';s.removeAttribute('nonce');}}catch(e){{}}\
 try{{queueMicrotask(function(){{try{{s.remove();}}catch(e){{}}}});}}catch(e){{}}}})();\n{js}"
     )
 }
@@ -517,7 +524,10 @@ mod tests {
         assert!(!build_head(&s).html.contains("data-m"));
         s.menu = Some("always");
         let h = build_head(&s).html;
-        assert!(h.contains("nonce=\"NONCE\" data-m=\"always\""), "{h}");
+        assert!(
+            h.contains("nonce=\"NONCE\" data-sn=\"SNONCE\" data-m=\"always\""),
+            "{h}"
+        );
         assert!(!h.contains("menu."), "no separate menu script");
         s.userscripts = &[];
         assert!(
@@ -536,7 +546,7 @@ mod tests {
         s.menu = Some("on_demand");
         let h = build_head(&s).html;
         assert!(
-            h.contains("nonce=\"NONCE\" data-m=\"ext:on_demand\""),
+            h.contains("nonce=\"NONCE\" data-sn=\"SNONCE\" data-m=\"ext:on_demand\""),
             "{h}"
         );
         s.menu = Some("always");
@@ -578,6 +588,7 @@ mod tests {
             internal,
             host: "example.test",
             nonce: "NONCE",
+            style_nonce: "SNONCE",
             script_ok: true,
             observer_ok: true,
             ext_script: "",
@@ -622,7 +633,7 @@ mod tests {
         });
         assert!(h
             .html
-            .contains("<style id=\"__adblock_generic\" nonce=\"NONCE\">.g1{"));
+            .contains("<style id=\"__adblock_generic\" nonce=\"SNONCE\">.g1{"));
         assert!(!h.html.contains("__adblock_cosmetic"));
         assert!(cfg_of(&h).get("h").is_none(), "{}", h.html);
         // A site-specific hide: its own tag, the hook is on.
@@ -632,10 +643,10 @@ mod tests {
         });
         assert!(h
             .html
-            .contains("<style id=\"__adblock_cosmetic\" nonce=\"NONCE\">.site{"));
+            .contains("<style id=\"__adblock_cosmetic\" nonce=\"SNONCE\">.site{"));
         assert!(h
             .html
-            .contains("<style id=\"__adblock_generic\" nonce=\"NONCE\">.g1{"));
+            .contains("<style id=\"__adblock_generic\" nonce=\"SNONCE\">.g1{"));
         assert_eq!(cfg_of(&h)["h"], 1);
         // Procedural: a generic one is marked and does not turn the hook on, a site one does.
         let generic_action = r#"{"selector":[{"type":"css-selector","arg":".g2"},{"type":"has-text","arg":"x"}],"action":{"type":"hide"}}"#;
@@ -710,7 +721,7 @@ mod tests {
             .contains(".ad{display:none!important}#banner{display:none!important}"));
         assert!(h
             .html
-            .contains("<style id=\"__adblock_cosmetic\" nonce=\"NONCE\">"));
+            .contains("<style id=\"__adblock_cosmetic\" nonce=\"SNONCE\">"));
         assert!(h.html.contains("id=\"__ab_cfg\""));
         assert!(h
             .html
@@ -813,7 +824,7 @@ mod tests {
         };
         let h = build_head(&spec(&cos, &i)).html;
         assert!(h.contains(".real-ad{display:none!important}"));
-        assert!(!h.contains("<style id=\"__adblock_cosmetic\" nonce=\"NONCE\">.box:has-text"));
+        assert!(!h.contains("<style id=\"__adblock_cosmetic\" nonce=\"SNONCE\">.box:has-text"));
         assert!(h.contains(r#""s":".box:has-text(Sponsored)""#));
         assert!(h.contains(r#""a":"hide""#));
     }
@@ -832,7 +843,7 @@ mod tests {
         };
         let h = build_head(&spec(&cos, &i)).html;
         assert!(h.contains(r#""s":"div:is(.a:has-text(x), .b)""#), "{h}");
-        assert!(!h.contains("<style id=\"__adblock_cosmetic\" nonce=\"NONCE\">div:is(.a"));
+        assert!(!h.contains("<style id=\"__adblock_cosmetic\" nonce=\"SNONCE\">div:is(.a"));
         // The all-CSS one stays a stylesheet rule.
         assert!(h.contains("div:is(.plain, .native){display:none!important}"));
     }

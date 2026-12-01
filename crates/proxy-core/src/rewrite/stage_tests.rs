@@ -240,6 +240,7 @@ fn iso_2022_jp_is_transcoded() {
 fn removal_replacement_and_extra_injections() {
     let p = HtmlPlan {
         element_filters: vec![],
+        dom_filters: None,
         head_html: MARK.into(),
         injections: vec![
             Injection {
@@ -265,6 +266,8 @@ fn removal_replacement_and_extra_injections() {
             find: regex::Regex::new("secret").unwrap(),
             replace: "[x]".into(),
         }],
+        meta_referrer: None,
+        meta_referrer_tighten: false,
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} added")))),
         policy: None,
         unwrap_noscript: false,
@@ -288,16 +291,72 @@ fn removal_replacement_and_extra_injections() {
     }
 }
 
+/// `$referrerpolicy` also rewrites `<meta name="referrer">` (AdGuard KB), whatever the case of
+/// the name or the spelling of the attribute, and leaves other meta tags alone.
+#[test]
+fn meta_referrer_content_is_replaced() {
+    let p = HtmlPlan {
+        meta_referrer: Some("origin".into()),
+        ..plan()
+    };
+    assert!(!p.is_empty());
+    let input = "<html><head><meta name=\"Referrer\" content=\"always\"><meta name=\"viewport\" content=\"a\"><meta name=\"referr&#101;r\" content=\"never\"></head><body></body></html>";
+    for sizes in [&[usize::MAX][..], &[1], &[5]] {
+        let out = String::from_utf8(run_chunked(
+            &p,
+            encoding_rs::UTF_8,
+            false,
+            0,
+            input.as_bytes(),
+            sizes,
+        ))
+        .unwrap();
+        assert_eq!(
+            out,
+            "<html><head><!--INJ--><meta name=\"Referrer\" content=\"origin\"><meta name=\"viewport\" content=\"a\"><meta name=\"referr&#101;r\" content=\"origin\"></head><body></body></html>",
+            "{sizes:?}"
+        );
+    }
+}
+
+/// A meta rewrite from an untrusted list keeps the page's own policy when that leaks less, so a
+/// list cannot loosen what the site asked for (legacy spellings `never`/`always` included).
+#[test]
+fn an_untrusted_meta_referrer_keeps_a_stricter_site_policy() {
+    let p = HtmlPlan {
+        meta_referrer: Some("strict-origin".into()),
+        meta_referrer_tighten: true,
+        ..plan()
+    };
+    let input = "<html><head><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"referrer\" content=\"never\"><meta name=\"referrer\" content=\"unsafe-url\"><meta name=\"referrer\" content=\"always\"><meta name=\"referrer\" content=\"bogus\"><meta name=\"referrer\" content=\"same-origin\"></head><body></body></html>";
+    let out = String::from_utf8(run_chunked(
+        &p,
+        encoding_rs::UTF_8,
+        false,
+        0,
+        input.as_bytes(),
+        &[usize::MAX],
+    ))
+    .unwrap();
+    assert_eq!(
+        out,
+        "<html><head><!--INJ--><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"referrer\" content=\"strict-origin\"><meta name=\"referrer\" content=\"strict-origin\"><meta name=\"referrer\" content=\"strict-origin\"><meta name=\"referrer\" content=\"same-origin\"></head><body></body></html>"
+    );
+}
+
 /// A meta policy whose quotes are character references (what Cloudflare's challenge page sends):
 /// the adapter must see the decoded policy and its answer must be encoded back, not mangled.
 #[test]
 fn meta_csp_with_character_references_is_decoded_and_encoded() {
     let p = HtmlPlan {
         element_filters: vec![],
+        dom_filters: None,
         head_html: String::new(),
         injections: vec![],
         remove_selectors: vec![],
         replacements: vec![],
+        meta_referrer: None,
+        meta_referrer_tighten: false,
         meta_csp: Some(Arc::new(|c: &str| {
             assert_eq!(c, "default-src 'none'; script-src 'nonce-x' a&b");
             Some(format!("{c}; connect-src 'self'"))
@@ -329,10 +388,13 @@ fn meta_csp_with_character_references_is_decoded_and_encoded() {
 fn meta_csp_encoded_http_equiv_and_breakout_stay_inert() {
     let p = HtmlPlan {
         element_filters: vec![],
+        dom_filters: None,
         head_html: String::new(),
         injections: vec![],
         remove_selectors: vec![],
         replacements: vec![],
+        meta_referrer: None,
+        meta_referrer_tighten: false,
         meta_csp: Some(Arc::new(|c: &str| Some(format!("{c} x")))),
         policy: None,
         unwrap_noscript: false,
@@ -576,4 +638,86 @@ fn unwrap_noscript_keeps_content_and_nothing_else() {
         "<html><head><style>.a{}</style></head><body><p>x</p><img src=\"a.png\"><b>no js</b></body></html>"
     );
     assert!(HtmlPlan::default().is_empty());
+}
+
+fn dom_filters(raws: &[&str]) -> super::DomFilters {
+    use ext_rules::{parse_rule, Action, ExtKind, ExtRule};
+    super::DomFilters {
+        rules: raws
+            .iter()
+            .map(
+                |r| match parse_rule(&ExtRule::new(ExtKind::Other, r)).unwrap().action {
+                    Action::HtmlRemove(h) => h,
+                    a => panic!("{a:?}"),
+                },
+            )
+            .collect(),
+        budget: Arc::new(ext_rules::SharedBudget::default()),
+    }
+}
+
+const RITEAID: &str = "x.test##^html > body:not(.catalogsearch-result-index):upward(1) > head > script:has-text(googletagmanager)";
+
+#[tokio::test]
+async fn parsed_document_filters_write_the_document_back_in_its_encoding() {
+    use super::pipeline::run_dom;
+    let page = "<!DOCTYPE html><html><head><meta charset=\"windows-1252\"><script>googletagmanager()</script><script>keep()</script></head><body class=\"home\"><p>caf\u{e9} \u{20ac}</p></body></html>";
+    // windows-1252: `é` is one byte, the euro sign 0x80.
+    let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(page);
+    let (back, res) = run_dom(
+        bytes.to_vec(),
+        encoding_rs::WINDOWS_1252,
+        0,
+        dom_filters(&[RITEAID]),
+    )
+    .await;
+    assert_eq!(
+        back,
+        bytes.to_vec(),
+        "the buffer comes back for the caller to drop"
+    );
+    let (new, removed) = res.unwrap().expect("changed");
+    assert_eq!(removed, 1);
+    let (text, _, bad) = encoding_rs::WINDOWS_1252.decode(&new);
+    assert!(
+        !bad && !text.contains("googletagmanager") && text.contains("keep()"),
+        "{text}"
+    );
+    assert!(
+        text.contains("<p>caf\u{e9} \u{20ac}</p>") && text.starts_with("<!DOCTYPE html>"),
+        "{text}"
+    );
+    // A byte-order mark in front stays in front.
+    let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+    with_bom.extend_from_slice(
+        "<html><head><script>googletagmanager()</script></head><body>\u{e9}</body></html>"
+            .as_bytes(),
+    );
+    let (_, res) = run_dom(with_bom, encoding_rs::UTF_8, 3, dom_filters(&[RITEAID])).await;
+    let (new, _) = res.unwrap().expect("changed");
+    assert!(
+        new.starts_with(&[0xEF, 0xBB, 0xBF])
+            && String::from_utf8(new[3..].to_vec())
+                .unwrap()
+                .contains('\u{e9}')
+    );
+    // Nothing matched: no new bytes, no error.
+    let (_, res) = run_dom(
+        b"<html><head></head><body></body></html>".to_vec(),
+        encoding_rs::UTF_8,
+        0,
+        dom_filters(&[RITEAID]),
+    )
+    .await;
+    assert_eq!(res, Ok(None));
+    // Bytes that are not valid in the encoding: the filter declines, it does not guess.
+    let (back, res) = run_dom(
+        b"<html><body>\xff\xfe</body></html>".to_vec(),
+        encoding_rs::UTF_8,
+        0,
+        dom_filters(&[RITEAID]),
+    )
+    .await;
+    assert!(res.unwrap_err().why.contains("not valid"));
+    assert_eq!(back, b"<html><body>\xff\xfe</body></html>");
 }

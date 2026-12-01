@@ -20,15 +20,20 @@
 //! request, the new tab's URL its source); only such a request matches `$popunder` rules.
 
 mod cookie;
+mod extension;
 mod headers;
 mod hls;
+pub mod htmlfilter;
 mod index;
 mod jsonprune;
 mod location;
+mod meter;
+pub use location::APP_BLIND_WHY;
 mod parse;
 mod pattern;
 mod permissions;
 mod re;
+pub mod referrer;
 /// Merge `Permissions-Policy` headers restrictively (never widening the site's own).
 pub use permissions::merge as merge_permissions_policy;
 mod removeparam;
@@ -39,21 +44,23 @@ mod types;
 mod urlskip;
 mod util;
 mod xmlprune;
+mod xpath;
 
 pub use cookie::{
     apply_set_cookie, apply_set_cookie_traced, apply_set_cookie_traced_with, filter_request_cookie,
     filter_request_cookie_with, removed_request_cookies, removed_request_cookies_with, Applied,
     CookieName, CookieSpec, SameSite, SetCookie,
 };
+pub use extension::{UserscriptOff, UserscriptSpec};
 pub use filter_engine::formats::{ExtKind, ExtRule};
 pub use headers::{is_removable_header, HeaderEdit};
 pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};
 #[cfg(feature = "regex-stats")]
 pub use index::CAND;
 pub use index::{
-    own_rule_not_enforced, set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats,
-    HeavyRegex, KindStats, NetworkVerdict, RuleIssue, RuleState, IP_BLIND_WHY, NETWORK_BLIND_WHY,
-    OWN_RULES_BLIND_WHY,
+    layered_header_plan, own_rule_not_enforced, set_origin_ip_unknown, BuildOptions, CnameDecision,
+    ExtIndex, ExtStats, HeavyRegex, KindStats, NetworkVerdict, RuleIssue, RuleState, IP_BLIND_WHY,
+    NETWORK_BLIND_WHY, OWN_RULES_BLIND_WHY,
 };
 pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 pub use parse::{

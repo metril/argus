@@ -181,14 +181,14 @@ impl ExtIndex {
     }
 
     /// Page-scoped rules (cosmetics, scriptlets, HTML filters) that apply to the document at
-    /// `host` with `pq` as its path plus query.
-    pub(super) fn ref_dom_ids(&self, rf: &RefIdx, host: &str, pq: &str) -> Vec<u32> {
+    /// `url` (host `host`, `pq` its path plus query).
+    pub(super) fn ref_dom_ids(&self, rf: &RefIdx, url: &str, host: &str, pq: &str) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if rf.dom.len == 0 {
             return out;
         }
         let mut check = |i: u32| {
-            if self.rules[i as usize].applies_to_page(host, pq) && !out.contains(&i) {
+            if self.rules[i as usize].applies_to_page(url, host, pq) && !out.contains(&i) {
                 out.push(i)
             }
         };
@@ -225,7 +225,7 @@ impl ExtIndex {
                             (Some(h), Some(headers)) => h.matches(headers),
                             _ => e.value.is_empty() || same_value(e, r),
                         }
-                        && (!r.important || e.important)
+                        && (!r.important || e.important || super::document_level_for(e, r))
                 })
             })
             .collect()
@@ -555,15 +555,17 @@ impl ExtIndex {
             && (mime_raw.eq_ignore_ascii_case("text/html")
                 || mime_raw.eq_ignore_ascii_case("application/xhtml+xml"));
         let mut ids = self.ref_net_ids(rf, &rf.resp, &ctx);
+        self.rehome_inline_script(req, &mut ids, |c| self.ref_net_ids(rf, &rf.resp, c));
         plan.disabled = ids
             .iter()
             .map(|&i| &self.rules[i as usize])
             .filter(|r| r.exception && r.value.is_empty())
             .filter(|r| matches!(r.action, Action::Disable { .. }))
             .fold(0, |m, r| m | r.target_mask());
+        plan.userscripts_off = super::userscripts_off(&self.rules, &ids);
         if is_html {
             let pq = crate::util::path_and_query(ctx.url);
-            ids.extend(self.ref_dom_ids(rf, &ctx.host, &pq));
+            ids.extend(self.ref_dom_ids(rf, ctx.url, &ctx.host, &pq));
         }
         if ids.is_empty() {
             return plan;
@@ -578,6 +580,7 @@ impl ExtIndex {
         let mut set_cookie_ids: Vec<u32> = Vec::new();
         let (mut perm_restrict, mut perm_trusted): (Vec<&str>, Vec<&str>) =
             (Vec::new(), Vec::new());
+        let mut referrer: Option<(bool, String, bool)> = None;
         for id in live {
             let r = &self.rules[id as usize];
             let mut used = true;
@@ -658,11 +661,17 @@ impl ExtIndex {
                         plan.injections.push(i)
                     }
                 }
+                Action::Csp(_) | Action::Inline { .. } | Action::ReferrerPolicy(_) if is_doc => {
+                    used = crate::index::collect_header_policy(r, &mut plan, &mut referrer)
+                }
                 _ => used = false,
             }
             if used {
                 plan.matched.push(id);
             }
+        }
+        if let Some((_, v, tighten)) = referrer {
+            crate::index::finish_referrer(&mut plan, resp.headers.iter(), v, tighten);
         }
         if !perm_restrict.is_empty() || !perm_trusted.is_empty() {
             let site: Vec<&str> = resp

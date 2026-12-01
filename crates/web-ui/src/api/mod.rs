@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod backoff;
 pub mod bypass;
 pub mod client;
 pub mod filters;

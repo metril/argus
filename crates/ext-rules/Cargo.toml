@@ -20,6 +20,11 @@ regex-syntax = { workspace = true }
 regex-automata = { workspace = true }
 serde = { workspace = true }
 rand = { workspace = true }
+scraper = { version = "0.29", default-features = false }
+html5ever = "0.40"
+ego-tree = "0.11"
+# Which `##^` selectors the streaming rewriter can run (decided once, when the rule is parsed).
+lol_html = "2"
 
 [dev-dependencies]
 criterion = { workspace = true }

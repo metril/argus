@@ -119,7 +119,7 @@ pub enum RuleState {
     Badfiltered,
     /// A `$badfilter` rule itself (no effect of its own).
     Badfilter,
-    /// Parsed and matched by this index, but the proxy has no hook that applies the verdict yet.
+    /// Understood, but cannot act here (no proxy hook, or a scope a proxy cannot see: `$app`); such a rule is not indexed.
     NotEnforced(String),
     /// Well-formed but meaningless for a proxy (not an error).
     NotApplicable(String),
@@ -183,6 +183,10 @@ fn needs_trust(r: &ParsedRule) -> bool {
     if r.exception && matches!(r.action, Action::Network(_)) {
         return true;
     }
+    // `$referrerpolicy` likewise: only values no looser than the browser default.
+    if let Action::ReferrerPolicy(v) = &r.action {
+        return !r.exception && !crate::referrer::is_tightening(v);
+    }
     // Scriptlets are gated where they are resolved, by the resource's own trust requirement
     // (the rule's `trusted` flag travels with the injection); never by name, aliases exist.
     // `$urlskip` turns a list rule into a redirect of the user's navigations: uBO accepts it only
@@ -199,13 +203,14 @@ fn needs_trust(r: &ParsedRule) -> bool {
 
 /// Why a parsed rule is matched here but not yet applied by the proxy (`None`: enforced). One
 /// place to flip when the proxy hook for a feature lands.
-fn not_enforced(_r: &ParsedRule) -> Option<&'static str> {
+fn not_enforced(r: &ParsedRule) -> Option<&'static str> {
     // Enforced by the proxy: `$redirect` / `$redirect-rule` (resource served), `$urlskip`
     // (navigation redirect), `$ipaddress` (checked on the connected address, see
     // `ExtIndex::state_of` for upstream-proxy mode), `$cname` (uncloaked name), `$generichide`
     // (the main engine's generic hides are masked) and `$genericblock` (the generic network
-    // rules are left out for the page). Nothing is left to refuse.
-    None
+    // rules are left out for the page). What is left is the rule scoped to an application
+    // (`$app=`, `[$app=]`): a proxy cannot tell which process sent a request.
+    r.not_enforced
 }
 
 /// Why `$ipaddress=` rules cannot be judged while an upstream proxy carries the traffic.
@@ -803,8 +808,10 @@ impl ExtIndex {
                 continue;
             }
             if let Some(why) = not_enforced(&p) {
+                // A rule that cannot be enforced must not act either: it is not indexed.
                 k.not_enforced += 1;
                 states[ri] = RuleState::NotEnforced(why.to_string());
+                continue;
             } else {
                 k.active += 1;
                 if matches!(p.action, Action::Block)
@@ -1145,14 +1152,14 @@ impl ExtIndex {
     }
 
     /// Page-scoped rules (cosmetics, scriptlets, HTML filters) that apply to the document at
-    /// `host` with `pq` as its path plus query.
-    fn dom_ids(&self, host: &str, pq: &str) -> Vec<u32> {
+    /// `url` (host `host`, `pq` its path plus query).
+    fn dom_ids(&self, url: &str, host: &str, pq: &str) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if self.dom.len == 0 {
             return out;
         }
         let mut check = |i: u32| {
-            if self.rules[i as usize].applies_to_page(host, pq) {
+            if self.rules[i as usize].applies_to_page(url, host, pq) {
                 out.push(i)
             }
         };
@@ -1211,16 +1218,13 @@ impl ExtIndex {
             if r.exception || r.target_mask() & mask == 0 {
                 continue;
             }
-            let t = r.target_mask();
-            let off = excs.iter().any(|e| {
-                e.target_mask() & t != 0
-                    && match (&e.exc_header, hdrs) {
-                        (Some(h), Some((headers, ctx))) => {
-                            h.matches_with(headers, &mut crate::re::lock(ctx.budget()))
-                        }
-                        _ => e.value.is_empty() || same_value(e, r),
-                    }
-                    && (!r.important || e.important)
+            let off = excs.iter().any(|e| match (&e.exc_header, hdrs) {
+                (Some(h), Some((headers, ctx))) => {
+                    e.target_mask() & r.target_mask() != 0
+                        && h.matches_with(headers, &mut crate::re::lock(ctx.budget()))
+                        && (!r.important || e.important || document_level_for(e, r))
+                }
+                _ => cancels(e, r),
             });
             if !off {
                 if out.capacity() == 0 {
@@ -1572,6 +1576,39 @@ impl ExtIndex {
         })
     }
 
+    /// uBO judges `$inline-script` on the frame itself, never on the page that embeds it (its
+    /// `fctxt2.setDocOriginFromURL(fctxt.url)`, uBlock-issues #422): for a sub-frame the rules
+    /// and exceptions of that type are looked up again as for a top-level document. `lookup`
+    /// finds the ids that match a context.
+    fn rehome_inline_script(
+        &self,
+        req: &RequestInfo<'_>,
+        ids: &mut Vec<u32>,
+        lookup: impl FnOnce(&Ctx<'_>) -> Vec<u32>,
+    ) {
+        if req.resource_type != ResourceType::Subdocument || self.present & target::INLINE == 0 {
+            return;
+        }
+        let own = std::cell::OnceCell::new();
+        let top = RequestInfo {
+            resource_type: ResourceType::Document,
+            source_url: None,
+            third_party: None,
+            ..*req
+        };
+        let Some(ctx) = Ctx::new(&top, &own) else {
+            return;
+        };
+        ids.retain(|&i| !inline_script_rule(&self.rules[i as usize]));
+        ids.extend(
+            lookup(&ctx)
+                .into_iter()
+                .filter(|&i| inline_script_rule(&self.rules[i as usize])),
+        );
+        ids.sort_unstable();
+        ids.dedup();
+    }
+
     /// Everything to do to a response. Compute once per response.
     pub fn response_plan<'a>(
         &'a self,
@@ -1602,15 +1639,17 @@ impl ExtIndex {
                 || mime_raw.eq_ignore_ascii_case("application/xhtml+xml"));
         let mut ids =
             self.net_ids_named(&self.resp, &ctx, |f| response_cookie_names(resp.headers, f));
+        self.rehome_inline_script(req, &mut ids, |c| self.net_ids_named(&self.resp, c, |_| {}));
         plan.disabled = ids
             .iter()
             .map(|&i| &self.rules[i as usize])
             .filter(|r| r.exception && r.value.is_empty())
             .filter(|r| matches!(r.action, Action::Disable { .. }))
             .fold(0, |m, r| m | r.target_mask());
+        plan.userscripts_off = userscripts_off(&self.rules, &ids);
         if is_html {
             let pq = crate::util::path_and_query(ctx.url);
-            ids.extend(self.dom_ids(&ctx.host, &pq));
+            ids.extend(self.dom_ids(ctx.url, &ctx.host, &pq));
         }
         if ids.is_empty() {
             return plan;
@@ -1625,6 +1664,7 @@ impl ExtIndex {
         let mut set_cookie_ids: Vec<u32> = Vec::new();
         let (mut perm_restrict, mut perm_trusted): (Vec<&str>, Vec<&str>) =
             (Vec::new(), Vec::new());
+        let mut referrer: Option<(bool, String, bool)> = None;
         for id in live {
             let r = &self.rules[id as usize];
             let mut used = true;
@@ -1711,11 +1751,17 @@ impl ExtIndex {
                         plan.injections.push(i)
                     }
                 }
+                Action::Csp(_) | Action::Inline { .. } | Action::ReferrerPolicy(_) if is_doc => {
+                    used = crate::index::collect_header_policy(r, &mut plan, &mut referrer)
+                }
                 _ => used = false,
             }
             if used {
                 plan.matched.push(id);
             }
+        }
+        if let Some((_, v, tighten)) = referrer {
+            crate::index::finish_referrer(&mut plan, resp.headers.iter(), v, tighten);
         }
         if !perm_restrict.is_empty() || !perm_trusted.is_empty() {
             let site: Vec<&str> = resp
@@ -1827,13 +1873,189 @@ impl ExtIndex {
     /// Like [`Self::debug_dom_matches`] for a document whose path plus query is `pq`.
     #[doc(hidden)]
     pub fn debug_dom_matches_at(&self, host: &str, pq: &str, indexed: bool) -> Vec<RuleId> {
+        self.debug_dom_matches_url(&format!("https://{host}{pq}"), indexed)
+    }
+
+    /// Like [`Self::debug_dom_matches`] for the document at `url`.
+    #[doc(hidden)]
+    pub fn debug_dom_matches_url(&self, url: &str, indexed: bool) -> Vec<RuleId> {
+        let Some(hr) = host_range(url) else {
+            return Vec::new();
+        };
+        let host = url[hr.0..hr.1].to_ascii_lowercase();
+        let pq = crate::util::path_and_query(url);
         if indexed {
-            return self.dom_ids(host, pq);
+            return self.dom_ids(url, &host, &pq);
         }
         (0..self.rules.len() as u32)
-            .filter(|&i| self.rules[i as usize].applies_to_page(host, pq))
+            .filter(|&i| self.rules[i as usize].applies_to_page(url, &host, &pq))
             .collect()
     }
+}
+
+/// The userscripts the `$extension` exceptions among `ids` switch off.
+pub(crate) fn userscripts_off(
+    rules: &[ParsedRule],
+    ids: &[u32],
+) -> crate::extension::UserscriptOff {
+    let mut off = crate::extension::UserscriptOff::default();
+    for &i in ids {
+        let r = &rules[i as usize];
+        if r.exception
+            && matches!(&r.action, Action::Disable { mask } if mask & target::USERSCRIPT != 0)
+        {
+            if let Ok(spec) = crate::extension::UserscriptSpec::parse(Some(&r.value)) {
+                off.add(&spec);
+            }
+        }
+    }
+    off
+}
+
+/// Does the exception `e` cancel the rule `r`? Same kind of rule, the same value or none, and an
+/// `$important` rule only to an `$important` exception or a document-level one.
+fn cancels(e: &ParsedRule, r: &ParsedRule) -> bool {
+    e.target_mask() & r.target_mask() != 0
+        && (e.value.is_empty() || same_value(e, r))
+        && (!r.important || e.important || document_level_for(e, r))
+}
+
+const HEADER_POLICY: u32 = target::CSP | target::INLINE | target::REFERRERPOLICY;
+
+impl ExtIndex {
+    /// Does this index hold a `$csp`, `$inline-*` or `$referrerpolicy` rule or exception?
+    pub fn has_header_policy_rules(&self) -> bool {
+        self.present & HEADER_POLICY != 0
+    }
+
+    /// The rules and exceptions about header policies that match a document or frame response.
+    fn header_policy_rules(&self, req: &RequestInfo<'_>) -> Vec<&ParsedRule> {
+        if self.present & HEADER_POLICY == 0 {
+            return Vec::new();
+        }
+        let own = std::cell::OnceCell::new();
+        let Some(ctx) = Ctx::new(req, &own) else {
+            return Vec::new();
+        };
+        let mut ids = self.net_ids_named(&self.resp, &ctx, |_| {});
+        self.rehome_inline_script(req, &mut ids, |c| self.net_ids_named(&self.resp, c, |_| {}));
+        ids.into_iter()
+            .map(|i| &self.rules[i as usize])
+            .filter(|r| r.target_mask() & HEADER_POLICY != 0)
+            .collect()
+    }
+}
+
+/// What `$csp`, `$inline-*` and `$referrerpolicy` rules ask of a document or frame response when
+/// they come from several indexes that judge as one set (the lists' and a profile's own rules,
+/// in that order): an exception of any layer cancels the rules of every layer, `$important` and
+/// the document-level exceptions work across them as they do inside one index. Only the plan's
+/// `csp`, `referrer_policy`, `referrer_tighten` and the `Referrer-Policy` edit are filled.
+pub fn layered_header_plan(
+    layers: &[&ExtIndex],
+    req: &RequestInfo<'_>,
+    resp: &ResponseInfo<'_>,
+) -> ResponsePlan<'static> {
+    let mut plan = ResponsePlan::default();
+    if !matches!(
+        req.resource_type,
+        ResourceType::Document | ResourceType::Subdocument
+    ) {
+        return plan;
+    }
+    let all: Vec<&ParsedRule> = layers
+        .iter()
+        .flat_map(|l| l.header_policy_rules(req))
+        .collect();
+    let excs: Vec<&ParsedRule> = all.iter().copied().filter(|r| r.exception).collect();
+    let mut referrer: Option<(bool, String, bool)> = None;
+    for r in all.iter().filter(|r| !r.exception) {
+        if !excs.iter().any(|e| cancels(e, r)) {
+            collect_header_policy(r, &mut plan, &mut referrer);
+        }
+    }
+    if let Some((_, v, tighten)) = referrer {
+        finish_referrer(&mut plan, resp.headers.iter(), v, tighten);
+    }
+    plan
+}
+
+/// Does the exception `e` switch off the header policy `r` even though `r` is `$important`? A
+/// document-level exception (`@@$document`, `@@$urlblock`) does: AdGuard's KB says it "disables
+/// all the `$csp` rules" on the page, with no carve-out for `$important`, and uBO treats the
+/// document exception as switching filtering off for the page (so no policy is sent). A plain
+/// `@@$csp` / `@@$referrerpolicy` is not document-level and, as in uBO, never beats `$important`.
+/// The engine-held `@@$document` clears the policies in the proxy, important or not, so both
+/// holders agree.
+pub(crate) fn document_level_for(e: &ParsedRule, r: &ParsedRule) -> bool {
+    const HEADER: u32 = target::CSP | target::INLINE | target::REFERRERPOLICY;
+    e.value.is_empty() && e.target_mask() & target::BLOCK != 0 && r.target_mask() & !HEADER == 0
+}
+
+/// A `$inline-script` rule or exception (told apart from `$inline-font` by its policy).
+fn inline_script_rule(r: &ParsedRule) -> bool {
+    r.target_mask() & target::INLINE != 0 && r.value.starts_with("script-src")
+}
+
+/// Record what a surviving `$csp`, `$inline-*` or `$referrerpolicy` rule asks of a document
+/// response. `referrer` is the `$referrerpolicy` chosen so far: AdGuard applies one of several
+/// matching rules and does not say which, so the first `$important` one wins, else the first in
+/// list order. Returns whether the rule acted.
+pub(crate) fn collect_header_policy(
+    r: &ParsedRule,
+    plan: &mut ResponsePlan<'_>,
+    referrer: &mut Option<(bool, String, bool)>,
+) -> bool {
+    match &r.action {
+        // One header per policy: the browser enforces the intersection of them all.
+        Action::Csp(v) => {
+            if !plan.csp.contains(v) {
+                plan.csp.push(v.clone());
+            }
+        }
+        Action::Inline { script, font } => {
+            for (on, v) in [
+                (*script, crate::parse::INLINE_SCRIPT_CSP),
+                (*font, crate::parse::INLINE_FONT_CSP),
+            ] {
+                if on && !plan.csp.iter().any(|x| x == v) {
+                    plan.csp.push(v.to_string());
+                }
+            }
+        }
+        Action::ReferrerPolicy(v) => match referrer {
+            None => *referrer = Some((r.important, v.clone(), !r.trusted)),
+            Some((false, _, _)) if r.important => *referrer = Some((true, v.clone(), !r.trusted)),
+            _ => {}
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Set the plan's `$referrerpolicy` outcome. `tighten`: the rule's list is untrusted, so the
+/// header keeps the stricter of the site's own policy and the rule's value (a trusted rule
+/// replaces it). `plan.referrer_policy` stays the rule's own value, for `<meta name="referrer">`.
+pub(crate) fn finish_referrer<'a>(
+    plan: &mut ResponsePlan<'_>,
+    headers: impl Iterator<Item = &'a (&'a str, &'a str)>,
+    rule: String,
+    tighten: bool,
+) {
+    let header = if tighten {
+        let site = crate::referrer::effective(
+            headers
+                .filter(|(n, _)| n.eq_ignore_ascii_case("referrer-policy"))
+                .map(|(_, v)| *v),
+        );
+        crate::referrer::stricter(site.as_deref(), &rule)
+    } else {
+        rule.clone()
+    };
+    plan.header_edits
+        .push(HeaderEdit::SetAll("referrer-policy".into(), vec![header]));
+    plan.referrer_policy = Some(rule);
+    plan.referrer_tighten = tighten;
 }
 
 /// The names in the `Cookie` request headers of `headers`, as the cookie filters read them.

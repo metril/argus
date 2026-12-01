@@ -110,9 +110,32 @@ impl std::fmt::Debug for ElementFilter {
     }
 }
 
+/// HTML filters (`##^` with operators, AdGuard `$$` with ancestor context) that need the parsed
+/// document: it is buffered (at most [`pipeline::MAX_DOM_DOCUMENT`] decoded bytes), parsed into a
+/// tree, filtered, and written back. Only a document that some such rule matched takes this path;
+/// every other HTML document is rewritten as a stream.
+#[derive(Clone)]
+pub struct DomFilters {
+    pub rules: Vec<ext_rules::HtmlRemoval>,
+    /// The response's allowance of regex work, shared with its other rules.
+    pub budget: Arc<ext_rules::SharedBudget>,
+}
+
+impl std::fmt::Debug for DomFilters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DomFilters")
+            .field("rules", &self.rules.len())
+            .finish()
+    }
+}
+
 /// Everything to do to one response, computed once from the request URL, type and headers.
 #[derive(Default, Clone)]
 pub struct ResponseTransforms {
+    /// Userscripts the page's `$extension` exceptions switch off.
+    pub userscripts_off: ext_rules::UserscriptOff,
+    /// Removals that need the parsed document.
+    pub dom_filters: Option<DomFilters>,
     /// `ext_rules::target` bits that URL-scoped exceptions (`$elemhide`, `$jsinject`, ...) switch
     /// off for this page; applied to the cosmetic engine's output too.
     pub disabled: u32,
@@ -137,6 +160,17 @@ pub struct ResponseTransforms {
     pub text_replacements: Vec<TextReplacement>,
     /// Header edits.
     pub header_edits: Vec<HeaderEdit>,
+    /// `$csp` / `$inline-*` policies to add as `Content-Security-Policy` headers (a document or
+    /// frame response). Not header edits: the caller adapts them to the nonce of its own tags.
+    pub csp: Vec<String>,
+    /// `$referrerpolicy`: also written into the document's `<meta name="referrer">`.
+    pub referrer_policy: Option<String>,
+    /// The rule behind `referrer_policy` is untrusted: it may only tighten (the `<meta>` keeps the
+    /// stricter of its own content and the rule's value).
+    pub referrer_tighten: bool,
+    /// The `Referrer-Policy` header value the rule sets, replacing the site's lines. Kept apart
+    /// from `header_edits` so that cancelling the rule leaves unrelated edits alone.
+    pub referrer_header: Option<HeaderValue>,
     /// Extra injections into HTML documents.
     pub injections: Vec<Injection>,
     /// Transform for non-HTML bodies.
@@ -169,6 +203,7 @@ pub struct CookieSource {
 impl ResponseTransforms {
     pub fn is_empty(&self) -> bool {
         self.block.is_none()
+            && self.dom_filters.is_none()
             && self.scripts.is_empty()
             && self.scriptlets.is_empty()
             && self.procedural.is_empty()
@@ -176,6 +211,7 @@ impl ResponseTransforms {
             && self.remove_selectors.is_empty()
             && self.text_replacements.is_empty()
             && self.header_edits.is_empty()
+            && self.referrer_header.is_none()
             && self.injections.is_empty()
             && self.body.is_none()
     }
@@ -186,6 +222,7 @@ impl ResponseTransforms {
             || !self.scriptlets.is_empty()
             || !self.procedural.is_empty()
             || !self.element_filters.is_empty()
+            || self.dom_filters.is_some()
             || !self.remove_selectors.is_empty()
             || !self.text_replacements.is_empty()
             || !self.injections.is_empty()
@@ -197,6 +234,9 @@ pub struct ResponseInfo<'a> {
     /// The engine generation the request was decided against (carries the ext-rule index), so
     /// the response is judged by the same build as the request.
     pub generation: Option<&'a Arc<filter_engine::Generation>>,
+    /// The generation of the profile's own rules, whose header policies (`$csp`, `$inline-*`,
+    /// `$referrerpolicy`) meet the lists' as one set.
+    pub overlay: Option<&'a Arc<filter_engine::Generation>>,
     pub method: &'a str,
     /// Page the request came from (`""` when unknown).
     pub source_url: &'a str,
@@ -237,8 +277,14 @@ pub struct HtmlPlan {
     pub replacements: Vec<TextReplacement>,
     /// Content-dependent removals (need the buffered document, see [`ElementFilter`]).
     pub element_filters: Vec<ElementFilter>,
+    /// Removals that need the parsed document (see [`DomFilters`]).
+    pub dom_filters: Option<DomFilters>,
     /// Adapts `<meta http-equiv="content-security-policy">` content; `None` return = unchanged.
     pub meta_csp: Option<MetaCsp>,
+    /// `$referrerpolicy`: the `content` of `<meta name="referrer">` becomes this.
+    pub meta_referrer: Option<String>,
+    /// `meta_referrer` comes from an untrusted rule: keep the meta's own policy if it is stricter.
+    pub meta_referrer_tighten: bool,
     /// Script-policy element rules (`<noscript>` unwrapping, strip mode, `ping`, meta refresh).
     pub policy: Option<Arc<PolicyHtml>>,
     /// Unwrap every `<noscript>` so its content shows (the per-site `no-scripting` switch: the
@@ -254,6 +300,8 @@ impl HtmlPlan {
             && self.remove_selectors.is_empty()
             && self.replacements.is_empty()
             && self.element_filters.is_empty()
+            && self.dom_filters.is_none()
+            && self.meta_referrer.is_none()
             && !self.unwrap_noscript
             && self.policy.is_none()
     }

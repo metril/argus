@@ -95,8 +95,8 @@ fn gen_rule(r: &mut StdRng) -> String {
     };
     let mut opts: Vec<String> = Vec::new();
     let mut exc = r.gen_bool(0.2);
-    match r.gen_range(0..29) {
-        26 => opts.push(format!(
+    match r.gen_range(0..32) {
+        29 => opts.push(format!(
             "requestheader={}",
             pick(
                 r,
@@ -113,7 +113,7 @@ fn gen_rule(r: &mut StdRng) -> String {
                 ]
             )
         )),
-        27 => opts.push(format!(
+        30 => opts.push(format!(
             "header={}",
             pick(
                 r,
@@ -128,7 +128,7 @@ fn gen_rule(r: &mut StdRng) -> String {
                 ]
             )
         )),
-        28 => {
+        31 => {
             // A response header exception that must cancel a request-header block too.
             exc = true;
             opts.push(format!("header={}", pick(r, &["x-a", "x-a:~1", "x-ad"])));
@@ -158,7 +158,21 @@ fn gen_rule(r: &mut StdRng) -> String {
         16 => opts.push("urltransform=/a/b/".into()),
         17 => opts.push("permissions=geolocation=()".into()),
         18 => opts.push("urlskip=?url".into()),
-        19 => opts.push(format!("csp=script-src {}", pick(r, &["'none'", "'self'"]))),
+        19 => {
+            // Typed, value-less (exceptions cancel every policy) and `$important` shapes.
+            match r.gen_range(0..6) {
+                0 => opts.push("csp".into()),
+                1 => opts.push(format!("csp=script-src {}", pick(r, &["'none'", "'self'"]))),
+                _ => opts.push(format!(
+                    "{}csp=script-src {}",
+                    pick(r, &["", "doc,", "frame,", "subdocument,"]),
+                    pick(r, &["'none'", "'self'"])
+                )),
+            }
+            if r.gen_bool(0.2) {
+                opts.push("important".into());
+            }
+        }
         20 => opts.push("jsonprune=a.b".into()),
         21 => opts.push("cname".into()),
         22 => opts.push(format!(
@@ -179,6 +193,12 @@ fn gen_rule(r: &mut StdRng) -> String {
                     "document",
                     "stealth=referrer",
                     "inline-script",
+                    "inline-font",
+                    "inline-script,inline-font",
+                    "referrerpolicy=origin",
+                    "referrerpolicy=unsafe-url",
+                    "referrerpolicy",
+                    "urlblock",
                 ],
             )
             .to_string(),
@@ -187,6 +207,26 @@ fn gen_rule(r: &mut StdRng) -> String {
             exc = false;
             opts.push("script".into());
         }
+        26 => {
+            exc = true;
+            opts.push(
+                pick(
+                    r,
+                    &[
+                        "extension",
+                        "extension=\"A\"",
+                        "extension=~\"A\"|~B",
+                        "extension='A'|B",
+                    ],
+                )
+                .to_string(),
+            );
+        }
+        27 => opts.push(format!(
+            "app={}",
+            pick(r, &["a.exe", "~a.exe|~b.*", "org.x.*"])
+        )),
+        28 => opts.push("document,extension".into()),
         _ => opts.push("xmlprune=//a".into()),
     }
     if r.gen_bool(0.2) {
@@ -296,6 +336,8 @@ fn gen_dom_rule(r: &mut StdRng) -> String {
         r,
         &[
             "##^script:has-text(x)",
+            "##^script:upward(1)",
+            "##^div:has(> script):has-text(x)",
             "##^script",
             "#@#^script",
             "#%#//scriptlet('abort-on-property-read', 'x')",
@@ -305,7 +347,21 @@ fn gen_dom_rule(r: &mut StdRng) -> String {
             "$$script[tag-content=\"a\"]",
         ],
     );
-    format!("{doms}{body}")
+    let prefix = pick(
+        r,
+        &[
+            "",
+            "",
+            "",
+            "",
+            "[$url=||a.example^]",
+            "[$url=/^https:\\/\\/b\\./]",
+            "[$app=x.exe]",
+            "[$app=~x.exe]",
+            "[$path=/p,url=||a.example/p]",
+        ],
+    );
+    format!("{prefix}{doms}{body}")
 }
 
 /// Rules whose cookie rules are numerous, so the cookie map is exercised heavily.
@@ -545,6 +601,9 @@ pub(super) struct Harness {
     resp_map: HashMap<u32, String>,
     pub compared: usize,
     pub nontrivial: usize,
+    /// Responses that got a `$csp` / `$inline-*` policy, and one that got a `$referrerpolicy`.
+    pub csp_plans: usize,
+    pub referrer_plans: usize,
 }
 
 impl Harness {
@@ -559,6 +618,8 @@ impl Harness {
             resp_map,
             compared: 0,
             nontrivial: 0,
+            csp_plans: 0,
+            referrer_plans: 0,
         }
     }
 
@@ -716,7 +777,20 @@ impl Harness {
             format!("{:?}", old.injections)
         );
         same!("disabled", new.disabled, old.disabled);
+        same!("csp", &new.csp, &old.csp);
+        same!(
+            "referrer_policy",
+            &new.referrer_policy,
+            &old.referrer_policy
+        );
+        self.csp_plans += !new.csp.is_empty() as usize;
+        self.referrer_plans += new.referrer_policy.is_some() as usize;
         same!("cookie_touches", &new.cookie_touches, &old.cookie_touches);
+        same!(
+            "userscripts_off",
+            &new.userscripts_off,
+            &old.userscripts_off
+        );
         if !new.cookie_touches.is_empty() || !new.header_edits.is_empty() || !new.matched.is_empty()
         {
             self.nontrivial += 1;
@@ -822,6 +896,7 @@ fn strings(v: &[&str]) -> Vec<String> {
 fn synthetic_rules_decide_like_the_reference() {
     let mut total = 0;
     let mut nontrivial = 0;
+    let (mut csp_plans, mut referrer_plans) = (0, 0);
     for (seed, untrusted) in [(0u64, false), (1, false), (2, false), (3, true), (4, true)] {
         let rules = synthetic_rules(
             0xC00C1E + seed,
@@ -842,6 +917,8 @@ fn synthetic_rules_decide_like_the_reference() {
         run(&mut h, seed, 300, &strings(HOSTS), &strings(PATHS), &names);
         total += h.compared;
         nontrivial += h.nontrivial;
+        csp_plans += h.csp_plans;
+        referrer_plans += h.referrer_plans;
         // rules on the backtracking engine take part (otherwise nothing is proved about them)
         assert!(h.idx.fallbacks.len() >= 5, "{}", h.idx.fallbacks.len());
         // the map is used (otherwise the test proves nothing about it)
@@ -849,6 +926,11 @@ fn synthetic_rules_decide_like_the_reference() {
     }
     eprintln!("synthetic: {total} decisions compared, {nontrivial} non-trivial");
     assert!(total > 20_000 && nontrivial > 500, "{total} {nontrivial}");
+    // The header modifiers take part (otherwise nothing is proved about them).
+    assert!(
+        csp_plans > 30 && referrer_plans > 3,
+        "{csp_plans} csp plans, {referrer_plans} referrer plans"
+    );
 }
 
 #[test]

@@ -214,6 +214,8 @@ pub struct TokenStore {
     cache: DashMap<String, Arc<CachedToken>>,
     /// Serialises mutations so the cache always follows the committed database state.
     write_lock: Mutex<()>,
+    /// How many presented tokens have been checked (read by tests of the pre-verification gates).
+    verifications: std::sync::atomic::AtomicU64,
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -266,6 +268,7 @@ impl TokenStore {
             db,
             cache,
             write_lock: Mutex::new(()),
+            verifications: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -327,6 +330,12 @@ impl TokenStore {
         })
     }
 
+    #[doc(hidden)]
+    pub fn verifications(&self) -> u64 {
+        self.verifications
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Check a presented `abk_<id>_<secret>` string.
     pub fn verify(&self, presented: &str) -> Result<Arc<CachedToken>, TokenReject> {
         self.verify_at(presented, Utc::now())
@@ -338,6 +347,8 @@ impl TokenStore {
         presented: &str,
         now: DateTime<Utc>,
     ) -> Result<Arc<CachedToken>, TokenReject> {
+        self.verifications
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut parts = presented.splitn(3, '_');
         let (prefix, id, secret) = (parts.next(), parts.next(), parts.next());
         let (Some(TOKEN_PREFIX), Some(id), Some(secret)) = (prefix, id, secret) else {

@@ -1292,6 +1292,53 @@ fn network_rule(t: &str) -> Rule {
         t.to_string()
     };
     let ext = |k: ExtKind| Rule::Ext(ExtRule::new(k, &norm));
+    // uBO's `$inline-script` / `$inline-font` are request types of their own: a rule may name
+    // other types too (`*$1p,inline-script,script,domain=x`), which then block as usual. The
+    // blocking half stays with the engine, the inline half goes to the extended index with the
+    // options that judge a document (party, `domain`, ...) and no request type.
+    if toks
+        .iter()
+        .any(|t| matches!(opt_name(t).as_str(), "inline-script" | "inline-font"))
+    {
+        const TYPES: &[&str] = &[
+            "script",
+            "image",
+            "stylesheet",
+            "css",
+            "font",
+            "media",
+            "object",
+            "object-subrequest",
+            "xhr",
+            "xmlhttprequest",
+            "ping",
+            "beacon",
+            "websocket",
+            "other",
+            "subdocument",
+            "frame",
+            "document",
+            "doc",
+            "all",
+        ];
+        let is_type = |t: &String| TYPES.contains(&opt_name(t).as_str());
+        let is_inline =
+            |t: &String| matches!(opt_name(t).as_str(), "inline-script" | "inline-font");
+        let at = if exception { "@@" } else { "" };
+        let rule = |toks: Vec<&String>| {
+            let o: Vec<&str> = toks.iter().map(|t| t.as_str()).collect();
+            format!("{at}{bare}${}", o.join(","))
+        };
+        let inline = ExtRule::new(
+            ExtKind::Csp,
+            &rule(toks.iter().filter(|t| !is_type(t)).collect()),
+        );
+        if toks.iter().any(|t| is_type(t) && !t.starts_with('~')) {
+            let engine = rule(toks.iter().filter(|t| !is_inline(t)).collect());
+            return Rule::Split(vec![engine], inline);
+        }
+        return Rule::Ext(inline);
+    }
     for tok in &toks {
         let kind = match opt_name(tok).as_str() {
             "replace" => ExtKind::Replace,
@@ -1301,6 +1348,8 @@ fn network_rule(t: &str) -> Rule {
             "removeheader" => ExtKind::RemoveHeader,
             "hls" => ExtKind::Hls,
             "permissions" => ExtKind::Permissions,
+            "csp" | "inline-script" | "inline-font" => ExtKind::Csp,
+            "referrerpolicy" => ExtKind::ReferrerPolicy,
             "urltransform" => ExtKind::UrlTransform,
             "method" => ExtKind::Method,
             "header" | "requestheader" => ExtKind::Header,

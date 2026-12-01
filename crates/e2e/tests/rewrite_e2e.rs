@@ -536,18 +536,28 @@ e2e_test!(strict_nonce_csp_gets_our_nonce, rules = AD, |env| {
         let csp = csp_values(&r);
         assert_eq!(csp.len(), 1);
         let html = body_text(r).await;
-        let nonce = attr_after(&html, "<style id=\"__adblock_cosmetic\"", "nonce");
-        assert_eq!(
-            nonce,
-            attr_after(&html, "<script src=\"/__adblock__/boot.", "nonce")
-        );
+        // Two nonces: the `<style>` stays in the page and its `.nonce` is readable, so it must not
+        // be the one that lets the script tags run.
+        let style_nonce = attr_after(&html, "<style id=\"__adblock_cosmetic\"", "nonce");
+        let nonce = attr_after(&html, "<script src=\"/__adblock__/boot.", "nonce");
+        assert_ne!(nonce, style_nonce);
         let want = format!("'nonce-{nonce}'");
+        let want_style = format!("'nonce-{style_nonce}'");
         let c = &csp[0];
         assert!(
             c.contains(&format!("script-src 'nonce-page' 'strict-dynamic' {want}")),
             "{c}"
         );
-        assert!(c.contains(&format!("style-src 'nonce-page' {want}")), "{c}");
+        assert!(
+            c.contains(&format!("style-src 'nonce-page' {want_style}")),
+            "{c}"
+        );
+        assert!(
+            !c.contains(&format!("style-src 'nonce-page' {want}")),
+            "{c}"
+        );
+        let scripts: String = c.split(';').filter(|d| d.contains("script-src")).collect();
+        assert!(!scripts.contains(&style_nonce), "{c}");
         // A `'none'` source list is replaced by our source, never extended (that would make the
         // browser ignore the `'none'`).
         assert!(c.contains("connect-src https://rw.test"), "{c}");
@@ -667,6 +677,378 @@ e2e_test!(trusted_types_name_added, rules = AD, |env| {
     let c = csp_values(&r).remove(0);
     assert!(c.contains("trusted-types app adblock-proxy"), "{c}");
 });
+
+// ---- `$csp`, `$inline-*`, `$referrerpolicy` ----------------------------------------------------
+
+const HEADER_RULES: [&str; 15] = [
+    "rw.test##.ad",
+    // Plain, typed, excepted, value-excepted and important policies.
+    "/csp-a^$csp=script-src 'none'",
+    "/csp-doc^$doc,csp=img-src 'none'",
+    "/csp-frame^$frame,csp=object-src 'none'",
+    "/csp-exc^$csp=font-src 'none'",
+    "@@/csp-exc^$csp",
+    "/csp-val^$csp=media-src 'none'",
+    "/csp-val^$csp=base-uri 'none'",
+    "@@/csp-val^$csp=media-src 'none'",
+    "/csp-imp^$csp=worker-src 'none',important",
+    "@@/csp-imp^$csp",
+    // An `@@...$document` exception is held by the engine, not by the extended index.
+    "/csp-docexc^$csp=frame-src 'none'",
+    "@@/csp-docexc^$document",
+    "/csp-inline^$inline-script",
+    "/ref^$referrerpolicy=origin",
+];
+
+async fn headers_of(env: &TestEnv, path: &str, dest: &str) -> (reqwest::header::HeaderMap, String) {
+    let r = nav(env, path, dest).await;
+    let h = r.headers().clone();
+    (h, body_text(r).await)
+}
+
+fn csp_of(h: &reqwest::header::HeaderMap) -> Vec<String> {
+    h.get_all("content-security-policy")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect()
+}
+
+e2e_test!(
+    csp_rules_follow_type_exceptions_and_important,
+    rules = HEADER_RULES,
+    |env| {
+        for p in [
+            "csp-a",
+            "csp-doc",
+            "csp-frame",
+            "csp-exc",
+            "csp-val",
+            "csp-imp",
+            "csp-docexc",
+        ] {
+            env.origin.route(&format!("/{p}"), MockResponse::html(PAGE));
+        }
+        // A document and a frame, as the browser asks for them.
+        let doc = |p: &'static str| {
+            let env = &env;
+            async move { csp_of(&headers_of(env, p, "document").await.0) }
+        };
+        let frame = |p: &'static str| {
+            let env = &env;
+            async move { csp_of(&headers_of(env, p, "iframe").await.0) }
+        };
+        assert_eq!(doc("/csp-doc").await.len(), 1);
+        assert!(frame("/csp-doc").await.is_empty(), "$doc is not for frames");
+        assert!(
+            doc("/csp-frame").await.is_empty(),
+            "$frame is not for documents"
+        );
+        assert_eq!(frame("/csp-frame").await.len(), 1);
+        // `@@$csp` cancels every policy, a valued one only that policy.
+        assert!(doc("/csp-exc").await.is_empty());
+        assert_eq!(doc("/csp-val").await, ["base-uri 'none'"]);
+        // `$important` outlives a plain exception.
+        assert_eq!(doc("/csp-imp").await, ["worker-src 'none'"]);
+        // `@@...$document` (engine side) switches the policy off.
+        assert!(doc("/csp-docexc").await.is_empty());
+    }
+);
+
+e2e_test!(
+    csp_script_src_none_keeps_our_own_scripts_running,
+    rules = HEADER_RULES,
+    |env| {
+        // The site has a policy of its own; ours is added after it.
+        env.origin.route(
+            "/csp-a",
+            MockResponse::html(PAGE).header("content-security-policy", "default-src 'self'"),
+        );
+        let (h, html) = headers_of(&env, "/csp-a", "document").await;
+        let csp = csp_of(&h);
+        assert_eq!(csp.len(), 2, "{csp:?}");
+        assert!(csp[0].starts_with("default-src 'self'"), "{csp:?}");
+        let nonce = attr_after(&html, "<script src=\"/__adblock__/boot.", "nonce");
+        // `script-src 'none'` keeps its meaning for the page (workers, event handlers...) and
+        // script elements admit only Argus's tags: a narrower `script-src-elem` holds the nonce
+        // (`'none'` is never extended: that would make the browser ignore it).
+        assert_eq!(
+            csp[1],
+            format!("script-src 'none'; script-src-elem 'nonce-{nonce}'"),
+            "{csp:?}"
+        );
+    }
+);
+
+e2e_test!(
+    inline_script_adds_ubos_policy,
+    rules = HEADER_RULES,
+    |env| {
+        env.origin.route("/csp-inline", MockResponse::html(PAGE));
+        let (h, html) = headers_of(&env, "/csp-inline", "document").await;
+        let csp = csp_of(&h);
+        // `script-src 'unsafe-eval' * blob: data:` already lets our external script run.
+        assert_eq!(csp, ["script-src 'unsafe-eval' * blob: data:"]);
+        assert!(html.contains("/__adblock__/boot."));
+    }
+);
+
+e2e_test!(
+    referrerpolicy_replaces_the_header_and_the_meta_tag,
+    rules = HEADER_RULES,
+    |env| {
+        let page = "<!DOCTYPE html><html><head><meta name=\"Referrer\" content=\"always\"><title>t</title></head><body><div class=\"ad\">x</div></body></html>";
+        env.origin.route(
+            "/ref",
+            MockResponse::html(page)
+                .header("referrer-policy", "no-referrer")
+                .header("referrer-policy", "unsafe-url"),
+        );
+        let (h, html) = headers_of(&env, "/ref", "document").await;
+        let rp: Vec<_> = h.get_all("referrer-policy").iter().collect();
+        assert_eq!(rp.len(), 1, "{rp:?}");
+        assert_eq!(rp[0], "origin");
+        assert!(
+            html.contains("<meta name=\"Referrer\" content=\"origin\">"),
+            "{html}"
+        );
+        // A request type that is no document or frame is left alone.
+        let r = nav(&env, "/ref", "script").await;
+        assert_eq!(r.headers().get_all("referrer-policy").iter().count(), 2);
+    }
+);
+
+const UNTRUSTED_REFERRER_RULES: [&str; 6] = [
+    "!untrusted",
+    "/bank-loose^$referrerpolicy=unsafe-url",
+    "/bank-tight^$referrerpolicy=strict-origin",
+    "/bank-same^$referrerpolicy=same-origin",
+    "/bank-none^$referrerpolicy=no-referrer",
+    "/bank-origin^$referrerpolicy=origin",
+];
+
+fn referrer_page(meta: &str) -> String {
+    format!("<!DOCTYPE html><html><head><meta name=\"referrer\" content=\"{meta}\"><title>t</title></head><body>x</body></html>")
+}
+
+// A list nobody vouches for must not loosen what a site asks of its visitors' Referer: a bank
+// that sends `no-referrer` (header and meta) keeps it under `unsafe-url` / `origin` rules, and a
+// tightening rule never replaces a stricter site policy.
+e2e_test!(
+    an_untrusted_referrerpolicy_never_loosens_the_site,
+    rules = UNTRUSTED_REFERRER_RULES,
+    |env| {
+        let route = |path: &str, header: Option<&str>, meta: &str| {
+            let mut r = MockResponse::html(referrer_page(meta));
+            if let Some(h) = header {
+                r = r.header("referrer-policy", h);
+            }
+            env.origin.route(path, r);
+        };
+        route("/bank-loose", Some("no-referrer"), "no-referrer");
+        route("/bank-origin", Some("same-origin"), "same-origin");
+        route("/bank-tight", Some("unsafe-url"), "unsafe-url");
+        route("/bank-same", Some("no-referrer"), "origin");
+        route("/bank-none", None, "unsafe-url");
+        let seen = |p: &'static str| {
+            let env = &env;
+            async move {
+                let (h, html) = headers_of(env, p, "document").await;
+                let rp: Vec<String> = h
+                    .get_all("referrer-policy")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect();
+                let meta = html
+                    .split("name=\"referrer\" content=\"")
+                    .nth(1)
+                    .and_then(|t| t.split('"').next())
+                    .unwrap_or("")
+                    .to_string();
+                (rp, meta)
+            }
+        };
+        // Looser rules need trust: the site's policy stands, in header and meta.
+        assert_eq!(
+            seen("/bank-loose").await,
+            (vec!["no-referrer".into()], "no-referrer".into())
+        );
+        assert_eq!(
+            seen("/bank-origin").await,
+            (vec!["same-origin".into()], "same-origin".into())
+        );
+        // A tighter rule replaces a looser site policy, in header and meta.
+        assert_eq!(
+            seen("/bank-tight").await,
+            (vec!["strict-origin".into()], "strict-origin".into())
+        );
+        // A stricter site header stays; the looser meta is tightened to the rule's value.
+        assert_eq!(
+            seen("/bank-same").await,
+            (vec!["no-referrer".into()], "same-origin".into())
+        );
+        // No site header: the rule adds one, and tightens the meta.
+        assert_eq!(
+            seen("/bank-none").await,
+            (vec!["no-referrer".into()], "no-referrer".into())
+        );
+    }
+);
+
+const DOC_EXCEPTION_RULES: [&str; 6] = [
+    // The extended index holds the policies; the engine holds the `@@...$document`.
+    "/imp-doc^$csp=worker-src 'none',important",
+    "@@/imp-doc^$document",
+    "/imp-plain^$csp=worker-src 'none',important",
+    "@@/imp-plain^$csp",
+    "/rm^$referrerpolicy=origin",
+    "@@/rm^$document",
+];
+
+// `@@...$document` switches off every `$csp` policy of the page, `$important` ones too (AdGuard
+// KB "$document", `$urlblock`; uBO's document exception turns filtering off for the page),
+// whichever index holds the exception; a plain `@@$csp` does not beat `$important`. The
+// `$referrerpolicy` rule's header edit goes with it, and nothing else of the response changes
+// (`$removeheader=referrer-policy` is refused, so no other rule edits that header).
+e2e_test!(
+    an_engine_document_exception_cancels_important_policies,
+    rules = DOC_EXCEPTION_RULES,
+    |env| {
+        for p in ["/imp-doc", "/imp-plain"] {
+            env.origin.route(p, MockResponse::html(PAGE));
+        }
+        env.origin.route(
+            "/rm",
+            MockResponse::html(PAGE).header("referrer-policy", "no-referrer"),
+        );
+        assert!(csp_of(&headers_of(&env, "/imp-doc", "document").await.0).is_empty());
+        assert_eq!(
+            csp_of(&headers_of(&env, "/imp-plain", "document").await.0),
+            ["worker-src 'none'"]
+        );
+        let (h, _) = headers_of(&env, "/rm", "document").await;
+        let rp: Vec<_> = h.get_all("referrer-policy").iter().collect();
+        assert_eq!(rp, ["no-referrer"], "the site's own policy stands: {h:?}");
+    }
+);
+
+// ---- header policies in a profile's own rules ----------------------------------------------------
+
+/// A device whose profile has `overlay` as its own rules and `base` as its list rules.
+async fn profile_device(
+    env: &TestEnv,
+    base: &[&str],
+    overlay: &[&str],
+    ip: &str,
+) -> e2e::TestClient {
+    let text = |r: &[&str]| r.iter().map(|l| format!("{l}\n")).collect::<String>();
+    let h = env.proxy.profiles();
+    let p = h.profile("hp", &text(overlay));
+    h.device("d", p, &[ip]);
+    h.sync().await;
+    let live = env
+        .proxy
+        .ctx
+        .profiles()
+        .table()
+        .slot(p)
+        .unwrap()
+        .load_full();
+    e2e::install_rules_text(&live.engine, text(base), true);
+    env.client_as(&e2e::ClientOpts::source(ip))
+}
+
+const OWN_BASE: [&str; 9] = [
+    "/ov-exc^$csp=font-src 'none'",
+    "/ov-doc^$csp=frame-src 'none'",
+    "/ov-imp^$csp=worker-src 'none',important",
+    "@@/ov-bexc^$csp",
+    "@@/ov-bdoc^$document",
+    "/ov-both^$csp=base-uri 'none'",
+    "/ov-val^$csp=media-src 'none'",
+    "/ov-val^$csp=base-uri 'none'",
+    "@@/ov-oimp^$csp",
+];
+const OWN_RULES: [&str; 16] = [
+    "/ov-a^$csp=script-src 'none'",
+    "/ov-frame^$frame,csp=object-src 'none'",
+    "/ov-inline^$inline-script",
+    "/ov-ref^$referrerpolicy=origin",
+    "@@/ov-exc^$csp",
+    "@@/ov-doc^$document",
+    "@@/ov-imp^$csp",
+    "/ov-bexc^$csp=img-src 'none'",
+    "/ov-bdoc^$csp=media-src 'none'",
+    "/ov-both^$csp=media-src 'none'",
+    "@@/ov-val^$csp=media-src 'none'",
+    "/ov-oimp^$csp=worker-src 'none',important",
+    "/ov-ownexc^$csp=font-src 'none'",
+    "@@/ov-ownexc^$csp",
+    "/ov-ownimp^$csp=worker-src 'none',important",
+    "@@/ov-ownimp^$csp",
+];
+
+// A profile's own rules carry `$csp`, `$inline-*` and `$referrerpolicy` like a list does, and the
+// lists' rules and the profile's meet as one set: exceptions and `$important` work across both.
+e2e_test!(
+    a_profiles_own_header_rules_apply_and_meet_the_lists_rules,
+    rules = [],
+    |env| {
+        for p in [
+            "a", "frame", "inline", "ref", "exc", "doc", "imp", "bexc", "bdoc", "both", "val",
+            "oimp", "ownexc", "ownimp",
+        ] {
+            env.origin
+                .route(&format!("/ov-{p}"), MockResponse::html(PAGE));
+        }
+        let c = profile_device(&env, &OWN_BASE, &OWN_RULES, "127.0.0.81").await;
+        let get = |p: &'static str, dest: &'static str| {
+            let (env, c) = (&env, &c);
+            async move {
+                let r = c
+                    .request(reqwest::Method::GET, &env.origin.https_url("rw.test", p))
+                    .header("sec-fetch-dest", dest)
+                    .header("accept", "text/html")
+                    .send()
+                    .await
+                    .expect("request");
+                r.headers().clone()
+            }
+        };
+        let csp = |p: &'static str| {
+            let get = &get;
+            async move { csp_of(&get(p, "document").await) }
+        };
+        let a = csp("/ov-a").await;
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert!(a[0].starts_with("script-src 'none'"), "{a:?}");
+        assert!(csp("/ov-frame").await.is_empty());
+        assert_eq!(csp_of(&get("/ov-frame", "iframe").await).len(), 1);
+        assert_eq!(
+            csp("/ov-inline").await,
+            ["script-src 'unsafe-eval' * blob: data:"]
+        );
+        let h = get("/ov-ref", "document").await;
+        assert_eq!(h.get("referrer-policy").unwrap(), "origin");
+        // The profile's `@@` cancels the lists' policy; its `@@$document` too; `$important` of
+        // the lists outlives a plain exception.
+        assert!(csp("/ov-exc").await.is_empty());
+        assert!(csp("/ov-doc").await.is_empty());
+        assert_eq!(csp("/ov-imp").await, ["worker-src 'none'"]);
+        // The lists' exceptions cancel the profile's policy; its own `$important` outlives them.
+        assert!(csp("/ov-bexc").await.is_empty());
+        assert!(csp("/ov-bdoc").await.is_empty());
+        assert_eq!(csp("/ov-oimp").await, ["worker-src 'none'"]);
+        // Both layers' policies are sent; a valued exception cancels only its own value.
+        assert_eq!(
+            csp("/ov-both").await,
+            ["base-uri 'none'", "media-src 'none'"]
+        );
+        assert_eq!(csp("/ov-val").await, ["base-uri 'none'"]);
+        // Within the profile's own rules.
+        assert!(csp("/ov-ownexc").await.is_empty());
+        assert_eq!(csp("/ov-ownimp").await, ["worker-src 'none'"]);
+    }
+);
 
 // ---- challenge pages and the per-site switch -----------------------------------------------
 
@@ -1301,3 +1683,137 @@ e2e_test!(slow_stream_is_flushed_not_held_back, rules = AD, |env| {
         .unwrap();
     assert!(!first.is_empty());
 });
+
+// ---- HTML filters that need the parsed document -----------------------------------------------
+
+/// The real riteaid.com shape: climb from `<body>` to `<html>`, then into the head's scripts.
+const GTM_RULE: &str = "rw.test##^html > body:not(.catalogsearch-result-index):upward(1) > head > script:has-text(googletagmanager)";
+const GTM_PAGE: &str = "<!DOCTYPE html><html><head><script>var g='googletagmanager';</script><script>keep_me()</script></head><body class=\"home\"><p>hello</p></body></html>";
+
+e2e_test!(
+    ancestor_context_html_filter_removes_on_the_parsed_document,
+    rules = [GTM_RULE],
+    |env| {
+        env.origin.route("/p", MockResponse::html(GTM_PAGE));
+        env.origin.route(
+            "/search",
+            MockResponse::html(
+                GTM_PAGE.replace("class=\"home\"", "class=\"catalogsearch-result-index\""),
+            ),
+        );
+        for v in VERSIONS {
+            let html = body_text(get_doc(&env, v, "/p", &[]).await).await;
+            assert!(
+                !html.contains("googletagmanager") && html.contains("keep_me()"),
+                "{v:?}: {html}"
+            );
+            assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+            assert!(html.contains("<p>hello</p>"), "{html}");
+            // The `:not(.catalogsearch-result-index)` guard is part of the selector.
+            let kept = body_text(get_doc(&env, v, "/search", &[]).await).await;
+            assert!(kept.contains("googletagmanager"), "{v:?}: {kept}");
+        }
+    }
+);
+
+e2e_test!(
+    documents_without_such_a_rule_still_stream_unbuffered,
+    rules = ["[$path=/other]rw.test##^html > body:not(.x):upward(1) > head > script:has-text(a)"],
+    |env| {
+        const TOTAL: usize = 50 * 1024 * 1024;
+        env.origin.route(
+            "/big",
+            MockResponse::streaming(200, big_stream(TOTAL))
+                .header("content-type", "text/html; charset=utf-8"),
+        );
+        let docs = proxy_core::rewrite::pipeline::dom_documents_total();
+        proxy_core::rewrite::pipeline::reset_peak_buffered();
+        let r = get_doc(&env, HttpVersion::Http1, "/big", &[]).await;
+        let mut stream = r.bytes_stream();
+        let mut total = 0usize;
+        while let Some(chunk) = stream.next().await {
+            total += chunk.unwrap().len();
+        }
+        assert!(total >= TOTAL);
+        let peak = proxy_core::rewrite::pipeline::peak_buffered_bytes();
+        assert!(peak < 256 * 1024, "peak buffered {peak} bytes");
+        assert_eq!(proxy_core::rewrite::pipeline::dom_documents_total(), docs);
+    }
+);
+
+e2e_test!(
+    oversized_document_passes_through_with_the_skip_counted,
+    rules = [GTM_RULE],
+    |env| {
+        let pad = "<p>row</p>".repeat(320_000); // over 3 MiB
+        let page = GTM_PAGE.replace("<p>hello</p>", &pad);
+        env.origin.route("/big", MockResponse::html(page.clone()));
+        let skipped = proxy_core::rewrite::pipeline::dom_skipped_total();
+        let html = body_text(get_doc(&env, HttpVersion::Http1, "/big", &[]).await).await;
+        // The page is served whole (the proxy's own head additions aside) with its script in place.
+        assert!(
+            html.contains(&pad) && html.contains("googletagmanager") && html.contains("keep_me()")
+        );
+        assert!(proxy_core::rewrite::pipeline::dom_skipped_total() > skipped);
+    }
+);
+
+e2e_test!(
+    html_filter_exceptions_cancel_the_parsed_document_rules,
+    rules = [
+        GTM_RULE,
+        "rw.test#@#^html > body:not(.catalogsearch-result-index):upward(1) > head > script:has-text(googletagmanager)",
+    ],
+    |env| {
+        env.origin.route("/p", MockResponse::html(GTM_PAGE));
+        let html = body_text(get_doc(&env, HttpVersion::Http1, "/p", &[]).await).await;
+        assert!(html.contains("googletagmanager"), "{html}");
+    }
+);
+
+// ---- generic AdGuard `$$` rules the stream decides --------------------------------------------
+
+const GENERIC_PAGE: &str = "<!DOCTYPE html><html><head><script>var a='banner ads';</script><script>keep_me()</script></head><body><div>sponsored post</div><div>news</div><p>hello</p></body></html>";
+
+e2e_test!(
+    generic_dollar_dollar_rules_the_element_decides_run_on_every_site_without_buffering,
+    rules = [
+        // AdGuard's own example, a text condition on any tag, and one that needs ancestors.
+        "$$script[tag-content=\"banner\"]",
+        "$$div:contains(sponsored)",
+        "$$p[parent-elements=\"div\"]",
+    ],
+    |env| {
+        for host in ["rw.test", "other.test"] {
+            env.origin.route("/p", MockResponse::html(GENERIC_PAGE));
+            let docs = proxy_core::rewrite::pipeline::dom_documents_total();
+            for v in VERSIONS {
+                let r = env
+                    .client_with(v)
+                    .request(reqwest::Method::GET, &env.origin.https_url(host, "/p"))
+                    .header("sec-fetch-dest", "document")
+                    .header("sec-fetch-mode", "navigate")
+                    .header("accept", "text/html")
+                    .send()
+                    .await
+                    .unwrap();
+                let html = body_text(r).await;
+                assert!(
+                    !html.contains("banner ads") && html.contains("keep_me()"),
+                    "{host} {v:?}: {html}"
+                );
+                assert!(
+                    !html.contains("sponsored post") && html.contains("<div>news</div>"),
+                    "{host} {v:?}: {html}"
+                );
+                // The generic rule that needs ancestors is not enforced anywhere.
+                assert!(html.contains("<p>hello</p>"), "{host} {v:?}: {html}");
+            }
+            assert_eq!(
+                proxy_core::rewrite::pipeline::dom_documents_total(),
+                docs,
+                "{host}: no document was parsed"
+            );
+        }
+    }
+);

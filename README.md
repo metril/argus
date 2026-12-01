@@ -368,12 +368,15 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 
 | Modifier / syntax | Status | Needs a trusted list |
 | --- | --- | --- |
-| Network rules, `@@`, `$important`, `$badfilter`, `$redirect`, `$csp`, `$removeparam`, `$generichide`, cosmetic `##` | enforced (engine) | no |
+| Network rules, `@@`, `$important`, `$badfilter`, `$redirect`, `$removeparam`, `$generichide`, cosmetic `##` | enforced (engine) | no |
 | `$replace` (text bodies up to 3 MiB; on HTML it runs first, see below) | enforced | yes |
 | `$jsonprune` (up to 4 MiB), `$xmlprune` (up to 4 MiB), `$hls` (up to 2 MiB) | enforced | no |
 | `$removeheader` (response and `request:`; forbidden list refused) | enforced | no |
 | `$cookie` (removal on requests; removal and attribute edits on `Set-Cookie`) | enforced | no |
 | `$permissions` (documents) | enforced | no |
+| `$csp=` (documents and frames) | enforced: one more `Content-Security-Policy` header per policy, after the site's own. With `$doc` / `$frame` (or `$subdocument`) a rule or exception covers only that kind; with `1p`/`3p`, `domain`, `to`, `denyallow`, `method`. `@@...$csp` cancels every policy, `@@...$csp=value` only that one, `$important` outlives a plain exception, `@@...$document` and `$urlblock` cancel them all. Argus adds its own nonce to each policy, so `$csp=script-src 'none'` stops the page's scripts but not Argus's scriptlets (two nonces: scripts and styles; the one on Argus's persistent `<style>` admits styles only, and its script tags drop theirs once they have run, so a script a policy lets run cannot reuse them). `report-uri` / `report-to` values are refused. See "Response-header modifiers" below | no |
+| `$inline-script`, `$inline-font` (uBO) | enforced: adds `script-src 'unsafe-eval' * blob: data:` / `font-src *` to the document; judged on the frame itself (as uBO does), `@@...$inline-script` cancels it | no |
+| `$referrerpolicy=` (AdGuard CoreLibs only) | enforced on documents and frames: every `Referrer-Policy` header becomes the one value, and a `<meta name="referrer">` gets it too. If several rules match, the first `$important` one wins, else the first in list order (AdGuard applies one and does not say which; kept as a documented choice). `@@...$referrerpolicy` cancels all, `=value` that one. From an untrusted list only values no looser than the browser default are honoured (`no-referrer`, `same-origin`, `strict-origin`, `strict-origin-when-cross-origin`), and they never replace a site policy (header or meta) that leaks less: the stricter of the two stands. `origin`, `origin-when-cross-origin`, `no-referrer-when-downgrade` and `unsafe-url` need a trusted list ("Needs Trusted"), which replaces the site's policy. See `docs/PROFILES.md` for what a `no-referrer` page does to page attribution | no |
 | `$urltransform` (same origin, path and query only, fetched transparently) | enforced | yes |
 | `$method`, `$to`, `$denyallow` | enforced | no |
 | `$redirect` / `$redirect-rule` the engine cannot hold (with `to`, `method`, `denyallow`, strict party): the named neutered resource is served; highest `:priority` wins; `@@` exceptions honoured | enforced | no |
@@ -386,13 +389,16 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 | `top=` (uBO: the hostname of the tab's top page; `\|` lists, `~`, `entity.*`, `/regex/`) | enforced: a navigation is its own top page, a request of the top document is judged by its `Referer`, a frame's requests by the page that framed it when the proxy saw that navigation; an unknown top reads as uBO's empty `$topHostname` (positive entries miss, `~` entries pass); a WebSocket handshake's page is its `Origin`. Not applied from a profile's own rules (shown as not enforced there) | no |
 | `requestheader=` (uBO; same value forms as `$header`) | enforced before the request is sent upstream, on the headers the browser sent (a WebSocket handshake's too); request headers are collected only while such a rule exists. Not applied from a profile's own rules (shown as not enforced there) | no |
 | `$network` (AdGuard: `IP`, `IP:port`, `[v6]:port`, `/regex/` on `IP:port`; `@@` is "bypass data") | enforced on the connection's real address: a block drops the connection (explicit CONNECT and SOCKS, transparent, plain HTTP and the upstream connect of every decrypted request, WebSocket handshakes included); `@@` tunnels the endpoint without decryption (plain HTTP to it is forwarded unfiltered). Not judged, and shown as not enforced, while an upstream proxy is set. Not applied from a profile's own rules (shown as not enforced there) | `@@` exceptions only: they switch filtering off for the endpoint, so an untrusted list's is dropped (blocks are fine from any list) |
-| HTML filters `##^`, `$$` (`:has-text`, `tag-content`, `min/max-length`) | enforced (`parent-elements` ignored: partial) | no |
+| HTML filters `##^` and `$$`: `:has-text` / `:contains`, `tag-content`, `wildcard`, `min-length` / `max-length` on a stream; `:has()`, `:is()`, `:upward()` / `:nth-ancestor()`, `:if()`, `:if-not()`, `:not()` with operators, `:min-text-length()`, `:xpath()`, `:content()`, selectors after an operator, `parent-elements` / `parent-search-level` on the parsed document (see [HTML filters](#html-filters)) | enforced | no |
+| `[$url=pattern]` page scope of cosmetic rules and scriptlets (AdGuard; a basic-rule pattern or `/regex/` against the document's whole URL, alone or with `$domain` / `$path`) | enforced | no |
+| `$app=`, `[$app=]` (AdGuard; the process that sent the request) | a list of applications: shown as not enforced, the rule is inert (a proxy cannot see the process); a list of `~` exclusions applies as if `$app` were absent | n/a |
+| `@@...$extension` (AdGuard; switches off all userscripts, or the named ones, `~"name"` all but those) | enforced for Argus userscripts, by their `@name` (a `$document` exception does not reach userscripts) | no |
 | `#%#` JavaScript | enforced (runs before page scripts, after the boot runtime) | yes |
 | AdGuard scriptlets (all 101 documented, with every alias; AdGuard Scriptlets 2.6.0 bundled) | enforced: the ones uBO also has run uBO's code unless a rule's arguments are ones only AdGuard's code reads as documented, the rest AdGuard's own (`+js(ag:<name>)`); `trusted-*` need a trusted list | yes |
 | ABP snippets (`#$#`) | enforced for the ten names AdGuard implements (`abort-current-inline-script`, `abort-on-property-read`/`-write`, `abort-on-stack-trace`, `json-prune`, `log`, `prevent-listener`, `cookie-remover`, `strip-fetch-query-parameter`, `override-property-read`), one scriptlet per `;`-separated call, no trust needed; any other name is unsupported (neither uBO nor AdGuard has it), `log-addEventListener` still runs from a trusted list | yes |
 | Extended CSS the engine rejected (`#?#`, `#$?#`) | partial: in-page evaluator (`:has-text`, `:matches-css*`, `:matches-attr`, `:matches-path`, `:min-text-length`, `:upward`, `:xpath`) | no |
 | `$popup` | parsed only (no opener information in request headers) | n/a |
-| `$stealth`, `$referrerpolicy`, other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
+| `$stealth` and other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
 
 **Request context (`top=`, `requestheader=`, `$network`).** Sources checked: uBlock Origin
 `static-net-filtering.js` (`FilterTopDomain*` read `$topHostname = fctxt.getTabHostname()`;
@@ -430,6 +436,24 @@ judged on the address it dials: Argus resolves the name once more at the tunnel,
 and connects to exactly it; when the exception no longer covers it (the name resolves differently
 than at the CONNECT) the connection is refused, never tunnelled unfiltered. A plain HTTP request
 resolves its host once, judges that address, and is sent to it.
+
+**Response-header modifiers.** Sources: uBlock Origin's Static filter syntax wiki ("csp",
+"inline-script", "inline-font") and its `traffic.js` (`injectCSP`) and `static-net-filtering.js`
+(`matchAndFetchModifiers`: exceptions are paired by value, an empty one is "except-all" and does
+not apply to `$important` policies; `cspNoInlineScript` / `cspNoInlineFont` in `background.js`);
+AdGuard's Knowledge Base ("$csp", "$referrerpolicy") and `tsurlfilter`'s `MatchingResult`
+(`getCspRules`). Where the two differ: a plain `@@$csp` does not cancel an `$important` policy (uBO;
+AdGuard's value-less exception cancels everything, even `$important`), while an `$important`
+exception does cancel an `$important` policy (AdGuard, as for every other modifier in Argus; uBO keeps
+an `$important` policy against any exception of its value). A document-level exception
+(`@@...$document`, `@@...$urlblock`) cancels every policy, `$important` ones too, whichever index
+holds it (AdGuard KB: it "disables all the `$csp` rules"; uBO's document exception turns filtering off
+for the page), and the same for `$referrerpolicy`. `$removeheader=referrer-policy` is refused (AdGuard's forbidden list), so no other rule edits that
+header and cancelling a `$referrerpolicy` rule never drops an unrelated edit. A typeless `@@||x^$urlblock` covers documents and frames of x only, not its scripts or images (tsurlfilter's `NetworkRule.loadOption` gives `$urlblock` the document and subdocument request types alone, and a document-level allowlist rule lifts a document block), so it lifts a `||x^$document` block of x's own page; a request type of its own adds to those two. A `$csp` rule may only meet `doc`,
+`frame`, `subdocument` or `all` among the request types; another type is refused, as uBO refuses it.
+The policies are added whenever Argus is on for the site; a page Argus is switched off for gets none.
+
+**What a script the policy admits can learn of Argus's nonces.** Argus's own script tags are in the page before any page script runs and drop their nonce once used, so none of it is readable afterwards. Where Argus adds a script later (the panel, `document-end` / `document-idle` userscripts, `GM_addElement`, friendly frames), the tag carries the script nonce from its creation to the end of the insertion; a friendly frame's tag is made, filled and appended with the parent's own saved natives, so a page that patched the frame's prototypes through `window[0]` sees none of it. The one way left to read it in that window is a synchronous mutation event (`DOMNodeInserted`) on a browser that still delivers them: Chromium has none since 127, and Firefox 160 delivers none (not with `dom.mutation_events.enabled` either; tested). On an older Firefox that does, a page script that registered the listener before Argus's late insertion can read `e.target.nonce` and run inline script under a nonce-only policy; the nonce is per response, and the tags that can be seen this way are the ones listed. A friendly frame's own boot (which hands the same nonce to frames nested in it) runs with the frame realm's natives as the page left them, so a page that patched them before the first `iframe.contentWindow` access still sees the nonce used for nested friendly frames.
 
 **Redirect rules split across the engines.** A `$redirect-rule` the network engine holds is asked
 for when an extended rule blocks the request (the engine cannot see that block), and answers it with
@@ -618,6 +642,67 @@ example.com#$#.sidebar { width: 0 !important; }
 # Disable CSS injection on specific domain
 example.com#@$#.container
 ```
+
+### HTML filters
+
+`##^selector` (uBlock Origin) and `$$` (AdGuard) remove elements from the HTML before the browser
+sees it. A document is rewritten as a stream unless a matching rule needs more than that; then
+the document is buffered, parsed the way a browser parses it, filtered, and written back.
+
+- **Streamed**: a selector `lol_html` can run (type, class, id, attribute, `:not()`, `:nth-child()`,
+  `>`, descendant), with `:has-text()` / `:contains()` / `:-abp-contains()`, `tag-content`,
+  `wildcard`, `min-length`, `max-length` on `script` and `style`.
+- **Parsed document** (uBO `html-filtering.js` `PSelector`): everything else. uBO's operators are
+  `:has()`, `:has-text()`, `:if()`, `:if-not()`, `:min-text-length()`, `:not()`, `:nth-ancestor()` /
+  `:upward()` (a number of levels, or a selector: the nearest ancestor), `:xpath()` (XPath 1.0; a `namespace::` axis or a namespace prefix is refused when the rule is
+  loaded, never silently selecting nothing) and
+  `:content()` (a `<template>`'s content), and the selector text that follows an operator
+  (`html > body:not(.x):upward(1) > head > script:has-text(gtm)`) is evaluated from each node the
+  operator gave. The CSS selector may use anything a browser does (`:has()`, `:is()`, sibling
+  combinators, `:nth-*`). A plain `:has-text(text)` ignores case, as in uBO; `/regex/` does not
+  unless it says `i`. uBO's cosmetic operators that its HTML filtering ignores (`:matches-css()`,
+  `:matches-path()`, `:matches-attr()`, `:others()`, `:shadow()`, `:watch-attr()`, `:remove()`,
+  `:style()`...) can never match there; Argus lists such a rule as `unsupported` with that reason.
+  AdGuard's `$$` takes `tag-content`, `wildcard`, `min-length`, `max-length` (about the element's
+  markup, 8192 by default once a content condition is given), `:contains()`, `[attr="v"]` (a
+  substring test, `[attr]` tests presence) and, from AdGuard's own extension, `parent-elements`
+  (the nearest listed ancestor within `parent-search-level`, default 3, is removed instead) .
+- **Generic rules.** uBO rejects every generic `##^` filter (`html-filtering.js`: "Only exception
+  filters are allowed to be global"). AdGuard's `$$` allows an empty domain list, and Argus enforces
+  every such rule that the stream can decide from the element alone, on every site and without
+  buffering a document: `$$tag[attr="v"]`, `$$script[tag-content="banner"]` (AdGuard's own example),
+  `wildcard`, `min-length` and `max-length` on a `script` or `style`, and `:contains()` /
+  `:has-text()` on any tag (the element's own text, up to the same size cap as with a site). A
+  generic rule that needs ancestors, siblings or the whole document (`parent-elements`, `:upward()`,
+  `:has()` or `:xpath()`, `tag-content` / `wildcard` / lengths on a tag other than `script` and
+  `style`) would make Argus parse every page of every site, so it is listed `unsupported` with that
+  reason and must name its sites.
+- **Limits.** Only a document that a rule of the second kind matched is buffered, and the work is
+  bounded so that no page can hurt the proxy (a panic or a stack overflow would end the process,
+  so neither is caught: the code cannot reach them):
+  at most 3 MiB decoded, in an ASCII-compatible encoding; at most 500 000 nodes and 512 levels of
+  nesting (the parser is fed 4 KiB at a time and stopped as soon as the tree passes either);
+  every loop over the document is metered, and one filtering gets 2 seconds and a fixed amount of
+  work (an element's text is read from one string built once per document; `:has()`, descendant
+  combinators, `~` and `:nth-*` are charged by the document's depth or fan-out before they run
+  (`+` costs one neighbour and is not), and string comparisons in `:xpath()` read slices of that
+  one string and are charged by length; `:xpath()` is an
+  XPath 1.0 evaluator of our own, with no recursion on the document, whose expression is capped
+  when the rule is compiled); at most three filterings run at once and the slot belongs to the
+  job, so a client that disconnects frees nothing early; at most eight documents wait for a slot,
+  for at most one second. When any bound is hit the document is passed through without those rules,
+  a warning names the site and the reason, and the skip is counted: `dom_skipped_total`, and in
+  the stats API `faults.html_filter_skips` by reason (`too_large`, `too_deep`, `timed_out`, `busy`,
+  `encoding`, `failed`); the log summary names the host with the most skips. Memory is about 13
+  times the document for a text-heavy page and 22 times for the densest markup (at most about
+  65 MiB each, about 200 MiB for the three). Every other HTML document is rewritten as a stream,
+  as before.
+
+Sources: uBlock Origin `src/js/html-filtering.js` and `static-filtering-parser.js`
+(`proceduralOperatorNames`, `normalizedOperators`); AdGuard Knowledge Base "HTML filtering rules"
+and "Modifiers for non-basic type of rules" (`$url`, `$app`), "`$extension`"; AdGuard's browser
+extension `ContentFilterRule` for `parent-elements`, `parent-search-level` and the 8192 default
+(the Knowledge Base no longer documents the two ancestor attributes).
 
 ### Cosmetic Filtering Best Practices
 
