@@ -61,10 +61,13 @@
 //!   `$removeheader`) exists. WebSocket handshakes are judged by the extended blocks (`top=` by
 //!   the `Origin`, `requestheader=` by the handshake's headers); `$redirect`, `$removeparam`,
 //!   `$urltransform`, `$cookie` and request `$removeheader` do not apply to them.
-//! * A profile's own rules (the overlay) carry none of `top=`, `requestheader=` or `$network`:
-//!   the index is built from the lists and the default profile's custom rules, and the overlay
-//!   holds only its `$genericblock` exceptions (`index_overlay_genericblock`). The rule viewer
-//!   reports them as not enforced (`ext_rules::own_rule_not_enforced`).
+//! * A profile's own rules (the overlay) get an index of their own (`index_overlay`), judged
+//!   together with the lists' as two layers (`ExtGens`, `ext_rules::ExtLayers`): every request-side
+//!   kind above applies to them as it does to a list's rule. Own rules override the lists, as the
+//!   network engine's overlay does: an own exception cancels a list rule (even `$important`), a
+//!   list's exception never cancels an own rule, and an own `$badfilter` switches off the list rules
+//!   it names. Rules that rewrite responses or pages are not applied from own rules yet (the rule
+//!   viewer reports them, `ext_rules::own_rule_not_enforced`), except header policies.
 //! * `$cname`: judged on the canonical name the resolver already returned for the dial (no extra
 //!   lookup), only while CNAME uncloaking is on; `@@...$cname` exempts the request even from the
 //!   network engine's block of the uncloaked name.
@@ -86,7 +89,9 @@ use crate::request_type::RequestType;
 use crate::rewrite::{
     ElementFilter, HeaderEdit as RwEdit, ResponseInfo, ResponseTransforms, TransformSource,
 };
-use ext_rules::{ExtIndex, HeaderEdit, RequestDecision, RequestInfo, ResourceType, RuleId};
+use ext_rules::{
+    Excepted, ExtIndex, ExtLayers, HeaderEdit, RequestDecision, RequestInfo, ResourceType, RuleId,
+};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use std::sync::Arc;
 
@@ -132,8 +137,9 @@ pub fn rule_url(url: &str) -> std::borrow::Cow<'_, str> {
 /// What the proxy knows beyond the request itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecisionCtx<'a> {
-    /// The network engine answered with an `@@` exception: ext blocks are suppressed.
-    pub engine_exception: bool,
+    /// The network engine answered with an `@@` exception (and whose): ext blocks it outranks are
+    /// suppressed.
+    pub engine_exception: Excepted,
     /// The request is a popup navigation; the opener's URL (`""`: unknown).
     pub popup: Option<&'a str>,
     /// Cookie provenance wants the names of cookies `$cookie` rules remove from the request
@@ -150,10 +156,62 @@ pub struct DecisionCtx<'a> {
     pub top: Option<&'a str>,
 }
 
+/// The extended-rule indexes one request is judged by: the lists' generation and, when the
+/// profile's own rules hold something that acts on requests, the overlay's. Both come from the
+/// same profile snapshot, so a request never mixes two builds.
+///
+/// Without own extended rules `own` is `None`, the view is a single index, and nothing is
+/// allocated or looked up twice.
+#[derive(Clone)]
+pub struct ExtGens {
+    pub base: Arc<filter_engine::Generation>,
+    own: Option<Arc<filter_engine::Generation>>,
+    /// The request's final network verdict came from the own engine (it was the one that matched).
+    own_verdict: bool,
+}
+
+impl ExtGens {
+    pub fn new(
+        base: Arc<filter_engine::Generation>,
+        own: Option<Arc<filter_engine::Generation>>,
+        own_verdict: bool,
+    ) -> Self {
+        let own = own.filter(|g| g.aux::<ExtIndex>().is_some_and(ExtIndex::acts_on_requests));
+        Self {
+            base,
+            own,
+            own_verdict,
+        }
+    }
+
+    /// The lists' index and the own one, as one set.
+    pub fn layers(&self) -> ExtLayers<'_> {
+        // `own` was checked in `new`.
+        ExtLayers::pair(
+            self.base.aux::<ExtIndex>(),
+            self.own.as_ref().and_then(|g| g.aux::<ExtIndex>()),
+        )
+    }
+
+    /// Whose `@@` exception `verdict` holds, if any.
+    pub fn excepted(&self, verdict: &filter_engine::MatchResult) -> Excepted {
+        match (verdict.exception_rule.is_some(), self.own_verdict) {
+            (false, _) => Excepted::No,
+            (true, false) => Excepted::Base,
+            (true, true) => Excepted::Own,
+        }
+    }
+
+    /// Did the own engine give the final network verdict?
+    pub fn own_verdict(&self) -> bool {
+        self.own_verdict
+    }
+}
+
 /// Request-side verdict from the ext index. `None` (without building anything) when the index
 /// has no request rules; request headers are only collected when a rule reads them.
 pub fn request_decision(
-    idx: &ExtIndex,
+    idx: ExtLayers<'_>,
     url: &str,
     method: &str,
     source: &str,
@@ -200,45 +258,19 @@ pub fn request_decision(
     } else {
         top
     };
-    let mut d = idx.request_decision(&info);
-    if engine_exception {
-        // The engine's `@@` exception wins over an ext block (as uBO does for `$denyallow`,
-        // `$to`, `$method`); modifier edits are paired with their own exceptions in the index.
-        if d.block
-            .and_then(|id| idx.rule(id))
-            .is_some_and(|r| !r.important)
-        {
-            d.block = None;
-        }
-        // A `$redirect` rule blocks on its own; an exception covers it the same way.
-        if d.redirect
-            .as_ref()
-            .and_then(|(_, id)| idx.rule(*id))
-            .is_some_and(|r| !r.important)
-        {
-            d.redirect = None;
-        }
-    }
+    // The network engine's `@@` exception wins over an ext block or `$redirect` it outranks (as
+    // uBO does for `$denyallow`, `$to`, `$method`); modifier edits are paired with their own
+    // exceptions in the index.
+    let d = idx.request_decision(&info, engine_exception);
     (!d.is_noop()).then_some(d)
 }
 
-/// Give a profile's own rules (the overlay engine, which is not run through the extended-rule
-/// index) an index of their `$genericblock` exceptions and header policies (`$csp`, `$inline-*`,
-/// `$referrerpolicy`, and exceptions of them), so they apply like a list's do. Every other
-/// extended rule of the overlay stays unapplied, as documented in `docs/PROFILES.md`.
-pub fn index_overlay_extended(overlay: &filter_engine::SharedEngine) {
-    let rules: Vec<filter_engine::formats::ExtRule> = overlay
-        .ext_rules()
-        .iter()
-        .filter(|r| {
-            // A rule the viewer shows as not enforced for a profile (`top=`, `requestheader=`) is
-            // left out, so it does not act with its condition dropped.
-            ext_rules::own_rule_not_enforced(r).is_none()
-                && ext_rules::parse_rule(r)
-                    .is_ok_and(|p| p.is_genericblock_exception() || p.is_header_policy())
-        })
-        .cloned()
-        .collect();
+/// Give a profile's own rules (the overlay engine) an index of their extended rules, so they apply
+/// like a list's do: the request side as the lists' rules (see the module docs), header policies on
+/// responses. Nothing is built when the rules hold no extended rule. Called before the overlay is
+/// published to any reader.
+pub fn index_overlay(overlay: &filter_engine::SharedEngine) {
+    let rules = overlay.ext_rules();
     if !rules.is_empty() {
         overlay.set_aux(Some(Arc::new(ExtIndex::build(&rules))));
     }
@@ -284,25 +316,21 @@ fn pop_info<'a>(kind: PopKind, target: &'a str, opener: &'a str) -> RequestInfo<
     info
 }
 
-/// The rule that blocks a pop-up or pop-under (`None`: nothing does, or an exception of the same
-/// index wins). Only `$popup` rules answer a pop-up and only `$popunder` rules a pop-under;
-/// `$important` and exceptions work as for any request.
+/// The rule that blocks a pop-up or pop-under (`None`: nothing does, or an exception wins). Only
+/// `$popup` rules answer a pop-up and only `$popunder` rules a pop-under; `$important`, exceptions
+/// and the layers work as for any request. `exc`: the network engines' `@@` exception, if any.
 pub fn pop_verdict(
-    idx: &ExtIndex,
+    idx: ExtLayers<'_>,
     kind: PopKind,
     target: &str,
     opener: &str,
+    exc: Excepted,
 ) -> Option<ext_rules::RuleId> {
     if !idx.has_request_rules() {
         return None;
     }
-    idx.request_decision(&pop_info(kind, target, opener)).block
-}
-
-/// An exception of `idx` that could cancel a block of another index for this check
-/// (see [`ExtIndex::block_exception`]).
-pub fn pop_exception(idx: &ExtIndex, kind: PopKind, target: &str, opener: &str) -> Option<bool> {
-    idx.block_exception(&pop_info(kind, target, opener))
+    idx.request_decision(&pop_info(kind, target, opener), exc)
+        .block
 }
 
 /// The redirect resource that answers a request judged blocked, with the rule that named it:
@@ -310,7 +338,7 @@ pub fn pop_exception(idx: &ExtIndex, kind: PopKind, target: &str, opener: &str) 
 /// and `$redirect` on a tie. `blocked` says something else blocks the request; without it only a
 /// `$redirect` rule can apply (it blocks by itself; `$redirect-rule` never does).
 pub fn best_redirect(
-    idx: &ExtIndex,
+    idx: ExtLayers<'_>,
     d: &RequestDecision,
     blocked: bool,
 ) -> Option<(String, RuleId)> {
@@ -318,17 +346,21 @@ pub fn best_redirect(
         Some(ext_rules::Action::Redirect { priority, .. }) => *priority,
         _ => 0,
     };
+    // A tie goes to the own layer, as inside the index.
+    let own = ExtLayers::is_own;
     let rule_redirect = if blocked {
         d.redirect_rule.as_ref()
     } else {
         None
     };
     match (&d.redirect, rule_redirect) {
-        (Some(a), Some(b)) => Some(if prio(b.1) > prio(a.1) {
-            b.clone()
-        } else {
-            a.clone()
-        }),
+        (Some(a), Some(b)) => Some(
+            if prio(b.1) > prio(a.1) || (prio(b.1) == prio(a.1) && own(b.1) && !own(a.1)) {
+                b.clone()
+            } else {
+                a.clone()
+            },
+        ),
         (Some(a), None) => Some(a.clone()),
         (None, Some(b)) => Some(b.clone()),
         (None, None) => None,
@@ -345,7 +377,7 @@ const MAX_SKIPS: usize = 8;
 /// destination that is not a valid absolute `http(s)` URL yields no skip at all (the page loads
 /// as it would without the rule), so no sequence of rules can loop.
 pub fn skip_target(
-    idx: &ExtIndex,
+    idx: ExtLayers<'_>,
     url: &str,
     method: &str,
     blocked: bool,
@@ -376,7 +408,7 @@ pub fn skip_target(
 
 /// `$cname` verdict for `url` whose host resolves to `cname` (see [`ExtIndex::cname_decision`]).
 pub fn cname_decision(
-    idx: &ExtIndex,
+    idx: ExtLayers<'_>,
     url: &str,
     method: &str,
     source: &str,
@@ -396,35 +428,37 @@ pub fn cname_decision(
 
 /// What the connect-time `$ipaddress` check needs, owned so it can outlive the request borrow.
 pub struct IpCheck {
-    pub generation: Arc<filter_engine::Generation>,
+    pub gens: ExtGens,
     pub url: String,
     pub method: String,
     pub source: String,
     pub rtype: RequestType,
-    /// The network engine's `@@` exception matched the request: ext blocks are suppressed.
-    pub exception: bool,
+    /// The network engine's `@@` exception matched the request (and whose): ext blocks it
+    /// outranks are suppressed.
+    pub exception: Excepted,
 }
 
 impl IpCheck {
     /// Arm a check when a live `$ipaddress` rule can apply to this request at all; `None` (and
     /// nothing allocated) otherwise.
     pub fn arm(
-        generation: &Arc<filter_engine::Generation>,
+        gens: &ExtGens,
         url: &str,
         method: &str,
         source: &str,
         rtype: RequestType,
-        exception: bool,
+        exception: Excepted,
     ) -> Option<Self> {
-        let idx = generation
-            .aux::<ExtIndex>()
-            .filter(|i| i.has_ip_rules() || i.has_network_rules())?;
+        let idx = gens.layers();
+        if !(idx.has_ip_rules() || idx.has_network_rules()) {
+            return None;
+        }
         let u = rule_url(url);
         let mut info = RequestInfo::new(&u, method, resource_type(rtype));
         info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
         // `$network` rules judge the endpoint alone: any request can meet one.
         (idx.has_network_rules() || idx.ip_candidate(&info)).then(|| Self {
-            generation: generation.clone(),
+            gens: gens.clone(),
             url: url.to_string(),
             method: method.to_string(),
             source: source.to_string(),
@@ -436,7 +470,7 @@ impl IpCheck {
     /// The rule that blocks the request when it connects to `addr`: a `$network` block, unless a
     /// `$network` exception covers the endpoint (no filtering at all), then `$ipaddress`.
     pub fn verdict(&self, addr: std::net::SocketAddr) -> Option<RuleId> {
-        let idx = self.generation.aux::<ExtIndex>()?;
+        let idx = self.gens.layers();
         if idx.has_network_rules() {
             match idx.network_decision(addr.ip(), addr.port()) {
                 ext_rules::NetworkVerdict::Block(id) => return Some(id),
@@ -452,18 +486,18 @@ impl IpCheck {
         let mut info = RequestInfo::new(&u, &self.method, resource_type(self.rtype));
         info.source_url = (self.rtype != RequestType::Document && !self.source.is_empty())
             .then_some(&*self.source);
-        let id = idx.ip_decision(&info, ip)?;
-        if self.exception && idx.rule(id).is_some_and(|r| !r.important) {
-            return None;
-        }
-        Some(id)
+        idx.ip_decision(&info, ip, self.exception)
     }
 }
 
 /// Re-admit parameters the engine's `$removeparam` dropped but an ext `@@$removeparam`
-/// exception exempts. Returns `rewritten` untouched when no exception matches.
+/// exception exempts. Returns `rewritten` untouched when no exception matches. `own_engine`: the
+/// rewrite is the profile's own engine's, which only an own exception can undo; the lists'
+/// engine's rewrite is undone by an exception of either layer.
+#[allow(clippy::too_many_arguments)]
 pub fn exempt_engine_rewrite(
-    idx: &ExtIndex,
+    idx: ExtLayers<'_>,
+    own_engine: bool,
     original: &str,
     rewritten: String,
     method: &str,
@@ -475,7 +509,7 @@ pub fn exempt_engine_rewrite(
     let mut info = RequestInfo::new(&orig, method, resource_type(rtype));
     info.source_url = (rtype != RequestType::Document && !source.is_empty()).then_some(source);
     info.budget = budget;
-    match idx.removeparam_exemption(&info) {
+    match idx.removeparam_exemption(&info, own_engine) {
         Some((all, names)) => ext_rules::restore_exempt(original, &rewritten, &names, all),
         None => rewritten,
     }
@@ -483,7 +517,7 @@ pub fn exempt_engine_rewrite(
 
 /// Stealth options a `$stealth` exception turns off for this request (0 without any).
 pub fn stealth_off(
-    idx: &ExtIndex,
+    idx: ExtLayers<'_>,
     url: &str,
     source: &str,
     rtype: RequestType,
@@ -813,14 +847,14 @@ mod tests {
         popup: Option<&str>,
     ) -> bool {
         request_decision(
-            i,
+            ExtLayers::one(i),
             url,
             "GET",
             src,
             ty,
             &HeaderMap::new(),
             DecisionCtx {
-                engine_exception: exc,
+                engine_exception: if exc { Excepted::Base } else { Excepted::No },
                 popup,
                 ..Default::default()
             },
@@ -838,7 +872,7 @@ mod tests {
         );
         let ask = |cookie_drops| {
             request_decision(
-                &i,
+                ExtLayers::one(&i),
                 "https://site.test/",
                 "GET",
                 "",
@@ -903,7 +937,9 @@ mod tests {
             "||ads.test^$popunder,domain=site.test",
             "@@||fine.test^$popunder,domain=site.test",
         ]);
-        let p = |t: &str, o: &str| pop_verdict(&i, PopKind::Popunder, t, o);
+        let p = |t: &str, o: &str| {
+            pop_verdict(ExtLayers::one(&i), PopKind::Popunder, t, o, Excepted::No)
+        };
         // the pattern is the opener's NEW url, `domain=` the new tab's
         assert!(p("https://site.test/c", "https://ads.test/x").is_some());
         assert!(p("https://ads.test/x", "https://site.test/c").is_none());
@@ -912,10 +948,11 @@ mod tests {
         // a pop-under check never fires pop-up rules
         let i = idx(&["||ads.test^$popup"]);
         assert!(pop_verdict(
-            &i,
+            ExtLayers::one(&i),
             PopKind::Popunder,
             "https://site.test/",
-            "https://ads.test/"
+            "https://ads.test/",
+            Excepted::No,
         )
         .is_none());
     }
@@ -923,7 +960,8 @@ mod tests {
     #[test]
     fn pop_verdict_popup_matches_late_report() {
         let i = idx(&["||pop.test^$popup,domain=opener.test"]);
-        let p = |t: &str, o: &str| pop_verdict(&i, PopKind::Popup, t, o);
+        let p =
+            |t: &str, o: &str| pop_verdict(ExtLayers::one(&i), PopKind::Popup, t, o, Excepted::No);
         assert!(p("https://pop.test/a", "https://opener.test/").is_some());
         assert!(p("https://pop.test/a", "https://elsewhere.test/").is_none());
         assert!(p("https://x.test/a", "https://opener.test/").is_none());
@@ -939,10 +977,11 @@ mod tests {
         // `$popunder` rules never fire for a pop-up
         let i = idx(&["||pop.test^$popunder"]);
         assert!(pop_verdict(
-            &i,
+            ExtLayers::one(&i),
             PopKind::Popup,
             "https://pop.test/a",
-            "https://opener.test/"
+            "https://opener.test/",
+            Excepted::No,
         )
         .is_none());
     }
@@ -1017,22 +1056,39 @@ mod enforce_tests {
         for _ in 0..3 {
             u = format!("https://r.test/s?u={}", enc(&u));
         }
-        let (t, _) = skip_target(&i, &u, "GET", false, None).unwrap();
+        let (t, _) = skip_target(ExtLayers::one(&i), &u, "GET", false, None).unwrap();
         assert_eq!(t, "https://dest.example/end", "three hops, one redirect");
         let mut deep = "https://dest.example/end".to_string();
         for _ in 0..(MAX_SKIPS + 2) {
             deep = format!("https://r.test/s?u={}", enc(&deep));
         }
-        assert!(skip_target(&i, &deep, "GET", false, None).is_none(), "cap");
-        assert!(skip_target(&i, "https://r.test/s?u=ftp%3A%2F%2Fx", "GET", false, None).is_none());
-        assert!(skip_target(&i, "https://r.test/s?u=nothing", "GET", false, None).is_none());
+        assert!(
+            skip_target(ExtLayers::one(&i), &deep, "GET", false, None).is_none(),
+            "cap"
+        );
+        assert!(skip_target(
+            ExtLayers::one(&i),
+            "https://r.test/s?u=ftp%3A%2F%2Fx",
+            "GET",
+            false,
+            None
+        )
+        .is_none());
+        assert!(skip_target(
+            ExtLayers::one(&i),
+            "https://r.test/s?u=nothing",
+            "GET",
+            false,
+            None
+        )
+        .is_none());
     }
 
     #[test]
     fn untrusted_urlskip_is_inert() {
         let i = idx(&["||r.test/s?$doc,urlskip=?u"], false);
         assert!(skip_target(
-            &i,
+            ExtLayers::one(&i),
             "https://r.test/s?u=https%3A%2F%2Fd.example%2F",
             "GET",
             false,
@@ -1052,25 +1108,29 @@ mod enforce_tests {
         );
         let decide = |exc: bool| {
             request_decision(
-                &i,
+                ExtLayers::one(&i),
                 "https://a.example/x.js",
                 "GET",
                 "",
                 RequestType::Script,
                 &HeaderMap::new(),
                 DecisionCtx {
-                    engine_exception: exc,
+                    engine_exception: if exc { Excepted::Base } else { Excepted::No },
                     ..Default::default()
                 },
             )
         };
         let d = decide(false).unwrap();
         assert_eq!(
-            best_redirect(&i, &d, true).map(|r| r.0).as_deref(),
+            best_redirect(ExtLayers::one(&i), &d, true)
+                .map(|r| r.0)
+                .as_deref(),
             Some("nooptext")
         );
         assert_eq!(
-            best_redirect(&i, &d, false).map(|r| r.0).as_deref(),
+            best_redirect(ExtLayers::one(&i), &d, false)
+                .map(|r| r.0)
+                .as_deref(),
             Some("noopjs")
         );
         // An engine `@@` exception covers a `$redirect` rule like any ext block.
@@ -1090,16 +1150,73 @@ mod enforce_tests {
             Default::default(),
             Default::default(),
         );
-        let g = eng.generation();
+        let g = ExtGens::new(eng.generation(), None, false);
         let arm = |u: &str, exc| IpCheck::arm(&g, u, "GET", "", RequestType::Script, exc);
-        assert!(arm("https://b.example/y", false).is_none());
-        let c = arm("https://a.example/x", false).unwrap();
+        assert!(arm("https://b.example/y", Excepted::No).is_none());
+        let c = arm("https://a.example/x", Excepted::No).unwrap();
         let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
         assert!(c.verdict(at("10.0.0.1:443")).is_some());
         assert!(c.verdict(at("[::ffff:10.0.0.1]:443")).is_some());
         assert!(c.verdict(at("10.0.0.2:443")).is_none());
-        let c = arm("https://a.example/x", true).unwrap();
+        let c = arm("https://a.example/x", Excepted::Base).unwrap();
         assert!(c.verdict(at("10.0.0.1:443")).is_none(), "engine exception");
+    }
+
+    /// The network engines' exception by layer: the own engine's outranks the lists' `$ipaddress`
+    /// rule (even `$important`) and not its own `$important` one; the lists' never touches an
+    /// own rule.
+    #[test]
+    fn an_own_engine_exception_reaches_the_ip_check_by_layer() {
+        let gens = |base_rule: &str, own_rule: &str| {
+            let eng = filter_engine::SharedEngine::new();
+            eng.install_set_with(
+                Arc::new(Vec::new()),
+                filter_engine::build_engine(&[], &[]),
+                Some(Arc::new(idx(&[base_rule], false))),
+                Arc::new(Vec::new()),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            );
+            let ov = filter_engine::overlay_from_rules(&format!("{own_rule}\n"))
+                .unwrap()
+                .unwrap();
+            index_overlay(&ov);
+            ExtGens::new(eng.generation(), Some(ov.generation()), true)
+        };
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let hit = |g: &ExtGens, exc| {
+            IpCheck::arm(
+                g,
+                "https://a.example/x",
+                "GET",
+                "",
+                RequestType::Script,
+                exc,
+            )
+            .and_then(|c| c.verdict(at("10.0.0.1:443")))
+        };
+        let (list, own) = (
+            "||a.example/x^$ipaddress=10.0.0.1,important",
+            "||a.example/x^$ipaddress=10.0.0.1",
+        );
+        // List rule only matters: own rule is for another path.
+        let g = gens(list, "||other.example/y^$ipaddress=10.0.0.9");
+        assert!(hit(&g, Excepted::No).is_some());
+        assert!(hit(&g, Excepted::Base).is_some(), "important list rule");
+        assert!(
+            hit(&g, Excepted::Own).is_none(),
+            "own exception outranks it"
+        );
+        // An own rule survives the lists' exception, and the own one when it is `$important`.
+        let g = gens("||b.example/z^$ipaddress=10.0.0.9", own);
+        assert!(hit(&g, Excepted::Base).is_some());
+        assert!(hit(&g, Excepted::Own).is_none());
+        let g = gens(
+            "||b.example/z^$ipaddress=10.0.0.9",
+            &format!("{own},important"),
+        );
+        assert!(hit(&g, Excepted::Own).is_some());
     }
 }
 
@@ -1130,7 +1247,7 @@ mod cname_wiring_tests {
         ]);
         let d = |cn: &str| {
             cname_decision(
-                &i,
+                ExtLayers::one(&i),
                 "https://metrics.site.example/p.js",
                 "GET",
                 "https://site.example/",
@@ -1148,7 +1265,7 @@ mod cname_wiring_tests {
         let none = idx(&["||x.example^"]);
         assert_eq!(
             cname_decision(
-                &none,
+                ExtLayers::one(&none),
                 "https://a.example/",
                 "GET",
                 "",
@@ -1184,54 +1301,84 @@ pub async fn warm_genericblock(
 
 #[cfg(test)]
 mod overlay_index_tests {
-    use super::index_overlay_extended;
+    use super::{index_overlay, ExtGens};
     use ext_rules::ExtIndex;
 
-    fn index_of(rules: &str) -> bool {
+    fn overlay(rules: &str) -> std::sync::Arc<filter_engine::SharedEngine> {
         let ov = filter_engine::overlay_from_rules(rules).unwrap().unwrap();
-        index_overlay_extended(&ov);
-        ov.generation().aux::<ExtIndex>().is_some()
+        index_overlay(&ov);
+        ov
     }
 
-    /// The overlay gets an index for a `$genericblock` exception, and only for one: a rule that
-    /// merely has the word in its host or its `$domain=` does not make one.
+    fn index_of(rules: &str) -> bool {
+        overlay(rules).generation().aux::<ExtIndex>().is_some()
+    }
+
+    /// Whether the own layer is part of a request's view of a profile with these own rules.
+    fn acts(rules: &str) -> bool {
+        let ov = overlay(rules);
+        let base = filter_engine::SharedEngine::new().generation();
+        ExtGens::new(base, Some(ov.generation()), false)
+            .layers()
+            .has_own()
+    }
+
+    /// Every extended rule of the own text gets an index (not just `$genericblock` and header
+    /// policies), and plain rules, or rules that merely have a word in their host, get none.
     #[test]
     fn the_overlay_index_is_made_by_the_option_not_the_word() {
-        assert!(index_of("@@||site.test^$genericblock"));
-        assert!(index_of("@@||site.test^$genericblock,domain=a.test"));
-        assert!(!index_of("@@||genericblock.test^$denyallow=cdn.test"));
-        assert!(!index_of(
-            "||x.test^$denyallow=cdn.test,domain=genericblock.test"
-        ));
-        // Not an exception, or not the option.
-        assert!(!index_of("||site.test^$denyallow=a.test"));
-    }
-
-    /// Header policies (and exceptions of them) of a profile's own rules get an index too;
-    /// other extended rules stay out of it.
-    #[test]
-    fn the_overlay_index_carries_header_policies_only() {
         for r in [
+            "@@||site.test^$genericblock",
             "||site.test^$csp=script-src 'none'",
-            "@@||site.test^$csp",
-            "||site.test^$inline-script",
-            "||site.test^$referrerpolicy=origin",
-            "@@||site.test^$urlblock",
+            "||site.test^$replace=/a/b/",
+            "||site.test^$removeheader=x",
+            "||site.test^$requestheader=x-a",
+            "||site.test^$denyallow=a.test",
+            "1.2.3.4$network",
+            "##^script:has-text(x)",
         ] {
             assert!(index_of(r), "{r}");
         }
-        for r in ["||site.test^$replace=/a/b/", "||site.test^$removeheader=x"] {
-            assert!(!index_of(r), "{r}");
+        assert!(!index_of("||genericblock.test^"));
+        assert!(!index_of("||site.test^$script"));
+    }
+
+    /// The own layer joins a request's view only when its rules can act on requests: a profile
+    /// whose own rules only rewrite responses keeps the single-index path.
+    #[test]
+    fn only_request_side_own_rules_join_the_view() {
+        for r in [
+            "||site.test^$denyallow=a.test",
+            "||site.test^$removeparam=x",
+            "||site.test^$requestheader=x-a",
+            "1.2.3.4$network",
+            "@@||site.test^$genericblock",
+            "||site.test^$cname",
+            "||site.test^$badfilter",
+        ] {
+            let ov = overlay(&format!("{r}\n"));
+            if ov.generation().aux::<ExtIndex>().is_some() {
+                assert!(acts(r), "{r}");
+            }
+        }
+        for r in [
+            "||site.test^$replace=/a/b/",
+            "##^script:has-text(x)",
+            "||site.test^$removeheader=etag",
+            "||site.test^$referrerpolicy=origin",
+        ] {
+            assert!(index_of(r), "{r}");
+            assert!(!acts(r), "{r}");
         }
         let ov = filter_engine::overlay_from_rules(
             "||s.test^$csp=img-src 'none'\n||s.test^$replace=/a/b/\n",
         )
         .unwrap()
         .unwrap();
-        index_overlay_extended(&ov);
+        index_overlay(&ov);
         let g = ov.generation();
         let idx = g.aux::<ExtIndex>().unwrap();
-        assert_eq!(idx.len(), 1);
+        assert_eq!(idx.len(), 2);
         assert!(idx.has_header_policy_rules());
         assert!(
             idx.rule(0).unwrap().trusted,

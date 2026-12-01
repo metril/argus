@@ -159,3 +159,33 @@ async fn an_engine_rule_alone_refuses_the_tunnel_by_canonical_name() {
     failsafe(&env);
     assert!(tunnel(&env, CLOAKED).await.is_err());
 }
+
+/// The CONNECT-time CNAME check also asks the profile's own rules (its overlay engine), not just
+/// the lists': an own `||tracker.example^` refuses the tunnel for that device only.
+#[tokio::test]
+async fn a_profiles_own_engine_rule_refuses_the_tunnel_by_canonical_name() {
+    let (env, _) = env(&[]).await;
+    failsafe(&env);
+    let h = env.proxy.profiles();
+    let p = h.profile("own", "||tracker.example^\n");
+    h.device("own-dev", p, &["127.0.0.41"]);
+    h.sync().await;
+    let as_device = TestClient::trusting_with_opts(
+        &env.proxy,
+        HttpVersion::Http1,
+        &[env.origin.ca_pem().as_bytes()],
+        &e2e::ClientOpts::source("127.0.0.41"),
+    );
+    let url = env.origin.https_url(CLOAKED, "/t.js");
+    assert!(as_device
+        .request(reqwest::Method::GET, &url)
+        .send()
+        .await
+        .is_err());
+    assert!(env.origin.requests_for("/t.js").is_empty());
+    // The default profile has no such rule: its tunnel goes through.
+    assert_eq!(
+        tunnel(&env, CLOAKED).await.unwrap().text().await.unwrap(),
+        "real();"
+    );
+}

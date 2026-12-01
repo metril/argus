@@ -50,6 +50,19 @@ impl Profile {
         self.engine.generation()
     }
 
+    /// The profile's extended-rule indexes, the lists' and the enabled own overlay's, as one
+    /// snapshot (no network verdict attached: see [`crate::ext::ExtGens`]).
+    pub fn ext_gens(&self) -> crate::ext::ExtGens {
+        crate::ext::ExtGens::new(
+            self.engine.generation(),
+            self.overlay
+                .as_ref()
+                .filter(|o| o.is_enabled())
+                .map(|o| o.generation()),
+            false,
+        )
+    }
+
     /// The extended-rule index of the live generation (shares the engine's atomic swap).
     pub fn ext_index(generation: &filter_engine::Generation) -> Option<&ext_rules::ExtIndex> {
         generation.aux::<ext_rules::ExtIndex>()

@@ -202,24 +202,32 @@ fn user_exception_beats_base_popunder_block() {
 #[test]
 fn important_block_beats_exception() {
     let c = popup("https://pop.test/", "https://page.test/");
-    // a plain user exception does not beat an `$important` base block ...
+    // an own exception beats the lists' `$important` block (own rules override the lists) ...
     let (ctx, slot) = with_overlay("@@||pop.test^$popup\n", "||pop.test^$popup,important\n");
-    assert!(ctx.judge_popup(Some(&slot), &c).close);
-    // ... an `$important` exception does
+    assert!(!ctx.judge_popup(Some(&slot), &c).close);
+    // ... and so does an `$important` one
     let (ctx, slot) = with_overlay(
         "@@||pop.test^$popup,important\n",
         "||pop.test^$popup,important\n",
     );
     assert!(!ctx.judge_popup(Some(&slot), &c).close);
-    // same index
+    // inside one index a plain exception does not beat an `$important` block
     let (ctx, slot) = setup("||pop.test^$popup,important\n@@||pop.test^$popup\n");
+    assert!(ctx.judge_popup(Some(&slot), &c).close);
+    let (ctx, slot) = with_overlay("||pop.test^$popup,important\n@@||pop.test^$popup\n", "");
     assert!(ctx.judge_popup(Some(&slot), &c).close);
 }
 
 #[test]
-fn user_block_respects_base_exception() {
+fn a_list_exception_never_cancels_an_own_popup_block() {
     let c = popup("https://pop.test/", "https://page.test/");
+    // the lists' exception does not cancel the profile's own block, important or not
     let (ctx, slot) = with_overlay("||pop.test^$popup\n", "@@||pop.test^$popup\n");
+    assert!(ctx.judge_popup(Some(&slot), &c).close);
+    let (ctx, slot) = with_overlay("||pop.test^$popup\n", "@@||pop.test^$popup,important\n");
+    assert!(ctx.judge_popup(Some(&slot), &c).close);
+    // an own exception cancels the lists' block
+    let (ctx, slot) = with_overlay("@@||pop.test^$popup\n", "||pop.test^$popup\n");
     assert!(!ctx.judge_popup(Some(&slot), &c).close);
     // a network-engine exception cancels the ext block, as in the request path (the engine
     // reports an exception only next to a block it overrides)
@@ -910,7 +918,7 @@ async fn popup_rule_blocks_only_an_unclicked_popup_document() {
     let idx = ext_rules::ExtIndex::build(&ext);
     let decide = |url: &str, popup: Option<&str>| {
         proxy_core::ext::request_decision(
-            &idx,
+            ext_rules::ExtLayers::one(&idx),
             url,
             "GET",
             "",

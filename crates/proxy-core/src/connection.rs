@@ -252,10 +252,12 @@ impl ConnectionHandler {
     /// back (an enabled first-party list has not loaded yet).
     pub(crate) fn intercepts(&self, host: &str) -> bool {
         let bypass = self.shared.ctx.bypass();
-        self.shared.mitm.load().is_some()
-            && self.conn.mitm_on()
-            && !bypass.failsafe_active()
-            && bypass.mode_of(host).is_none()
+        interception_allowed(
+            self.shared.mitm.load().is_some(),
+            self.conn.mitm_on(),
+            bypass.failsafe_active(),
+            bypass.mode_of(host).is_some(),
+        )
     }
 
     /// Whether a host-level rule of the connection's profile blocks `target` (recorded as a
@@ -276,9 +278,10 @@ impl ConnectionHandler {
             return false;
         }
         let url = format!("https://{}/", target.host);
-        let verdict = profile
-            .engine
-            .check_deferred_q(&filter_engine::Query::new(&url, "", "other"));
+        let q = filter_engine::Query::new(&url, "", "other");
+        let verdict =
+            crate::filtering::apply_overlay_from(&profile, profile.engine.check_deferred_q(&q), &q)
+                .0;
         if !verdict.blocked {
             return false;
         }
@@ -321,19 +324,29 @@ impl ConnectionHandler {
             return false;
         }
         let probe = format!("https://{host}/");
-        let first = profile
-            .engine
-            .check_deferred_q(&filter_engine::Query::new(&probe, "", "other"));
+        // Both of the profile's engines judge the names: the lists' and its own rules.
+        let q0 = filter_engine::Query::new(&probe, "", "other");
+        let first = crate::filtering::apply_overlay_from(
+            &profile,
+            profile.engine.check_deferred_q(&q0),
+            &q0,
+        )
+        .0;
         if first.exception_rule.is_some() && ctx.cname_ignores_exceptions() {
             return false;
         }
         let url = format!("https://{cn}/");
-        let mut verdict = profile
-            .engine
-            .check_deferred_q(&filter_engine::Query::new(&url, "", "other"));
+        let q1 = filter_engine::Query::new(&url, "", "other");
+        let mut verdict = crate::filtering::apply_overlay_from(
+            &profile,
+            profile.engine.check_deferred_q(&q1),
+            &q1,
+        )
+        .0;
         // Extended `$cname` rules judge the tunnel's canonical name too.
-        let generation = profile.engine.generation();
-        if let Some(idx) = generation.aux::<ext_rules::ExtIndex>() {
+        let gens = profile.ext_gens();
+        let idx = gens.layers();
+        if idx.has_cname_rules() {
             let cd = crate::ext::cname_decision(
                 idx,
                 &probe,
@@ -906,6 +919,25 @@ impl ConnectionHandler {
     {
         let ct = self.ct();
         ct.set_host(&target.host);
+        let mut target = target;
+        // A `$network` exception is why this connection stays undecrypted: judge the address the
+        // name resolves to now, before a byte of the client's is read. It is dialled exactly. If
+        // the name has moved to an address no exception covers, the connection is decrypted and
+        // filtered instead (refused when there is no CA to decrypt with), never tunnelled
+        // unfiltered and never cut off after the 200.
+        let mut vetted: Option<SocketAddr> = None;
+        if target.via_network {
+            vetted = self.vet_network_bypass(&target).await?;
+            if vetted.is_none() {
+                // No exception covers the address any more: it is judged as any connection of
+                // this host is. Decrypted only when the entry rules would have decrypted it (a
+                // device without MITM, a bypassed category such as banking, and the fail-safe
+                // before the bypass lists load all keep it a plain tunnel, whose connected
+                // address is still judged).
+                target.via_network = false;
+                target.intercept_tls = self.intercepts(&target.host);
+            }
+        }
         let mitm = match (self.shared.mitm.load_full(), target.intercept_tls) {
             (Some(m), true) => {
                 ct.set_handling(crate::traffic::Handling::Decrypted);
@@ -914,7 +946,7 @@ impl ConnectionHandler {
             _ => {
                 ct.set_handling(crate::traffic::Handling::Tunnelled);
                 return self
-                    .tunnel_with(io, &target, target.via_network.then_some("network"))
+                    .tunnel_with(io, &target, target.via_network.then_some("network"), vetted)
                     .await;
             }
         };
@@ -939,12 +971,14 @@ impl ConnectionHandler {
             {
                 EvVerdict::Ev => {
                     ct.set_handling(crate::traffic::Handling::Tunnelled);
-                    return self.tunnel_with(io, &target, Some("ev")).await;
+                    return self.tunnel_with(io, &target, Some("ev"), None).await;
                 }
                 // The probe could not tell: tunnel rather than risk decrypting an EV site.
                 EvVerdict::Unknown => {
                     ct.set_handling(crate::traffic::Handling::Tunnelled);
-                    return self.tunnel_with(io, &target, Some("ev_unknown")).await;
+                    return self
+                        .tunnel_with(io, &target, Some("ev_unknown"), None)
+                        .await;
                 }
                 EvVerdict::NotEv => {}
             }
@@ -1029,13 +1063,50 @@ impl ConnectionHandler {
             })
     }
 
+    /// Where a connection a `$network` exception keeps undecrypted goes: the address its name
+    /// resolves to now, when an exception covers it (`Some`: dial exactly that); `None` when none
+    /// does (the caller then treats it like any connection of the host). A blocked endpoint is an
+    /// error.
+    async fn vet_network_bypass(&self, target: &ConnectionTarget) -> Result<Option<SocketAddr>> {
+        let ctx = &self.shared.ctx;
+        let limit = self.shared.timeouts.load().handshake;
+        let addr = match tokio::time::timeout(
+            limit,
+            ctx.policy()
+                .resolve(&target.host, target.port, ctx.resolve_all_to()),
+        )
+        .await
+        {
+            Ok(r) => r?,
+            Err(_) => return Err(Error::Timeout),
+        };
+        let hit = self
+            .network_check(&target.host, target.port, Some(addr.ip()))
+            .await;
+        match vet_outcome(hit.as_ref().map(|h| h.block)) {
+            Vetted::Dial => Ok(Some(addr)),
+            Vetted::Uncovered => Ok(None),
+            Vetted::Blocked => {
+                if let Some(hit) = &hit {
+                    self.log_network_block(&target.host, target.port, hit);
+                }
+                Err(Error::Connection(format!(
+                    "{}:{} is blocked ($network rule)",
+                    target.host, target.port
+                )))
+            }
+        }
+    }
+
     /// Opaque tunnel (no interception) to the target, with `source` (why it is a tunnel, e.g.
-    /// `ev`) recorded on its events.
+    /// `ev`) recorded on its events. `vetted`: the address a `$network` exception covers (see
+    /// [`Self::vet_network_bypass`]), dialled exactly.
     async fn tunnel_with<IO>(
         &self,
         client: IO,
         target: &ConnectionTarget,
         source: Option<&str>,
+        vetted: Option<SocketAddr>,
     ) -> Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1075,34 +1146,10 @@ impl ConnectionHandler {
         // address (DNS rebinding cannot swap it afterwards).
         let ctx = &self.shared.ctx;
         let dial = async {
-            if target.via_network {
-                // An `@@...$network` exception is why this connection stays undecrypted, and it
-                // was judged on the address resolved at the entry: judge the address dialled
-                // now, and dial exactly that one. Any other address is refused (never silently
-                // tunnelled unfiltered). No upstream proxy is in play: `$network` is not judged
-                // behind one.
-                let addr = ctx
-                    .policy()
-                    .resolve(&target.host, target.port, ctx.resolve_all_to())
-                    .await?;
-                match self
-                    .network_check(&target.host, target.port, Some(addr.ip()))
-                    .await
-                {
-                    Some(hit) if !hit.block => crate::upstream_proxy::connect_vetted(None, addr).await,
-                    Some(hit) => {
-                        self.log_network_block(&target.host, target.port, &hit);
-                        Err(Error::Connection(format!(
-                            "{}:{} is blocked ($network rule)",
-                            target.host, target.port
-                        )))
-                    }
-                    None => Err(Error::Connection(format!(
-                        "{} now resolves to {}, which no $network exception covers: refusing to tunnel it undecrypted",
-                        target.host,
-                        addr.ip()
-                    ))),
-                }
+            if let Some(addr) = vetted {
+                // Judged just before, at the entry of this connection; no upstream proxy is in
+                // play (`$network` is not judged behind one).
+                crate::upstream_proxy::connect_vetted(None, addr).await
             } else {
                 crate::upstream_proxy::dial(
                     ctx.policy(),
@@ -1156,9 +1203,8 @@ impl ConnectionHandler {
         };
         let _ = server.set_nodelay(true);
         // The name may resolve differently here than where `$network` was judged: judge the
-        // address actually connected.
-        // (A `$network`-bypassed target was judged on the dialled address above.)
-        if let Some(peer) = server.peer_addr().ok().filter(|_| !target.via_network) {
+        // address actually connected. (A vetted address is the one dialled.)
+        if let Some(peer) = server.peer_addr().ok().filter(|_| vetted.is_none()) {
             if let Some(hit) = self
                 .network_check(&target.host, target.port, Some(peer.ip()))
                 .await
@@ -1188,6 +1234,61 @@ impl ConnectionHandler {
             }
             Err(e) => Err(Error::Connection(format!("Tunnel error: {}", e))),
         }
+    }
+}
+
+/// Whether the entry rules decrypt a connection: a CA exists, the device has MITM on, the
+/// bypass fail-safe is not holding decryption back and the host is in no bypass category.
+fn interception_allowed(have_ca: bool, mitm_on: bool, failsafe: bool, bypassed: bool) -> bool {
+    have_ca && mitm_on && !failsafe && !bypassed
+}
+
+/// What the address a `$network`-bypassed connection resolves to now means for it.
+#[derive(Debug, PartialEq, Eq)]
+enum Vetted {
+    /// An exception covers it: tunnel to exactly that address.
+    Dial,
+    /// No exception covers it any more: the connection is handled as any other of its host.
+    Uncovered,
+    /// A `$network` block covers it.
+    Blocked,
+}
+
+/// `hit`: whether the `$network` rule that matched the address is a block (`None`: no rule matched).
+fn vet_outcome(hit: Option<bool>) -> Vetted {
+    match hit {
+        Some(false) => Vetted::Dial,
+        Some(true) => Vetted::Blocked,
+        None => Vetted::Uncovered,
+    }
+}
+
+#[cfg(test)]
+mod vet_tests {
+    use super::{interception_allowed, vet_outcome, Vetted};
+
+    #[test]
+    fn the_vet_judges_only_the_address() {
+        assert_eq!(vet_outcome(Some(false)), Vetted::Dial);
+        assert_eq!(vet_outcome(Some(true)), Vetted::Blocked);
+        assert_eq!(vet_outcome(None), Vetted::Uncovered);
+    }
+
+    /// An uncovered address is decrypted only where the entry rules would have decrypted it;
+    /// each reason interception is off keeps it a plain tunnel.
+    #[test]
+    fn each_reason_interception_is_off_is_kept() {
+        assert!(interception_allowed(true, true, false, false));
+        assert!(!interception_allowed(false, true, false, false), "no CA");
+        assert!(
+            !interception_allowed(true, false, false, false),
+            "device MITM off"
+        );
+        assert!(!interception_allowed(true, true, true, false), "fail-safe");
+        assert!(
+            !interception_allowed(true, true, false, true),
+            "bypassed category"
+        );
     }
 }
 

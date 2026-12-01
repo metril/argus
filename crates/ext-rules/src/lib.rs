@@ -59,8 +59,8 @@ pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};
 pub use index::CAND;
 pub use index::{
     layered_header_plan, own_rule_not_enforced, set_origin_ip_unknown, BuildOptions, CnameDecision,
-    ExtIndex, ExtStats, HeavyRegex, KindStats, NetworkVerdict, RuleIssue, RuleState, IP_BLIND_WHY,
-    NETWORK_BLIND_WHY, OWN_RULES_BLIND_WHY,
+    Excepted, ExtIndex, ExtLayers, ExtStats, HeavyRegex, KindStats, NetworkVerdict, RuleIssue,
+    RuleState, IP_BLIND_WHY, NETWORK_BLIND_WHY, OWN_RULES_BLIND_WHY,
 };
 pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 pub use parse::{

@@ -128,36 +128,17 @@ fn origin_of(scheme: &str, url_host: &str, port: u16) -> String {
 
 /// Combine the base verdict with the profile's overlay engine, if any: an overlay exception or
 /// block wins over the base verdict (so an overlay block beats a base allow and an overlay
-/// exception beats a base block).
-fn apply_overlay(
+/// exception beats a base block). Also says whether the result is the overlay engine's own
+/// verdict (a block or an exception it holds) rather than the base's.
+pub(crate) fn apply_overlay_from(
     profile: &Profile,
     base: filter_engine::MatchResult,
     q: &filter_engine::Query<'_>,
-) -> filter_engine::MatchResult {
+) -> (filter_engine::MatchResult, bool) {
     let Some(ov) = profile.overlay.as_ref().filter(|o| o.is_enabled()) else {
-        return base;
+        return (base, false);
     };
-    // Neither verdict is counted here: the caller records the final one once.
     overlay_tail(ov, base, q, ov.check_deferred_q(q))
-}
-
-/// How far a `$genericblock` exception in `g`'s own rules covers the page at `page` (`None`:
-/// not at all). One bit test of the generation's extended-rule index when there is none.
-fn generation_genericblock(
-    g: &filter_engine::Generation,
-    page: &str,
-) -> Option<filter_engine::GenericOff> {
-    g.aux::<ext_rules::ExtIndex>()
-        .and_then(|i| i.genericblock(page))
-}
-
-/// [`generation_genericblock`] for the profile's overlay (`None` without one).
-fn overlay_genericblock(profile: &Profile, page: &str) -> Option<filter_engine::GenericOff> {
-    profile
-        .overlay
-        .as_ref()
-        .filter(|o| o.is_enabled())
-        .and_then(|o| generation_genericblock(&o.generation(), page))
 }
 
 /// Does any of the profile's own indexes hold a `$genericblock` exception?
@@ -180,10 +161,13 @@ pub(crate) struct NetworkHit {
 /// Does the profile need the top page of requests: a `$genericblock` exception in any of its
 /// indexes, or a `top=` rule (uBO) in its engine's? Without either nothing is kept or looked up.
 fn profile_tracks_pages(profile: &Profile) -> bool {
+    let top = ext_rules::generation_has_top_rules;
     profile_has_genericblock(profile)
+        || profile.engine.with_generation(top)
         || profile
-            .engine
-            .with_generation(ext_rules::generation_has_top_rules)
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.is_enabled() && o.with_generation(top))
 }
 
 /// The page a request is judged by where the tab's top document matters: generic blocking rules
@@ -291,10 +275,20 @@ impl<'a> GbPage<'a> {
     /// The reach of the `$genericblock` exception of `g` or the profile's overlay on this page.
     fn level(&self, profile: &Profile) -> Option<filter_engine::GenericOff> {
         let page = self.url();
-        profile
-            .engine
-            .with_generation(|g| generation_genericblock(g, page))
-            .max(overlay_genericblock(profile, page))
+        // Borrowed from the two live generations: no reference counts touched.
+        let over = |bg: &filter_engine::Generation, og: Option<&filter_engine::Generation>| {
+            ext_rules::ExtLayers::new(
+                bg.aux::<ext_rules::ExtIndex>(),
+                og.and_then(|g| g.aux::<ext_rules::ExtIndex>()),
+            )
+            .genericblock(page)
+        };
+        profile.engine.with_generation(|bg| {
+            match profile.overlay.as_ref().filter(|o| o.is_enabled()) {
+                Some(o) => o.with_generation(|og| over(bg, Some(og))),
+                None => over(bg, None),
+            }
+        })
     }
 }
 
@@ -324,9 +318,9 @@ fn apply_overlay_on(
     base: filter_engine::MatchResult,
     q: &filter_engine::Query<'_>,
     page: &GbPage<'_>,
-) -> std::result::Result<filter_engine::MatchResult, NeedSpecific> {
+) -> std::result::Result<(filter_engine::MatchResult, bool), NeedSpecific> {
     let Some(ov) = profile.overlay.as_ref().filter(|o| o.is_enabled()) else {
-        return Ok(base);
+        return Ok((base, false));
     };
     let (o, _) = ov
         .check_gen_deferred_gb_ready_q(q, &|_| page.level(profile))
@@ -343,9 +337,9 @@ fn overlay_tail(
     base: filter_engine::MatchResult,
     q: &filter_engine::Query<'_>,
     o: filter_engine::MatchResult,
-) -> filter_engine::MatchResult {
+) -> (filter_engine::MatchResult, bool) {
     if o.blocked || o.exception_rule.is_some() {
-        return o;
+        return (o, true);
     }
     // An exception-only overlay rule is only reported by the engine next to a block it
     // overrides, so when the base blocked, ask the overlay for its exceptions explicitly.
@@ -354,17 +348,17 @@ fn overlay_tail(
             let r = ov.engine().check_network_request_subset(req, false, true);
             if !r.matched {
                 if let Some(rule) = r.exception {
-                    return filter_engine::MatchResult::allowed_by_exception(rule);
+                    return (filter_engine::MatchResult::allowed_by_exception(rule), true);
                 }
             }
         }
     }
-    base
+    (base, false)
 }
 
 /// The verdict of both of the profile's engines for a request made by `page`, with the generic
 /// blocking rules left out when a `$genericblock` exception covers it (see [`apply_overlay_on`]);
-/// the base's generation comes back for the extended-rule index. A second engine that is not
+/// the extended-rule indexes of both engines come back as an [`ext::ExtGens`] snapshot. A second engine that is not
 /// built yet is built on the blocking pool first (never on the worker), and the request is judged
 /// again, so the verdict is the same one a warm engine gives.
 async fn judge_on(
@@ -373,7 +367,7 @@ async fn judge_on(
     source: &str,
     rtype: &str,
     page: &GbPage<'_>,
-) -> (filter_engine::MatchResult, Arc<filter_engine::Generation>) {
+) -> (filter_engine::MatchResult, ext::ExtGens) {
     // Each round builds at least one engine, and a profile has two; the last one builds inline.
     // (The query holds a cell that is not `Sync`, so it lives inside a round, never across the
     // await.)
@@ -391,22 +385,40 @@ async fn judge_on(
     let (base, g) = profile
         .engine
         .check_gen_deferred_gb_q(&q, &|_| page.level(profile));
-    let v = match apply_overlay_on(profile, base.clone(), &q, page) {
+    let (v, own) = match apply_overlay_on(profile, base.clone(), &q, page) {
         Ok(v) => v,
         Err(need) => {
             need.engine.ensure_specific(&need.generation);
-            apply_overlay_on(profile, base.clone(), &q, page).unwrap_or(base)
+            apply_overlay_on(profile, base.clone(), &q, page).unwrap_or((base, false))
         }
     };
-    (v, g)
+    (v, gens_of(profile, g, own))
+}
+
+/// The extended-rule snapshot of one judgement: the base generation it was made with, the
+/// profile's own overlay (when it holds something that acts on requests) and whether the verdict
+/// is the overlay engine's. Nothing is looked up for a profile without an overlay.
+fn gens_of(
+    profile: &Profile,
+    base: Arc<filter_engine::Generation>,
+    own_verdict: bool,
+) -> ext::ExtGens {
+    ext::ExtGens::new(
+        base,
+        profile
+            .overlay
+            .as_ref()
+            .filter(|o| o.is_enabled())
+            .map(|o| o.generation()),
+        own_verdict,
+    )
 }
 
 fn try_judge_on(
     profile: &Profile,
     q: &filter_engine::Query<'_>,
     page: &GbPage<'_>,
-) -> std::result::Result<(filter_engine::MatchResult, Arc<filter_engine::Generation>), NeedSpecific>
-{
+) -> std::result::Result<(filter_engine::MatchResult, ext::ExtGens), NeedSpecific> {
     let (base, g) = profile
         .engine
         .check_gen_deferred_gb_ready_q(q, &|_| page.level(profile))
@@ -414,7 +426,8 @@ fn try_judge_on(
             engine: profile.engine.clone(),
             generation,
         })?;
-    Ok((apply_overlay_on(profile, base, q, page)?, g))
+    let (v, own) = apply_overlay_on(profile, base, q, page)?;
+    Ok((v, gens_of(profile, g, own)))
 }
 
 /// Merge overlay cosmetic resources into the base's. The overlay wins: its `site#@#selector`
@@ -644,12 +657,7 @@ pub(crate) fn dynamic_selectors(
     classes: &[String],
     ids: &[String],
 ) -> Vec<String> {
-    if profile
-        .engine
-        .generation()
-        .aux::<ext_rules::ExtIndex>()
-        .is_some_and(|i| i.generichide(url))
-    {
+    if profile.ext_gens().layers().generichide(url) {
         return Vec::new();
     }
     let mut out = profile.engine.dynamic_hide_selectors(url, classes, ids);
@@ -989,56 +997,33 @@ impl ProxyContext {
         if chk.kind == ext::PopKind::Popunder && was.is_none() {
             return none;
         }
-        // Same precedence as the request path: the base index's rules (the overlay's too), an
-        // exception of either index or of the network engines cancels a block unless the block
-        // is `$important` and the exception is not.
+        // Same precedence as the request path: the lists' rules and the profile's own judged as
+        // two layers, with the network engines' exception (and whose it is) in front of them.
         let (url, source) = match chk.kind {
             ext::PopKind::Popup => (chk.target.as_str(), chk.opener.as_str()),
             ext::PopKind::Popunder => (chk.opener.as_str(), chk.target.as_str()),
         };
         let q = filter_engine::Query::new(url, source, RequestType::Document.as_str());
-        let engine_exception = apply_overlay(&profile, profile.engine.check_deferred_q(&q), &q)
-            .exception_rule
-            .is_some();
-        let base = profile.engine.generation();
-        let over = profile
-            .overlay
-            .as_ref()
-            .filter(|o| o.is_enabled())
-            .map(|o| o.generation());
-        let idxs: Vec<&ext_rules::ExtIndex> = std::iter::once(&base)
-            .chain(over.as_ref())
-            .filter_map(|g| g.aux::<ext_rules::ExtIndex>())
-            .collect();
-        let exception = idxs
-            .iter()
-            .filter_map(|i| ext::pop_exception(i, chk.kind, &chk.target, &chk.opener))
-            .fold(engine_exception.then_some(false), |a, e| {
-                Some(a.unwrap_or(false) || e)
-            });
-        for idx in &idxs {
-            let Some(r) = ext::pop_verdict(idx, chk.kind, &chk.target, &chk.opener)
-                .and_then(|id| idx.rule(id))
-            else {
-                continue;
-            };
-            if exception.is_some_and(|important| !r.important || important) {
-                continue;
-            }
-            // A pop-under closes only when the extension had its click guard on the opener and
-            // the opener did not navigate by the user's own hand.
-            let close = chk.kind == ext::PopKind::Popup
-                || (chk.guarded == Some(true)
-                    && matches!(
-                        chk.nav,
-                        Some(crate::ext_bridge::PopNav::Link | crate::ext_bridge::PopNav::Other)
-                    ));
-            return crate::ext_bridge::PopJudged {
-                close,
-                rule: Some((r.raw.clone(), (!r.list.is_empty()).then(|| r.list.clone()))),
-            };
+        let (v, own_engine) = apply_overlay_from(&profile, profile.engine.check_deferred_q(&q), &q);
+        let gens = gens_of(&profile, profile.engine.generation(), own_engine);
+        let idx = gens.layers();
+        let Some(r) = ext::pop_verdict(idx, chk.kind, &chk.target, &chk.opener, gens.excepted(&v))
+            .and_then(|id| idx.rule(id))
+        else {
+            return none;
+        };
+        // A pop-under closes only when the extension had its click guard on the opener and the
+        // opener did not navigate by the user's own hand.
+        let close = chk.kind == ext::PopKind::Popup
+            || (chk.guarded == Some(true)
+                && matches!(
+                    chk.nav,
+                    Some(crate::ext_bridge::PopNav::Link | crate::ext_bridge::PopNav::Other)
+                ));
+        crate::ext_bridge::PopJudged {
+            close,
+            rule: Some((r.raw.clone(), (!r.list.is_empty()).then(|| r.list.clone()))),
         }
-        none
     }
 
     /// Log a finished pop-up check: one `TAB` event for the closed tab (blocked when the extension
@@ -1136,7 +1121,7 @@ impl ProxyContext {
         source: &str,
         excepted: bool,
         headers: &HeaderMap,
-        generation: Option<&Arc<filter_engine::Generation>>,
+        gens: Option<&ext::ExtGens>,
         budget: &ext_rules::SharedBudget,
     ) -> Option<Result<Response<ProxyBody>>> {
         if excepted && self.cname.ignores_exceptions() {
@@ -1158,14 +1143,20 @@ impl ProxyContext {
             source,
             rtype,
         );
-        let (mut verdict, _) = judge_on(&profile, &replay, source, rtype.as_str(), &gb).await;
+        let (mut verdict, replayed) =
+            judge_on(&profile, &replay, source, rtype.as_str(), &gb).await;
         // Extended `$cname` rules: an `@@...$cname` exception exempts the uncloaked request (even
         // from the network engine's own block); a `$cname` block rule judges the canonical name.
-        if let Some(idx) = generation.and_then(|g| g.aux::<ext_rules::ExtIndex>()) {
+        if let Some(g) = gens {
+            let idx = g.layers();
             let cd =
                 ext::cname_decision(idx, url, method.as_str(), source, rtype, &cn, Some(budget));
-            if cd.exempt.is_some() {
-                return None;
+            if let Some(e) = cd.exempt {
+                // A list's exemption never cancels the profile's own engine's block.
+                let own_block = verdict.blocked && replayed.own_verdict();
+                if ext_rules::ExtLayers::is_own(e) || !own_block {
+                    return None;
+                }
             }
             if let (false, Some(r)) = (verdict.blocked, cd.block.and_then(|id| idx.rule(id))) {
                 verdict = filter_engine::MatchResult::blocked(r.raw.clone());
@@ -1225,7 +1216,7 @@ impl ProxyContext {
         &self,
         rctx: &RequestCtx,
         profile: &Profile,
-        idx: &ext_rules::ExtIndex,
+        idx: ext_rules::ExtLayers<'_>,
         method: &hyper::Method,
         url: &str,
         blocked: bool,
@@ -1307,12 +1298,9 @@ impl ProxyContext {
         if excepted {
             return true;
         }
-        gen_.aux::<ext_rules::ExtIndex>().is_some_and(|idx| {
-            let mut info =
-                ext_rules::RequestInfo::new(url, "GET", ext_rules::ResourceType::Document);
-            info.source_url = None;
-            idx.page_exempt(&info)
-        })
+        let gens = gens_of(&profile, gen_, false);
+        let info = ext_rules::RequestInfo::new(url, "GET", ext_rules::ResourceType::Document);
+        gens.layers().page_exempt(&info)
     }
 
     /// Replace the Stealth Mode settings; the next request uses them.
@@ -1541,13 +1529,11 @@ impl ProxyContext {
         if !profile.engine.is_enabled() || !rctx.adblock_on() {
             return (None, None);
         }
-        let generation = profile.engine.generation();
-        let Some(idx) = generation
-            .aux::<ext_rules::ExtIndex>()
-            .filter(|i| i.has_network_rules())
-        else {
+        let gens = profile.ext_gens();
+        let idx = gens.layers();
+        if !idx.has_network_rules() {
             return (None, None);
-        };
+        }
         if self.proxy.load().is_some() {
             return (None, None);
         }
@@ -1876,7 +1862,7 @@ impl ProxyContext {
             RequestType::Websocket,
         );
         let (v, generation) = judge_on(&profile, url, source_url, resource_type, &gb).await;
-        let excepted = v.exception_rule.is_some();
+        let excepted = generation.excepted(&v);
         let outcome = Some(log_outcome(self.block_response(), RequestType::Websocket));
         let blocked = profile
             .engine
@@ -1896,8 +1882,7 @@ impl ProxyContext {
         let ext_block = if blocked {
             None
         } else {
-            generation
-                .aux::<ext_rules::ExtIndex>()
+            Some(generation.layers())
                 .filter(|i| i.has_request_rules())
                 .and_then(|idx| {
                     ext::request_decision(
@@ -2056,25 +2041,16 @@ impl ProxyContext {
         rtype: RequestType,
         source: &str,
     ) -> String {
-        self.record_ext_block(
-            rctx,
-            &check.generation,
-            id,
-            method,
-            url,
-            host,
-            rtype,
-            source,
-        )
+        self.record_ext_block(rctx, &check.gens, id, method, url, host, rtype, source)
     }
 
-    /// Count and log a request an extended rule of `generation`'s index refused. Returns the
-    /// rule's text.
+    /// Count and log a request an extended rule of `gens`' indexes refused. Returns the rule's
+    /// text.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_ext_block(
         &self,
         rctx: &RequestCtx,
-        generation: &filter_engine::Generation,
+        gens: &ext::ExtGens,
         id: ext_rules::RuleId,
         method: &str,
         url: &str,
@@ -2083,9 +2059,7 @@ impl ProxyContext {
         source: &str,
     ) -> String {
         let profile = rctx.profile.load();
-        let parsed = generation
-            .aux::<ext_rules::ExtIndex>()
-            .and_then(|i| i.rule(id));
+        let parsed = gens.layers().rule(id);
         let rule = parsed.map(|r| r.raw.clone()).unwrap_or_default();
         debug!("Blocked {url} by extended rule {rule}");
         if let Some(sc) = &profile.script_control {
@@ -2388,8 +2362,8 @@ impl ProxyContext {
         // An `@@...$network` exception covers plain HTTP to its endpoint too (a TLS connection
         // was judged when it was accepted): forwarded as-is, like a `full` bypass. A transparent
         // connection was judged on its original destination. The name is resolved once, here,
-        // and the request is sent to exactly that address (`pinned`): the address judged is the
-        // address dialled, and no second lookup is made.
+        // and when an exception covers it the request is sent to exactly that address
+        // (`pinned`): the address judged is the address dialled, and no second lookup is made.
         let mut pinned: Option<IpAddr> = None;
         if !bypass_full && scheme == "http" && !rctx.transparent {
             let limit = match self.request_timeout_ms.load(Ordering::Relaxed) {
@@ -2399,10 +2373,12 @@ impl ProxyContext {
             let (hit, ip) = self
                 .network_verdict_at(rctx, &host, port, None, limit)
                 .await;
+            // Only a bypass pins the address: it was judged, so it is the one to send to. Every
+            // other plain request keeps the HTTP client's own address handling.
             if hit.is_some_and(|h| !h.block) {
                 bypass_full = true;
+                pinned = ip.filter(|_| host.parse::<IpAddr>().is_err());
             }
-            pinned = ip.filter(|_| host.parse::<IpAddr>().is_err());
         }
 
         // Filter decision. The profile guard is dropped before any `.await`.
@@ -2445,7 +2421,7 @@ impl ProxyContext {
         let mut page_off = false;
         // The engine generation this request is judged by (carries the ext-rule index); the
         // response is judged by the same one.
-        let mut generation: Option<Arc<filter_engine::Generation>> = None;
+        let mut generation: Option<ext::ExtGens> = None;
         let mut request_edits: Vec<ext_rules::HeaderEdit> = Vec::new();
         // Cookies a `$cookie` rule removes from the request (name, rule, list); only collected
         // while cookie provenance is on and the connection is bound to an extension session.
@@ -2584,10 +2560,7 @@ impl ProxyContext {
                 let gb = GbPage::of(&self.internal.pages, &dev, &profile, &url, source, rtype);
                 let (mut verdict, gen_) =
                     judge_on(&profile, &url, source, rtype.as_str(), &gb).await;
-                if gen_
-                    .aux::<ext_rules::ExtIndex>()
-                    .is_some_and(|i| i.has_top_rules())
-                {
+                if gen_.layers().has_top_rules() {
                     top_page = gb.url().to_string();
                 }
                 // A `fetch` of a URL whose `$script` rule serves a stub gets that stub too.
@@ -2602,7 +2575,8 @@ impl ProxyContext {
                 // be shown to be one (see `is_top_level_navigation`).
                 let skip_nav = is_nav_get && is_top_level_navigation(&headers);
                 if verdict.blocked {
-                    if let Some(idx) = gen_.aux::<ext_rules::ExtIndex>() {
+                    {
+                        let idx = gen_.layers();
                         let src = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
                         // A top-level navigation a `$urlskip` rule matches goes straight to its
                         // destination, blocked or not (`-blocked` rules only).
@@ -2716,9 +2690,10 @@ impl ProxyContext {
                             .is_some_and(|o| o.site_off_with(&probe))
                 };
                 let navigation = is_nav_get;
-                let ext_idx = generation
+                let ext_idx = generation.as_ref().map(|g| g.layers());
+                let engine_exc = generation
                     .as_ref()
-                    .and_then(|g| g.aux::<ext_rules::ExtIndex>());
+                    .map_or(ext_rules::Excepted::No, |g| g.excepted(&verdict));
                 if let Some(mut new_url) = verdict.rewritten_url {
                     // `@@$removeparam` exceptions (the engine cannot parse them) restore the
                     // parameters they exempt.
@@ -2726,6 +2701,7 @@ impl ProxyContext {
                         let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
                         new_url = ext::exempt_engine_rewrite(
                             idx,
+                            generation.as_ref().is_some_and(|g| g.own_verdict()),
                             &url,
                             new_url,
                             method.as_str(),
@@ -2766,7 +2742,7 @@ impl ProxyContext {
                         rtype,
                         &headers,
                         ext::DecisionCtx {
-                            engine_exception: verdict.exception_rule.is_some(),
+                            engine_exception: engine_exc,
                             popup: popup_opener.as_deref(),
                             cookie_drops: rctx.ext.is_some()
                                 && self.cookie_provenance.load(Ordering::Relaxed),
@@ -2936,7 +2912,7 @@ impl ProxyContext {
                         method.as_str(),
                         source_url_hinted(&headers, &url, rtype, page_hint.as_deref()),
                         rtype,
-                        verdict.exception_rule.is_some(),
+                        engine_exc,
                     )
                     // Behind an upstream proxy the connected address is the proxy's: the connect
                     // gate itself skips such connections (`UpstreamRequest::ip_gate`).
@@ -3083,8 +3059,9 @@ impl ProxyContext {
                         .is_some_and(|o| o.site_off_with(&probe))
                 {
                     m = 0;
-                } else if let Some(idx) = profile.generation().aux::<ext_rules::ExtIndex>() {
-                    m &= !ext::stealth_off(idx, &url, &src, rtype, Some(&ext_budget));
+                } else {
+                    let gens = profile.ext_gens();
+                    m &= !ext::stealth_off(gens.layers(), &url, &src, rtype, Some(&ext_budget));
                 }
             }
             if m & ext_rules::stealth::TRACKING_PARAMS != 0 {
@@ -3604,7 +3581,7 @@ impl ProxyContext {
                 .as_ref()
                 .and_then(|s| {
                     s.transforms_for(&ResponseInfo {
-                        generation: generation.as_ref(),
+                        generation: generation.as_ref().map(|g| &g.base),
                         overlay: overlay_gen.as_ref(),
                         method: method.as_str(),
                         source_url: src_of(
@@ -5098,7 +5075,7 @@ mod cosmetic_merge_tests {
 /// `$redirect` does for a missing resource).
 fn ext_redirect_uri(
     engine: &SharedEngine,
-    idx: &ext_rules::ExtIndex,
+    idx: ext_rules::ExtLayers<'_>,
     name: &str,
     id: ext_rules::RuleId,
 ) -> Option<String> {
@@ -5512,7 +5489,7 @@ mod genericblock_tests {
         .await;
         assert!(!v.blocked, "{v:?}");
         // Built, and not by the thread that runs the request (this test's only worker).
-        let by = g.specific_built_by().expect("built");
+        let by = g.base.specific_built_by().expect("built");
         assert_ne!(by, std::thread::current().id());
         // A specific rule on the page still blocks.
         let (v, _) = judge_on(
@@ -5533,7 +5510,7 @@ mod genericblock_tests {
         let ov = filter_engine::overlay_from_rules("@@||page.example^$genericblock")
             .unwrap()
             .unwrap();
-        crate::ext::index_overlay_extended(&ov);
+        crate::ext::index_overlay(&ov);
         let p = Profile::new(0, 0, base).with(|p| p.overlay = Some(ov.clone()));
         let pages = PageTracker::default();
         let url = "https://gen.example/ad.js";
@@ -5547,8 +5524,11 @@ mod genericblock_tests {
         );
         let (v, g) = judge_on(&p, url, "https://page.example/", "script", &gb).await;
         assert!(!v.blocked, "{v:?}");
-        assert_ne!(g.specific_built_by(), Some(std::thread::current().id()));
-        assert!(g.specific_ready());
+        assert_ne!(
+            g.base.specific_built_by(),
+            Some(std::thread::current().id())
+        );
+        assert!(g.base.specific_ready());
         // Another page is still judged by the generic rule.
         let gb = GbPage::of(
             &pages,

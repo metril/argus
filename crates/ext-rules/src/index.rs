@@ -48,6 +48,9 @@ macro_rules! cand {
     ($i:expr) => {};
 }
 
+mod layers;
+pub use layers::{Excepted, ExtLayers};
+
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
@@ -219,21 +222,53 @@ pub const IP_BLIND_WHY: &str = "ipaddress cannot be enforced while an upstream p
 /// Why `$network` rules cannot be judged while an upstream proxy carries the traffic.
 pub const NETWORK_BLIND_WHY: &str = "network cannot be enforced while an upstream proxy is configured: the remote endpoint's address is unknown to Argus (the proxy resolves and connects)";
 
-/// Why `top=`, `requestheader=` and `$network` rules written in a profile's own rules do nothing:
-/// the extended-rule index is built from the lists (and the default profile's custom rules, which
-/// join them) alone; a profile's own rules run as a small overlay engine that the index does not
-/// see, apart from its `$genericblock` exceptions.
-pub const OWN_RULES_BLIND_WHY: &str = "top=, requestheader= and $network are applied from lists and the default profile's custom rules only; a profile's own rules do not carry them yet";
+/// Why a response or page rule written in a profile's own rules does nothing: a profile's own
+/// rules are judged on the request side (blocks, redirects, `$removeparam`, `$urltransform`,
+/// request headers and cookies, `$network`, `$ipaddress`, `$cname`, `top=`, popups, switches and
+/// exceptions) and for their header policies; what rewrites a response or a page (bodies,
+/// response headers, cookies the server sets, HTML filters, injections) is applied from the lists
+/// and the default profile's custom rules only.
+pub const OWN_RULES_BLIND_WHY: &str = "this rule changes responses or pages, and a profile's own rules only apply to requests (and header policies); it is applied from lists and the default profile's custom rules only";
 
-/// `Some(why)` when `rule`, written in a profile's own rules, uses a request-context feature
-/// (`top=`, `requestheader=`, `$network`) that only the lists' index evaluates: it parses, but
-/// nothing would act on it. See [`OWN_RULES_BLIND_WHY`].
+/// `Some(why)` when `rule`, written in a profile's own rules, acts on responses or pages (apart
+/// from header policies): it parses, but nothing would act on it there. See
+/// [`OWN_RULES_BLIND_WHY`].
 pub fn own_rule_not_enforced(rule: &crate::ExtRule) -> Option<&'static str> {
     let p = parse_rule(rule).ok()?;
-    let top = p.net.as_ref().is_some_and(|n| !n.top.is_unrestricted());
-    let request_header = matches!(&p.action, Action::Header(h) if h.request)
-        || (p.exception && is_header_exception(&p) && p.stage & crate::parse::STAGE_REQ != 0);
-    (top || request_header || matches!(p.action, Action::Network(_))).then_some(OWN_RULES_BLIND_WHY)
+    // Header policies and `$genericblock` exceptions are applied from own rules in full; a
+    // `$badfilter` of one is not (the layers' `$badfilter` reaches request-side rules only).
+    if !p.badfilter && (p.is_header_policy() || p.is_genericblock_exception()) {
+        return None;
+    }
+    // (`$network` rules judge connections and have no stage.)
+    let response_only =
+        p.stage & crate::parse::STAGE_REQ == 0 && !matches!(p.action, Action::Network(_));
+    let page_scoped = p.dom.is_some();
+    // A `$cookie` rule also edits what the server sets, which is a response rewrite.
+    let cookie = matches!(p.action, Action::Cookie(_));
+    // An exception that reaches response outputs (`$content`, `$specifichide`, `$extension`,
+    // the response half of `$generichide`, `@@$document`, exceptions of `$replace` or HTML
+    // filters) cancels nothing there: the response plan reads the lists' index alone.
+    const RESPONSE_OUTPUTS: u32 = target::REPLACE
+        | target::JSONPRUNE
+        | target::XMLPRUNE
+        | target::HLS
+        | target::HTML
+        | target::SNIPPET
+        | target::SCRIPTLET
+        | target::SPECIFICHIDE
+        | target::GENERICHIDE
+        | target::USERSCRIPT
+        | target::COOKIE;
+    let exception_reaches = p.exception && p.target_mask() & RESPONSE_OUTPUTS != 0;
+    let header_policy_badfilter = p.badfilter && p.is_header_policy();
+    (response_only
+        || page_scoped
+        || cookie
+        || exception_reaches
+        || header_policy_badfilter
+        || (p.badfilter && p.is_genericblock_exception()))
+    .then_some(OWN_RULES_BLIND_WHY)
 }
 
 static ORIGIN_IP_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -631,6 +666,17 @@ pub struct ExtIndex {
     fallbacks: Vec<FbRule>,
     /// Rules with a lazily compiled regex whose compile size is over half the cache cap.
     heavy: Vec<HeavyRegex>,
+    /// Keys (see [`ParsedRule::key`]) of the `$badfilter` rules of this index. A layered view
+    /// (see [`ExtLayers`]) drops the lower layer's rules with these keys.
+    bad_keys: HashSet<String>,
+    /// Ids of the `@@$header` exceptions that stayed response-only because this index holds no
+    /// `$requestheader` block; a layered view lends them to the request stage when the other
+    /// layer does.
+    hdr_exc: Vec<u32>,
+    /// Does this index hold a (non-badfilter) `$requestheader` block?
+    req_hdr_blocks: bool,
+    /// [`Self::acts_on_requests`], worked out once when the index is built.
+    acts: bool,
 }
 
 /// A rule whose regular expression compiles to more than half of [`crate::cache_cap`]: two such
@@ -774,12 +820,17 @@ impl ExtIndex {
             ip_blind: RuleState::NotEnforced(IP_BLIND_WHY.to_string()),
             fallbacks,
             heavy,
+            bad_keys: HashSet::new(),
+            hdr_exc: Vec::new(),
+            req_hdr_blocks: false,
+            acts: false,
         };
         // A `$header` exception also has to cancel `$requestheader` blocks (uBO keeps both in one
         // realm): it joins the request stage, but only when such a block exists.
         let any_request_header = parsed.iter().any(|(_, p)| {
             !p.badfilter && !p.exception && matches!(&p.action, Action::Header(h) if h.request)
         });
+        idx.req_hdr_blocks = any_request_header;
         for (ri, p) in parsed {
             let mut p = p;
             if any_request_header && p.exception && is_header_exception(&p) {
@@ -827,8 +878,17 @@ impl ExtIndex {
             if let Action::Cookie(c) = &mut p.action {
                 c.trusted = p.trusted;
             }
+            if !any_request_header && p.exception && is_header_exception(&p) {
+                idx.hdr_exc.push(idx.rules.len() as u32);
+            }
             idx.insert(p);
         }
+        idx.bad_keys = bad;
+        idx.acts = idx.req.len > 0
+            || !idx.network.is_empty()
+            || !idx.bad_keys.is_empty()
+            || !idx.hdr_exc.is_empty()
+            || idx.present & (target::GENERICHIDE | target::GENERICBLOCK) != 0;
         idx.stats = stats;
         idx.states = states;
         idx.order_buckets();
@@ -965,9 +1025,23 @@ impl ExtIndex {
     /// endpoint", AdGuard KB) beats a block, unless the block is `$important` and no matching
     /// exception is.
     pub fn network_decision(&self, ip: IpAddr, port: u16) -> NetworkVerdict {
+        self.network_decision_with(ip, port, None)
+    }
+
+    /// [`Self::network_decision`] without the rules whose key is in `bad` (a higher layer's
+    /// `$badfilter`).
+    pub(crate) fn network_decision_with(
+        &self,
+        ip: IpAddr,
+        port: u16,
+        bad: Option<&HashSet<String>>,
+    ) -> NetworkVerdict {
         let (mut block, mut exc): (Option<u32>, Option<u32>) = (None, None);
         for &i in &self.network {
             let r = &self.rules[i as usize];
+            if bad.is_some_and(|b| b.contains(&r.key)) {
+                continue;
+            }
             let Action::Network(ep) = &r.action else {
                 continue;
             };
@@ -990,6 +1064,13 @@ impl ExtIndex {
             (Some(b), None) => NetworkVerdict::Block(b),
             (None, None) => NetworkVerdict::None,
         }
+    }
+    /// Can this index, as a profile's own layer, change what a request or a page is judged as?
+    /// Request-stage rules, `$network` rules, `$badfilter`s (which switch off the lists' rules),
+    /// `@@$header` exceptions (which also cancel the lists' `$requestheader` blocks) and the page-level `$generichide` / `$genericblock` exceptions do; rules that only act on
+    /// responses leave the request side alone.
+    pub fn acts_on_requests(&self) -> bool {
+        self.acts
     }
     /// Any `$cname` rule?
     pub fn has_cname_rules(&self) -> bool {
@@ -1031,21 +1112,7 @@ impl ExtIndex {
     /// Does a `$generichide` exception cover the page at `url` (`$domain=` judged against the
     /// page itself)? What the response plan reports in `disabled`, for callers without a response.
     pub fn generichide(&self, url: &str) -> bool {
-        if self.present & target::GENERICHIDE == 0 {
-            return false;
-        }
-        let info = RequestInfo::new(url, "GET", ResourceType::Document);
-        let own = std::cell::OnceCell::new();
-        let Some(ctx) = Ctx::new(&info, &own) else {
-            return false;
-        };
-        self.net_ids(&self.resp, &ctx).into_iter().any(|i| {
-            let r = &self.rules[i as usize];
-            r.exception
-                && r.value.is_empty()
-                && r.target_mask() & target::GENERICHIDE != 0
-                && matches!(r.action, Action::Disable { .. })
-        })
+        layers::generichide_in(layers::One(self), url)
     }
     /// Does a `$genericblock` exception cover the page at `url` (`$domain=` judged against the
     /// page itself)? Then the generic blocking rules (no permitted `$domain=`) do not apply to
@@ -1054,19 +1121,7 @@ impl ExtIndex {
     /// exception is `$important` (it outranks generic `$important` blocks too), else
     /// [`GenericOff::Normal`]. One bit test when no such exception exists.
     pub fn genericblock(&self, url: &str) -> Option<GenericOff> {
-        if self.present & target::GENERICBLOCK == 0 {
-            return None;
-        }
-        let info = RequestInfo::new(url, "GET", ResourceType::Document);
-        let own = std::cell::OnceCell::new();
-        let ctx = Ctx::new(&info, &own)?;
-        self.net_ids(&self.resp, &ctx)
-            .into_iter()
-            .filter_map(|i| {
-                let r = &self.rules[i as usize];
-                r.is_genericblock_exception().then(|| r.generic_off())
-            })
-            .max()
+        layers::genericblock_in(layers::One(self), url)
     }
     /// Does the index hold any `$genericblock` exception (a page can need the second engine)?
     pub fn has_genericblock(&self) -> bool {
@@ -1201,39 +1256,7 @@ impl ExtIndex {
         mask: u32,
         hdrs: Option<(&[(&str, &str)], &Ctx<'_>)>,
     ) -> Vec<u32> {
-        // Exceptions are few: collect them once and test each positive only against those.
-        let n_exc = ids
-            .iter()
-            .filter(|&&j| self.rules[j as usize].exception)
-            .count();
-        let mut excs: Vec<&ParsedRule> = Vec::with_capacity(n_exc);
-        excs.extend(
-            ids.iter()
-                .map(|&j| &self.rules[j as usize])
-                .filter(|e| e.exception),
-        );
-        let mut out: Vec<u32> = Vec::new();
-        for &i in ids {
-            let r = &self.rules[i as usize];
-            if r.exception || r.target_mask() & mask == 0 {
-                continue;
-            }
-            let off = excs.iter().any(|e| match (&e.exc_header, hdrs) {
-                (Some(h), Some((headers, ctx))) => {
-                    e.target_mask() & r.target_mask() != 0
-                        && h.matches_with(headers, &mut crate::re::lock(ctx.budget()))
-                        && (!r.important || e.important || document_level_for(e, r))
-                }
-                _ => cancels(e, r),
-            });
-            if !off {
-                if out.capacity() == 0 {
-                    out.reserve_exact(ids.len() - n_exc);
-                }
-                out.push(i);
-            }
-        }
-        out
+        layers::survivors(layers::One(self), ids, mask, hdrs)
     }
 
     /// Does an exception that could cancel a block match the request? `Some(important)`: one
@@ -1259,167 +1282,12 @@ impl ExtIndex {
     /// bit set; 0 when none match). Judged like any network rule: the request's URL and type, and
     /// `$domain=` against the page that issued it.
     pub fn stealth_off(&self, req: &RequestInfo<'_>) -> u32 {
-        if self.present & target::STEALTH == 0 || self.req.len == 0 {
-            return 0;
-        }
-        let own = std::cell::OnceCell::new();
-        let Some(ctx) = Ctx::new(req, &own) else {
-            return 0;
-        };
-        self.net_ids(&self.req, &ctx)
-            .into_iter()
-            .map(|i| &self.rules[i as usize])
-            .filter(|r| r.exception && r.target_mask() & target::STEALTH != 0)
-            .fold(0, |m, r| {
-                m | crate::stealth::parse_value(&r.value).unwrap_or(0)
-            })
+        layers::stealth_off_in(layers::One(self), req)
     }
 
     /// Extra network verdict for a request. Pure; allocation-free when no rule matches.
     pub fn request_decision(&self, req: &RequestInfo<'_>) -> RequestDecision {
-        let mut d = RequestDecision::default();
-        if self.req.len == 0 {
-            return d;
-        }
-        let own = std::cell::OnceCell::new();
-        let Some(ctx) = Ctx::new(req, &own) else {
-            return d;
-        };
-        let ids = self.net_ids_named(&self.req, &ctx, |f| request_cookie_names(req.headers, f));
-        if ids.is_empty() {
-            return d;
-        }
-        let live = self.survivors(
-            &ids,
-            target::BLOCK
-                | target::URLTRANSFORM
-                | target::COOKIE
-                | target::REMOVEHEADER
-                | target::REMOVEPARAM
-                | target::REDIRECT
-                | target::HEADER,
-            Some((req.headers, &ctx)),
-        );
-        let mut cur: Cow<'_, str> = Cow::Borrowed(req.url);
-        // `$removeparam` first (so `$urltransform` sees the cleaned URL); all rules in one pass.
-        let rp: Vec<(u32, &crate::RemoveParam)> = live
-            .iter()
-            .filter_map(|&id| match &self.rules[id as usize].action {
-                Action::RemoveParam(s) => Some((id, s)),
-                _ => None,
-            })
-            .collect();
-        if !rp.is_empty() {
-            let specs: Vec<&crate::RemoveParam> = rp.iter().map(|(_, s)| *s).collect();
-            if let Some(n) =
-                crate::removeparam::apply_with(&cur, &specs, &mut crate::re::lock(ctx.budget()))
-            {
-                d.cleaned_url = Some((n.clone(), rp[0].0));
-                d.rewrite_url = Some((n.clone(), rp[0].0));
-                d.matched.extend(rp.iter().map(|(i, _)| *i));
-                cur = Cow::Owned(n);
-            }
-        }
-        let mut cookies: Vec<&CookieSpec> = Vec::new();
-        let mut cookie_ids: Vec<u32> = Vec::new();
-        let n_live = live.len();
-        for id in live {
-            if req
-                .generic_block_off
-                .is_some_and(|l| self.rules[id as usize].is_generic_block(l))
-            {
-                continue;
-            }
-            match &self.rules[id as usize].action {
-                Action::Block => {
-                    d.block.get_or_insert(id);
-                }
-                // `$requestheader`: the request's own headers, judged before it is sent.
-                Action::Header(h) if h.request => {
-                    if h.matches_with(req.headers, &mut crate::re::lock(ctx.budget())) {
-                        d.block.get_or_insert(id);
-                    } else {
-                        continue;
-                    }
-                }
-                Action::Redirect {
-                    resource,
-                    rule_only,
-                    priority,
-                } => {
-                    let slot = if *rule_only {
-                        &mut d.redirect_rule
-                    } else {
-                        &mut d.redirect
-                    };
-                    // The highest priority wins, the first of equals.
-                    let better = slot.as_ref().is_none_or(|(_, cur)| {
-                        matches!(&self.rules[*cur as usize].action,
-                            Action::Redirect { priority: p, .. } if priority > p)
-                    });
-                    if better {
-                        *slot = Some((resource.clone(), id));
-                    }
-                }
-                Action::UrlTransform(spec) => {
-                    if let Some(n) = transform_url(&cur, spec) {
-                        d.rewrite_url = Some((n.clone(), id));
-                        cur = Cow::Owned(n);
-                    }
-                }
-                Action::Cookie(c) if !c.modifies() => {
-                    cookies.push(c);
-                    if req.want_cookie_drops {
-                        cookie_ids.push(id);
-                    }
-                }
-                Action::RemoveHeader {
-                    name,
-                    request: true,
-                } => {
-                    d.header_edits.push(HeaderEdit::Remove(name.clone()));
-                }
-                _ => continue,
-            }
-            if d.matched.capacity() == 0 {
-                d.matched.reserve_exact(n_live);
-            }
-            d.matched.push(id);
-        }
-        if !cookies.is_empty() {
-            let joined: Vec<&str> = req
-                .headers
-                .iter()
-                .filter(|(n, _)| n.eq_ignore_ascii_case("cookie"))
-                .map(|(_, v)| *v)
-                .collect();
-            if !joined.is_empty() {
-                let joined = joined.join("; ");
-                let filtered = filter_request_cookie_with(
-                    &joined,
-                    &cookies,
-                    &mut crate::re::lock(ctx.budget()),
-                );
-                if let Some(new) = filtered {
-                    if req.want_cookie_drops {
-                        d.cookie_drops = removed_request_cookies_with(
-                            &joined,
-                            &cookies,
-                            &mut crate::re::lock(ctx.budget()),
-                        )
-                        .into_iter()
-                        .map(|(n, i)| (n, cookie_ids[i]))
-                        .collect();
-                    }
-                    d.header_edits.push(if new.is_empty() {
-                        HeaderEdit::Remove("cookie".into())
-                    } else {
-                        HeaderEdit::SetAll("cookie".into(), vec![new])
-                    });
-                }
-            }
-        }
-        d
+        layers::request_decision_in(layers::One(self), req, Excepted::No)
     }
 
     /// Destination of a `$urlskip=` redirector URL for a navigation `req`: the extracted URL and
@@ -1427,38 +1295,13 @@ impl ExtIndex {
     /// performs the navigation redirect. `blocked` says another rule blocks the request (only
     /// `-blocked` rules then apply).
     pub fn urlskip_target(&self, req: &RequestInfo<'_>, blocked: bool) -> Option<(String, RuleId)> {
-        if self.present & target::URLSKIP == 0 {
-            return None;
-        }
-        let own = std::cell::OnceCell::new();
-        let ctx = Ctx::new(req, &own)?;
-        let ids = self.net_ids(&self.req, &ctx);
-        self.survivors(&ids, target::URLSKIP, None)
-            .into_iter()
-            .find_map(|id| match &self.rules[id as usize].action {
-                Action::UrlSkip(u) if !blocked || u.allow_blocked => {
-                    u.apply(req.url).map(|t| (t, id))
-                }
-                _ => None,
-            })
+        layers::urlskip_target_in(layers::One(self), req, blocked)
     }
 
     /// `$ipaddress=` verdict once the upstream address of `req` is known: the blocking rule, if
     /// a live rule with an address condition matches `ip` and no exception covers it.
     pub fn ip_decision(&self, req: &RequestInfo<'_>, ip: IpAddr) -> Option<RuleId> {
-        if self.ip_rules == 0 {
-            return None;
-        }
-        let own = std::cell::OnceCell::new();
-        let mut ctx = Ctx::new(req, &own)?;
-        ctx.ip = Some(ip);
-        let ids = self.net_ids(&self.req, &ctx);
-        self.survivors(&ids, target::BLOCK, None)
-            .into_iter()
-            .find(|&i| {
-                let r = &self.rules[i as usize];
-                matches!(r.action, Action::Block) && r.net.as_ref().is_some_and(|n| n.ip.is_some())
-            })
+        layers::ip_decision_in(layers::One(self), req, ip, Excepted::No)
     }
 
     /// `$cname` verdict for a request whose host CNAME-resolves to `cname_host`: the pattern is
@@ -1466,67 +1309,19 @@ impl ExtIndex {
     /// `exempt` an `@@...$cname` exception that matched (it bypasses blocking of uncloaked
     /// requests, including the network engine's own).
     pub fn cname_decision(&self, req: &RequestInfo<'_>, cname_host: &str) -> CnameDecision {
-        let mut out = CnameDecision::default();
-        if self.cname_rules == 0 {
-            return out;
-        }
-        let Some((a, b)) = host_range(req.url) else {
-            return out;
-        };
-        let url = format!("{}{}{}", &req.url[..a], cname_host, &req.url[b..]);
-        let info = RequestInfo { url: &url, ..*req };
-        let own = std::cell::OnceCell::new();
-        let Some(mut ctx) = Ctx::new(&info, &own) else {
-            return out;
-        };
-        ctx.cname = true;
-        let ids = self.net_ids(&self.req, &ctx);
-        out.exempt = ids.iter().copied().find(|&i| {
-            let r = &self.rules[i as usize];
-            r.exception && r.value.is_empty() && r.target_mask() & target::BLOCK != 0
-        });
-        out.block = self.survivors(&ids, target::BLOCK, None).into_iter().next();
-        out
+        layers::cname_decision_in(layers::One(self), req, cname_host)
     }
 
     /// What request-side `$removeparam` exceptions matching `req` exempt from the network
     /// engine's own (plain-name) removal: `(all, names)`. `None` when no exception matches.
     pub fn removeparam_exemption(&self, req: &RequestInfo<'_>) -> Option<(bool, Vec<String>)> {
-        if self.present & target::REMOVEPARAM == 0 {
-            return None;
-        }
-        let own = std::cell::OnceCell::new();
-        let ctx = Ctx::new(req, &own)?;
-        let mut out: Option<(bool, Vec<String>)> = None;
-        for id in self.net_ids(&self.req, &ctx) {
-            let r = &self.rules[id as usize];
-            if r.exception && r.target_mask() & target::REMOVEPARAM != 0 {
-                let o = out.get_or_insert((false, Vec::new()));
-                if r.value.is_empty() {
-                    o.0 = true;
-                } else {
-                    o.1.push(r.value.clone());
-                }
-            }
-        }
-        out
+        layers::removeparam_exemption_in(layers::One(self), req, 0)
     }
 
     /// Does a bare exception that switches off page-level behaviour (`@@||host^$document`,
     /// `$elemhide`, `$jsinject`) match `req`?
     pub fn page_exempt(&self, req: &RequestInfo<'_>) -> bool {
-        let mask = target::PCSS | target::JS;
-        if self.present & mask == 0 {
-            return false;
-        }
-        let own = std::cell::OnceCell::new();
-        let Some(ctx) = Ctx::new(req, &own) else {
-            return false;
-        };
-        self.net_ids(&self.req, &ctx).into_iter().any(|id| {
-            let r = &self.rules[id as usize];
-            r.exception && r.value.is_empty() && r.target_mask() & mask != 0
-        })
+        layers::page_exempt_in(layers::One(self), req)
     }
 
     /// The body transforms among `ids` (rule ids from [`ResponsePlan::matched`]), grouped like

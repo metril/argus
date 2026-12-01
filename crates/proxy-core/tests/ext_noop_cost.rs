@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use ext_rules::{ExtIndex, ResourceType};
+use ext_rules::{ExtIndex, ExtLayers, ResourceType};
 use filter_engine::pipeline::{build_set, ListInput};
 use proxy_core::ext;
 use proxy_core::request_type::RequestType;
@@ -85,7 +85,9 @@ fn ext_noop_cost() {
         Arc::new(built.origins),
     );
     let generation = engine.generation();
-    let idx: &ExtIndex = generation.aux::<ExtIndex>().expect("index");
+    let base_idx: &ExtIndex = generation.aux::<ExtIndex>().expect("index");
+    let idx = ExtLayers::one(base_idx);
+    let gens = ext::ExtGens::new(generation.clone(), None, false);
     println!(
         "INDEX request_rules={} urlskip={} redirect={} ip={} cname={}",
         idx.has_request_rules(),
@@ -103,7 +105,11 @@ fn ext_noop_cost() {
             let s = if *t == RequestType::Document { "" } else { src };
             ext::request_decision(idx, u, "GET", s, *t, &headers, ext::DecisionCtx::default())
                 .is_none()
-                && !idx.ip_candidate(&ext_rules::RequestInfo::new(u, "GET", ResourceType::Other))
+                && !base_idx.ip_candidate(&ext_rules::RequestInfo::new(
+                    u,
+                    "GET",
+                    ResourceType::Other,
+                ))
         })
         .collect();
     assert!(
@@ -158,8 +164,9 @@ fn ext_noop_cost() {
                             .is_some_and(|d| ext::best_redirect(idx, d, true).is_some()),
                     );
                 }
-                sink +=
-                    usize::from(ext::IpCheck::arm(&generation, u, "GET", s, *t, false).is_some());
+                sink += usize::from(
+                    ext::IpCheck::arm(&gens, u, "GET", s, *t, ext_rules::Excepted::No).is_some(),
+                );
             }
         }
         let b = t0.elapsed().as_nanos() as f64 / (reps * noop.len()) as f64;
@@ -168,5 +175,44 @@ fn ext_noop_cost() {
             b - a,
             noop.len()
         );
+    }
+    // The own layer: a profile whose own rules hold nothing that acts on requests keeps the
+    // single-index path (`own` is dropped), one with five request-side rules pays the two-layer
+    // path on every request.
+    let own_rules = |text: &str| {
+        let ov = filter_engine::overlay_from_rules(text).unwrap().unwrap();
+        ext::index_overlay(&ov);
+        ov.generation()
+    };
+    let resp_only = own_rules("||only.test^$replace=/a/b/\n");
+    let five = own_rules(
+        "||a1.test^$removeparam=x\n||a2.test^$removeparam=y\n||a3.test^$denyallow=z.test\n\
+         ||a4.test^$requestheader=x-a\n||a5.test^$method=get\n",
+    );
+    for (name, own) in [
+        ("response-only own rules", resp_only),
+        ("five own rules", five),
+    ] {
+        let gens = ext::ExtGens::new(generation.clone(), Some(own), false);
+        let l = gens.layers();
+        let t0 = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..reps {
+            for (u, t) in &noop {
+                let s = if *t == RequestType::Document { "" } else { src };
+                let d = ext::request_decision(
+                    l,
+                    u,
+                    "GET",
+                    s,
+                    *t,
+                    &headers,
+                    ext::DecisionCtx::default(),
+                );
+                sink += usize::from(d.is_some());
+            }
+        }
+        let c = t0.elapsed().as_nanos() as f64 / (reps * noop.len()) as f64;
+        println!("NOOP {name}: request_decision {c:.0} ns (sink {sink})");
     }
 }

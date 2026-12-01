@@ -97,6 +97,16 @@ impl TestClient {
         Self::build(proxy, version, cas, &ClientOpts::default())
     }
 
+    /// [`Self::trusting`] with a device identity (see [`ClientOpts`]).
+    pub fn trusting_with_opts(
+        proxy: &TestProxy,
+        version: HttpVersion,
+        cas: &[&[u8]],
+        opts: &ClientOpts,
+    ) -> Self {
+        Self::build(proxy, version, cas, opts)
+    }
+
     /// Client with a device identity (see [`ClientOpts`]).
     pub fn with_opts(proxy: &TestProxy, version: HttpVersion, opts: &ClientOpts) -> Self {
         Self::build(proxy, version, &[&proxy.ca_pem], opts)
