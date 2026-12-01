@@ -64,6 +64,24 @@ pub fn judge_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
         .collect()
 }
 
+/// [`judge_ext`] for a profile's own rules: the rules whose feature only the lists' index
+/// evaluates (`top=`, `requestheader=`, `$network`, see [`ext_rules::OWN_RULES_BLIND_WHY`]) are
+/// reported as not enforced instead of enforced.
+pub fn judge_own_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
+    let mut out = judge_ext(rules);
+    for (v, r) in out.iter_mut().zip(rules) {
+        if v.state == ExtState::ENFORCED {
+            if let Some(why) = ext_rules::own_rule_not_enforced(r) {
+                *v = ExtVerdict {
+                    state: ExtState::named("not_enforced"),
+                    reason: Some(why.to_string()),
+                };
+            }
+        }
+    }
+    out
+}
+
 /// Classify `text` as a list of its own that is not part of any build, under the scriptlet
 /// `policy` of the loaded library (none: every scriptlet rule counts as applied).
 pub fn classify_text(
@@ -372,7 +390,7 @@ impl ListService {
         };
         let pool = self.build_pool();
         let mut done = tokio::task::spawn_blocking(move || {
-            pool.install(|| classify_list_with(&input, None, &judge_ext, Some(&policy)))
+            pool.install(|| classify_list_with(&input, None, &judge_own_ext, Some(&policy)))
         })
         .await
         .map_err(|e| crate::Error::Other(format!("classify task failed: {e}")))?;
@@ -494,6 +512,40 @@ mod tests {
             .unwrap()
             .expect("classified")
             .0
+    }
+
+    #[tokio::test]
+    async fn a_profiles_own_request_context_rules_are_not_enforced() {
+        let (svc, _d) = service(&[]);
+        let rules = "||a.test^$script,top=x.test\n||b.test^$requestheader=x-a\n\
+            @@||b.test^$requestheader=x-a\n@@1.2.3.4$network\n1.2.3.4$network\n\
+            ||x.test^$replace=/a/b/\n";
+        let (c, _) = svc.classified_rules(rules.to_string()).await.unwrap();
+        assert_eq!(c.counts.ext_states.get("not_enforced"), Some(&5));
+        assert_eq!(c.counts.ext_enforced, 1, "{:?}", c.counts.ext_states);
+        // the same rules in the default profile's custom rules are enforced (they join the lists)
+        let verdicts = judge_ext(
+            &rules
+                .lines()
+                .map(|l| {
+                    let mut r = ExtRule::new(filter_engine::formats::ExtKind::Other, l);
+                    r.trusted = true;
+                    r.list = "L".into();
+                    r
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert!(verdicts.iter().all(|v| v.state == ExtState::ENFORCED));
+    }
+
+    #[test]
+    fn a_network_exception_from_an_untrusted_list_needs_trust() {
+        let text = "@@/.*/$network\n1.2.3.4$network\n";
+        let c = classify_text(text, ListFormat::Abp, false, false, None);
+        assert_eq!(c.counts.ext_needs_trust, 1, "{:?}", c.counts.ext_states);
+        assert_eq!(c.counts.ext_enforced, 1);
+        let c = classify_text(text, ListFormat::Abp, false, true, None);
+        assert_eq!((c.counts.ext_needs_trust, c.counts.ext_enforced), (0, 2));
     }
 
     const MIXED: &str = "! Title: mixed\n||ads.test^\n||ads.test^\n||sub.ads.test^\n\

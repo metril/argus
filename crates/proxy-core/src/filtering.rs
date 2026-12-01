@@ -170,10 +170,27 @@ fn profile_has_genericblock(profile: &Profile) -> bool {
             .is_some_and(|o| o.is_enabled() && o.with_generation(has))
 }
 
-/// The page a request's generic blocking rules are judged by (AdGuard: the tab's top frame).
+/// A matching `$network` rule: refuse the connection (`block`) or carry it through unfiltered.
+pub(crate) struct NetworkHit {
+    pub block: bool,
+    pub rule: String,
+    pub list: Option<String>,
+}
+
+/// Does the profile need the top page of requests: a `$genericblock` exception in any of its
+/// indexes, or a `top=` rule (uBO) in its engine's? Without either nothing is kept or looked up.
+fn profile_tracks_pages(profile: &Profile) -> bool {
+    profile_has_genericblock(profile)
+        || profile
+            .engine
+            .with_generation(ext_rules::generation_has_top_rules)
+}
+
+/// The page a request is judged by where the tab's top document matters: generic blocking rules
+/// (AdGuard: the tab's top frame) and `top=` rules (uBO: the tab's hostname).
 /// That is the top page a frame of the issuing page's origin was seen under, when the proxy
 /// knows it, else the issuing page itself (its `Referer`, or for a navigation its own URL).
-/// Resolved at most once, and only when a blocked request needs it.
+/// Resolved at most once, and only when a blocked request or a `top=` rule needs it.
 struct GbPage<'a> {
     source: &'a str,
     tops: Option<(&'a crate::pages::PageTracker, &'a str)>,
@@ -202,7 +219,7 @@ impl<'a> GbPage<'a> {
         rtype: RequestType,
     ) -> Self {
         Self::tracked(
-            profile_has_genericblock(profile),
+            profile_tracks_pages(profile),
             pages,
             dev,
             url,
@@ -252,8 +269,7 @@ impl<'a> GbPage<'a> {
         source: &'a str,
         rtype: RequestType,
     ) -> Self {
-        if source.is_empty() || rtype == RequestType::Document || !profile_has_genericblock(profile)
-        {
+        if source.is_empty() || rtype == RequestType::Document || !profile_tracks_pages(profile) {
             return Self::plain(source);
         }
         Self {
@@ -1132,7 +1148,7 @@ impl ProxyContext {
             .await?;
         let replay = self.cname.replay_url(url, &host, &cn)?;
         let profile = rctx.profile.load();
-        let has = profile_has_genericblock(&profile);
+        let has = profile_tracks_pages(&profile);
         let dev = has.then(|| device_key(rctx));
         let gb = GbPage::tracked(
             has,
@@ -1492,6 +1508,81 @@ impl ProxyContext {
         self.resolve_all_to
     }
 
+    /// What the profile's `$network` rules say about a connection to `host:port` (AdGuard KB
+    /// "$network"): `known` is the remote address when the caller has it (a transparent
+    /// connection's original destination, a dialled peer), else the host is resolved here
+    /// through the destination policy. `None` when no rule is live, filtering is off for the
+    /// connection, an upstream proxy carries the traffic (the endpoint is then the proxy's, so
+    /// the rules read as not enforced), or the name does not resolve.
+    pub(crate) async fn network_verdict(
+        &self,
+        rctx: &RequestCtx,
+        host: &str,
+        port: u16,
+        known: Option<IpAddr>,
+        limit: std::time::Duration,
+    ) -> Option<NetworkHit> {
+        self.network_verdict_at(rctx, host, port, known, limit)
+            .await
+            .0
+    }
+
+    /// [`Self::network_verdict`], and the address it judged (the one the host resolved to here,
+    /// for a caller that then connects to exactly that address).
+    pub(crate) async fn network_verdict_at(
+        &self,
+        rctx: &RequestCtx,
+        host: &str,
+        port: u16,
+        known: Option<IpAddr>,
+        limit: std::time::Duration,
+    ) -> (Option<NetworkHit>, Option<IpAddr>) {
+        let profile = rctx.profile.load();
+        if !profile.engine.is_enabled() || !rctx.adblock_on() {
+            return (None, None);
+        }
+        let generation = profile.engine.generation();
+        let Some(idx) = generation
+            .aux::<ext_rules::ExtIndex>()
+            .filter(|i| i.has_network_rules())
+        else {
+            return (None, None);
+        };
+        if self.proxy.load().is_some() {
+            return (None, None);
+        }
+        let ip = match known.or_else(|| host.trim_matches(['[', ']']).parse().ok()) {
+            Some(ip) => ip,
+            None => {
+                match tokio::time::timeout(
+                    limit,
+                    self.policy.resolve(host, port, self.resolve_all_to),
+                )
+                .await
+                {
+                    Ok(Ok(a)) => a.ip(),
+                    _ => return (None, None),
+                }
+            }
+        };
+        let verdict = idx.network_decision(ip, port);
+        let id = match verdict {
+            ext_rules::NetworkVerdict::None => return (None, Some(ip)),
+            ext_rules::NetworkVerdict::Block(i) | ext_rules::NetworkVerdict::Bypass(i) => i,
+        };
+        let Some(r) = idx.rule(id) else {
+            return (None, Some(ip));
+        };
+        (
+            Some(NetworkHit {
+                block: matches!(verdict, ext_rules::NetworkVerdict::Block(_)),
+                rule: r.raw.clone(),
+                list: (!r.list.is_empty()).then(|| r.list.clone()),
+            }),
+            Some(ip),
+        )
+    }
+
     /// Shared handle to the request timeout in milliseconds (for live settings updates).
     pub fn request_timeout_handle(&self) -> Arc<AtomicU64> {
         self.request_timeout_ms.clone()
@@ -1742,27 +1833,39 @@ impl ProxyContext {
         source_url: &str,
         resource_type: &str,
     ) -> bool {
-        self.judge_upgrade(rctx, url, source_url, resource_type)
-            .await
-            .blocked
+        self.judge_upgrade(
+            rctx,
+            url,
+            source_url,
+            resource_type,
+            &hyper::HeaderMap::new(),
+        )
+        .await
+        .blocked
     }
 
     /// [`Self::should_block_with`] for a request that goes on to a connection of its own (a
     /// WebSocket handshake): besides the verdict, the connect-time `$ipaddress` check to run on
     /// the address the handshake connects to (before any byte is sent), when a rule can apply.
+    ///
+    /// The extended rules that make sense for a handshake judge it too: blocks (including
+    /// `top=` and `$requestheader` ones, on the handshake's own headers). Those that edit or
+    /// replace the request (`$redirect`, `$removeparam`, `$urltransform`, `$cookie`,
+    /// `$removeheader`) are not applied to upgrades.
     pub async fn judge_upgrade(
         &self,
         rctx: &RequestCtx,
         url: &str,
         source_url: &str,
         resource_type: &str,
+        headers: &hyper::HeaderMap,
     ) -> UpgradeVerdict {
         let profile = rctx.profile.load();
         if !(profile.engine.is_enabled() && rctx.adblock_on()) {
             return UpgradeVerdict::default();
         }
         // One adblock request serves the base engine and the overlay.
-        let has = profile_has_genericblock(&profile);
+        let has = profile_tracks_pages(&profile);
         let dev = has.then(|| device_key(rctx));
         let gb = GbPage::tracked(
             has,
@@ -1789,6 +1892,51 @@ impl ProxyContext {
                 None,
             )
             .blocked;
+        // An extended block the network engine cannot hold (`top=`, `$requestheader`, ...).
+        let ext_block = if blocked {
+            None
+        } else {
+            generation
+                .aux::<ext_rules::ExtIndex>()
+                .filter(|i| i.has_request_rules())
+                .and_then(|idx| {
+                    ext::request_decision(
+                        idx,
+                        url,
+                        "GET",
+                        source_url,
+                        RequestType::Websocket,
+                        headers,
+                        ext::DecisionCtx {
+                            engine_exception: excepted,
+                            top: Some(gb.url()).filter(|_| idx.has_top_rules()),
+                            generic_block_off: gb.level(&profile),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .and_then(|d| d.block)
+        };
+        if let Some(id) = ext_block {
+            let host = url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            self.record_ext_block(
+                rctx,
+                &generation,
+                id,
+                "GET",
+                url,
+                &host,
+                RequestType::Websocket,
+                source_url,
+            );
+            return UpgradeVerdict {
+                blocked: true,
+                ip_check: None,
+            };
+        }
         let ip_check = (!blocked)
             .then(|| {
                 ext::IpCheck::arm(
@@ -1908,13 +2056,38 @@ impl ProxyContext {
         rtype: RequestType,
         source: &str,
     ) -> String {
+        self.record_ext_block(
+            rctx,
+            &check.generation,
+            id,
+            method,
+            url,
+            host,
+            rtype,
+            source,
+        )
+    }
+
+    /// Count and log a request an extended rule of `generation`'s index refused. Returns the
+    /// rule's text.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_ext_block(
+        &self,
+        rctx: &RequestCtx,
+        generation: &filter_engine::Generation,
+        id: ext_rules::RuleId,
+        method: &str,
+        url: &str,
+        host: &str,
+        rtype: RequestType,
+        source: &str,
+    ) -> String {
         let profile = rctx.profile.load();
-        let parsed = check
-            .generation
+        let parsed = generation
             .aux::<ext_rules::ExtIndex>()
             .and_then(|i| i.rule(id));
         let rule = parsed.map(|r| r.raw.clone()).unwrap_or_default();
-        debug!("Blocked {url} by extended rule {rule} (connected address)");
+        debug!("Blocked {url} by extended rule {rule}");
         if let Some(sc) = &profile.script_control {
             count_page_block(sc, source);
         }
@@ -2212,6 +2385,25 @@ impl ProxyContext {
             }
             bypass_full = true;
         }
+        // An `@@...$network` exception covers plain HTTP to its endpoint too (a TLS connection
+        // was judged when it was accepted): forwarded as-is, like a `full` bypass. A transparent
+        // connection was judged on its original destination. The name is resolved once, here,
+        // and the request is sent to exactly that address (`pinned`): the address judged is the
+        // address dialled, and no second lookup is made.
+        let mut pinned: Option<IpAddr> = None;
+        if !bypass_full && scheme == "http" && !rctx.transparent {
+            let limit = match self.request_timeout_ms.load(Ordering::Relaxed) {
+                0 => Duration::from_millis(u64::MAX / 4),
+                ms => Duration::from_millis(ms),
+            };
+            let (hit, ip) = self
+                .network_verdict_at(rctx, &host, port, None, limit)
+                .await;
+            if hit.is_some_and(|h| !h.block) {
+                bypass_full = true;
+            }
+            pinned = ip.filter(|_| host.parse::<IpAddr>().is_err());
+        }
 
         // Filter decision. The profile guard is dropped before any `.await`.
         let rtype = classify(&method, &headers, path_and_query);
@@ -2263,6 +2455,8 @@ impl ProxyContext {
         let mut cname_probe: Option<(String, bool)> = None;
         // `$ipaddress` rules that can apply to this request, judged on the connected address.
         let mut ip_check: Option<Arc<ext::IpCheck>> = None;
+        // The tab's top page, for `top=` rules (empty: none needs it, or it is unknown).
+        let mut top_page = String::new();
         let mut defer_allowed = false;
         {
             let profile = rctx.profile.load();
@@ -2390,6 +2584,12 @@ impl ProxyContext {
                 let gb = GbPage::of(&self.internal.pages, &dev, &profile, &url, source, rtype);
                 let (mut verdict, gen_) =
                     judge_on(&profile, &url, source, rtype.as_str(), &gb).await;
+                if gen_
+                    .aux::<ext_rules::ExtIndex>()
+                    .is_some_and(|i| i.has_top_rules())
+                {
+                    top_page = gb.url().to_string();
+                }
                 // A `fetch` of a URL whose `$script` rule serves a stub gets that stub too.
                 if verdict.blocked && verdict.redirect.is_none() && rtype == RequestType::Xhr {
                     let (sv, _) =
@@ -2431,6 +2631,7 @@ impl ProxyContext {
                                 &headers,
                                 ext::DecisionCtx {
                                     budget: Some(&ext_budget),
+                                    top: Some(top_page.as_str()).filter(|t| !t.is_empty()),
                                     ..Default::default()
                                 },
                             ) {
@@ -2570,6 +2771,7 @@ impl ProxyContext {
                             cookie_drops: rctx.ext.is_some()
                                 && self.cookie_provenance.load(Ordering::Relaxed),
                             budget: Some(&ext_budget),
+                            top: Some(top_page.as_str()).filter(|t| !t.is_empty()),
                             generic_block_off: if idx.has_request_rules() {
                                 GbPage::lookup(&self.internal.pages, &dev, &profile, source, rtype)
                                     .level(&profile)
@@ -2956,7 +3158,11 @@ impl ProxyContext {
         // original authority in `Host`.
         let mut dial_url = url.clone();
         let mut host_override = None;
-        if let (Some(over), Ok(_)) = (self.resolve_all_to, host.parse::<IpAddr>()) {
+        let aim = self
+            .resolve_all_to
+            .filter(|_| host.parse::<IpAddr>().is_ok())
+            .or(pinned);
+        if let Some(over) = aim {
             if let Ok(mut u) = url::Url::parse(&url) {
                 if u.set_ip_host(over).is_ok() {
                     dial_url = u.to_string();
@@ -2968,7 +3174,7 @@ impl ProxyContext {
             let mut rb = client.request(method.clone(), &dial_url);
             if let Some(c) = &ip_check {
                 let c = c.clone();
-                rb = rb.ip_gate(move |ip| c.verdict(ip));
+                rb = rb.endpoint_gate(move |a| c.verdict(a));
             }
             if let Some(s) = rctx.upstream_scope() {
                 rb = rb.scope(s);
@@ -3411,6 +3617,7 @@ impl ProxyContext {
                         url: &url,
                         request_type: rtype,
                         status,
+                        top_url: &top_page,
                         request_headers: &headers,
                         response_headers: &resp_headers,
                     })
@@ -5247,7 +5454,7 @@ mod generichide_tests {
 
 #[cfg(test)]
 mod genericblock_tests {
-    use super::{judge_on, GbPage};
+    use super::{judge_on, profile_has_genericblock, profile_tracks_pages, GbPage};
     use crate::pages::PageTracker;
     use crate::request_ctx::Profile;
     use crate::request_type::RequestType;
@@ -5455,6 +5662,102 @@ mod genericblock_tests {
             RequestType::Subdocument,
         );
         assert_eq!(level(), None);
+    }
+
+    const TOP_RULE: &str = "||t.example^$script,top=top.test\n";
+
+    /// `top=` (uBO) resolves the tab's top page the way `$genericblock` does: through nested
+    /// frames, and a frame navigation that names no page drops the earlier claim.
+    #[test]
+    fn top_rules_resolve_the_top_page_through_frames() {
+        let p = Profile::new(0, 0, engine(TOP_RULE));
+        assert!(profile_tracks_pages(&p));
+        assert!(!profile_has_genericblock(&p), "no exception: only `top=`");
+        let pages = PageTracker::default();
+        let top_of = |url: &'static str, source: &'static str, t: RequestType| {
+            let gb = GbPage::of(&pages, "d", &p, url, source, t);
+            gb.url().to_string()
+        };
+        // A navigation is its own page.
+        assert_eq!(
+            top_of(
+                "https://top.test/",
+                "https://top.test/",
+                RequestType::Document
+            ),
+            "https://top.test/"
+        );
+        // frame a under the top page, frame b under a, a script inside b
+        top_of(
+            "https://a.test/f",
+            "https://top.test/",
+            RequestType::Subdocument,
+        );
+        top_of(
+            "https://b.test/f",
+            "https://a.test/f",
+            RequestType::Subdocument,
+        );
+        assert_eq!(
+            top_of(
+                "https://t.example/x.js",
+                "https://b.test/f",
+                RequestType::Script
+            ),
+            "https://top.test/"
+        );
+        // the frame's own navigation is judged by the top page too
+        assert_eq!(
+            top_of(
+                "https://c.test/f",
+                "https://b.test/f",
+                RequestType::Subdocument
+            ),
+            "https://top.test/"
+        );
+        // a page the proxy never saw framed is its own top page (the `Referer`)
+        assert_eq!(
+            top_of(
+                "https://t.example/x.js",
+                "https://z.test/",
+                RequestType::Script
+            ),
+            "https://z.test/"
+        );
+        // a Referer-less navigation of b drops the claim
+        top_of("https://b.test/f", "", RequestType::Subdocument);
+        assert_eq!(
+            top_of(
+                "https://t.example/x.js",
+                "https://b.test/f",
+                RequestType::Script
+            ),
+            "https://b.test/f"
+        );
+    }
+
+    #[test]
+    fn nothing_is_recorded_without_a_top_rule_or_a_genericblock_exception() {
+        for rules in [
+            "||gen.example/ad.js\n",
+            "||t.example^$script,domain=top.test\n",
+        ] {
+            let p = Profile::new(0, 0, engine(rules));
+            assert!(!profile_tracks_pages(&p), "{rules}");
+            let pages = PageTracker::default();
+            let _ = GbPage::of(
+                &pages,
+                "d",
+                &p,
+                "https://frame.test/f.html",
+                "https://top.test/",
+                RequestType::Subdocument,
+            );
+            assert!(
+                pages.top_of("d", "https://frame.test/").is_none(),
+                "{rules}"
+            );
+        }
     }
 
     #[test]

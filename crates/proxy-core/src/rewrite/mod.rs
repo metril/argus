@@ -240,6 +240,8 @@ pub struct ResponseInfo<'a> {
     pub method: &'a str,
     /// Page the request came from (`""` when unknown).
     pub source_url: &'a str,
+    /// The tab's top page (`""` when unknown or when no rule needs it), for `top=` rules.
+    pub top_url: &'a str,
     pub url: &'a str,
     pub request_type: RequestType,
     pub status: StatusCode,

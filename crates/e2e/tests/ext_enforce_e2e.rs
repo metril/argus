@@ -580,9 +580,9 @@ async fn ipaddress_is_not_judged_on_an_upstream_proxys_address() {
     let (port, tunnels) = connect_proxy().await;
     let env = TestEnv::start_tweaked(
         EntryMode::Explicit,
-        // The proxy and the origin are both on loopback: were the proxy's address judged, this
-        // rule would block every request.
-        &["/b.js$script,ipaddress=loopback"],
+        // The proxy and the origin are both on loopback: were the proxy's address judged, these
+        // rules would block every request.
+        &["/b.js$script,ipaddress=loopback", "127.0.0.1$network"],
         &|c| {
             c.proxy.upstream.proxy = common::config::UpstreamProxy {
                 enabled: true,
@@ -616,5 +616,10 @@ async fn ipaddress_is_not_judged_on_an_upstream_proxys_address() {
         matches!(idx.state_of(0), Some(ext_rules::RuleState::NotEnforced(w)) if w == ext_rules::IP_BLIND_WHY),
         "{:?}",
         idx.state_of(0)
+    );
+    assert!(
+        matches!(idx.state_of(1), Some(ext_rules::RuleState::NotEnforced(w)) if w == ext_rules::NETWORK_BLIND_WHY),
+        "{:?}",
+        idx.state_of(1)
     );
 }

@@ -87,7 +87,12 @@ pub use iplist::{IpRange, IpSet};
 /// the HTML filters `##^` / `$$` with operators, `:has()` or `parent-elements` are applied on a
 /// parsed document, so stored extended-rule states change from unsupported to enforced or
 /// not enforced.
-pub const CONVERTER_VERSION: u32 = 19;
+///
+/// 20: `top=`, `requestheader=` and AdGuard `$network` rules are enforced (stored extended-rule
+/// states change from unsupported to enforced), `$header` / `$requestheader` values of uBO lists
+/// are substring-and-glob matches instead of whole-value ones (stored rule text is unchanged, the
+/// decisions are not), and `requestheader` rules are classed with the other header rules.
+pub const CONVERTER_VERSION: u32 = 20;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

@@ -78,9 +78,10 @@ A profile's own rules support network, cosmetic and exception rules. Rules that 
 responses (`$replace`, `$urltransform`, `#%#` scripts, snippets) are not applied from a profile's
 rules; keep those in the global lists or rules. The same holds for the other rules Argus keeps in
 its extended index: `$removeheader`, `$cookie`, `$permissions`, `$jsonprune`, `$xmlprune`, `$hls`,
-`$method`, `$header`, `$denyallow`, a `$to` with a pattern, `$popup` / `$popunder`, `$urltransform`,
+`$method`, `$header`, `top=`, `requestheader=`, `$network`, `$denyallow`, a `$to` with a pattern, `$popup` / `$popunder`, `$urltransform`,
 HTML filters (`##^`, `$$`), `#%#` and snippet rules, scriptlets with no uBO equivalent, and cosmetic
-rules scoped by `$path` or a regex host. Only `$genericblock` exceptions and the header policies
+rules scoped by `$path` or a regex host. The rule viewer shows the request-context rules (`top=`,
+`requestheader=`, `$network`) as not enforced there. Only `$genericblock` exceptions and the header policies
 named under "Rules" are the exception to that.
 
 ## `$extension` exceptions: any list can switch userscripts off
