@@ -10,19 +10,17 @@ mapping uses the built-in `default` profile.
 - **Rules**: custom rules text, compiled as a small overlay checked after the lists. An overlay
   exception beats a list block; an overlay block beats a list allow. Cosmetics are merged from
   both engines: an overlay `site#@#.selector` cancels the list's hide of that selector on that
-  site, and an overlay `@@||site^$generichide` stops class/id generic hiding there, including
-  the dynamic hiding the page asks for. Limits of the underlying engine: a bare (site-less)
+  site, and an overlay `@@||site^$generichide` stops generic hiding there (the lists' too),
+  including the dynamic hiding the page asks for. Limits of the underlying engine: a bare (site-less)
   `#@#.selector` in the overlay only affects the overlay's own rules; an overlay exception does
-  not cancel a list's procedural filter (`:has-text`, `:remove()`, ...); `$generichide` cannot
-  remove the non-class/id generic selectors already in the list's static stylesheet; and
-  `$elemhide` is not supported (in lists or overlay). A `$genericblock` exception in the overlay
+  not cancel a list's procedural filter (`:has-text`, `:remove()`, ...); and `$elemhide` is
+  not supported (in lists or overlay). A `$genericblock` exception in the overlay
   does work (it and the lists' exceptions each switch off the generic blocking rules of both
   engines for that page), and so do `$csp`, `$inline-script` / `$inline-font` and
   `$referrerpolicy` rules and their exceptions: they are judged together with the lists' (an
-  exception of either cancels the policies of both, `$important` and `@@$document` / `@@$urlblock`
-  work across them, the lists' `$referrerpolicy` comes before the profile's). Every extended rule
-  that acts on a request is applied from the overlay too, as it is from a list (see "Rule limits"
-  for what is not yet).
+  own exception cancels a list's policy, a list's never cancels an own one, `@@$document` /
+  `@@$urlblock` work across them, the profile's own `$referrerpolicy` wins). Every extended rule is applied from
+  the overlay too, as it is from a list (see "Rule limits").
 - **Userscripts and script policy**: stored under the profile's storage namespace (installed
   scripts, GM values and cookies, site and source rules, temporary grants, panel settings and PIN).
   The namespace is `default` for the default profile and `p<id>` for every other profile. It is
@@ -75,27 +73,40 @@ connections at their next request.
 
 ## Rule limits
 
-A profile's own rules support network, cosmetic and exception rules, and every extended rule that
-acts on a request: `$redirect` / `$redirect-rule`, `$removeparam`, `$urltransform`, `$urlskip`,
-request `$cookie` and `$removeheader=request:`, `$method`, `$denyallow`, a `$to` with a pattern,
-`$header` / `requestheader=`, `top=`, `$network`, `$ipaddress`, `$cname`, `$popup` / `$popunder`,
-`$stealth` and `$generichide` / `$genericblock` exceptions, and `$badfilter`. They are judged
-together with the profile's lists as two layers, and the own layer overrides the lists, as the
-overlay engine does above: an own exception (`@@`) cancels a list rule that matches, even an
-`$important` one; a list's exception never cancels an own rule; inside one layer the usual rules
-hold (`$important` beats a plain exception); an own `$badfilter` switches off the list rule with
-the same text (a list's `$badfilter` never touches an own rule). Where both layers act on one
-request: any surviving block blocks (the log shows the own rule first); the `$redirect` with the
-highest `:priority` wins and an own one wins a tie; `$removeparam` removals are united; `$urltransform`
-rules run in turn, the lists' first; an own `$network` verdict (block or bypass) wins over the lists'.
-This differs from uBO and AdGuard, where user filters are one more list.
+A profile's own rules support network, cosmetic and exception rules, and every extended rule
+kind, on requests and on responses alike: `$redirect` / `$redirect-rule`, `$removeparam`,
+`$urltransform`, `$urlskip`, `$cookie` (on what the browser sends and on what the server sets),
+`$removeheader` (request and response), `$method`, `$denyallow`, a `$to` with a pattern, `$header` /
+`requestheader=`, `top=`, `$network`, `$ipaddress`, `$cname`, `$popup` / `$popunder`, `$stealth`,
+`$replace`, `$jsonprune`, `$xmlprune`, `$hls`, `$permissions`, `$csp`, `$inline-*`,
+`$referrerpolicy`, HTML filters (`##^`, `$$`), `[$url=]`, `#%#` and snippet rules, scriptlets,
+procedural cosmetics, the page-level exceptions (`$content`, `$elemhide`, `$specifichide`,
+`$generichide`, `$jsinject`, `$extension`, `$urlblock`, `$genericblock`), and `$badfilter`. They
+are judged together with the profile's lists as two layers, and the own layer overrides the
+lists, as the overlay engine does above: an own exception (`@@`) cancels a list rule that matches,
+even an `$important` one; a list's exception never cancels an own rule; inside one layer the usual
+rules hold (`$important` beats a plain exception); an own `$badfilter` switches off the list rule
+with the same text, whatever its kind (a list's `$badfilter` never touches an own rule). Where both
+layers act on one request or response:
 
-Rules that rewrite pages or responses are not applied from a profile's rules yet; keep those in
-the global lists or rules: `$replace`, `$jsonprune`, `$xmlprune`, `$hls`, `$removeheader` and
-`$permissions` on responses, `$cookie` on what the server sets, `$header` response blocks, HTML
-filters (`##^`, `$$`), `[$url=]`, `$extension`, `#%#` and snippet rules, scriptlets with no uBO
-equivalent, procedural cosmetics, and cosmetic rules scoped by `$path` or a regex host. The rule
-viewer shows them as not enforced there. The header policies named under "Rules" are the exception.
+- a block (a request block, a `$header` response block) holds if any rule survives; the log shows
+  the own rule first;
+- the `$redirect` with the highest `:priority` wins and an own one wins a tie; `$removeparam`
+  removals are united; `$urltransform` rules run in turn, the lists' first; an own `$network`
+  verdict (block or bypass) wins over the lists';
+- `$removeheader`, `$cookie` and `$permissions` are united (for one cookie, the own `maxAge` /
+  `sameSite` is written last and wins; `$permissions` values merge into one header); `$csp` is one
+  header per policy; for `$referrerpolicy` an own rule wins, else the lists';
+- body rewrites (`$replace`, `$jsonprune`, `$xmlprune`, `$hls`) run in turn over one body, the
+  lists' first; HTML filters are united (one written identically in both is applied once);
+  injections (scriptlets, `#%#`, `#$#`, procedural cosmetics) are the lists' then the own, each
+  once; `$extension` exceptions of either layer switch userscripts off.
+
+This differs from uBO and AdGuard, where user filters are one more list. The same holds for the
+cosmetic engines and the page-level exceptions: a list's `@@$elemhide`, `$specifichide`,
+`$generichide`, `$jsinject` or `@@$document` switches off the lists' hides and scriptlets, never the
+profile's; the profile's own switches off both. An own `site#@#+js(name, args)` also cancels the
+lists' scriptlet of that call (`#@#+js()` all of them).
 
 ## `$extension` exceptions: any list can switch userscripts off
 

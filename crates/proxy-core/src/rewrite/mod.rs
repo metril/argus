@@ -139,6 +139,9 @@ pub struct ResponseTransforms {
     /// `ext_rules::target` bits that URL-scoped exceptions (`$elemhide`, `$jsinject`, ...) switch
     /// off for this page; applied to the cosmetic engine's output too.
     pub disabled: u32,
+    /// The part of `disabled` the profile's own rules' exceptions gave: all that reaches the own
+    /// engine's cosmetics (a list's exception never cancels an own rule).
+    pub disabled_own: u32,
     /// Replace the response with the block response (a `$header` rule matched).
     pub block: Option<String>,
     /// JavaScript from trusted rules (`#%#`, scriptlets, snippets), run before page scripts.
@@ -152,6 +155,11 @@ pub struct ResponseTransforms {
     /// The entries of `procedural` that a rule with a host or location of its own gave (the rest
     /// are generic).
     pub procedural_site: Vec<(String, Option<String>, Option<String>)>,
+    /// How many of the last entries of `scripts`, `scriptlets` and `procedural` the profile's own
+    /// rules gave (the lists' come first).
+    pub scripts_own: usize,
+    pub scriptlets_own: usize,
+    pub procedural_own: usize,
     /// Content-dependent element removals.
     pub element_filters: Vec<ElementFilter>,
     /// Elements to delete from HTML documents (HTML filters, `##^`).
@@ -168,6 +176,10 @@ pub struct ResponseTransforms {
     /// The rule behind `referrer_policy` is untrusted: it may only tighten (the `<meta>` keeps the
     /// stricter of its own content and the rule's value).
     pub referrer_tighten: bool,
+    /// How many of the last entries of `csp` come from the profile's own rules, and whether
+    /// `referrer_policy` does: an engine-held `@@$document` of the lists cancels the others only.
+    pub csp_own: usize,
+    pub referrer_own: bool,
     /// The `Referrer-Policy` header value the rule sets, replacing the site's lines. Kept apart
     /// from `header_edits` so that cancelling the rule leaves unrelated edits alone.
     pub referrer_header: Option<HeaderValue>,
@@ -231,12 +243,9 @@ impl ResponseTransforms {
 
 /// What a [`TransformSource`] sees of the exchange.
 pub struct ResponseInfo<'a> {
-    /// The engine generation the request was decided against (carries the ext-rule index), so
-    /// the response is judged by the same build as the request.
-    pub generation: Option<&'a Arc<filter_engine::Generation>>,
-    /// The generation of the profile's own rules, whose header policies (`$csp`, `$inline-*`,
-    /// `$referrerpolicy`) meet the lists' as one set.
-    pub overlay: Option<&'a Arc<filter_engine::Generation>>,
+    /// The extended-rule builds the request was decided against (the lists' and the profile's
+    /// own), so the response is judged by the same builds as the request.
+    pub gens: Option<&'a crate::ext::ExtGens>,
     pub method: &'a str,
     /// Page the request came from (`""` when unknown).
     pub source_url: &'a str,

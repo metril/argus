@@ -62,12 +62,13 @@
 //!   the `Origin`, `requestheader=` by the handshake's headers); `$redirect`, `$removeparam`,
 //!   `$urltransform`, `$cookie` and request `$removeheader` do not apply to them.
 //! * A profile's own rules (the overlay) get an index of their own (`index_overlay`), judged
-//!   together with the lists' as two layers (`ExtGens`, `ext_rules::ExtLayers`): every request-side
-//!   kind above applies to them as it does to a list's rule. Own rules override the lists, as the
-//!   network engine's overlay does: an own exception cancels a list rule (even `$important`), a
-//!   list's exception never cancels an own rule, and an own `$badfilter` switches off the list rules
-//!   it names. Rules that rewrite responses or pages are not applied from own rules yet (the rule
-//!   viewer reports them, `ext_rules::own_rule_not_enforced`), except header policies.
+//!   together with the lists' as two layers (`ExtGens`, `ext_rules::ExtLayers`): every kind above,
+//!   and every response and page kind below, applies to them as it does to a list's rule. Own rules
+//!   override the lists, as the network engine's overlay does: an own exception cancels a list rule
+//!   (even `$important`), a list's exception never cancels an own rule, and an own `$badfilter`
+//!   switches off the list rules it names. A response is judged by the builds its request was
+//!   (`ExtGens::response_layers`); the own layer joins a side only when its index can act on it
+//!   (`ExtIndex::acts_on_requests` / `acts_on_responses`, decided once when the index is built).
 //! * `$cname`: judged on the canonical name the resolver already returned for the dial (no extra
 //!   lookup), only while CNAME uncloaking is on; `@@...$cname` exempts the request even from the
 //!   network engine's block of the uncloaked name.
@@ -156,16 +157,21 @@ pub struct DecisionCtx<'a> {
     pub top: Option<&'a str>,
 }
 
-/// The extended-rule indexes one request is judged by: the lists' generation and, when the
-/// profile's own rules hold something that acts on requests, the overlay's. Both come from the
-/// same profile snapshot, so a request never mixes two builds.
+/// The extended-rule indexes one request and its response are judged by: the lists' generation
+/// and, when the profile's own rules hold something that acts on requests or responses, the
+/// overlay's. Both come from the same profile snapshot, so a request never mixes two builds, and
+/// its response is judged by the builds its request was.
 ///
-/// Without own extended rules `own` is `None`, the view is a single index, and nothing is
-/// allocated or looked up twice.
+/// Without own extended rules (or with own rules the side being judged cannot act on) the view of
+/// that side is a single index, and nothing is allocated or looked up twice. Which sides the own
+/// index acts on is decided when it is built (`ExtIndex::acts_on_requests` / `acts_on_responses`).
 #[derive(Clone)]
 pub struct ExtGens {
     pub base: Arc<filter_engine::Generation>,
     own: Option<Arc<filter_engine::Generation>>,
+    /// The own index acts on requests / on responses.
+    own_req: bool,
+    own_resp: bool,
     /// The request's final network verdict came from the own engine (it was the one that matched).
     own_verdict: bool,
 }
@@ -176,20 +182,48 @@ impl ExtGens {
         own: Option<Arc<filter_engine::Generation>>,
         own_verdict: bool,
     ) -> Self {
-        let own = own.filter(|g| g.aux::<ExtIndex>().is_some_and(ExtIndex::acts_on_requests));
+        let flags = own
+            .as_ref()
+            .and_then(|g| g.aux::<ExtIndex>())
+            .map(|i| (i.acts_on_requests(), i.acts_on_responses()));
+        let (own_req, own_resp) = flags.unwrap_or((false, false));
         Self {
             base,
-            own,
+            own: own.filter(|_| own_req || own_resp),
+            own_req,
+            own_resp,
             own_verdict,
         }
     }
 
-    /// The lists' index and the own one, as one set.
+    fn own_index(&self) -> Option<&ExtIndex> {
+        self.own.as_ref().and_then(|g| g.aux::<ExtIndex>())
+    }
+
+    /// The lists' index and the own one, as one set, for judging a request.
     pub fn layers(&self) -> ExtLayers<'_> {
-        // `own` was checked in `new`.
         ExtLayers::pair(
             self.base.aux::<ExtIndex>(),
-            self.own.as_ref().and_then(|g| g.aux::<ExtIndex>()),
+            self.own_index().filter(|_| self.own_req),
+        )
+    }
+
+    /// The own index alone (when it acts on requests), for what only the own layer's exceptions
+    /// decide.
+    pub fn own_layers(&self) -> ExtLayers<'_> {
+        ExtLayers::pair(None, self.own_index().filter(|_| self.own_req))
+    }
+
+    /// The lists' index alone.
+    pub fn lists_layers(&self) -> ExtLayers<'_> {
+        ExtLayers::pair(self.base.aux::<ExtIndex>(), None)
+    }
+
+    /// The same for judging a response (and the page it carries).
+    pub fn response_layers(&self) -> ExtLayers<'_> {
+        ExtLayers::pair(
+            self.base.aux::<ExtIndex>(),
+            self.own_index().filter(|_| self.own_resp),
         )
     }
 
@@ -584,7 +618,8 @@ fn response_edits(edits: &[HeaderEdit], out: &mut Vec<RwEdit>) {
 /// Body transform backed by the index: keeps owned rule ids and re-derives the borrowed
 /// transforms on use. Each transform runs only when the body is within its own size cap.
 struct ExtBody {
-    generation: Arc<filter_engine::Generation>,
+    /// The builds the response was judged by (the ids are theirs).
+    gens: ExtGens,
     ids: Vec<RuleId>,
     cap: usize,
     /// The response's allowance, the one its plan and its HTML filters draw on too.
@@ -599,7 +634,7 @@ impl crate::rewrite::BodyTransform for ExtBody {
         true // the plan already matched on the response's type
     }
     fn apply(&self, body: &[u8]) -> Option<Vec<u8>> {
-        let idx = self.generation.aux::<ExtIndex>()?;
+        let idx = self.gens.response_layers();
         let mut cur: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(body);
         let mut changed = false;
         // One allowance of regex work for the whole response: its plan, every body rule and
@@ -634,26 +669,12 @@ pub struct ExtTransformSource;
 
 impl TransformSource for ExtTransformSource {
     fn transforms_for(&self, info: &ResponseInfo<'_>) -> Option<ResponseTransforms> {
-        // The profile's own rules: only their header policies are used, judged together with
-        // the lists' (see `layered_header_plan`).
-        let own = info
-            .overlay
-            .and_then(|g| g.aux::<ExtIndex>())
-            .filter(|i| i.has_header_policy_rules());
-        let lists = info
-            .generation
-            .and_then(|g| g.aux::<ExtIndex>())
-            .filter(|i| i.has_response_rules());
-        let empty;
-        let idx = match (lists, own) {
-            (Some(i), _) => i,
-            (None, Some(_)) => {
-                empty = ExtIndex::build(&[]);
-                &empty
-            }
-            (None, None) => return None,
-        };
-        let generation = info.generation?;
+        let gens = info.gens?;
+        // The lists' rules and the profile's own, judged as one set (see `ExtLayers`).
+        let idx = gens.response_layers();
+        if !idx.has_response_rules() {
+            return None;
+        }
         let url = rule_url(info.url);
         let mut req = RequestInfo::new(&url, info.method, resource_type(info.request_type));
         req.source_url = (info.request_type != RequestType::Document
@@ -676,34 +697,20 @@ impl TransformSource for ExtTransformSource {
             status: info.status.as_u16(),
             headers: &headers,
         };
-        let mut plan = if lists.is_some() {
-            idx.response_plan(&req, &resp)
-        } else {
-            ext_rules::ResponsePlan::default()
-        };
-        if let Some(own) = own {
-            // Exceptions and `$important` across both layers: the lists' header policies are
-            // judged again together with the profile's own.
-            let layers: Vec<&ExtIndex> = lists.into_iter().chain([own]).collect();
-            let joint = ext_rules::layered_header_plan(&layers, &req, &resp);
-            plan.csp = joint.csp;
-            plan.referrer_policy = joint.referrer_policy;
-            plan.referrer_tighten = joint.referrer_tighten;
-            plan.header_edits.retain(
-                |e| !matches!(e, ext_rules::HeaderEdit::SetAll(n, _) if n == "referrer-policy"),
-            );
-            plan.header_edits.extend(joint.header_edits);
-        }
+        let plan = idx.response_plan(&req, &resp);
         if plan.is_noop() && plan.disabled == 0 && plan.userscripts_off.is_empty() {
             return None;
         }
         let mut t = ResponseTransforms {
             disabled: plan.disabled,
+            disabled_own: plan.disabled_own,
             userscripts_off: plan.userscripts_off.clone(),
             block: plan.block.map(|id| {
                 idx.rule(id)
                     .map_or_else(|| "$header".to_string(), |r| r.raw.clone())
             }),
+            csp_own: plan.csp_own,
+            referrer_own: plan.referrer_own,
             ..Default::default()
         };
         // The `$referrerpolicy` header is held apart, so an `@@$document` can cancel it alone.
@@ -751,7 +758,7 @@ impl TransformSource for ExtTransformSource {
                 .filter(|&i| idx.is_body_rule(i))
                 .collect();
             t.body = Some(Arc::new(ExtBody {
-                generation: generation.clone(),
+                gens: gens.clone(),
                 ids,
                 cap: plan.body_limit(),
                 budget: budget.clone(),
@@ -789,7 +796,9 @@ impl TransformSource for ExtTransformSource {
                 });
             }
         }
-        for inj in &plan.injections {
+        let own_from = plan.injections.len() - plan.injections_own;
+        for (n, inj) in plan.injections.iter().enumerate() {
+            let own = n >= own_from;
             match inj {
                 ext_rules::Injection::ProceduralCss {
                     selector,
@@ -801,6 +810,7 @@ impl TransformSource for ExtTransformSource {
                         t.procedural_site.push(item.clone());
                     }
                     t.procedural.push(item);
+                    t.procedural_own += own as usize;
                 }
                 ext_rules::Injection::Scriptlet {
                     name,
@@ -808,10 +818,12 @@ impl TransformSource for ExtTransformSource {
                     trusted,
                 } => {
                     t.scriptlets.push((name.clone(), args.clone(), *trusted));
+                    t.scriptlets_own += own as usize;
                 }
                 other => {
                     if let Some(js) = other.script_body() {
                         t.scripts.push(js);
+                        t.scripts_own += own as usize;
                     }
                 }
             }
@@ -1323,6 +1335,15 @@ mod overlay_index_tests {
             .has_own()
     }
 
+    /// Whether the own layer is part of a response's view of a profile with these own rules.
+    fn acts_on_response(rules: &str) -> bool {
+        let ov = overlay(rules);
+        let base = filter_engine::SharedEngine::new().generation();
+        ExtGens::new(base, Some(ov.generation()), false)
+            .response_layers()
+            .has_own()
+    }
+
     /// Every extended rule of the own text gets an index (not just `$genericblock` and header
     /// policies), and plain rules, or rules that merely have a word in their host, get none.
     #[test]
@@ -1343,8 +1364,9 @@ mod overlay_index_tests {
         assert!(!index_of("||site.test^$script"));
     }
 
-    /// The own layer joins a request's view only when its rules can act on requests: a profile
-    /// whose own rules only rewrite responses keeps the single-index path.
+    /// The own layer joins a request's view only when its rules can act on requests (a response's
+    /// only when they can act on responses): a profile whose own rules only rewrite responses
+    /// keeps the single-index path for requests.
     #[test]
     fn only_request_side_own_rules_join_the_view() {
         for r in [
@@ -1369,7 +1391,21 @@ mod overlay_index_tests {
         ] {
             assert!(index_of(r), "{r}");
             assert!(!acts(r), "{r}");
+            // ... and they do join a response's view.
+            assert!(acts_on_response(r), "{r}");
         }
+        // Request-side rules leave the response view alone, except a `$badfilter` (it switches
+        // off the lists' rules of any kind).
+        for r in [
+            "||site.test^$denyallow=a.test",
+            "||site.test^$removeparam=x",
+            "||site.test^$requestheader=x-a",
+            "1.2.3.4$network",
+            "||site.test^$cname",
+        ] {
+            assert!(!acts_on_response(r), "{r}");
+        }
+        assert!(acts_on_response("||site.test^$replace=/a/b/,badfilter"));
         let ov = filter_engine::overlay_from_rules(
             "||s.test^$csp=img-src 'none'\n||s.test^$replace=/a/b/\n",
         )
@@ -1379,7 +1415,7 @@ mod overlay_index_tests {
         let g = ov.generation();
         let idx = g.aux::<ExtIndex>().unwrap();
         assert_eq!(idx.len(), 2);
-        assert!(idx.has_header_policy_rules());
+        assert!(idx.has_response_rules());
         assert!(
             idx.rule(0).unwrap().trusted,
             "the profile's text is trusted"
