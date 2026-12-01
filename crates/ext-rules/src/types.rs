@@ -247,6 +247,9 @@ pub struct ResponsePlan<'a> {
     /// the site's own. Not a [`HeaderEdit`]: the caller adapts them so that its own injected
     /// scripts survive (a `script-src 'none'` would otherwise stop them too).
     pub csp: Vec<String>,
+    /// How many of the last entries of [`Self::csp`] come from a profile's own rules (they follow
+    /// the lists'); a list's `@@$document` held by the engine cancels the others only.
+    pub csp_own: usize,
     /// `$referrerpolicy`: the one policy the response's `Referrer-Policy` becomes (also set in
     /// [`Self::header_edits`]; kept apart for `<meta name="referrer">`).
     pub referrer_policy: Option<String>,
@@ -254,6 +257,8 @@ pub struct ResponsePlan<'a> {
     /// the stricter of the site's policy and the rule's, and a `<meta name="referrer">` must be
     /// merged the same way ([`crate::referrer::stricter`]).
     pub referrer_tighten: bool,
+    /// The `$referrerpolicy` comes from a profile's own rules (see [`Self::csp_own`]).
+    pub referrer_own: bool,
 }
 
 /// One `Set-Cookie` header line a `$cookie` rule touched.

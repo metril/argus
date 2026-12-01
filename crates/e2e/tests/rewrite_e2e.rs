@@ -988,7 +988,8 @@ const OWN_RULES: [&str; 16] = [
 ];
 
 // A profile's own rules carry `$csp`, `$inline-*` and `$referrerpolicy` like a list does, and the
-// lists' rules and the profile's meet as one set: exceptions and `$important` work across both.
+// lists' rules and the profile's meet as one set: the profile's exceptions cancel the lists' rules
+// (`$important` or not), the lists' exceptions never cancel the profile's.
 e2e_test!(
     a_profiles_own_header_rules_apply_and_meet_the_lists_rules,
     rules = [],
@@ -1029,14 +1030,15 @@ e2e_test!(
         );
         let h = get("/ov-ref", "document").await;
         assert_eq!(h.get("referrer-policy").unwrap(), "origin");
-        // The profile's `@@` cancels the lists' policy; its `@@$document` too; `$important` of
-        // the lists outlives a plain exception.
+        // The profile's `@@` cancels the lists' policy, its `@@$document` too, and a plain `@@`
+        // beats the lists' `$important`.
         assert!(csp("/ov-exc").await.is_empty());
         assert!(csp("/ov-doc").await.is_empty());
-        assert_eq!(csp("/ov-imp").await, ["worker-src 'none'"]);
-        // The lists' exceptions cancel the profile's policy; its own `$important` outlives them.
-        assert!(csp("/ov-bexc").await.is_empty());
-        assert!(csp("/ov-bdoc").await.is_empty());
+        assert!(csp("/ov-imp").await.is_empty());
+        // The lists' exceptions (`@@$csp`, the engine's `@@$document`) never cancel the profile's
+        // policy.
+        assert_eq!(csp("/ov-bexc").await, ["img-src 'none'"]);
+        assert_eq!(csp("/ov-bdoc").await, ["media-src 'none'"]);
         assert_eq!(csp("/ov-oimp").await, ["worker-src 'none'"]);
         // Both layers' policies are sent; a valued exception cancels only its own value.
         assert_eq!(

@@ -555,14 +555,21 @@ impl ExtIndex {
             && (mime_raw.eq_ignore_ascii_case("text/html")
                 || mime_raw.eq_ignore_ascii_case("application/xhtml+xml"));
         let mut ids = self.ref_net_ids(rf, &rf.resp, &ctx);
-        self.rehome_inline_script(req, &mut ids, |c| self.ref_net_ids(rf, &rf.resp, c));
+        super::response::rehome_inline_script(
+            |i| &self.rules[i as usize],
+            self.present,
+            req,
+            &mut ids,
+            |c| self.ref_net_ids(rf, &rf.resp, c),
+        );
         plan.disabled = ids
             .iter()
             .map(|&i| &self.rules[i as usize])
             .filter(|r| r.exception && r.value.is_empty())
             .filter(|r| matches!(r.action, Action::Disable { .. }))
             .fold(0, |m, r| m | r.target_mask());
-        plan.userscripts_off = super::userscripts_off(&self.rules, &ids);
+        plan.userscripts_off =
+            super::response::userscripts_off(ids.iter().map(|&i| &self.rules[i as usize]));
         if is_html {
             let pq = crate::util::path_and_query(ctx.url);
             ids.extend(self.ref_dom_ids(rf, ctx.url, &ctx.host, &pq));
@@ -574,6 +581,14 @@ impl ExtIndex {
         let mut live = self.ref_survivors(rf, &ids, target::ALL, Some(resp.headers));
         if plan.disabled & target::GENERICHIDE != 0 {
             live.retain(|&i| !self.rules[i as usize].is_generic_cosmetic());
+        }
+        if plan.disabled & target::SPECIFICHIDE != 0 {
+            live.retain(|&i| {
+                !matches!(
+                    self.rules[i as usize].action,
+                    Action::Inject(Injection::ProceduralCss { .. })
+                )
+            });
         }
         let clen = resp.content_length();
         let mut set_cookies: Vec<&CookieSpec> = Vec::new();
@@ -662,7 +677,7 @@ impl ExtIndex {
                     }
                 }
                 Action::Csp(_) | Action::Inline { .. } | Action::ReferrerPolicy(_) if is_doc => {
-                    used = crate::index::collect_header_policy(r, &mut plan, &mut referrer)
+                    used = crate::index::collect_header_policy(r, &mut plan, &mut referrer, 0)
                 }
                 _ => used = false,
             }

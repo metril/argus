@@ -168,6 +168,10 @@ pub struct ResponseTransforms {
     /// The rule behind `referrer_policy` is untrusted: it may only tighten (the `<meta>` keeps the
     /// stricter of its own content and the rule's value).
     pub referrer_tighten: bool,
+    /// How many of the last entries of `csp` come from the profile's own rules, and whether
+    /// `referrer_policy` does: an engine-held `@@$document` of the lists cancels the others only.
+    pub csp_own: usize,
+    pub referrer_own: bool,
     /// The `Referrer-Policy` header value the rule sets, replacing the site's lines. Kept apart
     /// from `header_edits` so that cancelling the rule leaves unrelated edits alone.
     pub referrer_header: Option<HeaderValue>,
@@ -231,12 +235,9 @@ impl ResponseTransforms {
 
 /// What a [`TransformSource`] sees of the exchange.
 pub struct ResponseInfo<'a> {
-    /// The engine generation the request was decided against (carries the ext-rule index), so
-    /// the response is judged by the same build as the request.
-    pub generation: Option<&'a Arc<filter_engine::Generation>>,
-    /// The generation of the profile's own rules, whose header policies (`$csp`, `$inline-*`,
-    /// `$referrerpolicy`) meet the lists' as one set.
-    pub overlay: Option<&'a Arc<filter_engine::Generation>>,
+    /// The extended-rule builds the request was decided against (the lists' and the profile's
+    /// own), so the response is judged by the same builds as the request.
+    pub gens: Option<&'a crate::ext::ExtGens>,
     pub method: &'a str,
     /// Page the request came from (`""` when unknown).
     pub source_url: &'a str,

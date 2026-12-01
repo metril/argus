@@ -396,7 +396,7 @@ async fn judge_on(
 }
 
 /// The extended-rule snapshot of one judgement: the base generation it was made with, the
-/// profile's own overlay (when it holds something that acts on requests) and whether the verdict
+/// profile's own overlay (when it holds something that acts on requests or responses) and whether the verdict
 /// is the overlay engine's. Nothing is looked up for a profile without an overlay.
 fn gens_of(
     profile: &Profile,
@@ -3568,21 +3568,13 @@ impl ProxyContext {
         };
         // Lock-free read (no refcount traffic); held only across the synchronous lookup.
         let source = self.transform_source.load();
-        let overlay_gen = rctx
-            .profile
-            .load()
-            .overlay
-            .as_ref()
-            .filter(|o| o.is_enabled())
-            .map(|o| o.generation());
         let mut transforms: ResponseTransforms = if enabled && !page_off {
             source
                 .as_ref()
                 .as_ref()
                 .and_then(|s| {
                     s.transforms_for(&ResponseInfo {
-                        generation: generation.as_ref().map(|g| &g.base),
-                        overlay: overlay_gen.as_ref(),
+                        gens: generation.as_ref(),
                         method: method.as_str(),
                         source_url: src_of(
                             &orig_referer,
@@ -3610,20 +3602,26 @@ impl ProxyContext {
         }
         // `@@...$document` (and `$urlblock`) exceptions the engine holds switch off every `$csp`
         // and `$referrerpolicy` rule of the page (AdGuard KB "$document"); the ones the extended
-        // index holds were applied by its own plan. Looked up only when such a rule matched.
+        // index holds were applied by its own plan. The profile's own engine's exception cancels
+        // the policies of both layers, the lists' only the lists' own. Looked up only when such a
+        // rule matched.
         if !transforms.csp.is_empty() || transforms.referrer_policy.is_some() {
-            let off = {
-                let prof = rctx.profile.load();
-                document_excepted(&prof.engine, &url)
-                    || prof
-                        .overlay
-                        .as_ref()
-                        .is_some_and(|ov| ov.is_enabled() && document_excepted(ov, &url))
-            };
-            if off {
+            let prof = rctx.profile.load();
+            let own_off = prof
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| ov.is_enabled() && document_excepted(ov, &url));
+            if own_off {
                 transforms.csp.clear();
                 transforms.referrer_policy = None;
                 transforms.referrer_header = None;
+            } else if document_excepted(&prof.engine, &url) {
+                let lists = transforms.csp.len() - transforms.csp_own;
+                transforms.csp.drain(..lists);
+                if !transforms.referrer_own {
+                    transforms.referrer_policy = None;
+                    transforms.referrer_header = None;
+                }
             }
         }
         if let Some(rule) = transforms.block.take() {
@@ -3766,23 +3764,32 @@ impl ProxyContext {
                 // `@@...$document` exceptions (accepted by adblock-rust itself, so the ext index
                 // never sees them) mask what the cosmetic engine produced too: it implements
                 // none of them.
-                let disabled = {
+                // What the extended plan could not apply to its own output: it did apply its
+                // exceptions layer by layer (a list's never cancels the profile's rule), so only
+                // the engine-held `@@$document` and the cosmetic switch are left.
+                let (disabled, plan_off) = {
                     let prof = rctx.profile.load();
                     let doc = document_excepted(&prof.engine, &url)
                         || prof
                             .overlay
                             .as_ref()
                             .is_some_and(|ov| ov.is_enabled() && document_excepted(ov, &url));
-                    transforms.disabled | if doc { ext_rules::target::ALL } else { 0 }
+                    let doc_bits = if doc { ext_rules::target::ALL } else { 0 };
+                    let switch = if sw_on & common::switches::bits::COSMETIC != 0 {
+                        ext_rules::target::PCSS
+                    } else {
+                        0
+                    };
+                    (transforms.disabled | doc_bits, doc_bits | switch)
                 };
                 mask_cosmetics(&mut cos, disabled, || {
                     let prof = rctx.profile.load();
                     generic_hides(&prof.engine, prof.overlay.as_deref())
                 });
-                if disabled & (ext_rules::target::PCSS | ext_rules::target::SPECIFICHIDE) != 0 {
+                if plan_off & (ext_rules::target::PCSS | ext_rules::target::SPECIFICHIDE) != 0 {
                     transforms.procedural.clear();
                 }
-                if disabled
+                if plan_off
                     & (ext_rules::target::JS
                         | ext_rules::target::SCRIPTLET
                         | ext_rules::target::SNIPPET)

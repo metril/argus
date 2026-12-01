@@ -13,10 +13,20 @@ const DEV: &str = "127.0.0.31";
 /// A device on a non-default profile whose own rules are `rules` and whose lists hold `base` (the
 /// profile's engine is its own, so the rules of `e2e_test!` belong to the default profile only).
 async fn own_over(env: &TestEnv, base: &[&str], rules: &str) -> TestClient {
+    own_nth(env, 0, base, rules).await
+}
+
+/// [`own_over`] for the `n`-th profile of a test (each has its own device address).
+async fn own_nth(env: &TestEnv, n: u8, base: &[&str], rules: &str) -> TestClient {
     let text = |r: &[&str]| r.iter().map(|l| format!("{l}\n")).collect::<String>();
+    let (name, ip) = if n == 0 {
+        ("own".to_string(), DEV.to_string())
+    } else {
+        (format!("own{n}"), format!("127.0.0.{}", 100 + n))
+    };
     let h = env.proxy.profiles();
-    let p = h.profile("own", rules);
-    h.device("own-dev", p, &[DEV]);
+    let p = h.profile(&name, rules);
+    h.device(&format!("{name}-dev"), p, &[&ip]);
     h.sync().await;
     if !base.is_empty() {
         let live = env
@@ -29,7 +39,7 @@ async fn own_over(env: &TestEnv, base: &[&str], rules: &str) -> TestClient {
             .load_full();
         e2e::install_rules_text(&live.engine, text(base), true);
     }
-    env.client_as(&ClientOpts::source(DEV))
+    env.client_as(&ClientOpts::source(&ip))
 }
 
 async fn own(env: &TestEnv, rules: &str) -> TestClient {
@@ -461,5 +471,367 @@ e2e_test!(
             .insert("origin", "http://top.test".parse().unwrap());
         let ok = tokio_tungstenite::client_async(req, tcp).await;
         assert!(ok.is_ok(), "{:?}", ok.err());
+    }
+);
+
+// ---- response-side kinds ----------------------------------------------------------------------
+//
+// The same rules written in the profile's own text change what the profile's devices get back, and
+// the default profile's devices get the page untouched.
+
+/// A script a `$header=x-ad:yes` rule blocks.
+fn ad_script() -> MockResponse {
+    MockResponse::ok("real();")
+        .header("content-type", "application/javascript")
+        .header("x-ad", "yes")
+}
+
+fn script_with(env: &TestEnv, path: &str, body: &str) {
+    env.origin.route(
+        path,
+        MockResponse::ok(body).header("content-type", "application/javascript"),
+    );
+}
+
+async fn text_of(r: Result<reqwest::Response, reqwest::Error>) -> String {
+    r.unwrap().text().await.unwrap()
+}
+
+async fn script_text(env: &TestEnv, c: &TestClient, host: &str, path: &str) -> String {
+    text_of(send(env, c, host, path, "script", &[], None).await).await
+}
+
+e2e_test!(
+    an_own_header_rule_blocks_a_response_with_a_matching_header,
+    rules = [],
+    |env| {
+        env.proxy
+            .ctx
+            .set_block_response(proxy_core::config::BlockResponse::Synthetic);
+        env.origin.route("/hb.js", ad_script());
+        let c = own(&env, "/hb.js^$header=x-ad:yes").await;
+        assert!(refused(
+            &send(&env, &c, "hb.test", "/hb.js", "script", &[], None).await
+        ));
+        let d = send(
+            &env,
+            &env.client(),
+            "hb.test",
+            "/hb.js",
+            "script",
+            &[],
+            None,
+        )
+        .await;
+        assert!(!refused(&d), "the default profile has no such rule");
+    }
+);
+
+e2e_test!(
+    an_own_exception_lifts_a_list_header_block,
+    rules = ["/hx.js^$header=x-ad:yes"],
+    |env| {
+        env.proxy
+            .ctx
+            .set_block_response(proxy_core::config::BlockResponse::Synthetic);
+        env.origin.route("/hx.js", ad_script());
+        env.origin.route("/hy.js", ad_script());
+        let c = own_over(
+            &env,
+            &["/hx.js^$header=x-ad:yes"],
+            "@@/hx.js^$header=x-ad:yes",
+        )
+        .await;
+        assert!(!refused(
+            &send(&env, &c, "hx.test", "/hx.js", "script", &[], None).await
+        ));
+        let d = send(
+            &env,
+            &env.client(),
+            "hx.test",
+            "/hx.js",
+            "script",
+            &[],
+            None,
+        )
+        .await;
+        assert!(
+            refused(&d),
+            "the list's block stays for the default profile"
+        );
+        // The list's exception, the other way round, never cancels an own block.
+        let c = own_nth(
+            &env,
+            1,
+            &["@@/hy.js^$header=x-ad:yes"],
+            "/hy.js^$header=x-ad:yes",
+        )
+        .await;
+        assert!(refused(
+            &send(&env, &c, "hy.test", "/hy.js", "script", &[], None).await
+        ));
+    }
+);
+
+e2e_test!(
+    an_own_removeheader_strips_a_response_header,
+    rules = [],
+    |env| {
+        env.origin.route(
+            "/h",
+            MockResponse::ok("x")
+                .header("x-secret", "1")
+                .header("x-keep", "2"),
+        );
+        let c = own(&env, "||rr.test^$removeheader=x-secret").await;
+        let r = send(&env, &c, "rr.test", "/h", "empty", &[], None)
+            .await
+            .unwrap();
+        assert!(r.headers().get("x-secret").is_none());
+        assert_eq!(r.headers()["x-keep"], "2");
+        let d = send(&env, &env.client(), "rr.test", "/h", "empty", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(d.headers()["x-secret"], "1");
+    }
+);
+
+fn csp_lines(r: &reqwest::Response) -> Vec<String> {
+    r.headers()
+        .get_all("content-security-policy")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect()
+}
+
+const PAGE: &str = "<!DOCTYPE html><html><head></head><body><p>hi</p></body></html>";
+
+e2e_test!(
+    own_csp_rules_add_a_policy_and_meet_the_lists_by_layer,
+    rules = [
+        "||cs-list.test^$csp=img-src 'none'",
+        "||cs-both.test^$csp=font-src 'none',important",
+    ],
+    |env| {
+        for p in ["/a", "/b", "/c", "/d"] {
+            env.origin.route(p, MockResponse::html(PAGE));
+        }
+        let lists = [
+            "||cs-list.test^$csp=img-src 'none'",
+            "||cs-both.test^$csp=font-src 'none',important",
+            "@@||cs-own.test^$csp",
+        ];
+        let own_text = "||cs-own.test^$csp=media-src 'none'\n@@||cs-list.test^$csp\n\
+            @@||cs-both.test^$csp\n||cs-new.test^$csp=object-src 'none'";
+        let c = own_over(&env, &lists, own_text).await;
+        let get = |host: &'static str, p: &'static str| {
+            let (env, c) = (&env, &c);
+            async move { send(env, c, host, p, "document", &[], None).await.unwrap() }
+        };
+        // An own policy is added; a list's `@@$csp` does not cancel it.
+        let r = get("cs-own.test", "/a").await;
+        assert!(
+            csp_lines(&r).iter().any(|l| l.contains("media-src 'none'")),
+            "{:?}",
+            csp_lines(&r)
+        );
+        // An own exception cancels the list's policy, `$important` or not.
+        assert!(csp_lines(&get("cs-list.test", "/b").await).is_empty());
+        assert!(csp_lines(&get("cs-both.test", "/c").await).is_empty());
+        let r = get("cs-new.test", "/d").await;
+        assert!(csp_lines(&r)
+            .iter()
+            .any(|l| l.contains("object-src 'none'")));
+        // The default profile gets the list's policy and none of the own ones.
+        let d = send(
+            &env,
+            &env.client(),
+            "cs-list.test",
+            "/b",
+            "document",
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(csp_lines(&d).iter().any(|l| l.contains("img-src 'none'")));
+        let d = send(
+            &env,
+            &env.client(),
+            "cs-new.test",
+            "/d",
+            "document",
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(csp_lines(&d).is_empty());
+    }
+);
+
+e2e_test!(
+    an_own_urlblock_exception_cancels_the_lists_policies_of_the_page,
+    rules = [],
+    |env| {
+        env.origin.route("/p", MockResponse::html(PAGE));
+        let rule = "||ub.test^$csp=img-src 'none'";
+        let c = own_over(&env, &[rule], "@@||ub.test^$urlblock").await;
+        let r = send(&env, &c, "ub.test", "/p", "document", &[], None)
+            .await
+            .unwrap();
+        assert!(csp_lines(&r).is_empty(), "{:?}", csp_lines(&r));
+        // Without the exception the same list rule applies.
+        let c2 = own_nth(&env, 1, &[rule], "||nothing.test^").await;
+        let r = send(&env, &c2, "ub.test", "/p", "document", &[], None)
+            .await
+            .unwrap();
+        assert!(!csp_lines(&r).is_empty());
+    }
+);
+
+e2e_test!(
+    an_own_cookie_rule_strips_set_cookie_lines_and_request_cookies,
+    rules = [],
+    |env| {
+        env.origin.route(
+            "/c",
+            MockResponse::ok("x")
+                .header("set-cookie", "track=1; Path=/")
+                .header("set-cookie", "keep=2; Path=/"),
+        );
+        let c = own(&env, "||ck.test^$cookie=track").await;
+        let r = send(
+            &env,
+            &c,
+            "ck.test",
+            "/c",
+            "empty",
+            &[("cookie", "track=9; keep=8")],
+            None,
+        )
+        .await
+        .unwrap();
+        let set: Vec<_> = r.headers().get_all("set-cookie").iter().collect();
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert!(set[0].to_str().unwrap().starts_with("keep=2"));
+        let seen = env.origin.requests_for("/c").pop().unwrap();
+        let cookie = seen
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        assert_eq!(cookie, "keep=8");
+        // The default profile keeps both lines.
+        let d = send(&env, &env.client(), "ck.test", "/c", "empty", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(d.headers().get_all("set-cookie").iter().count(), 2);
+    }
+);
+
+e2e_test!(
+    an_own_replace_rewrites_a_body_and_meets_the_lists_by_layer,
+    rules = ["||ctl.test^$replace=/adsbygoogle/listed/"],
+    |env| {
+        for p in ["/own.js", "/lex.js", "/bad.js", "/ct.js"] {
+            script_with(&env, p, "var x='adsbygoogle';");
+        }
+        const RAW: &str = "var x='adsbygoogle';";
+        // Own rule alone.
+        let c = own(&env, "||rep.test^$replace=/adsbygoogle/noads/").await;
+        assert_eq!(
+            script_text(&env, &c, "rep.test", "/own.js").await,
+            "var x='noads';"
+        );
+        assert_eq!(
+            script_text(&env, &env.client(), "rep.test", "/own.js").await,
+            RAW,
+            "the default profile has no such rule"
+        );
+        // A list's exception never cancels an own `$replace`.
+        let c = own_nth(
+            &env,
+            1,
+            &["@@||lex.test^$replace"],
+            "||lex.test^$replace=/adsbygoogle/noads/",
+        )
+        .await;
+        assert_eq!(
+            script_text(&env, &c, "lex.test", "/lex.js").await,
+            "var x='noads';"
+        );
+        // An own `$badfilter` switches off the list's `$replace` of the same text.
+        let rule = "||bad.test^$replace=/adsbygoogle/listed/";
+        let c = own_nth(&env, 2, &[rule], &format!("{rule},badfilter")).await;
+        assert_eq!(script_text(&env, &c, "bad.test", "/bad.js").await, RAW);
+        // An own `@@$content` beats the list's `$replace`.
+        let c = own_nth(
+            &env,
+            3,
+            &["||ct.test^$replace=/adsbygoogle/listed/"],
+            "@@||ct.test^$content",
+        )
+        .await;
+        assert_eq!(script_text(&env, &c, "ct.test", "/ct.js").await, RAW);
+        // Control: the list's `$replace` applies where nothing cancels it (the default profile
+        // holds it as a list rule).
+        assert_eq!(
+            script_text(&env, &env.client(), "ctl.test", "/ct.js").await,
+            "var x='listed';"
+        );
+    }
+);
+
+e2e_test!(
+    an_own_jsonprune_removes_a_key_from_an_api_response,
+    rules = [],
+    |env| {
+        env.origin.route(
+            "/api",
+            MockResponse::ok(r#"{"ads":[1,2],"keep":{"a":1}}"#)
+                .header("content-type", "application/json"),
+        );
+        let c = own(&env, "/api^$jsonprune=\\$.ads").await;
+        let r = send(&env, &c, "jp.test", "/api", "empty", &[], None).await;
+        let j: serde_json::Value = serde_json::from_str(&text_of(r).await).unwrap();
+        assert_eq!(j, serde_json::json!({"keep": {"a": 1}}));
+        let r = send(&env, &env.client(), "jp.test", "/api", "empty", &[], None).await;
+        let j: serde_json::Value = serde_json::from_str(&text_of(r).await).unwrap();
+        assert!(j.get("ads").is_some());
+    }
+);
+
+e2e_test!(
+    own_html_filters_remove_elements_streamed_and_parsed,
+    rules = [],
+    |env| {
+        env.origin.route(
+            "/s",
+            MockResponse::html("<!DOCTYPE html><html><head><script>detect_adblock()</script><script>keep_me()</script></head><body>b</body></html>"),
+        );
+        env.origin.route(
+            "/d",
+            MockResponse::html("<!DOCTYPE html><html><head></head><body><div><span class=\"ad\">x</span></div><div><i>keep_this</i></div></body></html>"),
+        );
+        let c = own(
+            &env,
+            "hf.test##^script:has-text(detect_adblock)\nhf.test##^div:has(span.ad)",
+        )
+        .await;
+        let s = text_of(send(&env, &c, "hf.test", "/s", "document", &[], None).await).await;
+        assert!(
+            !s.contains("detect_adblock") && s.contains("keep_me()"),
+            "{s}"
+        );
+        let d = text_of(send(&env, &c, "hf.test", "/d", "document", &[], None).await).await;
+        assert!(
+            !d.contains("class=\"ad\"") && d.contains("keep_this"),
+            "{d}"
+        );
+        let s =
+            text_of(send(&env, &env.client(), "hf.test", "/s", "document", &[], None).await).await;
+        assert!(s.contains("detect_adblock"));
     }
 );
