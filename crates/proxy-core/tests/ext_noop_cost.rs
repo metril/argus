@@ -166,7 +166,7 @@ fn ext_noop_cost() {
                 }
                 sink += usize::from(
                     ext::IpCheck::arm(&gens, u, "GET", s, *t, ext_rules::Excepted::No, &|| {
-                        ext_rules::PageOff::No
+                        std::sync::Arc::new(|_| false)
                     })
                     .is_some(),
                 );

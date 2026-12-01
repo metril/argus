@@ -216,6 +216,32 @@ pub struct CookieSource {
 }
 
 impl ResponseTransforms {
+    /// Does this plan rewrite something a page-level exception could switch off (headers, cookies,
+    /// bodies, HTML)? Without it nothing needs the page looked up.
+    pub fn has_rewrites(&self) -> bool {
+        !self.header_edits.is_empty()
+            || self.body.is_some()
+            || !self.cookie_touches.is_empty()
+            || self.dom_filters.is_some()
+            || !self.element_filters.is_empty()
+            || !self.remove_selectors.is_empty()
+            || !self.text_replacements.is_empty()
+    }
+
+    /// A cheap fingerprint of what [`Self::has_rewrites`] looks at, to tell whether judging the
+    /// response again changed it.
+    pub fn rewrite_key(&self) -> [usize; 7] {
+        [
+            self.header_edits.len(),
+            usize::from(self.body.is_some()),
+            self.cookie_touches.len(),
+            usize::from(self.dom_filters.is_some()),
+            self.element_filters.len(),
+            self.remove_selectors.len(),
+            self.text_replacements.len(),
+        ]
+    }
+
     pub fn is_empty(&self) -> bool {
         self.block.is_none()
             && self.dom_filters.is_none()
@@ -259,6 +285,9 @@ pub struct ResponseInfo<'a> {
     pub status: StatusCode,
     pub request_headers: &'a HeaderMap,
     pub response_headers: &'a HeaderMap,
+    /// What the page-level exceptions of the page that made the request switch off for a rule of
+    /// each layer ([`ext_rules::target`] bits; 0: nothing). The rules they reach do not apply.
+    pub page_mask: [u32; 2],
 }
 
 /// Supplies [`ResponseTransforms`] per response (implemented by the extended-rules crate).

@@ -172,13 +172,25 @@ impl ExtIndex {
         let Some(ctx) = Ctx::new(&info, &own) else {
             return out;
         };
-        out.base = self.ref_net_ids(rf, &rf.resp, &ctx).into_iter().find(|&i| {
+        const URLBLOCK: u32 = target::BLOCK | target::CSP;
+        const CONTENT: u32 =
+            target::REPLACE | target::HTML | target::HLS | target::JSONPRUNE | target::XMLPRUNE;
+        for i in self.ref_net_ids(rf, &rf.resp, &ctx) {
             let r = &self.rules[i as usize];
-            r.exception
-                && r.value.is_empty()
-                && matches!(&r.action, Action::Disable { mask }
-                    if mask & (target::BLOCK | target::CSP) == target::BLOCK | target::CSP)
-        });
+            let Action::Disable { mask } = &r.action else {
+                continue;
+            };
+            if !r.exception || !r.value.is_empty() {
+                continue;
+            }
+            if mask & URLBLOCK == URLBLOCK {
+                out.base.get_or_insert(i);
+            }
+            if mask & URLBLOCK == URLBLOCK || mask & CONTENT == CONTENT {
+                out.base_any.get_or_insert(i);
+                out.base_mask |= mask;
+            }
+        }
         out
     }
     pub(super) fn ref_net_ids(&self, rf: &RefIdx, idx: &OldNet, ctx: &Ctx<'_>) -> Vec<u32> {
@@ -324,7 +336,11 @@ impl ExtIndex {
             // URL rewrites (one layer: whatever its reach, it covers this layer's rules).
             if req.page_off != PageOff::No
                 && match &self.rules[id as usize].action {
-                    Action::Block | Action::Redirect { .. } | Action::UrlTransform(_) => true,
+                    Action::Block
+                    | Action::Redirect { .. }
+                    | Action::UrlTransform(_)
+                    | Action::Cookie(_) => true,
+                    Action::RemoveHeader { request, .. } => *request,
                     Action::Header(h) => h.request,
                     _ => false,
                 }
@@ -610,6 +626,8 @@ impl ExtIndex {
         }
         let mime = mime_raw.to_ascii_lowercase();
         let mut live = self.ref_survivors(rf, &ids, target::ALL, Some(resp.headers));
+        // The page-level exception of the page that made the request.
+        live.retain(|&i| self.rules[i as usize].target_mask() & req.page_mask[0] == 0);
         if plan.disabled & target::GENERICHIDE != 0 {
             live.retain(|&i| !self.rules[i as usize].is_generic_cosmetic());
         }

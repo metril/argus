@@ -84,18 +84,31 @@ impl PageOff {
 /// resolves them, see [`crate::ExtLayers::rule`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PageExceptions {
-    /// An exception of the lists' layer.
+    /// A `$urlblock` / `$document` exception of the lists' layer.
     pub base: Option<RuleId>,
-    /// An exception of the profile's own layer.
+    /// A `$urlblock` / `$document` exception of the profile's own layer.
     pub own: Option<RuleId>,
+    /// The first page-level exception of the lists' layer of either kind (`$urlblock`,
+    /// `$content`, `$document`), to name in a log.
+    pub base_any: Option<RuleId>,
+    /// The same for the profile's own.
+    pub own_any: Option<RuleId>,
+    /// What the lists' page-level exceptions (`$urlblock`, `$content`, `$document`) switch off
+    /// ([`crate::target`] bits).
+    pub base_mask: u32,
+    /// The same for the profile's own.
+    pub own_mask: u32,
 }
 
 impl PageExceptions {
     pub fn is_none(&self) -> bool {
-        self.base.is_none() && self.own.is_none()
+        self.base_any.is_none()
+            && self.own_any.is_none()
+            && self.base_mask == 0
+            && self.own_mask == 0
     }
 
-    /// The reach of these exceptions.
+    /// The reach of the `$urlblock` / `$document` exceptions over the request-side rules.
     pub fn level(&self) -> PageOff {
         if self.own.is_some() {
             PageOff::Own
@@ -104,6 +117,25 @@ impl PageExceptions {
         } else {
             PageOff::No
         }
+    }
+
+    /// What both `self` and `other` say: a layer's exception stays only where `other` has one of
+    /// the same kind too (what covers the page and a probe URL of its origin covers the origin).
+    pub fn both(self, other: Self) -> Self {
+        Self {
+            base: self.base.filter(|_| other.base.is_some()),
+            own: self.own.filter(|_| other.own.is_some()),
+            base_any: self.base_any.filter(|_| other.base_any.is_some()),
+            own_any: self.own_any.filter(|_| other.own_any.is_some()),
+            base_mask: self.base_mask & other.base_mask,
+            own_mask: self.own_mask & other.own_mask,
+        }
+    }
+
+    /// What the exceptions switch off for a rule of each layer (index 0 the lists', 1 the own):
+    /// the own exception reaches both layers, the lists' only the lists'.
+    pub fn masks(&self) -> [u32; 2] {
+        [self.base_mask | self.own_mask, self.own_mask]
     }
 }
 
@@ -149,6 +181,9 @@ pub struct RequestInfo<'a> {
     /// (see [`crate::ExtLayers::page_exceptions`]): the blocks, redirects, `$removeparam` and
     /// `$urltransform` rules it reaches do not apply, `$important` ones included.
     pub page_off: PageOff,
+    /// What the page-level exceptions that cover the page switch off for a rule of each layer
+    /// (see [`PageExceptions::masks`]); the response plan leaves out the rules they reach.
+    pub page_mask: [u32; 2],
     /// The allowance of backtracking-regex and lazy-compile work to spend. Every evaluation of one
     /// request that is handed the same [`crate::SharedBudget`] draws on one time and attempt
     /// bound, not one each; `None`: this evaluation gets its own.
@@ -171,6 +206,7 @@ impl<'a> RequestInfo<'a> {
             want_cookie_drops: false,
             generic_block_off: None,
             page_off: PageOff::No,
+            page_mask: [0; 2],
             budget: None,
         }
     }

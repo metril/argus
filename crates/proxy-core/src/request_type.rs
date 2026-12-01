@@ -173,19 +173,27 @@ pub fn source_url_hinted<'a>(
     if ty == RequestType::Document {
         return url;
     }
-    if let Some(h) = hint.filter(|h| !h.is_empty()) {
-        return h;
-    }
-    if let Some(r) = hstr(headers, REFERER).filter(|r| !r.is_empty()) {
-        return r;
-    }
-    if let Some(o) = hstr(headers, ORIGIN).filter(|o| !o.is_empty() && *o != "null") {
-        return o;
+    if let Some(p) = page_source(headers, hint) {
+        return p;
     }
     match hstr(headers, "sec-fetch-site") {
         Some("cross-site") => "",
         _ => url,
     }
+}
+
+/// The page that made a request according to the request itself: the stylesheet hint, the
+/// `Referer`, else the `Origin`. `None` when the request names none: [`source_url_hinted`] then
+/// stands the request's own URL in for the page (right for `$third-party`), which says nothing
+/// about the page a page-level exception should be asked for.
+pub fn page_source<'a>(headers: &'a HeaderMap, hint: Option<&'a str>) -> Option<&'a str> {
+    if let Some(h) = hint.filter(|h| !h.is_empty()) {
+        return Some(h);
+    }
+    if let Some(r) = hstr(headers, REFERER).filter(|r| !r.is_empty()) {
+        return Some(r);
+    }
+    hstr(headers, ORIGIN).filter(|o| !o.is_empty() && *o != "null")
 }
 
 #[cfg(test)]

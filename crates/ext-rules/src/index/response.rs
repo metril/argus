@@ -179,6 +179,11 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
     live.retain(|&i| {
         let r = l.rule(i);
         let reach = reach[l.layer(i) as usize];
+        // The page-level exception of the page that made the request (AdGuard `$urlblock`,
+        // `$content`, `$document`): what it covers is left out.
+        if r.target_mask() & req.page_mask[l.layer(i) as usize] != 0 {
+            return false;
+        }
         let generic_off = reach & target::GENERICHIDE != 0 && r.is_generic_cosmetic();
         // `$specifichide` leaves the generic hides and nothing procedural.
         let procedural_off = reach & target::SPECIFICHIDE != 0

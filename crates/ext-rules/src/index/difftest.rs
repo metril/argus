@@ -433,6 +433,8 @@ struct Req {
     gb: Option<filter_engine::GenericOff>,
     /// Judge it as made by a page a `$urlblock` / `$document` exception covers.
     po: PageOff,
+    /// What the page-level exceptions of the page switch off (the response side).
+    pm: u32,
 }
 
 fn random_cookie_header(r: &mut StdRng, names: &[String]) -> Vec<(String, String)> {
@@ -532,6 +534,12 @@ fn random_req(r: &mut StdRng, hosts: &[String], paths: &[String], names: &[Strin
             1 => PageOff::Own,
             _ => PageOff::No,
         },
+        pm: match r.gen_range(0..12) {
+            0 => target::REPLACE | target::JSONPRUNE | target::HTML | target::HLS,
+            1 => target::COOKIE | target::REMOVEHEADER | target::PERMISSIONS,
+            2 => target::ALL,
+            _ => 0,
+        },
     }
 }
 
@@ -550,6 +558,7 @@ fn info<'a>(q: &'a Req, h: &'a [(&'a str, &'a str)]) -> RequestInfo<'a> {
         want_cookie_drops: q.drops,
         generic_block_off: q.gb,
         page_off: q.po,
+        page_mask: [q.pm; 2],
         top_url: q.top.as_deref(),
         ..RequestInfo::new(&q.url, q.method, q.rt)
     }
@@ -1045,6 +1054,7 @@ fn map_cookie_rules_still_act() {
             drops: true,
             gb: None,
             po: PageOff::No,
+            pm: 0,
         };
         h.check_request(&qq).unwrap();
         h.check_response(

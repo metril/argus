@@ -332,13 +332,17 @@ e2e_test!(
         // A frame within that frame is too.
         navigate("deep.test", Some(&frame), "iframe").await;
         assert_eq!(from(&deep).await, Out::Passed);
-        // A page that is not covered frames it: judged by that top page, not covered.
+        // A page that is not covered frames it too: the proxy cannot tell which tab a request
+        // belongs to, so the frame has no known top page and is judged by its own address.
         navigate("frame.test", Some("other.test"), "iframe").await;
         assert_eq!(from(&frame).await, Out::Blocked);
-        // The frame's origin opened as a page of its own is a top page again.
         navigate("frame.test", Some("gbpage.test"), "iframe").await;
-        assert_eq!(from(&frame).await, Out::Passed);
+        assert_eq!(from(&frame).await, Out::Blocked, "still two pages frame it");
+        // The frame's origin opened as a page of its own is a top page again, and what the covered
+        // page frames afterwards is the covered page's.
         navigate("frame.test", None, "document").await;
         assert_eq!(from(&frame).await, Out::Blocked);
+        navigate("frame.test", Some("gbpage.test"), "iframe").await;
+        assert_eq!(from(&frame).await, Out::Passed);
     }
 );

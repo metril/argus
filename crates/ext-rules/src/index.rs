@@ -890,7 +890,7 @@ impl ExtIndex {
     fn insert(&mut self, p: ParsedRule) {
         let id = self.rules.len() as u32;
         self.present |= p.target_mask();
-        self.page_exceptions |= p.is_page_exception();
+        self.page_exceptions |= p.is_page_level_exception();
         if let Some(n) = &p.net {
             self.top_rules += !n.top.is_unrestricted() as usize;
             self.ip_rules += n.ip.is_some() as usize;

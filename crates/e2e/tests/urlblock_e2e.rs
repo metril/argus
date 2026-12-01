@@ -3,6 +3,7 @@
 //! from any other page are.
 
 use e2e::{e2e_test, ClientOpts, MockResponse, TestClient, TestEnv};
+use filter_engine::EventAction;
 
 /// A request for `https://host/path` made by the page `page` (its `Referer`), as `dest`.
 async fn fetch(
@@ -13,6 +14,36 @@ async fn fetch(
     page: Option<&str>,
     dest: &str,
 ) -> Out {
+    fetch_h(env, c, host, path, page, dest, &[]).await
+}
+
+/// [`fetch`] with more request headers.
+async fn fetch_h(
+    env: &TestEnv,
+    c: &TestClient,
+    host: &str,
+    path: &str,
+    page: Option<&str>,
+    dest: &str,
+    more: &[(&str, &str)],
+) -> Out {
+    match send(env, c, host, path, page, dest, more).await {
+        Ok(r) => out(&r),
+        // `block_response = fail` aborts the stream: a transport error, never a timeout.
+        Err(e) if !e.is_timeout() => Out::Blocked,
+        Err(e) => panic!("request: {e:?}"),
+    }
+}
+
+async fn send(
+    env: &TestEnv,
+    c: &TestClient,
+    host: &str,
+    path: &str,
+    page: Option<&str>,
+    dest: &str,
+    more: &[(&str, &str)],
+) -> Result<reqwest::Response, reqwest::Error> {
     let mut rb = c
         .request(reqwest::Method::GET, &env.origin.https_url(host, path))
         .header("sec-fetch-dest", dest);
@@ -24,12 +55,10 @@ async fn fetch(
     if let Some(p) = page {
         rb = rb.header("referer", format!("https://{p}/"));
     }
-    match rb.send().await {
-        Ok(r) => out(&r),
-        // `block_response = fail` aborts the stream: a transport error, never a timeout.
-        Err(e) if !e.is_timeout() => Out::Blocked,
-        Err(e) => panic!("request: {e:?}"),
+    for (k, v) in more {
+        rb = rb.header(*k, *v);
     }
+    rb.send().await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,6 +244,14 @@ e2e_test!(
         // A page that is not covered frames it: blocked again.
         navigate(Some("other.test"), "iframe").await;
         assert_eq!(from(&frame).await, Out::Blocked);
+        // The covered page frames it again, but another page framed it meanwhile: the proxy
+        // cannot tell which tab asks, so it stays unknown (never the covered page's).
+        navigate(Some("p.test"), "iframe").await;
+        assert_eq!(from(&frame).await, Out::Blocked);
+        // Opened as a page of its own the origin starts afresh.
+        navigate(None, "document").await;
+        navigate(Some("p.test"), "iframe").await;
+        assert_eq!(from(&frame).await, Out::Passed);
         // The frame's own request for the frame document is the page's too.
         let r = fetch(&env, &c, "ads.test", "/f.html", Some("p.test"), "iframe").await;
         assert_eq!(r, Out::Passed);
@@ -364,5 +401,229 @@ e2e_test!(
         // The covered page's own document stays reachable.
         let r = fetch(&env, &c, "p.test", "/x.html", None, "document").await;
         assert_eq!(r, Out::Passed);
+    }
+);
+
+// ---- the request log: one row, naming the exception ------------------------------------------
+
+e2e_test!(
+    a_lifted_request_is_one_log_row_that_names_the_exception,
+    rules = [
+        "||ads.test^",
+        "||ext.test^$denyallow=cdn.test",
+        "/h.js^$header=x-ad:yes",
+        "@@||p.test^$urlblock",
+        "@@||doc.test^$document",
+    ],
+    |env| {
+        js(&env, &["/a.js", "/e.js", "/ok.js", "/a2.js"]);
+        env.origin.route(
+            "/h.js",
+            MockResponse::ok("real();")
+                .header("content-type", "application/javascript")
+                .header("x-ad", "yes"),
+        );
+        let c = env.client();
+        let cases = [
+            ("ads.test", "/a.js", "p.test", "@@||p.test^$urlblock"),
+            ("ext.test", "/e.js", "p.test", "@@||p.test^$urlblock"),
+            ("h.test", "/h.js", "p.test", "@@||p.test^$urlblock"),
+            ("ads.test", "/a2.js", "doc.test", "@@||doc.test^$document"),
+            ("ok.test", "/ok.js", "p.test", ""),
+        ];
+        for (h, p, page, _) in cases {
+            let r = fetch(&env, &c, h, p, Some(page), "script").await;
+            assert_eq!(r, Out::Passed, "{h}{p}");
+        }
+        let events = env.proxy.engine.recent_requests(200);
+        for (_, p, _, rule) in cases {
+            let rows: Vec<_> = events.iter().filter(|e| e.url.ends_with(p)).collect();
+            assert_eq!(rows.len(), 1, "{p}: {rows:?}");
+            assert_eq!(rows[0].action, EventAction::Allowed, "{p}");
+            assert_eq!(rows[0].rule.as_deref().unwrap_or(""), rule, "{p}");
+        }
+    }
+);
+
+// ---- no page information, origin-only referers ------------------------------------------------
+
+e2e_test!(
+    a_request_that_names_no_page_never_lifts_its_own_block,
+    rules = [
+        "/blk.js$script",
+        "@@||x.test^$urlblock",
+        "@@||y.test^$document"
+    ],
+    |env| {
+        js(&env, &["/blk.js"]);
+        let c = env.client();
+        let same = [("sec-fetch-site", "same-origin")];
+        for host in ["x.test", "y.test"] {
+            // No `Referer`, no `Origin`: nothing says which page asks.
+            let r = fetch_h(&env, &c, host, "/blk.js", None, "script", &same).await;
+            assert_eq!(r, Out::Blocked, "{host}");
+            let r = fetch_h(&env, &c, host, "/blk.js", None, "script", &[]).await;
+            assert_eq!(r, Out::Blocked, "{host} without fetch metadata");
+            // The page named: lifted.
+            let r = fetch_h(&env, &c, host, "/blk.js", Some(host), "script", &same).await;
+            assert_eq!(r, Out::Passed, "{host} from itself");
+        }
+    }
+);
+
+e2e_test!(
+    a_cross_origin_referer_carries_the_origin_and_only_a_host_wide_exception_covers_it,
+    rules = [],
+    |env| {
+        js(&env, &["/a.js"]);
+        env.origin
+            .route("/", MockResponse::html("<html><body>x</body></html>"));
+        env.origin
+            .route("/other", MockResponse::html("<html><body>y</body></html>"));
+        let (front, wide) = (authority(&env, "front.test"), authority(&env, "wide.test"));
+        let c = device(
+            &env,
+            &[
+                "||ads.test^",
+                &format!("@@|https://{front}/|$document"),
+                "@@||wide.test^$document",
+            ],
+            "",
+            "127.0.0.74",
+        )
+        .await;
+        let ask = |page: &str| {
+            let (env, c, page) = (&env, &c, page.to_string());
+            async move { fetch(env, c, "ads.test", "/a.js", Some(&page), "script").await }
+        };
+        // Only the origin of the page is known, and the exception names the front page alone.
+        assert_eq!(ask(&front).await, Out::Blocked);
+        // A host-wide exception covers the origin.
+        assert_eq!(ask(&wide).await, Out::Passed);
+        // The proxy saw the front page load: the origin shows that page, which the exception covers.
+        fetch(&env, &c, "front.test", "/", None, "document").await;
+        assert_eq!(ask(&front).await, Out::Passed);
+        // Another page of the origin loaded (maybe in another tab): the proxy cannot say which
+        // page asks, so the front-page exception covers nothing.
+        fetch(&env, &c, "front.test", "/other", None, "document").await;
+        assert_eq!(ask(&front).await, Out::Blocked);
+    }
+);
+
+// ---- the response side ------------------------------------------------------------------------
+
+/// A response of `host/path` requested by `page`: its `x-secret` header, `Set-Cookie` and body.
+async fn response_of(
+    env: &TestEnv,
+    c: &TestClient,
+    host: &str,
+    path: &str,
+    page: &str,
+) -> (bool, bool, String) {
+    let r = send(env, c, host, path, Some(page), "empty", &[])
+        .await
+        .unwrap();
+    let secret = r.headers().contains_key("x-secret");
+    let cookie = r
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .any(|v| v.to_str().is_ok_and(|v| v.starts_with("sid=")));
+    (secret, cookie, r.text().await.unwrap())
+}
+
+e2e_test!(
+    page_exceptions_switch_off_cookie_header_and_body_rules_as_adguards_kb_says,
+    rules = [
+        "||rs.test^$replace=/adsbygoogle/noads/",
+        "||rs.test^$removeheader=x-secret",
+        "||rs.test^$cookie=sid",
+        "/api.json^$jsonprune=\\$.ads",
+        "@@||urlpage.test^$urlblock",
+        "@@||contentpage.test^$content",
+        "@@||docpage.test^$document",
+    ],
+    |env| {
+        env.origin.route(
+            "/r.txt",
+            MockResponse::ok("adsbygoogle")
+                .header("content-type", "text/plain")
+                .header("x-secret", "1")
+                .header("set-cookie", "sid=1; Path=/"),
+        );
+        env.origin.route(
+            "/api.json",
+            MockResponse::ok(r#"{"ads":[1],"keep":2}"#).header("content-type", "application/json"),
+        );
+        let c = env.client();
+        let r = |page: &'static str| {
+            let (env, c) = (&env, &c);
+            async move { response_of(env, c, "rs.test", "/r.txt", page).await }
+        };
+        let j = |page: &'static str| {
+            let (env, c) = (&env, &c);
+            async move { response_of(env, c, "j.test", "/api.json", page).await.2 }
+        };
+        // Elsewhere every rule applies.
+        assert_eq!(r("else.test").await, (false, false, "noads".to_string()));
+        assert_eq!(j("else.test").await, r#"{"keep":2}"#);
+        // `$urlblock`: cookie and header rules are off (AdGuard KB), the body rewrites are not.
+        assert_eq!(r("urlpage.test").await, (true, true, "noads".to_string()));
+        assert_eq!(j("urlpage.test").await, r#"{"keep":2}"#);
+        // `$content`: body rewrites are off, cookie and header rules are not.
+        assert_eq!(
+            r("contentpage.test").await,
+            (false, false, "adsbygoogle".to_string())
+        );
+        assert_eq!(j("contentpage.test").await, r#"{"ads":[1],"keep":2}"#);
+        // `$document` is both.
+        assert_eq!(
+            r("docpage.test").await,
+            (true, true, "adsbygoogle".to_string())
+        );
+        assert_eq!(j("docpage.test").await, r#"{"ads":[1],"keep":2}"#);
+    }
+);
+
+e2e_test!(
+    a_list_document_exception_leaves_an_own_rule_on_the_response_side_and_an_own_one_lifts_both,
+    rules = [],
+    |env| {
+        env.origin.route(
+            "/r.txt",
+            MockResponse::ok("adsbygoogle")
+                .header("content-type", "text/plain")
+                .header("x-secret", "1")
+                .header("set-cookie", "sid=1; Path=/"),
+        );
+        let c = device(
+            &env,
+            &[
+                "||rs.test^$replace=/adsbygoogle/noads/",
+                "@@||listpage.test^$document",
+            ],
+            &rules_text(&[
+                "||rs.test^$removeheader=x-secret",
+                "@@||ownpage.test^$document",
+            ]),
+            "127.0.0.75",
+        )
+        .await;
+        let r = |page: &'static str| {
+            let (env, c) = (&env, &c);
+            async move { response_of(env, c, "rs.test", "/r.txt", page).await }
+        };
+        // Elsewhere both layers' rules apply.
+        assert_eq!(r("else.test").await, (false, true, "noads".to_string()));
+        // A list's `$document` lifts the lists' `$replace` and leaves the own `$removeheader`.
+        assert_eq!(
+            r("listpage.test").await,
+            (false, true, "adsbygoogle".to_string())
+        );
+        // The own one lifts both.
+        assert_eq!(
+            r("ownpage.test").await,
+            (true, true, "adsbygoogle".to_string())
+        );
     }
 );

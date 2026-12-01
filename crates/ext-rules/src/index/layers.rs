@@ -480,14 +480,21 @@ pub(super) fn page_exceptions_in<'a, L: Lookup<'a>>(l: L, url: &str) -> PageExce
         return out;
     }
     for id in page_exceptions(l, url) {
-        if l.rule(id).is_page_exception() {
-            let slot = if l.layer(id) == 1 {
-                &mut out.own
-            } else {
-                &mut out.base
-            };
+        let r = l.rule(id);
+        if !r.is_page_level_exception() {
+            continue;
+        }
+        let own = l.layer(id) == 1;
+        let (slot, any, mask) = if own {
+            (&mut out.own, &mut out.own_any, &mut out.own_mask)
+        } else {
+            (&mut out.base, &mut out.base_any, &mut out.base_mask)
+        };
+        if r.is_page_exception() {
             slot.get_or_insert(id);
         }
+        any.get_or_insert(id);
+        *mask |= r.target_mask();
     }
     out
 }
@@ -500,6 +507,9 @@ fn lifted_by_page(a: &Action) -> bool {
         | Action::Redirect { .. }
         | Action::RemoveParam(_)
         | Action::UrlTransform(_) => true,
+        // AdGuard KB: `$urlblock` / `$document` also disable `$cookie` and `$removeheader`.
+        Action::Cookie(_) => true,
+        Action::RemoveHeader { request, .. } => *request,
         Action::Header(h) => h.request,
         _ => false,
     }

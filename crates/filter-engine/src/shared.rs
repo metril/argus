@@ -224,6 +224,7 @@ impl Generation {
                 if rules.is_empty() {
                     return None;
                 }
+                // `true` keeps the rule text: the lookup reports the exception by its raw rule.
                 let mut set = adblock::lists::FilterSet::new(true);
                 set.add_filters(rules, adblock::lists::ParseOptions::default());
                 Some(Arc::new(AdblockEngine::from_filter_set(set, true)))
@@ -647,7 +648,7 @@ impl SharedEngine {
             }
         }
         let rule = format!("argus-scriptlet.invalid##+js({call})");
-        let mut set = adblock::lists::FilterSet::new(true);
+        let mut set = adblock::lists::FilterSet::new(false);
         let js = set
             .add_filter(
                 &rule,
@@ -687,7 +688,7 @@ impl SharedEngine {
     /// resolution, so the result is byte-for-byte what a list rule written the same way gets.
     /// `None`: not a scriptlet the loaded library has.
     pub fn scriptlet_for_text(&self, text: &str) -> Option<String> {
-        let mut set = adblock::lists::FilterSet::new(true);
+        let mut set = adblock::lists::FilterSet::new(false);
         set.add_filter(
             &format!("argus-scriptlet.invalid##+js({text})"),
             adblock::lists::ParseOptions {

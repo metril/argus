@@ -825,6 +825,23 @@ impl ParsedRule {
             && matches!(&self.action, Action::Disable { mask } if mask & BOTH == BOTH)
     }
 
+    /// Is this a `$content` exception (`@@...$content`, also what `@@...$document` includes)?
+    /// AdGuard KB: it "disables HTML filtering, `$hls`, `$replace`, and `$jsonprune` rules on the
+    /// pages that match the rule".
+    pub fn is_content_exception(&self) -> bool {
+        const CONTENT: u32 =
+            target::REPLACE | target::HTML | target::HLS | target::JSONPRUNE | target::XMLPRUNE;
+        self.exception
+            && self.value.is_empty()
+            && matches!(&self.action, Action::Disable { mask } if mask & CONTENT == CONTENT)
+    }
+
+    /// A page-level exception of either kind (see [`Self::is_page_exception`] and
+    /// [`Self::is_content_exception`]).
+    pub fn is_page_level_exception(&self) -> bool {
+        self.is_page_exception() || self.is_content_exception()
+    }
+
     /// A `$csp`, `$inline-*` or `$referrerpolicy` rule, or an exception of one (also
     /// `@@$urlblock`, which switches the `$csp` rules off).
     pub fn is_header_policy(&self) -> bool {
@@ -1210,8 +1227,13 @@ fn parse_network(raw: &str) -> Result<ParsedRule, RuleError> {
             // It gives the rule the document and subdocument types, as tsurlfilter's
             // `NetworkRule.loadOption` does (`OPTIONS.URLBLOCK` sets `Document` and `SubDocument`):
             // without a type of its own it does not match script, image... requests.
+            // AdGuard KB: `$urlblock` "disables blocking of all requests sent from the pages
+            // matching the rule and disables all `$cookie` rules"; `$removeparam`,
+            // `$removeheader`, `$permissions` and `$csp` rules "can also be disabled by
+            // `$document` and `$urlblock` exception rules".
             "urlblock" if exception => {
-                scope_mask |= BLOCK | URLTRANSFORM | REMOVEPARAM | CSP;
+                scope_mask |=
+                    BLOCK | URLTRANSFORM | REMOVEPARAM | CSP | COOKIE | REMOVEHEADER | PERMISSIONS;
                 incl |= T_DOC | 2;
             }
             "stealth" if exception && !neg => {

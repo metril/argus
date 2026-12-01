@@ -59,7 +59,67 @@ pub struct PageTracker {
     frames: moka::sync::Cache<String, Entry>,
     cleared: Arc<Cleared>,
     /// `dev\0frame origin` -> the top page URL that framed it (transitively).
-    tops: moka::sync::Cache<String, String>,
+    tops: moka::sync::Cache<String, Claim>,
+    /// `dev\0origin` -> the full URL of the top-level document last loaded from that origin (a
+    /// cross-origin `Referer` carries only the origin).
+    docs: moka::sync::Cache<String, Claim>,
+}
+
+/// How long two claims about one key must have stopped contradicting each other before a new
+/// claim replaces them (see [`Claim`]).
+const CLAIM_WINDOW: Duration = Duration::from_secs(120);
+
+/// What the proxy has learned about a key (`device + origin`) from the traffic: the value and
+/// whether two different values were seen for it.
+///
+/// The proxy cannot tell the tabs of a browser apart: a request carries no tab, window or frame
+/// id, only its `Referer` / `Origin` / `Sec-Fetch-*` headers, and connections are shared across
+/// tabs. So when a frame origin is framed by two different top pages (or an origin is open at two
+/// different pages), the claim is contradicted and the key reads as unknown, never as either
+/// value: a page exception must not carry over from one tab to another. It heals when no
+/// contradiction has been seen for [`CLAIM_WINDOW`] and a new claim arrives (the tab that made
+/// the old one has moved on or closed), when the origin is navigated to, or by idle expiry.
+#[derive(Clone, Debug)]
+struct Claim {
+    value: String,
+    /// When the last contradiction was seen (`None`: the key was never contradicted).
+    contradicted: Option<std::time::Instant>,
+}
+
+impl Claim {
+    fn value(&self) -> Option<&str> {
+        self.contradicted.is_none().then_some(self.value.as_str())
+    }
+
+    /// The claim after `value` was seen for the key.
+    fn observe(cur: Option<Claim>, value: &str, now: std::time::Instant) -> Claim {
+        match cur {
+            None => Claim {
+                value: value.to_string(),
+                contradicted: None,
+            },
+            Some(c) => match c.contradicted {
+                // Quiet for the whole window: a new claim replaces the old.
+                Some(at) if now.duration_since(at) >= CLAIM_WINDOW => Claim {
+                    value: value.to_string(),
+                    contradicted: None,
+                },
+                _ if c.value == value => c,
+                _ => Claim {
+                    contradicted: Some(now),
+                    ..c
+                },
+            },
+        }
+    }
+}
+
+fn observe(cache: &moka::sync::Cache<String, Claim>, key: String, value: &str) {
+    use moka::ops::compute::Op;
+    let now = std::time::Instant::now();
+    cache
+        .entry(key)
+        .and_compute_with(|cur| Op::Put(Claim::observe(cur.map(|c| c.into_value()), value, now)));
 }
 
 /// The origins `Clear-Site-Data: "cache"` already went out for: a fixed-size table of 64-bit
@@ -310,6 +370,21 @@ fn origin_key(url: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}/").to_ascii_lowercase())
 }
 
+/// Is `url` just an origin (`scheme://authority`, with no path but `/`, no query)? That is all a
+/// cross-origin `Referer` carries, so such a URL may stand for any page of the origin.
+pub fn is_origin_form(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let path = rest.find(['/', '?', '#']).map_or("", |i| &rest[i..]);
+    path.is_empty() || path == "/"
+}
+
+/// The origin of `url` as a URL (`scheme://authority/`), or `None`.
+pub fn origin_url(url: &str) -> Option<String> {
+    origin_key(url)
+}
+
 impl PageTracker {
     fn with_limits(bytes: u64, ttl: Duration) -> Self {
         Self::with_parts(bytes, ttl, Cleared::new(None))
@@ -328,6 +403,10 @@ impl PageTracker {
                 .build(),
             cleared: Arc::new(cleared),
             tops: moka::sync::Cache::builder()
+                .max_capacity(16_384)
+                .time_to_idle(ttl)
+                .build(),
+            docs: moka::sync::Cache::builder()
                 .max_capacity(16_384)
                 .time_to_idle(ttl)
                 .build(),
@@ -413,7 +492,8 @@ impl PageTracker {
 
     /// A frame document of `frame_url` was requested by `parent` (its `Referer`): remember the top
     /// page it sits under (the parent's own, when the parent is a frame we know). A frame of the
-    /// top page's own origin is not kept: its requests already name that origin.
+    /// top page's own origin is not kept: its requests already name that origin. Two different top
+    /// pages framing one origin make it unknown (see [`Claim`]).
     pub fn note_frame_top(&self, dev: &str, frame_url: &str, parent: &str) {
         let Some(fo) = origin_key(frame_url) else {
             return;
@@ -424,12 +504,16 @@ impl PageTracker {
         if origin_key(&top).as_deref() == Some(fo.as_str()) {
             return;
         }
-        self.tops.insert(format!("{dev}\0{fo}"), top);
+        observe(&self.tops, format!("{dev}\0{fo}"), &top);
     }
 
-    /// The top page a frame of `page_url`'s origin was last seen under (`None`: not a known frame).
+    /// The top page a frame of `page_url`'s origin was last seen under (`None`: not a known frame,
+    /// or framed by different pages, so the proxy cannot say which one this request belongs to).
     pub fn top_of(&self, dev: &str, page_url: &str) -> Option<String> {
-        self.tops.get(&format!("{dev}\0{}", origin_key(page_url)?))
+        self.tops
+            .get(&format!("{dev}\0{}", origin_key(page_url)?))?
+            .value()
+            .map(str::to_string)
     }
 
     /// A top-level navigation to `url`: its origin is a top page now, not a frame.
@@ -437,6 +521,29 @@ impl PageTracker {
         if let Some(o) = origin_key(url) {
             self.tops.invalidate(&format!("{dev}\0{o}"));
         }
+    }
+
+    /// A top-level document of `url` was requested: the origin shows this page now (see
+    /// [`Self::page_of`]).
+    pub fn note_page(&self, dev: &str, url: &str) {
+        if let Some(o) = origin_key(url) {
+            observe(
+                &self.docs,
+                format!("{dev}\0{o}"),
+                cut(url.split('#').next().unwrap_or(url)),
+            );
+        }
+    }
+
+    /// The full URL of the page of `origin_url`'s origin (a cross-origin `Referer` names only the
+    /// origin): the top-level document last loaded from it, when no other page of that origin was
+    /// loaded meanwhile. `None`: unknown, or two pages of the origin are open (the proxy cannot
+    /// tell which one asks).
+    pub fn page_of(&self, dev: &str, origin_url: &str) -> Option<String> {
+        self.docs
+            .get(&format!("{dev}\0{}", origin_key(origin_url)?))?
+            .value()
+            .map(str::to_string)
     }
 
     /// Record a stylesheet request and return the page a request resolves to when its
@@ -496,15 +603,20 @@ mod tests {
         // the top page framing a document of its own origin records nothing
         t.note_frame_top("d", "https://top.test/other", "https://top.test/p");
         assert_eq!(t.top_of("d", "https://top.test/"), None);
-        // another tab's chain under another top page replaces the claim (last writer wins)
+        // another page framing the same origin contradicts the claim: the proxy cannot tell the
+        // tabs apart, so b has no known top page (for either), and neither has what hangs below
+        t.note_frame_top("d", "https://b.test/x", "https://other.test/");
+        assert_eq!(t.top_of("d", "https://b.test/"), None);
+        t.note_frame_top("d", "https://b.test/x", "https://top.test/p");
+        assert_eq!(t.top_of("d", "https://b.test/"), None, "still contradicted");
+        // a navigation to b of its own forgets what was known of it, and it starts afresh
+        t.forget_top("d", "https://b.test/x");
+        assert_eq!(t.top_of("d", "https://b.test/"), None);
         t.note_frame_top("d", "https://b.test/x", "https://other.test/");
         assert_eq!(
             t.top_of("d", "https://b.test/").as_deref(),
             Some("https://other.test/")
         );
-        // a Referer-less navigation of b is forgotten
-        t.forget_top("d", "https://b.test/x");
-        assert_eq!(t.top_of("d", "https://b.test/"), None);
         assert_eq!(
             t.top_of("d", "https://c.test/").as_deref(),
             Some("https://top.test/p")
@@ -930,5 +1042,73 @@ mod tests {
             .hint("d", &h, "https://f.test/y", RequestType::Font)
             .unwrap();
         assert!(got.len() <= MAX_URL);
+    }
+
+    /// A contradicted claim heals only after the window has passed without contradiction.
+    #[test]
+    fn a_contradicted_claim_heals_after_a_quiet_window() {
+        let t0 = std::time::Instant::now();
+        let a = Claim::observe(None, "https://top1/", t0);
+        assert_eq!(a.value(), Some("https://top1/"));
+        let same = Claim::observe(Some(a.clone()), "https://top1/", t0);
+        assert_eq!(same.value(), Some("https://top1/"));
+        let c = Claim::observe(Some(a), "https://top2/", t0);
+        assert_eq!(c.value(), None);
+        // a contradiction keeps it contradicted, whichever value comes
+        let soon = t0 + CLAIM_WINDOW / 2;
+        assert_eq!(
+            Claim::observe(Some(c.clone()), "https://top1/", soon).value(),
+            None
+        );
+        assert_eq!(
+            Claim::observe(Some(c.clone()), "https://top2/", soon).value(),
+            None
+        );
+        // after a quiet window the next claim replaces it
+        let later = t0 + CLAIM_WINDOW;
+        assert_eq!(
+            Claim::observe(Some(c), "https://top2/", later).value(),
+            Some("https://top2/")
+        );
+    }
+
+    /// The full URL of the page an origin shows is known from the last top-level document, and
+    /// not when two pages of the origin were loaded.
+    #[test]
+    fn the_page_of_an_origin_is_known_unless_two_pages_of_it_were_loaded() {
+        let t = PageTracker::default();
+        assert_eq!(t.page_of("d", "https://x.test/"), None);
+        t.note_page("d", "https://x.test/a?b=1#frag");
+        assert_eq!(
+            t.page_of("d", "https://x.test/").as_deref(),
+            Some("https://x.test/a?b=1")
+        );
+        assert_eq!(t.page_of("e", "https://x.test/"), None, "another device");
+        t.note_page("d", "https://x.test/a?b=1");
+        assert_eq!(
+            t.page_of("d", "https://x.test/").as_deref(),
+            Some("https://x.test/a?b=1")
+        );
+        t.note_page("d", "https://x.test/other");
+        assert_eq!(
+            t.page_of("d", "https://x.test/"),
+            None,
+            "two pages: unknown"
+        );
+    }
+
+    #[test]
+    fn an_origin_form_url_is_one_with_no_path_but_a_slash() {
+        for u in ["https://x.test", "https://x.test/", "http://x.test:8080/"] {
+            assert!(is_origin_form(u), "{u}");
+        }
+        for u in [
+            "https://x.test/a",
+            "https://x.test/?q=1",
+            "https://x.test/#f",
+            "x.test",
+        ] {
+            assert!(!is_origin_form(u), "{u}");
+        }
     }
 }
