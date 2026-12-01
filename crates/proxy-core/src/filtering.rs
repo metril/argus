@@ -3806,6 +3806,8 @@ impl ProxyContext {
         // The nonce of the script tags Argus put in this document's head, when it did: the
         // `no-scripting` policy admits exactly those (see `switches::document_csp`).
         let mut injected_nonce: Option<String> = None;
+        // The `'sha256-...'` source of the inline script friendly frames run (see `inject::frame_script`).
+        let mut frame_token: Option<String> = None;
         let body: ProxyBody = match (kind, codings) {
             (BodyKind::Html, Ok(codings))
                 if (enabled || spol.is_some() || stealth_js.is_some()) && body_allowed =>
@@ -3819,10 +3821,6 @@ impl ProxyContext {
                     .clone()
                     .unwrap_or_else(crate::inject::new_nonce);
                 let style_nonce = crate::inject::new_nonce();
-                let nonces = csp::Nonces {
-                    script: &nonce,
-                    style: &style_nonce,
-                };
                 let mut csp_headers: Vec<&str> = resp_headers
                     .get_all("content-security-policy")
                     .iter()
@@ -4078,6 +4076,14 @@ impl ProxyContext {
                     Default::default()
                 };
                 let head_has_script = head.has_script;
+                // The hash of the frame script goes wherever the nonce does: frames inherit the
+                // policy and their script carries no nonce.
+                frame_token = head.frame_hash.clone();
+                let nonces = csp::Nonces {
+                    script: &nonce,
+                    style: &style_nonce,
+                    frame: frame_token.as_deref(),
+                };
                 let needs = csp::Needs {
                     script: head.has_script,
                     style: head.has_style || us.as_ref().is_some_and(|p| p.style),
@@ -4085,28 +4091,35 @@ impl ProxyContext {
                         || panel_key.is_some()
                         || us.as_ref().is_some_and(|p| p.connect),
                 };
-                let meta_csp: Option<crate::rewrite::MetaCsp> = if needs.connect {
-                    let (origin, nonce, style_nonce) =
-                        (origin.clone(), nonce.clone(), style_nonce.clone());
-                    Some(Arc::new(move |c: &str| {
-                        let a = csp::adapt(
-                            c,
-                            csp::PolicyKind::Meta,
-                            &origin,
-                            csp::Nonces {
-                                script: &nonce,
-                                style: &style_nonce,
-                            },
-                            csp::Needs {
-                                connect: true,
-                                ..Default::default()
-                            },
+                let meta_csp: Option<crate::rewrite::MetaCsp> =
+                    if needs.connect || frame_token.is_some() {
+                        let (origin, nonce, style_nonce, frame, connect) = (
+                            origin.clone(),
+                            nonce.clone(),
+                            style_nonce.clone(),
+                            frame_token.clone(),
+                            needs.connect,
                         );
-                        a.changed.then_some(a.text)
-                    }))
-                } else {
-                    None
-                };
+                        Some(Arc::new(move |c: &str| {
+                            let a = csp::adapt(
+                                c,
+                                csp::PolicyKind::Meta,
+                                &origin,
+                                csp::Nonces {
+                                    script: &nonce,
+                                    style: &style_nonce,
+                                    frame: frame.as_deref(),
+                                },
+                                csp::Needs {
+                                    connect,
+                                    ..Default::default()
+                                },
+                            );
+                            a.changed.then_some(a.text)
+                        }))
+                    } else {
+                        None
+                    };
                 let plan = HtmlPlan {
                     head_html: head.html,
                     injections: transforms.injections.clone(),
@@ -4366,11 +4379,12 @@ impl ProxyContext {
         .flatten()
         .map(|h| crate::switches::document_mask(h.on))
         .filter(|m| m & crate::switches::BOUNDARY != 0)
-        .and_then(|m| crate::switches::document_csp(m, None));
-        if let Some(v) = crate::switches::document_csp(sw_on, injected_nonce.as_deref())
-            .or(own_csp)
-            .filter(|_| !revalidated_doc)
-            .and_then(|c| HeaderValue::from_str(&c).ok())
+        .and_then(|m| crate::switches::document_csp(m, None, None));
+        if let Some(v) =
+            crate::switches::document_csp(sw_on, injected_nonce.as_deref(), frame_token.as_deref())
+                .or(own_csp)
+                .filter(|_| !revalidated_doc)
+                .and_then(|c| HeaderValue::from_str(&c).ok())
         {
             builder = builder.header("content-security-policy", v);
         }
@@ -4466,6 +4480,7 @@ impl ProxyContext {
                 &mut response,
                 e,
                 policy_nonce.as_deref().unwrap_or(""),
+                frame_token.as_deref(),
                 &host,
             );
         }
@@ -4692,9 +4707,10 @@ impl ProxyContext {
         response: &mut Response<ProxyBody>,
         entry: &crate::scriptctl::DocEntry,
         nonce: &str,
+        frame: Option<&str>,
         host: &str,
     ) {
-        if let Some(c) = entry.csp_for(nonce, &self.internal.doc_token(host)) {
+        if let Some(c) = entry.csp_for(nonce, frame, &self.internal.doc_token(host)) {
             if let Ok(v) = HeaderValue::from_str(&c) {
                 response.headers_mut().append("content-security-policy", v);
             }

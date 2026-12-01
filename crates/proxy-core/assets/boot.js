@@ -1,7 +1,8 @@
 /* Body of `argusBoot(cfg0, nonce0, base0, css0)` (see internal.rs): procedural.js, natives.js and
    this file share one function scope. The page runs it with no arguments (config from the
    `__ab_cfg` element); friendly frames (about:blank, srcdoc, blob:) get the function's source in an
-   inline script with the arguments filled in. */
+   inline script that reads its arguments from a property of its window that the page's boot put there (see `friendly`). The script
+   nonce (`nonce0`) is for the page's own scripts only; frames are given an empty one. */
 /* The page's config is an inline JSON element, read once and removed (it holds a page token and the runtime's name); a friendly
    frame gets the object as an argument. Nothing here is the same in two documents: `cfg.r`, the runtime's name, is random per
    document (a window that outlives a document keeps its name, see `winNames`). */
@@ -12,11 +13,19 @@ function cs(){return gCS&&gCS.get?RAF(gCS.get,document,[]):null;}
 var me=cs();
 /* Everything a request that carries the page token goes through is captured here, before any page script: `fetch`, and for the panel the element/DOM built-ins. */
 var mkEl=Document.prototype.createElement,apC=Node.prototype.appendChild,stA=Element.prototype.setAttribute,rmE=Element.prototype.remove,AEL=EventTarget.prototype.addEventListener;
-/* A friendly frame's script is made, filled and appended with these (the parent's own, captured now): a page that patched the frame realm's prototypes through `window[0]` never sees the nonce. */
+/* A friendly frame's script is made, filled and appended with these (the parent's own, captured now): a page that patched the frame realm's prototypes through `window[0]` sees an inline script with no nonce on it, whose text is the same for every frame of the document. */
 var tcD=Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'textContent')||Object.getOwnPropertyDescriptor(Node.prototype,'textContent'),tcSet=tcD&&tcD.set,gHd=Object.getOwnPropertyDescriptor(Document.prototype,'head'),gDE=Object.getOwnPropertyDescriptor(Document.prototype,'documentElement');
 function dHead(d){try{return RAF(gHd.get,d,[]);}catch(e){return null;}}
 function dRoot(d){try{return RAF(gDE.get,d,[]);}catch(e){return null;}}
 var cfg=cfg0||{};if(!cfg0){var ce=document.getElementById('__ab_cfg');try{cfg=JSON.parse(ce.textContent)||{};}catch(e){}/* A page's MutationObserver is handed the removed node later: its text must be empty by then. */try{ce.firstChild.data='';}catch(e){}try{ce.remove();}catch(e){}}
+/* A friendly frame's boot (the root hands it its config and no nonce) loads no script, registers no key handler that does, touches no service worker and hooks no frames, whatever its config says. */
+var frameMode=!!cfg0&&nonce0==='';
+if(frameMode){var NOK=['l','k','pn','sw','f'];for(var ni=0;ni<NOK.length;ni++)RDEL(cfg,NOK[ni]);}
+/* An Argus resource is loaded from the document's own origin by an absolute URL whose normalised path is under the internal prefix: a `<base>`, a `..` or a scheme-relative URL cannot move it. */
+function gdesc(o,k){for(;o;o=Object.getPrototypeOf(o)){var d=Object.getOwnPropertyDescriptor(o,k);if(d)return d;}}
+var URLC=URL,RCON=Reflect.construct,uHref=gdesc(URL.prototype,'href').get,uOrg=gdesc(URL.prototype,'origin').get,uPath=gdesc(URL.prototype,'pathname').get,ORG='';
+try{var gO0=gdesc(location,'origin');ORG=String(RAF(gO0.get,location,[]));}catch(e){}
+function abUrl(p){try{var u=RAF(RCON,Reflect,[URLC,[p,ORG+'/']]);if(ORG==='null'||RAF(uOrg,u,[])!==ORG||RAF(uPath,u,[]).indexOf('/__adblock__/')!==0)return null;return RAF(uHref,u,[]);}catch(e){return null;}}
 /* A page cached from an earlier build has no name in its config: take one. */
 function rnd(){var u=new Uint8Array(11),A='abcdefghijklmnopqrstuvwxyz',AN=A+'0123456789',n;RAF(gRV,cry,[u]);
 n=A.charAt(u[0]%26);for(var i=1;i<11;i++)n+=AN.charAt(u[i]%36);return n;}
@@ -51,8 +60,8 @@ function unnonce(e){try{if(nonceSet)RAF(nonceSet,e,['']);}catch(x){}try{RAF(rmAt
 if(me)unnonce(me);
 if(!cfg0&&me){try{me.remove();}catch(e){}}
 var tt=null;
-try{if(window.trustedTypes&&trustedTypes.createPolicy){tt=trustedTypes.createPolicy('adblock-proxy',{createScriptURL:function(u){if(typeof u==='string'&&u.indexOf('/__adblock__/')===0)return u;throw new TypeError('adblock-proxy: refused');},createScript:function(s){return s;}});}}catch(e){}
-function loadScript(path){var s=document.createElement('script');s.async=false;s.src=tt?tt.createScriptURL(path):path;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);unnonce(s);}
+try{if(window.trustedTypes&&trustedTypes.createPolicy){tt=trustedTypes.createPolicy('adblock-proxy',{createScriptURL:function(u){if(typeof u==='string'&&ORG!==''&&ORG!=='null'&&u.indexOf(ORG+'/__adblock__/')===0)return u;throw new TypeError('adblock-proxy: refused');},createScript:function(s){return s;}});}}catch(e){}
+function loadScript(path){var h=abUrl(path);if(!h)return;var s=document.createElement('script');s.async=false;s.src=tt?tt.createScriptURL(h):h;if(nonce)s.setAttribute('nonce',nonce);(document.head||document.documentElement).appendChild(s);unnonce(s);}
 /* The page token (`cfg.t`) is host-bound, valid 24 h, and authorises only POST /__adblock__/panel/state (read this host's panel state) and /__adblock__/cc (report classes/ids/unsupported scriptlets for this host).
    It is sent only by the captured `fetch` above and never leaves this closure: the panel script gets a one-shot function (under a random window property named in its tag's `data-k`, deleted when it has run or failed)
    that returns `state(url)` only when called while `document.currentScript` is the very tag created here, so no other script can take it. The tag carries nothing else and is removed by the panel (or here when the load fails). */
@@ -66,7 +75,8 @@ if(cs()!==s)return;RDEL(window,k);
 return{sn:snonce,state:function(u){return RAF(FETCH,window,['/__adblock__/panel/state',{method:'POST',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/json','X-Adblock-Token':cfg.t||''},body:JSON.stringify({url:String(u)})}]);}};},configurable:true});
 RAF(AEL,s,['load',function(){done(true);}]);RAF(AEL,s,['error',function(){done(false);}]);
 s.async=false;RAF(stA,s,['data-k',k]);
-try{s.src=tt?tt.createScriptURL(cfg.pn):cfg.pn;}catch(e){done(false);return;}
+var ph=abUrl(cfg.pn);if(!ph){done(false);return;}
+try{s.src=tt?tt.createScriptURL(ph):ph;}catch(e){done(false);return;}
 if(nonce)RAF(stA,s,['nonce',nonce]);
 try{RAF(apC,document.head||document.documentElement,[s]);unnonce(s);}catch(e){done(false);}}
 /* Two dynamic stylesheets, each adopted by the document: `gen` for the generic selectors the class/id
@@ -243,39 +253,74 @@ function schedule(){if(pending)return;pending=true;fails=fails>6?0:fails;timer=s
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',request);else request();
 try{var wo={childList:true,subtree:true,attributes:true,attributeFilter:['class','id']},mo=new MutationObserver(schedule);mo.observe(document.documentElement,wo);}catch(e){}}
 /* Friendly frames: about:blank, srcdoc and blob: documents are never fetched through the proxy,
-   so they get this boot (cosmetics, scriptlets, runtime) by reaching them through the parent. */
-var doneDocs=new WeakSet();
-/* A window keeps one runtime name for all of its documents (a frame's initial document is replaced in the same window, and the
-   AdGuard scriptlets' once-per-window guard is keyed by that name), a new window gets a new one. */
-var winNames=new WeakMap();
-function rname(w){var n=winNames.get(w);if(n)return n;n=rnd();winNames.set(w,n);return n;}
-function rtx(n){var q=JSON.stringify(n);return "(function(){var r=self["+q+"];if(Object.prototype.toString.call(r)==='[object Object]')return r;r={};Object.defineProperty(self,"+q+",{value:r,writable:true,configurable:true});return r;})()";}
-function friendly(w){
-try{var d=w.document;if(!d||doneDocs.has(d))return;
-var h=String(w.location.href);
-if(!(h==='about:blank'||h==='about:srcdoc'||h.indexOf('blob:')===0))return;
+   so they get this boot (cosmetics, scriptlets, runtime) by reaching them through the parent.
+   Nothing here uses the script nonce: the frame's script is inline, admitted by the hash of its text (the proxy adds
+   `'sha256-...'` of `frame_script` in frame.rs to the page's policy), and its per-frame arguments are an own data property of the frame's window (`ab-<name>`), put there by this realm just before the script is appended.
+   Every native used below was captured at page start; the frame realm's objects are only handed to them. */
+var doneDocs=new WeakSet(),reopened=new WeakSet(),winNames=new WeakMap();
+var wsHas=WeakSet.prototype.has,wsAdd=WeakSet.prototype.add,wsDel=WeakSet.prototype.delete,wmGet=WeakMap.prototype.get,wmSet=WeakMap.prototype.set;
+var JSS=JSON.stringify,HOP=Object.prototype.hasOwnProperty,STR=String,sIdx=String.prototype.indexOf,ttCS=tt&&tt.createScript,gEl=Document.prototype.getElementById;
+var gDV=Object.getOwnPropertyDescriptor(Document.prototype,'defaultView');gDV=gDV&&gDV.get;
+var gOrg=Object.getOwnPropertyDescriptor(location,'origin')||Object.getOwnPropertyDescriptor(Object.getPrototypeOf(location),'origin'),DOPEN=Document.prototype.open,DWR=Document.prototype.write,DWRL=Document.prototype.writeln,DCL=Document.prototype.close;
+function ttc(c){return ttCS?RAF(ttCS,tt,[c]):c;}
+/* What the frame script runs is handed over once by the bundles that make it (`rt.sl`, `rt.xs`, set by the scriptlet and extended-rule
+   bundles right after this script, before any page script) and kept here: a page that reaches `rt` later changes nothing the frames get. */
+var slSrc=null,xsSrc=null;
+var gAt=Element.prototype.getAttribute;
+function ours(){try{var c=cs();return !!c&&RAF(gAt,c,['data-r'])===cfg.r;}catch(e){return false;}}
+RDP(rt,'sl',{set:function(f){if(slSrc===null&&typeof f==='function'&&ours()){try{slSrc=RAF(FTS,f,[]);}catch(e){}}},configurable:true});
+RDP(rt,'xs',{set:function(x){if(xsSrc===null&&typeof x==='string'&&ours())xsSrc=x;},configurable:true});
+/* The frame script's text: the same for every frame of a document, and, byte for byte, what `frame_script` in frame.rs builds (the hash in the policy is of it). */
+var frameCode=null;
+function frameText(){if(frameCode===null){var c="(function(a){if(a)("+RAF(FTS,argusBoot,[])+")(...a);})((function(n){var d=Object.getOwnPropertyDescriptor(self,n);if(d&&'value' in d&&Array.isArray(d.value)&&d.value.length===4){delete self[n];return d.value;}})('ab-'+Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r')));\n";
+if(slSrc!==null)c+="(function(){var f=("+slSrc+");f(Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r'));})();\n";
+if(xsSrc!==null)c+=xsSrc+"\n";frameCode=c;}return frameCode;}
+function rname(w){var n=RAF(wmGet,winNames,[w]);if(n)return n;n=rnd();RAF(wmSet,winNames,[w,n]);return n;}
+/* `w0` may be anything a page hands to `rt.frame`: it counts only if its document is a real one whose window is a real window showing it. */
+function friendly(w0){
+try{var d=w0.document;var w=RAF(gDV,d,[]);if(!w||w.document!==d)return;
+if(RAF(wsHas,doneDocs,[d]))return;
+var h=STR(w.location.href);
+/* `document.open()` gives the document the URL of the page that called it: a document the page reopened is still the frame's. */
+if(!(h==='about:blank'||h==='about:srcdoc'||RAF(sIdx,h,['blob:'])===0||RAF(wsHas,reopened,[d])))return;
 if(!dRoot(d))return;
-doneDocs.add(d);
-var fc={};for(var k in cfg){if(Object.prototype.hasOwnProperty.call(cfg,k)&&k!=='l'&&k!=='k'&&k!=='pn'&&k!=='sw')fc[k]=cfg[k];}
+RAF(wsAdd,doneDocs,[d]);
+var fc={};for(var k in cfg){if(RAF(HOP,cfg,[k])&&k!=='l'&&k!=='k'&&k!=='pn'&&k!=='sw'&&k!=='f')fc[k]=cfg[k];}
 fc.u=pageUrl;fc.r=rname(w);
-var se=document.getElementById('__adblock_cosmetic'),ge=document.getElementById('__adblock_generic'),css=css0||((se?se.textContent:'')+(ge?ge.textContent:''));
+var se=RAF(gEl,document,['__adblock_cosmetic']),ge=RAF(gEl,document,['__adblock_generic']),css=css0||((se?se.textContent:'')+(ge?ge.textContent:''));
 fc.sc=cfg.sc!==undefined?cfg.sc:(se?se.textContent:'');
-/* One inline script: the boot (it makes the runtime), then the scriptlet bundle and the extended-rule script, which find the name in this script's `data-r` as the page's bundles do. */
-var code='('+RAF(FTS,argusBoot,[])+')('+JSON.stringify(fc)+','+JSON.stringify(nonce)+','+JSON.stringify(base||(/^https?:/.test(location.origin)?location.origin:''))+','+JSON.stringify(css)+');\n';
-if(typeof rt.sl==='function')code+='(function(){var f=('+RAF(FTS,rt.sl,[])+');var r='+rtx(fc.r)+';r.sl=f;f('+JSON.stringify(fc.r)+');})();\n';
-if(typeof rt.xs==='string')code+='(function(){'+rtx(fc.r)+'.xs='+JSON.stringify(rt.xs)+';})();\n'+rt.xs+'\n';
-var s=RAF(mkEl,d,['script']);if(nonce)RAF(stA,s,['nonce',nonce]);RAF(stA,s,['data-r',fc.r]);
-RAF(tcSet,s,[tt&&tt.createScript?tt.createScript(code):code]);
-/* The frame needs `fc.t` for its own beacons (class/id reports, unsupported scriptlets); the text is gone before anything else can run. */
-try{RAF(apC,dHead(d)||dRoot(d),[s]);}finally{try{RAF(tcSet,s,[tt&&tt.createScript?tt.createScript(''):'']);unnonce(s);RAF(rmE,s,[]);}catch(e){}}}catch(e){}}
-rt.frame=friendly;
-if(cfg.f){
-try{var P=HTMLIFrameElement.prototype,gw=Object.getOwnPropertyDescriptor(P,'contentWindow'),gd=Object.getOwnPropertyDescriptor(P,'contentDocument');
-/* Proxies over the native getters: name, length and the descriptor are the native's. Function.prototype.toString is not patched, so a Proxy prints as `function () { [native code] }` (no name), like any Proxy of a native function. */
-Object.defineProperty(P,'contentWindow',{get:new Proxy(gw.get,{apply:function(t,th,a){var w=Reflect.apply(t,th,a);try{if(w)friendly(w);}catch(e){}return w;}}),configurable:true,enumerable:gw.enumerable});
-Object.defineProperty(P,'contentDocument',{get:new Proxy(gd.get,{apply:function(t,th,a){var x=Reflect.apply(t,th,a);try{if(x&&x.defaultView)friendly(x.defaultView);}catch(e){}return x;}}),configurable:true,enumerable:gd.enumerable});}catch(e){}
+var org='';try{org=STR(RAF(gOrg.get,location,[]));}catch(e){}
+var s=RAF(mkEl,d,['script']);
+RAF(stA,s,['data-r',fc.r]);
+RDP(w,'ab-'+fc.r,{value:[fc,'',base||(RAF(sIdx,org,['http'])===0?org:''),css],configurable:true});
+RAF(tcSet,s,[ttc(frameText())]);
+try{RAF(apC,dHead(d)||dRoot(d),[s]);}finally{try{RAF(tcSet,s,[ttc('')]);RAF(rmE,s,[]);}catch(e){}RDEL(w,'ab-'+fc.r);}
+/* The frame's own boot has no `f`: this (root) realm hooks the frame's realm, so frames nested at any depth are injected from here. */
+if(cfg.f)hookRealm(w);}catch(e){}}
+/* A friendly frame's boot gets no nonce (its script is admitted by hash) and no `f`, and its runtime has no `frame`, so the extension's content script walks on to the root's. The nonce is used by this (root) realm for the tags it makes itself (panel, `cfg.l`), as before. */
+if(!(cfg0&&!cfg0.f))rt.frame=friendly;
+/* Natives for `hookRealm`, captured now, before any page script. The getters installed in a frame realm call THESE (the root realm's own), never what the page left in that realm. */
+var gPO=Object.getPrototypeOf,GOPD=Reflect.getOwnPropertyDescriptor,hooked=new WeakSet(),iwG=null,idG=null;
+try{var P0=HTMLIFrameElement.prototype;iwG=GOPD(P0,'contentWindow').get;idG=GOPD(P0,'contentDocument').get;}catch(e){}
+/* Hooks realm `w` (the page's own, or a friendly frame's): a frame reached through `contentWindow` / `contentDocument` is injected already, a document replaced on load is injected again,
+   and so is one that `document.open()` emptied. The getters are Proxies over the root realm's native ones (a getter the page put there before is replaced, so what it returns never reaches `friendly`);
+   `friendly` accepts only what a native getter returned. */
+/* Frames already in a document the page emptied and refilled loaded before our `load` listener was back: reach them now. */
+var QSA=Document.prototype.querySelectorAll;
+function scanFrames(d){var l=RAF(QSA,d,['iframe']);for(var i=0;i<l.length;i++){try{friendly(RAF(iwG,l[i],[]));}catch(e){}}}
+function hookRealm(w){
+try{var d=w.document;
+try{var P=RAF(gPO,0,[RAF(mkEl,d,['iframe'])]);
+if(!RAF(wsHas,hooked,[P])){RAF(wsAdd,hooked,[P]);
+RDP(P,'contentWindow',{get:new Proxy(iwG,{apply:function(t,th,a){var x=RAF(t,th,a);try{if(x)friendly(x);}catch(e){}return x;}}),configurable:true,enumerable:true});
+RDP(P,'contentDocument',{get:new Proxy(idG,{apply:function(t,th,a){var x=RAF(t,th,a);try{if(x)friendly(RAF(gDV,x,[]));}catch(e){}return x;}}),configurable:true,enumerable:true});
+if(w!==window){var DP=RAF(gPO,0,[RAF(gPO,0,[d])]);
+RDP(DP,'open',{value:new Proxy(DOPEN,{apply:function(t,th,a){var r=RAF(t,th,a);try{RAF(wsDel,doneDocs,[th]);RAF(wsAdd,reopened,[th]);friendly(RAF(gDV,th,[]));}catch(e){}return r;}}),writable:true,configurable:true,enumerable:true});
+/* `document.open()` empties the document (our style and listeners with it) and it has no root until something is written: inject once there is one (`friendly` does nothing for a document it has done). */
+[['write',DWR],['writeln',DWRL],['close',DCL]].forEach(function(m){RDP(DP,m[0],{value:new Proxy(m[1],{apply:function(t,th,a){var r=RAF(t,th,a);try{friendly(RAF(gDV,th,[]));if(RAF(wsHas,reopened,[th])&&RAF(wsHas,doneDocs,[th])){RAF(wsDel,reopened,[th]);scanFrames(th);}}catch(e){}return r;}}),writable:true,configurable:true,enumerable:true});});}}}catch(e){}
 /* A srcdoc / blob: frame replaces its initial document on load: do it again for the new one. */
-try{document.addEventListener('load',function(e){var t=e.target;if(t&&t.tagName==='IFRAME'){try{friendly(gw.get.call(t));}catch(x){}}},true);}catch(e){}}
+RAF(AEL,d,['load',function(e){var t=e.target;try{if(t&&t.tagName==='IFRAME')friendly(RAF(iwG,t,[]));}catch(x){}},true]);}catch(e){}}
+if(cfg.f)hookRealm(window);
 /* Frames: the plain hide rules the parent carries as a <style>; the page's own tag does it for the page. */
 if(css0){try{addCss(css0);}catch(e){}}
 if(cfg.o)observer();

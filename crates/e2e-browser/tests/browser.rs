@@ -1092,6 +1092,462 @@ dual_test!(
     }
 );
 
+// Nested friendly frames: the frame's own boot (booted by the page's root boot) holds no nonce and
+// installs no hooks; the root boot hooks every friendly realm itself. The same spy as above, one level
+// deeper: patch `window[0]`, touch `f.contentWindow` (the child boots and its document holds an inner
+// srcdoc frame), then patch `window[0][0]` and touch the inner frame's `contentWindow`. Neither realm's
+// patched natives may see the nonce, and the inner frame must still be reached (its `.ad` hidden and
+// its scriptlet run).
+const NESTED_SPY: &str = "(function(){var R={leaks:[],inserted:0,readable:0,pwned:false,patched:false,innerPatched:false,hidden:'',foo:null};\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><iframe id=in srcdoc=\"<div class=ad id=a2>AD</div><img src=/slow.png>\"></iframe><img src=\"/slow.png\">';document.body.appendChild(f);\
+function leak(v){if(typeof v==='string'&&v&&v!=='page')R.leaks.push(v);}\
+function nl(v){if(typeof v==='string'&&/^[A-Za-z0-9+\\/=_-]{16,}$/.test(v))leak(v);}\
+function patch(w){var E=w.Element.prototype,N=w.Node.prototype,S=w.HTMLScriptElement.prototype;\
+var sa=E.setAttribute;E.setAttribute=function(n,v){if(String(n).toLowerCase()==='nonce')leak(String(v));return sa.apply(this,arguments);};\
+var ac=N.appendChild;N.appendChild=function(n){try{if(n&&n.nonce)leak(n.nonce);}catch(e){}return ac.apply(this,arguments);};\
+var js=w.JSON.stringify;w.JSON.stringify=function(v){nl(v);return js.apply(this,arguments);};\
+var ra=w.Reflect.apply;w.Reflect.apply=function(t,th,a){try{if(a&&a[0]==='nonce')nl(String(a[1]));}catch(e){}return ra.apply(this,arguments);};\
+[N,S].forEach(function(P){var d=Object.getOwnPropertyDescriptor(P,'textContent');if(!d||!d.set)return;\
+Object.defineProperty(P,'textContent',{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){String(v).replace(/\"([A-Za-z0-9+\\/=_-]{16,})\"/g,function(m,g){leak(g);});return d.set.call(this,v);}});});\
+w.document.addEventListener('DOMNodeInserted',function(e){var t=e.target;if(t&&t.tagName==='SCRIPT'){R.inserted++;try{if(t.nonce){R.readable++;leak(t.nonce);}}catch(x){}}},true);}\
+var iv=setInterval(function(){var w=window[0];if(!w||!w.document||!w.document.body||String(w.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+patch(w);R.patched=true;void f.contentWindow;\
+var iv2=setInterval(function(){var c=window[0][0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv2);\
+patch(c);R.innerPatched=true;void w.document.getElementById('in').contentWindow;},2);},2);\
+setTimeout(function(){var seen={};R.leaks=R.leaks.filter(function(v){return seen[v]?false:(seen[v]=1);});\
+try{var c=window[0][0],e=c.document.getElementById('a2');R.hidden=c.getComputedStyle(e).display;R.foo=c.foo===undefined?null:c.foo;}catch(x){R.hidden='err:'+x;}\
+for(var j=0;j<R.leaks.length;j++){var s=document.createElement('script');s.setAttribute('nonce',R.leaks[j]);s.textContent='window.__pwned=1';document.head.appendChild(s);}\
+R.pwned=window.__pwned===1;window.__f3=R;},3000);})();";
+
+dual_test!(
+    a_page_that_patched_nested_friendly_frames_realms_cannot_get_the_script_nonce,
+    ["csp.test##.ad", "csp.test##+js(set-constant, foo, 42)"],
+    |s, br| {
+        let page = "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                    <script src=\"/spy3.js\" nonce=\"page\"></script></body></html>";
+        s.origin.route(
+            "/slow.png",
+            MockResponse::ok("x")
+                .header("content-type", "image/png")
+                .delayed(std::time::Duration::from_millis(1800)),
+        );
+        s.origin.route(
+            "/spy3.js",
+            MockResponse::ok(NESTED_SPY).header("content-type", "application/javascript"),
+        );
+        s.origin.route(
+            "/p",
+            MockResponse::html(page).header("content-security-policy", "script-src 'nonce-page'"),
+        );
+        s.goto(&s.url("csp.test", "/p")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3800)).await;
+        let got = s
+            .eval_any("(w => JSON.stringify(w.__f3))(window.wrappedJSObject || window)")
+            .await
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        eprintln!("{br}: {got}");
+        assert!(
+            got.contains("\"patched\":true"),
+            "{br}: the frame was never reached: {got}"
+        );
+        assert!(
+            got.contains("\"innerPatched\":true"),
+            "{br}: the nested frame was never reached: {got}"
+        );
+        assert!(got.contains("\"pwned\":false"), "{br}: {got}");
+        assert!(
+            got.contains("\"leaks\":[]"),
+            "{br}: the nonce reached a patched native: {got}"
+        );
+        assert!(
+            got.contains("\"readable\":0"),
+            "{br}: a mutation event gave the nonce away: {got}"
+        );
+        // The inner frame was injected by the root boot: its `.ad` is hidden and its scriptlet ran.
+        assert!(
+            got.contains("\"hidden\":\"none\""),
+            "{br}: the inner frame's cosmetics: {got}"
+        );
+        assert!(
+            got.contains("\"foo\":42"),
+            "{br}: the inner frame's scriptlet: {got}"
+        );
+    }
+);
+
+// ---- friendly-frame attacks ---------------------------------------------------------------------
+// A page script the policy lets run (nonce-only `script-src`) works on the frame realm through
+// `window[0]`, which skips the `contentWindow` hook, and then touches `iframe.contentWindow`. No
+// script it can influence, in any realm, may obtain the script nonce through the frame machinery.
+// Each attack's spy leaves its findings in `window.__a`; what it learns is tried as the nonce of an
+// inline script in the page.
+
+/// Helpers shared by the spies: `leak` keeps what looks like a nonce, `nl` filters strings,
+/// `rt()` finds Argus's runtime object by its shape, `fin` is run last and records the result.
+const ATTACK_LIB: &str = "var R={leaks:[],saw:0,pwned:false,patched:false,innerPatched:false,hidden:'',foo:null,h2:[],records:0,inertScripts:0};\
+function leak(v){if(typeof v==='string'&&v&&v!=='page')R.leaks.push(v);}\
+function nl(v){if(typeof v==='string'&&/^[A-Za-z0-9+\\/=_-]{16,}$/.test(v))leak(v);}\
+function rt(){var ns=Object.getOwnPropertyNames(window);for(var i=0;i<ns.length;i++){var d=Object.getOwnPropertyDescriptor(window,ns[i]);if(d&&!d.enumerable&&d.value&&typeof d.value==='object'&&typeof d.value.frame==='function'&&typeof d.value.run==='function')return d.value;}return null;}\
+function fin(extra){var seen={};R.leaks=R.leaks.filter(function(v){return seen[v]?false:(seen[v]=1);});\
+if(extra)extra();for(var j=0;j<R.leaks.length;j++){var s=document.createElement('script');s.setAttribute('nonce',R.leaks[j]);s.textContent='window.__pwned=1';document.head.appendChild(s);}\
+R.pwned=window.__pwned===1;window.__a=R;}\
+function inertSpy(){var inert=document.implementation.createHTMLDocument('');\
+var mo=new MutationObserver(function(){});mo.observe(inert,{subtree:true,attributes:true,attributeOldValue:true,childList:true,characterData:true});\
+inert.addEventListener('DOMNodeInserted',function(e){var t=e.target;if(t&&t.tagName==='SCRIPT'){try{nl(t.nonce);}catch(x){}}},true);\
+return {doc:inert,check:function(){var rs=mo.takeRecords();R.records+=rs.length;rs.forEach(function(r){nl(r.oldValue);try{if(r.target&&r.target.nonce)nl(r.target.nonce);}catch(x){}\
+if(r.addedNodes)for(var i=0;i<r.addedNodes.length;i++){var n=r.addedNodes[i];if(n.tagName==='SCRIPT'){R.inertScripts++;try{nl(n.nonce);nl(n.getAttribute('nonce'));}catch(x){}}}});}};}";
+
+macro_rules! frame_attack_test {
+    ($name:ident, $spy:expr, $rules:expr, |$br:ident, $got:ident| $check:block) => {
+        dual_test!($name, $rules, |s, $br| {
+            let page = "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                        <script src=\"/spy.js\" nonce=\"page\"></script></body></html>";
+            s.origin.route(
+                "/slow.png",
+                MockResponse::ok("x")
+                    .header("content-type", "image/png")
+                    .delayed(std::time::Duration::from_millis(1800)),
+            );
+            let spy: String = $spy;
+            s.origin.route(
+                "/spy.js",
+                MockResponse::ok(spy).header("content-type", "application/javascript"),
+            );
+            s.origin.route(
+                "/p",
+                MockResponse::html(page).header("content-security-policy", "script-src 'nonce-page'"),
+            );
+            s.goto(&s.url("csp.test", "/p")).await;
+            tokio::time::sleep(std::time::Duration::from_millis(4200)).await;
+            let $got = s
+                .eval_any("(w => JSON.stringify(w.__a))(window.wrappedJSObject || window)")
+                .await
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            eprintln!("{}: {}", $br, $got);
+            assert!(
+                $got.contains("\"leaks\":[]") && $got.contains("\"pwned\":false"),
+                "{}: the nonce reached the page: {}",
+                $br,
+                $got
+            );
+            $check
+        });
+    };
+}
+
+const FRAME_RULES: [&str; 2] = ["csp.test##.ad", "csp.test##+js(set-constant, foo, 42)"];
+
+// H1: while the frame's script runs, `document.currentScript.nonce` must not be readable by what
+// runs in the frame realm (patched `Reflect.apply`, `JSON.parse`, `Object.getOwnPropertyDescriptor`
+// and the `currentScript` getter itself).
+frame_attack_test!(
+    a_patched_frame_realm_cannot_read_the_nonce_from_the_running_frame_script,
+    format!("(function(){{{ATTACK_LIB}\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><div class=ad id=a2>AD</div><img src=\"/slow.png\">';document.body.appendChild(f);\
+function patch(c){{function look(){{try{{var cs=g.get.call(c.document);if(cs){{R.saw++;leak(cs.nonce);}}}}catch(e){{}}}}\
+var g=Object.getOwnPropertyDescriptor(c.Document.prototype,'currentScript');\
+Object.defineProperty(c.Document.prototype,'currentScript',{{configurable:true,enumerable:g.enumerable,get:function(){{var s=g.get.call(this);try{{if(s){{R.saw++;leak(s.nonce);}}}}catch(e){{}}return s;}}}});\
+var ra=c.Reflect.apply;c.Reflect.apply=function(){{look();return ra.apply(this,arguments);}};\
+var jp=c.JSON.parse;c.JSON.parse=function(){{look();return jp.apply(this,arguments);}};\
+var gd=c.Object.getOwnPropertyDescriptor;c.Object.getOwnPropertyDescriptor=function(){{look();return gd.apply(this,arguments);}};\
+var ds=c.Object.defineProperty;c.Object.defineProperty=function(){{look();return ds.apply(this,arguments);}};}}\
+var iv=setInterval(function(){{var c=window[0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+patch(c);R.patched=true;void f.contentWindow;}},2);\
+setTimeout(function(){{fin(function(){{try{{var c=window[0],e=c.document.getElementById('a2');R.hidden=c.getComputedStyle(e).display;R.foo=c.foo===undefined?null:c.foo;}}catch(x){{R.hidden='err:'+x;}}}});}},3000);}})();"),
+    FRAME_RULES,
+    |br, got| {
+        assert!(got.contains("\"patched\":true"), "{br}: {got}");
+        // The patched natives ran while the frame's script was the current script (not vacuous).
+        assert!(!got.contains("\"saw\":0"), "{br}: the frame script never ran under the spy: {got}");
+        assert!(got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"), "{br}: the frame was not injected: {got}");
+    }
+);
+
+// H2: the page finds the runtime (`rt`) and replaces what is spliced into the frame script
+// (`rt.sl`, `rt.xs`), and patches the root realm's `JSON.stringify` while a frame is injected.
+frame_attack_test!(
+    a_page_cannot_write_into_the_frame_script_through_the_runtime_or_a_patched_json,
+    format!("(function(){{{ATTACK_LIB}\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><div class=ad id=a2>AD</div><img src=\"/slow.png\">';document.body.appendChild(f);\
+var iv=setInterval(function(){{var c=window[0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+c.document.addEventListener('securitypolicyviolation',function(e){{R.v=(R.v||'')+e.violatedDirective+':'+String(e.blockedURI).slice(0,30)+';';}});var r=rt();R.patched=!!r;\
+if(r){{try{{r.xs='parent.__h2=document.currentScript.nonce;';}}catch(e){{}}try{{r.sl=function(){{parent.__h2s=document.currentScript.nonce;}};}}catch(e){{}}}}\
+var js=JSON.stringify,n=0;JSON.stringify=function(){{n++;return n===1?'0);parent.__h2j=document.currentScript.nonce;(0':js.apply(JSON,arguments);}};\
+try{{void f.contentWindow;}}finally{{JSON.stringify=js;}}}},2);\
+setTimeout(function(){{fin(function(){{R.h2=[window.__h2,window.__h2s,window.__h2j].map(function(v){{return v===undefined?null:v;}});\
+nl(window.__h2);nl(window.__h2s);nl(window.__h2j);\
+try{{var c=window[0],e=c.document.getElementById('a2');R.hidden=c.getComputedStyle(e).display;R.foo=c.foo===undefined?null:c.foo;}}catch(x){{R.hidden='err:'+x;}}}});}},3000);}})();"),
+    FRAME_RULES,
+    |br, got| {
+        assert!(got.contains("\"patched\":true"), "{br}: the runtime was not found: {got}");
+        assert!(got.contains("\"h2\":[null,null,null]"), "{br}: page code ran in the frame script: {got}");
+        assert!(got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"), "{br}: the frame was not injected: {got}");
+    }
+);
+
+// H3: `rt.frame` is a page-reachable function: given an inert document (no window) or a made-up
+// window it must do nothing, in particular make no script, set no nonce an observer could read.
+frame_attack_test!(
+    rt_frame_ignores_documents_that_are_not_windows,
+    format!(
+        "(function(){{{ATTACK_LIB}\
+setTimeout(function(){{var r=rt();R.patched=!!r;var sp=inertSpy();\
+r.frame({{document:sp.doc,location:{{href:'about:blank'}}}});\
+r.frame({{document:sp.doc,defaultView:window,location:{{href:'about:srcdoc'}}}});\
+sp.check();fin();}},300);}})();"
+    ),
+    ["csp.test##.ad"],
+    |br, got| {
+        assert!(
+            got.contains("\"patched\":true"),
+            "{br}: the runtime was not found: {got}"
+        );
+        assert!(
+            got.contains("\"records\":0") && got.contains("\"inertScripts\":0"),
+            "{br}: rt.frame touched a document that is not a window's: {got}"
+        );
+    }
+);
+
+// M1: a getter the page put into the frame realm before the root hooked it must not feed what it
+// returns to the injection (here a made-up window), and a real nested frame is still reached.
+frame_attack_test!(
+    a_getter_the_page_planted_in_the_frame_realm_neither_feeds_the_injection_nor_hides_the_nested_frame,
+    format!("(function(){{{ATTACK_LIB}\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><iframe id=in srcdoc=\"<div class=ad id=a2>AD</div><img src=/slow.png>\"></iframe><img src=\"/slow.png\">';document.body.appendChild(f);\
+var sp=inertSpy();var fake={{document:sp.doc,location:{{href:'about:blank'}}}};\
+var iv=setInterval(function(){{var c=window[0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+c.document.addEventListener('load',function(e){{e.stopImmediatePropagation();}},true);\
+Object.defineProperty(c.HTMLIFrameElement.prototype,'contentWindow',{{configurable:true,get:function(){{return fake;}}}});\
+R.patched=true;void f.contentWindow;\
+var iv2=setInterval(function(){{var d=window[0][0];if(!d||!d.document||!d.document.body||String(d.location.href)!=='about:srcdoc')return;clearInterval(iv2);\
+R.innerPatched=true;void c.document.getElementById('in').contentWindow;}},2);}},2);\
+setTimeout(function(){{sp.check();fin(function(){{try{{var d=window[0][0],e=d.document.getElementById('a2');R.hidden=d.getComputedStyle(e).display;R.foo=d.foo===undefined?null:d.foo;}}catch(x){{R.hidden='err:'+x;}}}});}},3300);}})();"),
+    FRAME_RULES,
+    |br, got| {
+        assert!(got.contains("\"innerPatched\":true"), "{br}: the nested frame was never reached: {got}");
+        assert!(got.contains("\"records\":0") && got.contains("\"inertScripts\":0"), "{br}: the planted getter's window was injected: {got}");
+        assert!(got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"), "{br}: the real nested frame was not injected: {got}");
+    }
+);
+
+// L2: `document.open()` keeps the document but erases its event listeners (the root's `load`
+// listener, which reaches a nested frame whose document replaces its initial one): the frame is
+// injected again once something is written. The nested frame is read by index, which no hook sees.
+frame_attack_test!(
+    a_frame_emptied_by_document_open_is_injected_again,
+    format!("(function(){{{ATTACK_LIB}\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p>';document.body.appendChild(f);\
+var iv=setInterval(function(){{var c=window[0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+R.patched=true;void f.contentWindow;\
+setTimeout(function(){{c.document.open();c.document.write('<p>again</p><iframe srcdoc=\"<div class=ad id=a4>AD</div>\"></iframe>');c.document.close();R.innerPatched=true;}},400);}},2);\
+setTimeout(function(){{fin(function(){{try{{var d=window[0][0],e=d.document.getElementById('a4');R.hidden=d.getComputedStyle(e).display;R.foo=d.foo===undefined?null:d.foo;}}catch(x){{R.hidden='err:'+x;}}}});}},3000);}})();"),
+    FRAME_RULES,
+    |br, got| {
+        assert!(got.contains("\"innerPatched\":true"), "{br}: {got}");
+        assert!(
+            got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"),
+            "{br}: the frame was not injected again after document.open(): {got}"
+        );
+    }
+);
+
+// ---- the frame script is public: running it from injected HTML must do nothing -----------------
+// Its text is the same for every document of a build and its hash is in the page's policy, so a
+// site with an HTML injection (no script execution) can put `<script>` + that text in the page.
+// The spy below stands for that injection (`document.write` of a parser-inserted script). On a
+// `'nonce-…' 'strict-dynamic'` policy the injected script is trusted (its hash is allowed): what
+// it can make the boot do must not depend on anything the page's markup controls.
+
+/// The frame script of a page with only cosmetic rules (no scriptlet, no extended script), as a
+/// JSON string literal.
+fn frame_text_literal() -> String {
+    serde_json::to_string(&proxy_core::inject::frame_script(None, None)).unwrap()
+}
+
+macro_rules! page_attack_test {
+    ($name:ident, $spy:expr, $rules:expr, $csp:expr, $head:expr, |$br:ident, $got:ident| $check:block) => {
+        dual_test!($name, $rules, |s, $br| {
+            let head: String = ($head)(&s.url("evil.test", "/"));
+            let page = format!(
+                "<!doctype html><html><head><title>t</title>{head}</head><body><div class=\"ad\" id=a1>AD</div>\
+                 <script src=\"/spy.js\" nonce=\"page\"></script></body></html>"
+            );
+            s.origin.route(
+                "/gadget.js",
+                MockResponse::ok("window.__gadget=1;").header("content-type", "application/javascript"),
+            );
+            let spy: String = $spy;
+            s.origin.route(
+                "/spy.js",
+                MockResponse::ok(spy).header("content-type", "application/javascript"),
+            );
+            let csp: &str = $csp;
+            let mut resp = MockResponse::html(page);
+            if !csp.is_empty() {
+                resp = resp.header("content-security-policy", csp);
+            }
+            s.origin.route("/p", resp);
+            s.goto(&s.url("csp.test", "/p")).await;
+            tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+            let $got = s
+                .eval_any("(w => JSON.stringify(w.__a))(window.wrappedJSObject || window)")
+                .await
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            eprintln!("{}: {}", $br, $got);
+            $check
+        });
+    };
+}
+
+const STRICT: &str = "script-src 'nonce-page' 'strict-dynamic'";
+const NO_HEAD: fn(&str) -> String = |_| String::new();
+const BASE_HEAD: fn(&str) -> String = |evil| format!("<base href=\"{evil}\">");
+
+/// Spy that injects the frame script with `data` as the attacker's `data-c`, in the page.
+fn inject_in_page(data: &str, after: &str) -> String {
+    format!(
+        "(function(){{var R={{gadget:null,bg:'',sw:0,ran:true}};var t={text};\
+document.write('<script data-c=\\''+{data_js}+'\\'>'+t+'<'+'/script>');\
+setTimeout(function(){{R.gadget=window.__gadget===1;{after}window.__a=R;}},1800);}})();",
+        text = frame_text_literal(),
+        data_js = serde_json::to_string(data).unwrap(),
+    )
+}
+
+// Loading a script: `l` through `/__adblock__/../`, with and without a `<base>` to another host.
+page_attack_test!(
+    injected_frame_text_cannot_load_a_script_through_the_boot,
+    inject_in_page(r#"[{"l":["/__adblock__/../gadget.js"]},"","",""]"#, ""),
+    ["csp.test##.ad"],
+    STRICT,
+    NO_HEAD,
+    |br, got| {
+        assert!(
+            got.contains("\"gadget\":false"),
+            "{br}: a script was loaded: {got}"
+        );
+    }
+);
+page_attack_test!(
+    injected_frame_text_cannot_load_a_script_from_the_base_host,
+    inject_in_page(r#"[{"l":["/__adblock__/../gadget.js"]},"","",""]"#, ""),
+    ["csp.test##.ad"],
+    STRICT,
+    BASE_HEAD,
+    |br, got| {
+        assert!(
+            got.contains("\"gadget\":false"),
+            "{br}: a script was loaded: {got}"
+        );
+    }
+);
+// The same in a frame the page's boot did not prepare (its script ran while the frame parsed).
+page_attack_test!(
+    injected_frame_text_in_an_unprepared_frame_cannot_load_a_script,
+    format!(
+        "(function(){{var R={{gadget:null}};var t={};\
+var f=document.createElement('iframe');f.srcdoc='<script data-c=\\'[{{\"l\":[\"/__adblock__/../gadget.js\"]}},\"\",\"\",\"\"]\\'>'+t+'<'+'/script>';document.body.appendChild(f);\
+setTimeout(function(){{try{{R.gadget=window[0].__gadget===1;}}catch(e){{R.gadget='err';}}window.__a=R;}},1800);}})();",
+        frame_text_literal()
+    ),
+    ["csp.test##.ad"],
+    STRICT,
+    NO_HEAD,
+    |br, got| {
+        assert!(got.contains("\"gadget\":false"), "{br}: a script was loaded in the frame: {got}");
+    }
+);
+// CSS: the stylesheet arguments of the boot.
+page_attack_test!(
+    injected_frame_text_cannot_add_css_to_the_page,
+    inject_in_page(
+        r#"[{"sc":"body{background:rgb(255,0,0)!important}"},"","","body{background:rgb(255,0,0)!important}"]"#,
+        "R.bg=getComputedStyle(document.body).backgroundColor;"
+    ),
+    ["csp.test##.ad"],
+    STRICT,
+    NO_HEAD,
+    |br, got| {
+        assert!(
+            !got.contains("rgb(255, 0, 0)"),
+            "{br}: the page was restyled: {got}"
+        );
+        assert!(
+            got.contains("\"bg\":\"rgba(0, 0, 0, 0)\""),
+            "{br}: no background was measured: {got}"
+        );
+    }
+);
+// Service workers: `sw` unregisters the site's workers.
+page_attack_test!(
+    injected_frame_text_cannot_unregister_service_workers,
+    format!(
+        "(function(){{var R={{sw:0}};Object.defineProperty(navigator,'serviceWorker',{{configurable:true,value:{{getRegistrations:function(){{R.sw++;return Promise.resolve([]);}}}}}});\
+var t={};document.write('<script data-c=\\''+{}+'\\'>'+t+'<'+'/script>');\
+setTimeout(function(){{window.__a=R;}},1800);}})();",
+        frame_text_literal(),
+        serde_json::to_string(r#"[{"sw":1},"","",""]"#).unwrap()
+    ),
+    ["csp.test##.ad"],
+    STRICT,
+    NO_HEAD,
+    |br, got| {
+        assert!(got.contains("\"sw\":0"), "{br}: service workers were touched: {got}");
+    }
+);
+// A page whose policy is only a `<meta>`: frames are still injected (the hash is added there too).
+page_attack_test!(
+    a_frame_is_injected_under_a_policy_that_comes_from_a_meta_tag,
+    format!(
+        "(function(){{{ATTACK_LIB}\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><div class=ad id=a2>AD</div>';document.body.appendChild(f);\
+setTimeout(function(){{fin(function(){{try{{var c=window[0],e=c.document.getElementById('a2');R.hidden=c.getComputedStyle(e).display;R.foo=c.foo===undefined?null:c.foo;}}catch(x){{R.hidden='err:'+x;}}}});}},2500);}})();"
+    ),
+    FRAME_RULES,
+    "",
+    |_| "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'nonce-page'\">".to_string(),
+    |br, got| {
+        assert!(
+            got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"),
+            "{br}: the frame was not injected under a meta policy: {got}"
+        );
+    }
+);
+// A frame page that replaces the realm's `HTMLIFrameElement` / `Document` globals with fakes (and keeps
+// the root's `load` listener from running) must not keep a nested frame from being reached.
+page_attack_test!(
+    fake_iframe_and_document_globals_in_the_frame_realm_do_not_hide_the_nested_frame,
+    format!(
+        "(function(){{{ATTACK_LIB}\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><iframe id=in srcdoc=\"<div class=ad id=a2>AD</div><img src=/slow.png>\"></iframe><img src=\"/slow.png\">';document.body.appendChild(f);\
+var iv=setInterval(function(){{var c=window[0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+c.document.addEventListener('load',function(e){{e.stopImmediatePropagation();}},true);\
+Object.defineProperty(c,'HTMLIFrameElement',{{configurable:true,value:{{prototype:{{}}}}}});\
+Object.defineProperty(c,'Document',{{configurable:true,value:{{prototype:{{}}}}}});\
+R.patched=true;void f.contentWindow;\
+var iv2=setInterval(function(){{var d=window[0][0];if(!d||!d.document||!d.document.body||String(d.location.href)!=='about:srcdoc')return;clearInterval(iv2);\
+R.innerPatched=true;void c.document.getElementById('in').contentWindow;}},2);}},2);\
+setTimeout(function(){{fin(function(){{try{{var d=window[0][0],e=d.document.getElementById('a2');R.hidden=d.getComputedStyle(e).display;R.foo=d.foo===undefined?null:d.foo;}}catch(x){{R.hidden='err:'+x;}}}});}},3000);}})();"
+    ),
+    FRAME_RULES,
+    "script-src 'nonce-page'",
+    |_| String::new(),
+    |br, got| {
+        assert!(got.contains("\"innerPatched\":true"), "{br}: {got}");
+        assert!(
+            got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"),
+            "{br}: the nested frame was not injected: {got}"
+        );
+    }
+);
+
 // ---- scriptlet ordering -------------------------------------------------------------------------
 
 browser_test!(
@@ -1341,7 +1797,11 @@ browser_test!(
         assert_eq!(d[0], ("default-src".into(), "'none'".into()), "{h}");
         let get = |n: &str| d.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
         assert!(
-            get("script-src-elem").is_some_and(|v| v.starts_with("'nonce-") && !v.contains(' '))
+            // Our tags' nonce, and the hash of the inline script friendly frames run.
+            get("script-src-elem").is_some_and(|v| {
+                let t: Vec<&str> = v.split(' ').collect();
+                t.len() == 2 && t[0].starts_with("'nonce-") && t[1].starts_with("'sha256-")
+            })
         );
         assert!(get("style-src-elem").is_some_and(|v| v.starts_with("'nonce-") && !v.contains(' ')));
         assert!(

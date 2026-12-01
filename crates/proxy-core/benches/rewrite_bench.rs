@@ -219,6 +219,7 @@ fn benches(c: &mut Criterion) {
                 proxy_core::csp::Nonces {
                     script: "NONCE",
                     style: "SNONCE",
+                    frame: None,
                 },
                 Needs {
                     script: true,
@@ -272,6 +273,7 @@ fn benches(c: &mut Criterion) {
                 proxy_core::csp::Nonces {
                     script: &nonce,
                     style: &nonce,
+                    frame: None,
                 },
                 Needs {
                     script: true,

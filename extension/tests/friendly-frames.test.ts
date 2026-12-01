@@ -42,6 +42,16 @@ describe('attachFriendlyFrame', () => {
     expect(frame).toHaveBeenCalledWith(leaf);
   });
 
+  it('hands a nested frame to the root runtime when the frames between have none (a child runtime has no `frame`)', () => {
+    const frame = vi.fn();
+    const top = win('https://a.test/', undefined, { rt: { frame, run: () => {} } });
+    const child = win('about:srcdoc', top, {});
+    Object.defineProperty(child, 'c1d2e3f4g5', { value: { run: () => {} }, enumerable: false });
+    const grandchild = win('about:srcdoc', child);
+    expect(attachFriendlyFrame(grandchild)).toBe(true);
+    expect(frame).toHaveBeenCalledWith(grandchild);
+  });
+
   it('ignores ordinary documents, top windows and parents without a runtime', () => {
     const frame = vi.fn();
     const top = win('https://a.test/', undefined, { rt: { frame, run: () => {} } });

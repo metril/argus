@@ -242,7 +242,7 @@ describe('per-domain grid and site rules', () => {
 
   it('arms the picker for the active tab', async () => {
     const sent: any[] = [];
-    (fakeBrowser.runtime as any).sendMessage = async (m: any) => { sent.push(m); return m.type === 'picker-arm' ? { ok: true } : m.type === 'tab-stats' ? { stats: tabStats[1] } : { route: 'argus' }; };
+    (fakeBrowser.runtime as any).sendMessage = async (m: any) => { sent.push(m); return m.type === 'picker-arm' ? { ok: true } : m.type === 'tab-stats' ? { stats: tabStats[1] } : m.type === 'interception' ? { route: 'argus' } : undefined; };
     await mount();
     await act(async () => { root.querySelector<HTMLButtonElement>('[data-testid="pick"]')!.click(); }); await tick();
     expect(sent).toContainEqual({ type: 'picker-arm', tabId: 1, mode: 'picker' });

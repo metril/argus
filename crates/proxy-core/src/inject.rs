@@ -275,6 +275,9 @@ pub struct PageHead {
     pub has_style: bool,
     pub has_script: bool,
     pub observer: bool,
+    /// The CSP source that admits the inline script friendly frames run (see [`frame_script`]);
+    /// set when the boot script hooks frames. Only the page's policy needs it.
+    pub frame_hash: Option<String>,
 }
 
 /// Build the head injection for a page; empty (`html == ""`) when there is nothing to do.
@@ -412,6 +415,10 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
             });
             if frames || !proc_items.is_empty() || observer {
                 cfg["f"] = serde_json::Value::from(1);
+                head.frame_hash = Some(frame_hash(
+                    (!cos.injected_script.is_empty()).then_some(cos.injected_script.as_str()),
+                    (!spec.ext_script.is_empty()).then_some(spec.ext_script),
+                ));
             }
             // Site-specific cosmetics to apply inside shadow roots: the only reason to hook
             // `attachShadow` (generic rules never go into roots).
@@ -490,9 +497,55 @@ pub fn build_head(spec: &PageSpec<'_>) -> PageHead {
 pub(crate) fn wrap_scriptlets(js: &str) -> String {
     format!(
         "(function(){{\nvar s=Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document),n=(s&&s.getAttribute('data-r'))||'';\n\
-var sl=function(argusGuardId){{\nconst scriptletGlobals = {{}};\n{js}\n}};\n\
+var sl={};\n\
 try{{self[n].sl=sl;}}catch(e){{}}\n\
-try{{sl(n);}}finally{{try{{s.nonce='';s.removeAttribute('nonce');s.remove();}}catch(e){{}}}}\n}})();"
+try{{sl(n);}}finally{{try{{s.nonce='';s.removeAttribute('nonce');s.remove();}}catch(e){{}}}}\n}})();",
+        scriptlet_fn(js)
+    )
+}
+
+/// The scriptlet bundle's function, as `Function.prototype.toString` gives it: friendly frames
+/// run exactly this text.
+fn scriptlet_fn(js: &str) -> String {
+    format!("function(argusGuardId){{\nconst scriptletGlobals = {{}};\n{js}\n}}")
+}
+
+/// The inline script a friendly frame (about:blank, srcdoc, blob:) runs, byte for byte what
+/// `friendly()` in `boot.js` builds (a test keeps the glue in step): the boot function with the
+/// frame's arguments, which the page's boot put on the frame's window as an own data property (named
+/// from the script's `data-r`; without it the boot does nothing), then the scriptlet bundle and the
+/// extended-rule script when the page has them. The text is the same for every frame of a
+/// document, so the page's policy admits it by its hash and no frame script carries a nonce.
+pub fn frame_script(scriptlets: Option<&str>, ext: Option<&str>) -> String {
+    let mut c = format!(
+        "{FRAME_BOOT_HEAD}{}{FRAME_BOOT_TAIL}",
+        crate::internal::boot_function()
+    );
+    if let Some(js) = scriptlets {
+        c.push_str(FRAME_SL_HEAD);
+        c.push_str(&scriptlet_fn(js));
+        c.push_str(FRAME_SL_TAIL);
+    }
+    if let Some(js) = ext {
+        c.push_str(js);
+        c.push('\n');
+    }
+    c
+}
+
+const FRAME_BOOT_HEAD: &str = "(function(a){if(a)(";
+const FRAME_BOOT_TAIL: &str = ")(...a);})((function(n){var d=Object.getOwnPropertyDescriptor(self,n);if(d&&'value' in d&&Array.isArray(d.value)&&d.value.length===4){delete self[n];return d.value;}})('ab-'+Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r')));\n";
+const FRAME_SL_HEAD: &str = "(function(){var f=(";
+const FRAME_SL_TAIL: &str = ");f(Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r'));})();\n";
+
+/// The CSP source (`'sha256-...'`) that admits [`frame_script`].
+pub fn frame_hash(scriptlets: Option<&str>, ext: Option<&str>) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    format!(
+        "'sha256-{}'",
+        base64::engine::general_purpose::STANDARD
+            .encode(Sha256::digest(frame_script(scriptlets, ext).as_bytes()))
     )
 }
 
@@ -786,6 +839,48 @@ mod tests {
             x.contains(".xs=\"window.q = \\\"\\u003c/script\\u003e\\\";\";"),
             "{x}"
         );
+    }
+
+    #[test]
+    fn frame_script_matches_what_boot_js_builds_and_is_hashed() {
+        // `friendly()` in boot.js builds this text from the same glue: a drift would make the
+        // policy's hash not match, so every frame would be refused.
+        let js = include_str!("../assets/boot.js");
+        let lit = |g: &str| format!("\"{}\"", g.replace('\n', "\\n"));
+        assert!(js.contains(&format!(
+            "{}+RAF(FTS,argusBoot,[])+{}",
+            lit(FRAME_BOOT_HEAD),
+            lit(FRAME_BOOT_TAIL)
+        )));
+        assert!(js.contains(&format!(
+            "{}+slSrc+{}",
+            lit(FRAME_SL_HEAD),
+            lit(FRAME_SL_TAIL)
+        )));
+        assert!(js.contains("c+=xsSrc+\"\\n\""));
+        let t = frame_script(Some("a();"), Some("b();"));
+        assert!(
+            t.starts_with("(function(a){if(a)(function argusBoot(cfg0,nonce0,base0,css0){"),
+            "{}",
+            &t[..80]
+        );
+        assert!(t.ends_with("(function(){var f=(function(argusGuardId){\nconst scriptletGlobals = {};\na();\n});f(Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r'));})();\nb();\n"));
+        assert_eq!(frame_script(None, None), frame_script(None, None));
+        let h = frame_hash(Some("a();"), None);
+        assert!(h.starts_with("'sha256-") && h.ends_with("='"), "{h}");
+        assert_ne!(h, frame_hash(None, None));
+    }
+
+    #[test]
+    fn head_carries_the_frame_hash_when_frames_are_hooked() {
+        let i = Internal::new();
+        let cos = Cosmetics {
+            hide_selectors: vec![".ad".into()],
+            injected_script: "a();".into(),
+            ..Default::default()
+        };
+        let h = build_head(&spec(&cos, &i));
+        assert_eq!(h.frame_hash, Some(frame_hash(Some("a();"), None)));
     }
 
     #[test]

@@ -64,6 +64,15 @@ pub fn boot_script() -> &'static str {
     BOOT_JS
 }
 
+/// The source text of `argusBoot` (what `Function.prototype.toString` gives for it): the part of
+/// [`boot_script`] between its wrapper's lines. Friendly frames run exactly this text.
+pub fn boot_function() -> &'static str {
+    BOOT_JS
+        .strip_prefix("(function(){\n")
+        .and_then(|s| s.strip_suffix("\nargusBoot();\n})();\n"))
+        .expect("boot script wrapper")
+}
+
 /// Path of the content-hashed `boot.js` for this build.
 pub fn boot_path() -> &'static str {
     &BOOT.1
@@ -870,6 +879,15 @@ fn normalize_policy(p: &str) -> String {
         let end = after.find('\'').unwrap_or(after.len());
         out.push_str(crate::scriptctl::NONCE_MARK);
         rest = &after[end..];
+        // The frame script's hash source rides right after the nonce (`csp_for`): the cached text has none.
+        if let Some(h) = rest.strip_prefix("' 'sha256-") {
+            if let Some(e) = h.find('\'') {
+                rest = &rest[..1];
+                out.push_str(rest);
+                rest = &h[e + 1..];
+                continue;
+            }
+        }
     }
     out.push_str(rest);
     match out.find("/pv?d=") {
@@ -900,6 +918,22 @@ fn plain(status: StatusCode, cache: &str, corp: &str) -> Response<ProxyBody> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_reported_policy_with_the_frame_hash_normalizes_like_the_cached_text() {
+        let cached = format!(
+            "script-src 'self' 'nonce-{}'; img-src *",
+            crate::scriptctl::NONCE_MARK
+        );
+        assert_eq!(
+            normalize_policy("script-src 'self' 'nonce-abc' 'sha256-Q2h1bms='; img-src *"),
+            cached
+        );
+        assert_eq!(
+            normalize_policy("script-src 'self' 'nonce-abc'; img-src *"),
+            cached
+        );
+    }
     use super::*;
 
     #[test]
