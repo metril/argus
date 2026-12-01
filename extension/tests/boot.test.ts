@@ -13,6 +13,22 @@ const BODY = ['procedural.js', 'natives.js', 'boot.js'].map(asset).join('\n');
 const argusBoot: (cfg?: any, nonce?: string, base?: string, css?: string) => void =
   new Function(`return function argusBoot(cfg0,nonce0,base0,css0){\n${BODY}\n}`)();
 
+// happy-dom keeps some Document accessors on a subclass; the boot reads them from `Document.prototype` as a browser has them there.
+for (const k of ['documentElement', 'head', 'currentScript', 'defaultView']) {
+  if (Object.getOwnPropertyDescriptor(Document.prototype, k)) continue;
+  for (let o: any = document; o; o = Object.getPrototypeOf(o)) {
+    const d = Object.getOwnPropertyDescriptor(o, k);
+    if (d) { Object.defineProperty(Document.prototype, k, d); break; }
+  }
+}
+
+if (!Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'textContent')) {
+  for (let o: any = document.createElement('script'); o; o = Object.getPrototypeOf(o)) {
+    const d = Object.getOwnPropertyDescriptor(o, 'textContent');
+    if (d?.set) { Object.defineProperty(HTMLScriptElement.prototype, 'textContent', d); break; }
+  }
+}
+
 const w = window as any;
 const tick = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); };
 
@@ -194,19 +210,32 @@ describe('AdGuard-only scriptlets', () => {
 });
 
 describe('friendly frames', () => {
-  beforeEach(() => { vi.stubGlobal('fetch', vi.fn(async () => ok([]))); });
+  // A frame is a real (detached) document: the boot reaches it through the natives it captured, so a hand-made fake document cannot take part.
+  // `appendChild` is recorded before the boot captures it: the text of the script is what it held when it was inserted (the boot clears it right after).
+  const recorded = new Map<any, { el: any; text: string; nonce: string; r: string }>();
+  const origAppend = Node.prototype.appendChild;
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn(async () => ok([])));
+    recorded.clear();
+    Node.prototype.appendChild = function (this: any, n: any) {
+      if (n?.tagName === 'SCRIPT' && n.ownerDocument !== document) {
+        recorded.set(n.ownerDocument, { el: n, text: n.textContent, nonce: n.getAttribute('nonce') ?? '', r: n.getAttribute('data-r') ?? '' });
+        return n;
+      }
+      return origAppend.call(this, n);
+    } as any;
+  });
+  afterEach(() => { Node.prototype.appendChild = origAppend; });
 
   function fakeFrame(href: string) {
-    let script: any = null;
-    let seen = '';
+    const doc: any = new DOMParser().parseFromString('<!doctype html><html><head></head><body></body></html>', 'text/html');
+    const win: any = { document: doc, location: { href } };
     let view: any = null;
-    const doc: any = {
-      documentElement: { appendChild: (s: any) => { script = s; seen = s.textContent; } },
-      head: null,
-      createElement: (): any => ({ setAttribute(this: any, k: string, v: string) { this[k] = v; }, remove() {} }),
+    const injected = () => {
+      const r = recorded.get(doc);
+      return r ? (view ||= { textContent: r.text, nonce: r.nonce, 'data-r': r.r }) : null;
     };
-    // The text is what the script held when it was inserted: the boot clears it right after (the page's observers get an empty tag).
-    return { win: { document: doc, location: { href } } as any, injected: () => (script ? (view ||= Object.assign(Object.create(script), { textContent: seen })) : null), left: () => script?.textContent };
+    return { win, injected, left: () => recorded.get(doc)?.el.textContent };
   }
 
   it('injects scriptlets, boot and the page config into about:blank, srcdoc and blob: documents', () => {
@@ -225,7 +254,11 @@ describe('friendly frames', () => {
       expect(code).toContain('function argusBoot(cfg0,nonce0,base0,css0)');
       expect(code).toContain('window.__sl=1');
       expect(code).toContain('window.__xs=1;');
-      expect(code).toContain('"N0NCE"');
+      // The script nonce stays in the root realm: the frame's boot gets an empty one and no `f`.
+      expect(code).not.toContain('N0NCE');
+      expect(code).toMatch(/\)\(\{[^\n]*\},"",/);
+      expect(code).not.toContain('"f":');
+      expect(s.nonce, 'the tag itself carries it, made with the root natives').toBe('N0NCE');
       expect(code).toContain('.ad{display:none!important}');
       // The panel hotkey and the service-worker cleanup are the page's alone.
       expect(code).not.toContain('/__adblock__/panel.js');
@@ -240,6 +273,39 @@ describe('friendly frames', () => {
       expect(code).toContain(`"r":"${s['data-r']}"`);
       expect(code).not.toContain(RT);
     }
+  });
+
+  it('a child runtime has no `frame`, and the root hooks the frame realm itself, so a nested frame gets an empty nonce', () => {
+    boot({ f: 1 }, 'N0NCE');
+    // A frame realm: its own iframe prototype with native-looking getters and a document that takes listeners.
+    const mk = (href: string) => {
+      const f = fakeFrame(href);
+      const gwNative = function (this: any) { return this.__w; };
+      const proto: any = {};
+      Object.defineProperty(proto, 'contentWindow', { get: gwNative, configurable: true, enumerable: true });
+      Object.defineProperty(proto, 'contentDocument', { get() { return this.__w?.document; }, configurable: true, enumerable: true });
+      f.win.HTMLIFrameElement = { prototype: proto };
+      return { ...f, proto };
+    };
+    const a = mk('about:srcdoc');
+    w[RT].frame(a.win);
+    const code: string = a.injected().textContent;
+    expect(code).not.toContain('N0NCE');
+    // The root installed its hooks into the frame realm (the frame's own boot has no `f`).
+    expect(Object.getOwnPropertyDescriptor(a.proto, 'contentWindow')!.get!.toString()).toContain('native code');
+    const inner = mk('about:srcdoc');
+    const el: any = Object.create(a.proto);
+    el.__w = inner.win;
+    void el.contentWindow;
+    const innerCode: string = inner.injected().textContent;
+    expect(innerCode).not.toContain('N0NCE');
+    expect(innerCode).toMatch(/\)\(\{[^\n]*\},"",/);
+    // The child's boot, run for real, makes a runtime that cannot take frames.
+    const fc = JSON.parse(/\)\((\{[^\n]*\}),"",/.exec(code)![1]!);
+    expect(fc.f).toBeUndefined();
+    argusBoot(fc, '');
+    expect(typeof w[fc.r].run).toBe('function');
+    expect(w[fc.r].frame).toBeUndefined();
   });
 
   it('ignores a runtime forged by DOM clobbering', () => {

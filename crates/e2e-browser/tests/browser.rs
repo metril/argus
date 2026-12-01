@@ -1092,6 +1092,91 @@ dual_test!(
     }
 );
 
+// Nested friendly frames: the frame's own boot (booted by the page's root boot) holds no nonce and
+// installs no hooks; the root boot hooks every friendly realm itself. The same spy as above, one level
+// deeper: patch `window[0]`, touch `f.contentWindow` (the child boots and its document holds an inner
+// srcdoc frame), then patch `window[0][0]` and touch the inner frame's `contentWindow`. Neither realm's
+// patched natives may see the nonce, and the inner frame must still be reached (its `.ad` hidden and
+// its scriptlet run).
+const NESTED_SPY: &str = "(function(){var R={leaks:[],inserted:0,readable:0,pwned:false,patched:false,innerPatched:false,hidden:'',foo:null};\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><iframe id=in srcdoc=\"<div class=ad id=a2>AD</div><img src=/slow.png>\"></iframe><img src=\"/slow.png\">';document.body.appendChild(f);\
+function leak(v){if(typeof v==='string'&&v&&v!=='page')R.leaks.push(v);}\
+function nl(v){if(typeof v==='string'&&/^[A-Za-z0-9+\\/=_-]{16,}$/.test(v))leak(v);}\
+function patch(w){var E=w.Element.prototype,N=w.Node.prototype,S=w.HTMLScriptElement.prototype;\
+var sa=E.setAttribute;E.setAttribute=function(n,v){if(String(n).toLowerCase()==='nonce')leak(String(v));return sa.apply(this,arguments);};\
+var ac=N.appendChild;N.appendChild=function(n){try{if(n&&n.nonce)leak(n.nonce);}catch(e){}return ac.apply(this,arguments);};\
+var js=w.JSON.stringify;w.JSON.stringify=function(v){nl(v);return js.apply(this,arguments);};\
+var ra=w.Reflect.apply;w.Reflect.apply=function(t,th,a){try{if(a&&a[0]==='nonce')nl(String(a[1]));}catch(e){}return ra.apply(this,arguments);};\
+[N,S].forEach(function(P){var d=Object.getOwnPropertyDescriptor(P,'textContent');if(!d||!d.set)return;\
+Object.defineProperty(P,'textContent',{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){String(v).replace(/\"([A-Za-z0-9+\\/=_-]{16,})\"/g,function(m,g){leak(g);});return d.set.call(this,v);}});});\
+w.document.addEventListener('DOMNodeInserted',function(e){var t=e.target;if(t&&t.tagName==='SCRIPT'){R.inserted++;try{if(t.nonce){R.readable++;leak(t.nonce);}}catch(x){}}},true);}\
+var iv=setInterval(function(){var w=window[0];if(!w||!w.document||!w.document.body||String(w.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+patch(w);R.patched=true;void f.contentWindow;\
+var iv2=setInterval(function(){var c=window[0][0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv2);\
+patch(c);R.innerPatched=true;void w.document.getElementById('in').contentWindow;},2);},2);\
+setTimeout(function(){var seen={};R.leaks=R.leaks.filter(function(v){return seen[v]?false:(seen[v]=1);});\
+try{var c=window[0][0],e=c.document.getElementById('a2');R.hidden=c.getComputedStyle(e).display;R.foo=c.foo===undefined?null:c.foo;}catch(x){R.hidden='err:'+x;}\
+for(var j=0;j<R.leaks.length;j++){var s=document.createElement('script');s.setAttribute('nonce',R.leaks[j]);s.textContent='window.__pwned=1';document.head.appendChild(s);}\
+R.pwned=window.__pwned===1;window.__f3=R;},3000);})();";
+
+dual_test!(
+    a_page_that_patched_nested_friendly_frames_realms_cannot_get_the_script_nonce,
+    ["csp.test##.ad", "csp.test##+js(set-constant, foo, 42)"],
+    |s, br| {
+        let page = "<!doctype html><html><head><title>t</title></head><body><div class=\"ad\" id=a1>AD</div>\
+                    <script src=\"/spy3.js\" nonce=\"page\"></script></body></html>";
+        s.origin.route(
+            "/slow.png",
+            MockResponse::ok("x")
+                .header("content-type", "image/png")
+                .delayed(std::time::Duration::from_millis(1800)),
+        );
+        s.origin.route(
+            "/spy3.js",
+            MockResponse::ok(NESTED_SPY).header("content-type", "application/javascript"),
+        );
+        s.origin.route(
+            "/p",
+            MockResponse::html(page).header("content-security-policy", "script-src 'nonce-page'"),
+        );
+        s.goto(&s.url("csp.test", "/p")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3800)).await;
+        let got = s
+            .eval_any("(w => JSON.stringify(w.__f3))(window.wrappedJSObject || window)")
+            .await
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        eprintln!("{br}: {got}");
+        assert!(
+            got.contains("\"patched\":true"),
+            "{br}: the frame was never reached: {got}"
+        );
+        assert!(
+            got.contains("\"innerPatched\":true"),
+            "{br}: the nested frame was never reached: {got}"
+        );
+        assert!(got.contains("\"pwned\":false"), "{br}: {got}");
+        assert!(
+            got.contains("\"leaks\":[]"),
+            "{br}: the nonce reached a patched native: {got}"
+        );
+        assert!(
+            got.contains("\"readable\":0"),
+            "{br}: a mutation event gave the nonce away: {got}"
+        );
+        // The inner frame was injected by the root boot: its `.ad` is hidden and its scriptlet ran.
+        assert!(
+            got.contains("\"hidden\":\"none\""),
+            "{br}: the inner frame's cosmetics: {got}"
+        );
+        assert!(
+            got.contains("\"foo\":42"),
+            "{br}: the inner frame's scriptlet: {got}"
+        );
+    }
+);
+
 // ---- scriptlet ordering -------------------------------------------------------------------------
 
 browser_test!(

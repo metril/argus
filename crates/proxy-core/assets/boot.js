@@ -256,26 +256,38 @@ var h=String(w.location.href);
 if(!(h==='about:blank'||h==='about:srcdoc'||h.indexOf('blob:')===0))return;
 if(!dRoot(d))return;
 doneDocs.add(d);
-var fc={};for(var k in cfg){if(Object.prototype.hasOwnProperty.call(cfg,k)&&k!=='l'&&k!=='k'&&k!=='pn'&&k!=='sw')fc[k]=cfg[k];}
+var fc={};for(var k in cfg){if(Object.prototype.hasOwnProperty.call(cfg,k)&&k!=='l'&&k!=='k'&&k!=='pn'&&k!=='sw'&&k!=='f')fc[k]=cfg[k];}
 fc.u=pageUrl;fc.r=rname(w);
 var se=document.getElementById('__adblock_cosmetic'),ge=document.getElementById('__adblock_generic'),css=css0||((se?se.textContent:'')+(ge?ge.textContent:''));
 fc.sc=cfg.sc!==undefined?cfg.sc:(se?se.textContent:'');
 /* One inline script: the boot (it makes the runtime), then the scriptlet bundle and the extended-rule script, which find the name in this script's `data-r` as the page's bundles do. */
-var code='('+RAF(FTS,argusBoot,[])+')('+JSON.stringify(fc)+','+JSON.stringify(nonce)+','+JSON.stringify(base||(/^https?:/.test(location.origin)?location.origin:''))+','+JSON.stringify(css)+');\n';
+var code='('+RAF(FTS,argusBoot,[])+')('+JSON.stringify(fc)+',"",'+JSON.stringify(base||(/^https?:/.test(location.origin)?location.origin:''))+','+JSON.stringify(css)+');\n';
 if(typeof rt.sl==='function')code+='(function(){var f=('+RAF(FTS,rt.sl,[])+');var r='+rtx(fc.r)+';r.sl=f;f('+JSON.stringify(fc.r)+');})();\n';
 if(typeof rt.xs==='string')code+='(function(){'+rtx(fc.r)+'.xs='+JSON.stringify(rt.xs)+';})();\n'+rt.xs+'\n';
 var s=RAF(mkEl,d,['script']);if(nonce)RAF(stA,s,['nonce',nonce]);RAF(stA,s,['data-r',fc.r]);
 RAF(tcSet,s,[tt&&tt.createScript?tt.createScript(code):code]);
 /* The frame needs `fc.t` for its own beacons (class/id reports, unsupported scriptlets); the text is gone before anything else can run. */
-try{RAF(apC,dHead(d)||dRoot(d),[s]);}finally{try{RAF(tcSet,s,[tt&&tt.createScript?tt.createScript(''):'']);unnonce(s);RAF(rmE,s,[]);}catch(e){}}}catch(e){}}
-rt.frame=friendly;
-if(cfg.f){
-try{var P=HTMLIFrameElement.prototype,gw=Object.getOwnPropertyDescriptor(P,'contentWindow'),gd=Object.getOwnPropertyDescriptor(P,'contentDocument');
+try{RAF(apC,dHead(d)||dRoot(d),[s]);}finally{try{RAF(tcSet,s,[tt&&tt.createScript?tt.createScript(''):'']);unnonce(s);RAF(rmE,s,[]);}catch(e){}}
+/* The frame's own boot has no `f`: this (root) realm hooks the frame's realm, so frames nested at any depth are injected from here, with the natives captured at page start. */
+if(cfg.f)hookRealm(w);}catch(e){}}
+/* The script nonce lives only in this (root) realm: a friendly frame's boot gets none (`nonce0` is '') and no `f`, and its runtime has no `frame`, so the extension's content script walks on to the root's. */
+if(!(cfg0&&!cfg0.f))rt.frame=friendly;
+/* Natives for `hookRealm`, captured now, before any page script: the realm's own descriptors are read with these, and the iframe getters called through them. */
+var GOPD=Reflect.getOwnPropertyDescriptor,hooked=new WeakSet(),iwG=null;
+try{var P0=HTMLIFrameElement.prototype;iwG=GOPD(P0,'contentWindow').get;}catch(e){}
+/* Hooks the iframe getters of realm `w` (the page's own, or a friendly frame's) so a frame reached through `contentWindow` / `contentDocument` is injected already, and a document replaced on load is injected again. Every closure here is this realm's; nothing in the frame realm gets the nonce. */
+function hookRealm(w){
+try{var d=w.document;
+try{var P=w.HTMLIFrameElement.prototype;
+if(!hooked.has(P)){hooked.add(P);
+var gw=GOPD(P,'contentWindow'),gd=GOPD(P,'contentDocument');
 /* Proxies over the native getters: name, length and the descriptor are the native's. Function.prototype.toString is not patched, so a Proxy prints as `function () { [native code] }` (no name), like any Proxy of a native function. */
-Object.defineProperty(P,'contentWindow',{get:new Proxy(gw.get,{apply:function(t,th,a){var w=Reflect.apply(t,th,a);try{if(w)friendly(w);}catch(e){}return w;}}),configurable:true,enumerable:gw.enumerable});
-Object.defineProperty(P,'contentDocument',{get:new Proxy(gd.get,{apply:function(t,th,a){var x=Reflect.apply(t,th,a);try{if(x&&x.defaultView)friendly(x.defaultView);}catch(e){}return x;}}),configurable:true,enumerable:gd.enumerable});}catch(e){}
+RDP(P,'contentWindow',{get:new Proxy(gw.get,{apply:function(t,th,a){var x=RAF(t,th,a);try{if(x)friendly(x);}catch(e){}return x;}}),configurable:true,enumerable:gw.enumerable});
+RDP(P,'contentDocument',{get:new Proxy(gd.get,{apply:function(t,th,a){var x=RAF(t,th,a);try{if(x)friendly(RAF(gDV,x,[]));}catch(e){}return x;}}),configurable:true,enumerable:gd.enumerable});}}catch(e){}
 /* A srcdoc / blob: frame replaces its initial document on load: do it again for the new one. */
-try{document.addEventListener('load',function(e){var t=e.target;if(t&&t.tagName==='IFRAME'){try{friendly(gw.get.call(t));}catch(x){}}},true);}catch(e){}}
+RAF(AEL,d,['load',function(e){var t=e.target;try{if(t&&t.tagName==='IFRAME')friendly(RAF(iwG,t,[]));}catch(x){}},true]);}catch(e){}}
+var gDV=GOPD(Document.prototype,'defaultView');gDV=gDV&&gDV.get;
+if(cfg.f)hookRealm(window);
 /* Frames: the plain hide rules the parent carries as a <style>; the page's own tag does it for the page. */
 if(css0){try{addCss(css0);}catch(e){}}
 if(cfg.o)observer();

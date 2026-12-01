@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Frames nested inside about:blank or srcdoc frames no longer expose the script nonce to a page that tampered with the outer frame. The page's own boot now injects every depth of friendly frame itself, and the frame's boot is given no nonce, so under a nonce-only `script-src` a page script that patched the frame's built-ins before touching `iframe.contentWindow` can no longer learn it and run its own inline script.
 - A profile's own rules now apply every extended rule that acts on a request, the way the lists' rules do: `$redirect`, `$removeparam`, `$urltransform`, `$urlskip`, request cookies and headers, `$method`, `$denyallow`, `$to`, `$header` / `requestheader=`, `top=`, `$network`, `$ipaddress`, `$cname`, `$popup`, `$stealth`, `$generichide` and `$badfilter` (before, only `$genericblock` exceptions and header policies counted, and the rule viewer showed the rest as enforced). Own rules override the lists: an own `@@` exception cancels a list rule, even an `$important` one, a list's exception never cancels an own rule, and an own `$badfilter` switches off the list rule it names. Own rules made only of `#%#`, `#$#`, `#?#` or `#@#` lines now compile too. A plain HTTP request that matches a `$network` exception is sent to the address that was judged, and only then. Rules that rewrite responses or pages (`$replace`, `$jsonprune`, HTML filters, injections) are still applied from the lists only, and the rule viewer now shows them as not enforced in a profile's own rules. Details in `docs/PROFILES.md`.
 
 ## 0.17.0 — 2026-11-30
