@@ -60,6 +60,8 @@ pub const MAX_CMDS: usize = 64;
 const MAX_TEXT: usize = 200;
 /// A queued trigger is dropped when the page does not pick it up within this long.
 const FIRE_TTL: Duration = Duration::from_secs(10);
+/// How long `trigger` waits for a poll to take its command (also how recent a poll must be).
+const TRIGGER_WAIT: Duration = Duration::from_secs(3);
 /// How long a fallback to the jar keeps the warning on the script's page.
 const FALLBACK_TTL: Duration = Duration::from_secs(3600);
 /// Queued answers per job before a slow page fails the job.
@@ -507,11 +509,15 @@ struct MenuCmd {
 #[derive(Default)]
 struct ScriptMenu {
     cmds: Vec<MenuCmd>,
-    queue: VecDeque<(String, Instant)>,
+    /// Queued commands: `(seq, command, queued at)`. Times are tokio's so tests can pause them.
+    queue: VecDeque<(u64, String, tokio::time::Instant)>,
+    next_seq: u64,
     wake: Arc<Notify>,
+    /// Signalled when a poll takes the queue.
+    took: Arc<Notify>,
     gen: u64,
     parked: usize,
-    last_wait: Option<Instant>,
+    last_wait: Option<tokio::time::Instant>,
 }
 
 struct MenuDoc {
@@ -1768,7 +1774,7 @@ impl ExtHub {
                     .and_then(|d| d.menus.get_mut(self.script))
                 {
                     m.parked = m.parked.saturating_sub(1);
-                    m.last_wait = Some(Instant::now());
+                    m.last_wait = Some(tokio::time::Instant::now());
                 }
             }
         }
@@ -1803,9 +1809,10 @@ impl ExtHub {
                 if m.gen != my_gen {
                     return Ok(Wait::Fire(vec![]));
                 }
-                m.queue.retain(|(_, t)| t.elapsed() < FIRE_TTL);
+                m.queue.retain(|(_, _, t)| t.elapsed() < FIRE_TTL);
                 if !m.queue.is_empty() {
-                    let out: Vec<String> = m.queue.drain(..).map(|(c, _)| c).collect();
+                    let out: Vec<String> = m.queue.drain(..).map(|(_, c, _)| c).collect();
+                    m.took.notify_waiters();
                     return Ok(Wait::Fire(out));
                 }
             }
@@ -1899,29 +1906,73 @@ impl ExtHub {
         Ok(out)
     }
 
-    /// Queue a command for the page; returns whether the page was waiting for it.
-    pub fn trigger(
+    /// Queue a command for the page and report whether a poll actually took it. Waits up to
+    /// `TRIGGER_WAIT` and only when a poll is parked or was seen within that time; otherwise (or
+    /// when none takes it) the command is taken back out of the queue and `false` is returned.
+    pub async fn trigger(
         &self,
         session: u64,
         store: &str,
         req: &ExtTriggerRequest,
     ) -> Result<bool, ExtError> {
-        let mut g = self.inner.lock();
-        let d = Self::bound_doc(&mut g, session, store, &req.mdoc)?;
-        let m = d.menus.get_mut(&req.script).ok_or(ExtError::NotFound)?;
-        if !m.cmds.iter().any(|c| c.id == req.cmd) {
-            return Err(ExtError::NotFound);
+        let (seq, took) = {
+            let mut g = self.inner.lock();
+            let d = Self::bound_doc(&mut g, session, store, &req.mdoc)?;
+            let m = d.menus.get_mut(&req.script).ok_or(ExtError::NotFound)?;
+            if !m.cmds.iter().any(|c| c.id == req.cmd) {
+                return Err(ExtError::NotFound);
+            }
+            m.queue.retain(|(_, _, t)| t.elapsed() < FIRE_TTL);
+            if m.queue.len() >= 16 {
+                m.queue.pop_front();
+            }
+            let seq = m.next_seq;
+            m.next_seq += 1;
+            m.queue
+                .push_back((seq, req.cmd.clone(), tokio::time::Instant::now()));
+            let plausible = m.parked > 0 || m.last_wait.is_some_and(|t| t.elapsed() < TRIGGER_WAIT);
+            if !plausible {
+                m.queue.retain(|(q, _, _)| *q != seq);
+                return Ok(false);
+            }
+            m.wake.notify_waiters();
+            (seq, m.took.clone())
+        };
+        let deadline = tokio::time::Instant::now() + TRIGGER_WAIT;
+        loop {
+            let notified = took.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = self.inner.lock();
+                let Some(m) = g
+                    .docs
+                    .get_mut(&req.mdoc)
+                    .and_then(|d| d.menus.get_mut(&req.script))
+                else {
+                    return Ok(false);
+                };
+                if !m.queue.iter().any(|(q, _, _)| *q == seq) {
+                    return Ok(true);
+                }
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    let mut g = self.inner.lock();
+                    let Some(m) = g
+                        .docs
+                        .get_mut(&req.mdoc)
+                        .and_then(|d| d.menus.get_mut(&req.script))
+                    else {
+                        return Ok(false);
+                    };
+                    let before = m.queue.len();
+                    m.queue.retain(|(q, _, _)| *q != seq);
+                    return Ok(m.queue.len() == before);
+                }
+            }
         }
-        m.queue.retain(|(_, t)| t.elapsed() < FIRE_TTL);
-        if m.queue.len() >= 16 {
-            m.queue.pop_front();
-        }
-        m.queue.push_back((req.cmd.clone(), Instant::now()));
-        let delivered = m.parked > 0
-            || m.last_wait
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-        m.wake.notify_waiters();
-        Ok(delivered)
     }
 
     // ---- routing of credentialed requests ------------------------------------------------

@@ -160,6 +160,7 @@ webui = ["dep:web-api", "dep:reqwest"]
 full = ["websockets", "userscripts", "webui", "bundled-ubo-resources"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # Test clients that talk to the proxy.
 reqwest = { workspace = true }
 proxy-core = { path = ".", features = ["test-hooks"] }

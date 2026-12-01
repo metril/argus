@@ -510,6 +510,76 @@ async fn the_real_extension_binds_pages_relays_with_real_cookies_and_goes_direct
     })
     .await;
 
+    // Argus is off for this tab: its page polls direct. The poll that was already in flight
+    // through the proxy takes a command (delivered); once it has expired nothing takes one.
+    let trigger_body = json!({"mdoc": mdoc, "script": cmd["script"], "cmd": cmd["cmd"]});
+    until("a trigger to go undelivered", async || {
+        let (st, t) = argus
+            .bridge(
+                "POST",
+                "/api/v1/ext/menu/trigger",
+                &sid,
+                None,
+                Some(trigger_body.clone()),
+            )
+            .await;
+        assert_eq!(st, 200, "{t}");
+        t["delivered"] == false
+    })
+    .await;
+    // the popup of this tab says to switch Argus on, and lists no command
+    // (the first CDP connection is gone with the first popup: second connection only)
+    let opened = cdp_eval(
+        &ws_url,
+        &ext_target,
+        "chrome.action.openPopup().then(() => 'ok', e => String(e))",
+    )
+    .await;
+    assert_eq!(opened, "ok", "chrome.action.openPopup: {opened}");
+    let mut off_popup = String::new();
+    until("the second popup target", async || {
+        let ts = browser.fetch_targets().await.unwrap_or_default();
+        if let Some(t) = ts.iter().find(|t| t.url == popup_url) {
+            off_popup = t.target_id.as_ref().to_string();
+        }
+        !off_popup.is_empty()
+    })
+    .await;
+    until("the popup's note", async || {
+        cdp_eval(
+            &ws_url,
+            &off_popup,
+            "document.body.textContent.includes('Switch Argus on and reload this page to use its commands.') && !document.querySelector('button.cmd')",
+        )
+        .await
+            == true
+    })
+    .await;
+    // the refused command is not queued: switching back on without a reload never runs it
+    cdp_eval(
+        &ws_url,
+        &page_target,
+        "document.documentElement.dataset.fired = '0'",
+    )
+    .await;
+    cdp_eval(
+        &ws_url,
+        &ext_target,
+        "chrome.storage.local.set({ argusProxy: { enabled: true, stores: {} } })",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        cdp_eval(
+            &ws_url,
+            &page_target,
+            "document.documentElement.dataset.fired"
+        )
+        .await,
+        "0",
+        "the undelivered command ran later"
+    );
+
     h.abort();
     drop(browser);
     argus.stop().await;

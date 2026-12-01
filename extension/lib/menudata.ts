@@ -26,6 +26,11 @@ export async function loadMenu(tab: { id?: number; url?: string; cookieStoreId?:
     mdoc = (r?.[0]?.result as string | null | undefined) ?? null;
   } catch { return { kind: 'none' }; }
   if (!mdoc) return { kind: 'none' };
+  // Off for this tab's store: its page goes direct, so its polls never reach Argus.
+  try {
+    const i = (await browser.runtime.sendMessage({ type: 'interception', tabId: tab.id, storeId: tab.cookieStoreId })) as { on?: boolean } | undefined;
+    if (i?.on === false) return { kind: 'note', text: 'Switch Argus on and reload this page to use its commands.' };
+  } catch { /* unknown: carry on */ }
   const s = await getSettings();
   let sid: string | undefined; // held in memory only
   try {

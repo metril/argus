@@ -3588,7 +3588,7 @@
       "ExtTriggerResponse": {
         "properties": {
           "delivered": {
-            "description": "The page's runtime was waiting (or the command was queued for it).",
+            "description": "A poll of the page took the command. When none did within 3 seconds, the command is taken back out of the queue and this is false.",
             "type": "boolean"
           }
         },
@@ -15531,7 +15531,7 @@
                 }
               }
             },
-            "description": "Queued for the page"
+            "description": "Whether a poll of the page took the command"
           },
           "401": {
             "content": {

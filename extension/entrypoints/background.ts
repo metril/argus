@@ -313,10 +313,13 @@ export default defineBackground(() => {
     timers.set(tabId, setTimeout(() => { timers.delete(tabId); void reconcileTab(tabId); }, 1500));
   }
 
-  browser.runtime.onMessage.addListener(respondAsync((msg: { type?: string; tabId?: number }, sender: { id?: string; url?: string }) => {
+  browser.runtime.onMessage.addListener(respondAsync((msg: { type?: string; tabId?: number; storeId?: string }, sender: { id?: string; url?: string }) => {
     if (msg?.type === 'interception' && msg.tabId !== undefined) {
       const enabled = proxy.getState().enabled;
-      return Promise.resolve({ route: routes.route(msg.tabId, enabled), enabled });
+      const route = routes.route(msg.tabId, enabled);
+      // Argus serves the tab when the extension routes its store, or an OS-level proxy still
+      // carries its traffic there (the page's polls reach Argus either way).
+      return Promise.resolve({ route, enabled, on: route === 'system' || (enabled && proxy.storeEnabled(msg.storeId)) });
     }
     if (msg?.type === 'tab-stats' && msg.tabId !== undefined) {
       if (sender?.id !== browser.runtime.id) return undefined;

@@ -85,7 +85,7 @@ impl ExtBridge for Fake {
             _ => Err(ExtError::NotFound),
         }
     }
-    fn trigger(
+    async fn trigger(
         &self,
         session: u64,
         store: &str,
