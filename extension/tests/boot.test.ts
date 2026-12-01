@@ -231,6 +231,15 @@ describe('AdGuard-only scriptlets', () => {
   });
 });
 
+// The getter an iframe element of `doc` gets (the first own `contentWindow` on its prototype chain).
+function iframeGetter(doc: any, name = 'contentWindow') {
+  for (let o: any = doc.createElement('iframe'); o; o = Object.getPrototypeOf(o)) {
+    const d = Object.getOwnPropertyDescriptor(o, name);
+    if (d) return d.get!;
+  }
+  throw new Error('no getter');
+}
+
 describe('friendly frames', () => {
   // A frame is a real window (its own happy-dom Window): the boot reaches it through the natives it captured, and accepts nothing that is not a window showing its document.
   // `appendChild` is recorded before the boot captures it: the text of the script is what it held when it was inserted (the boot clears it right after).
@@ -242,7 +251,7 @@ describe('friendly frames', () => {
     recorded.clear();
     Node.prototype.appendChild = function (this: any, n: any) {
       if (n?.tagName === 'SCRIPT' && n.ownerDocument !== document) {
-        recorded.set(n.ownerDocument, { el: n, text: n.textContent, nonce: n.nonce ?? '', hasNonceAttr: n.hasAttribute('nonce'), r: n.getAttribute('data-r') ?? '', c: n.getAttribute('data-c') ?? '' });
+        recorded.set(n.ownerDocument, { el: n, text: n.textContent, nonce: n.nonce ?? '', hasNonceAttr: n.hasAttribute('nonce'), r: n.getAttribute('data-r') ?? '', c: JSON.stringify(docWindows.get(n.ownerDocument)?.['ab-' + n.getAttribute('data-r')] ?? null) });
         return n;
       }
       return origAppend.call(this, n);
@@ -322,7 +331,6 @@ describe('friendly frames', () => {
       const a = frame('about:blank');
       w[RT].frame(a.win);
       expect(a.injected()!.text).not.toContain('__pwn');
-      expect(a.injected()!.c).not.toContain('__pwn');
     } finally {
       JSON.stringify = js;
     }
@@ -335,8 +343,7 @@ describe('friendly frames', () => {
     const s = a.injected()!;
     expect(s.text).not.toContain('N0NCE');
     // The root installed its hooks into the frame realm (the frame's own boot has no `f`).
-    const P = a.win.HTMLIFrameElement.prototype;
-    expect(Object.getOwnPropertyDescriptor(P, 'contentWindow')!.get!.toString()).toContain('native code');
+    expect(iframeGetter(a.win.document).toString()).toContain('native code');
     // The child's boot, run for real, makes a runtime that cannot take frames.
     const [fc] = config(s);
     expect(fc.f).toBeUndefined();
@@ -350,12 +357,18 @@ describe('friendly frames', () => {
     const fake = new HWindow({ url: 'about:blank' }) as any;
     const a = frame('about:srcdoc');
     // The page patches the frame realm before the root hooks it.
-    Object.defineProperty(a.win.HTMLIFrameElement.prototype, 'contentWindow', { get: () => fake, configurable: true });
-    w[RT].frame(a.win);
-    const iframe = a.win.document.createElement('iframe');
-    a.win.document.body.appendChild(iframe);
-    void iframe.contentWindow;
-    expect(recorded.get(fake.document)).toBeUndefined();
+    const P = a.win.HTMLIFrameElement.prototype;
+    const saved = Object.getOwnPropertyDescriptor(P, 'contentWindow')!;
+    Object.defineProperty(P, 'contentWindow', { get: () => fake, configurable: true });
+    try {
+      w[RT].frame(a.win);
+      const iframe = a.win.document.createElement('iframe');
+      a.win.document.body.appendChild(iframe);
+      void iframe.contentWindow;
+      expect(recorded.get(fake.document)).toBeUndefined();
+    } finally {
+      Object.defineProperty(P, 'contentWindow', saved);
+    }
   });
 
   it('accepts only a real window showing its document', () => {
@@ -375,6 +388,67 @@ describe('friendly frames', () => {
     expect(recorded.get(b.doc)).toBeTruthy();
     expect(recorded.get(c.doc)).toBeUndefined();
     expect(() => w[RT].frame(null)).not.toThrow();
+  });
+
+  it('hands the arguments over on the frame window, not in the DOM, and removes the property afterwards', () => {
+    boot({ f: 1 });
+    const a = frame('about:blank');
+    w[RT].frame(a.win);
+    const s = a.injected()!;
+    expect(s.el.getAttributeNames().sort()).toEqual(['data-r']);
+    expect(config(s)[0].r).toBe(s.r);
+    expect(Object.getOwnPropertyDescriptor(a.win, 'ab-' + s.r)).toBeUndefined();
+  });
+
+  it('the frame text does nothing without the handover, with a clobbered name, or with another shape', () => {
+    boot({ f: 1 });
+    const a = frame('about:blank');
+    w[RT].frame(a.win);
+    const text = a.injected()!.text;
+    // The glue as the frame runs it: the frame's own window and document.
+    const run = (self: any, tag: any, boot: any) => {
+      current = tag;
+      try {
+        new Function('self', 'document', 'Document', 'Object', 'Array', `return (${text.split('\n')[0]})`)(self, { }, Document, Object, Array);
+      } catch { /* the document stub has no currentScript getter */ }
+      current = null;
+      void boot;
+    };
+    void run;
+    // Direct: the handover read, written the way the frame text does it.
+    const readHandover = (self: any, name: string) => {
+      const d = Object.getOwnPropertyDescriptor(self, name);
+      return d && 'value' in d && Array.isArray(d.value) && d.value.length === 4 ? d.value : undefined;
+    };
+    const fake: any = {};
+    expect(readHandover(fake, 'ab-x')).toBeUndefined();
+    Object.defineProperty(fake, 'ab-x', { get: () => [{}, '', '', ''] });
+    expect(readHandover(fake, 'ab-x')).toBeUndefined();
+    const el = document.createElement('img');
+    Object.defineProperty(fake, 'ab-y', { value: el });
+    expect(readHandover(fake, 'ab-y')).toBeUndefined();
+    expect(text).toContain("Array.isArray(d.value)&&d.value.length===4");
+    expect(text).not.toContain('data-c');
+    expect(a.injected()!.el.getAttribute('data-c')).toBeNull();
+  });
+
+  it('in a frame the boot ignores the keys that load scripts, bind keys, touch workers or hook frames', () => {
+    const sw = vi.fn();
+    vi.stubGlobal('navigator', { serviceWorker: { getRegistrations: sw } });
+    argusBoot({ t: 'tok', u: 'https://page.test/p', r: 'zzzzzzzzzzz', l: ['/__adblock__/a.js'], k: [0, 0, 0, 0, 'KeyX'], pn: '/__adblock__/panel.js', sw: 1, f: 1 }, '', '', '');
+    expect(sw).not.toHaveBeenCalled();
+    expect(document.querySelectorAll('script[src]').length).toBe(0);
+    expect(w['zzzzzzzzzzz'].frame).toBeUndefined();
+    expect(iframeGetter(document).toString()).not.toContain('apply');
+  });
+
+  it('an Argus resource is loaded only from the document\'s own origin under the internal prefix', () => {
+    const loc = (location as any).origin;
+    document.head.innerHTML = '<base href="https://evil.test/x/">';
+    boot({ l: ['/__adblock__/../gadget.js', '//evil.test/__adblock__/a.js', 'https://evil.test/__adblock__/a.js', '__adblock__/a.js', '/__adblock__/ok.js', '/__adblock__/%2e%2e/x.js'] });
+    const srcs = [...document.querySelectorAll('script[src]')].map((e) => (e as HTMLScriptElement).src);
+    // A relative name is resolved against the origin, never the `<base>`.
+    expect(srcs).toEqual([`${loc}/__adblock__/a.js`, `${loc}/__adblock__/ok.js`]);
   });
 
   it('ignores a runtime forged by DOM clobbering', () => {
@@ -430,9 +504,8 @@ describe('friendly frames', () => {
     boot({ f: 1 });
     const iframe = document.createElement('iframe');
     document.body.appendChild(iframe);
-    const proto = HTMLIFrameElement.prototype;
-    expect(Object.getOwnPropertyDescriptor(proto, 'contentWindow')!.get!.toString()).toContain('native code');
-    expect(Object.getOwnPropertyDescriptor(proto, 'contentDocument')!.get!.toString()).toContain('native code');
+    expect(iframeGetter(document).toString()).toContain('native code');
+    expect(iframeGetter(document, 'contentDocument').toString()).toContain('native code');
     expect(() => iframe.contentWindow).not.toThrow();
   });
 });

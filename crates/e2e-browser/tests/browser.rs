@@ -1321,6 +1321,7 @@ frame_attack_test!(
 var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><iframe id=in srcdoc=\"<div class=ad id=a2>AD</div><img src=/slow.png>\"></iframe><img src=\"/slow.png\">';document.body.appendChild(f);\
 var sp=inertSpy();var fake={{document:sp.doc,location:{{href:'about:blank'}}}};\
 var iv=setInterval(function(){{var c=window[0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+c.document.addEventListener('load',function(e){{e.stopImmediatePropagation();}},true);\
 Object.defineProperty(c.HTMLIFrameElement.prototype,'contentWindow',{{configurable:true,get:function(){{return fake;}}}});\
 R.patched=true;void f.contentWindow;\
 var iv2=setInterval(function(){{var d=window[0][0];if(!d||!d.document||!d.document.body||String(d.location.href)!=='about:srcdoc')return;clearInterval(iv2);\
@@ -1351,6 +1352,198 @@ setTimeout(function(){{fin(function(){{try{{var d=window[0][0],e=d.document.getE
         assert!(
             got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"),
             "{br}: the frame was not injected again after document.open(): {got}"
+        );
+    }
+);
+
+// ---- the frame script is public: running it from injected HTML must do nothing -----------------
+// Its text is the same for every document of a build and its hash is in the page's policy, so a
+// site with an HTML injection (no script execution) can put `<script>` + that text in the page.
+// The spy below stands for that injection (`document.write` of a parser-inserted script). On a
+// `'nonce-…' 'strict-dynamic'` policy the injected script is trusted (its hash is allowed): what
+// it can make the boot do must not depend on anything the page's markup controls.
+
+/// The frame script of a page with only cosmetic rules (no scriptlet, no extended script), as a
+/// JSON string literal.
+fn frame_text_literal() -> String {
+    serde_json::to_string(&proxy_core::inject::frame_script(None, None)).unwrap()
+}
+
+macro_rules! page_attack_test {
+    ($name:ident, $spy:expr, $rules:expr, $csp:expr, $head:expr, |$br:ident, $got:ident| $check:block) => {
+        dual_test!($name, $rules, |s, $br| {
+            let head: String = ($head)(&s.url("evil.test", "/"));
+            let page = format!(
+                "<!doctype html><html><head><title>t</title>{head}</head><body><div class=\"ad\" id=a1>AD</div>\
+                 <script src=\"/spy.js\" nonce=\"page\"></script></body></html>"
+            );
+            s.origin.route(
+                "/gadget.js",
+                MockResponse::ok("window.__gadget=1;").header("content-type", "application/javascript"),
+            );
+            let spy: String = $spy;
+            s.origin.route(
+                "/spy.js",
+                MockResponse::ok(spy).header("content-type", "application/javascript"),
+            );
+            let csp: &str = $csp;
+            let mut resp = MockResponse::html(page);
+            if !csp.is_empty() {
+                resp = resp.header("content-security-policy", csp);
+            }
+            s.origin.route("/p", resp);
+            s.goto(&s.url("csp.test", "/p")).await;
+            tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+            let $got = s
+                .eval_any("(w => JSON.stringify(w.__a))(window.wrappedJSObject || window)")
+                .await
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            eprintln!("{}: {}", $br, $got);
+            $check
+        });
+    };
+}
+
+const STRICT: &str = "script-src 'nonce-page' 'strict-dynamic'";
+const NO_HEAD: fn(&str) -> String = |_| String::new();
+const BASE_HEAD: fn(&str) -> String = |evil| format!("<base href=\"{evil}\">");
+
+/// Spy that injects the frame script with `data` as the attacker's `data-c`, in the page.
+fn inject_in_page(data: &str, after: &str) -> String {
+    format!(
+        "(function(){{var R={{gadget:null,bg:'',sw:0,ran:true}};var t={text};\
+document.write('<script data-c=\\''+{data_js}+'\\'>'+t+'<'+'/script>');\
+setTimeout(function(){{R.gadget=window.__gadget===1;{after}window.__a=R;}},1800);}})();",
+        text = frame_text_literal(),
+        data_js = serde_json::to_string(data).unwrap(),
+    )
+}
+
+// Loading a script: `l` through `/__adblock__/../`, with and without a `<base>` to another host.
+page_attack_test!(
+    injected_frame_text_cannot_load_a_script_through_the_boot,
+    inject_in_page(r#"[{"l":["/__adblock__/../gadget.js"]},"","",""]"#, ""),
+    ["csp.test##.ad"],
+    STRICT,
+    NO_HEAD,
+    |br, got| {
+        assert!(
+            got.contains("\"gadget\":false"),
+            "{br}: a script was loaded: {got}"
+        );
+    }
+);
+page_attack_test!(
+    injected_frame_text_cannot_load_a_script_from_the_base_host,
+    inject_in_page(r#"[{"l":["/__adblock__/../gadget.js"]},"","",""]"#, ""),
+    ["csp.test##.ad"],
+    STRICT,
+    BASE_HEAD,
+    |br, got| {
+        assert!(
+            got.contains("\"gadget\":false"),
+            "{br}: a script was loaded: {got}"
+        );
+    }
+);
+// The same in a frame the page's boot did not prepare (its script ran while the frame parsed).
+page_attack_test!(
+    injected_frame_text_in_an_unprepared_frame_cannot_load_a_script,
+    format!(
+        "(function(){{var R={{gadget:null}};var t={};\
+var f=document.createElement('iframe');f.srcdoc='<script data-c=\\'[{{\"l\":[\"/__adblock__/../gadget.js\"]}},\"\",\"\",\"\"]\\'>'+t+'<'+'/script>';document.body.appendChild(f);\
+setTimeout(function(){{try{{R.gadget=window[0].__gadget===1;}}catch(e){{R.gadget='err';}}window.__a=R;}},1800);}})();",
+        frame_text_literal()
+    ),
+    ["csp.test##.ad"],
+    STRICT,
+    NO_HEAD,
+    |br, got| {
+        assert!(got.contains("\"gadget\":false"), "{br}: a script was loaded in the frame: {got}");
+    }
+);
+// CSS: the stylesheet arguments of the boot.
+page_attack_test!(
+    injected_frame_text_cannot_add_css_to_the_page,
+    inject_in_page(
+        r#"[{"sc":"body{background:rgb(255,0,0)!important}"},"","","body{background:rgb(255,0,0)!important}"]"#,
+        "R.bg=getComputedStyle(document.body).backgroundColor;"
+    ),
+    ["csp.test##.ad"],
+    STRICT,
+    NO_HEAD,
+    |br, got| {
+        assert!(
+            !got.contains("rgb(255, 0, 0)"),
+            "{br}: the page was restyled: {got}"
+        );
+        assert!(
+            got.contains("\"bg\":\"rgba(0, 0, 0, 0)\""),
+            "{br}: no background was measured: {got}"
+        );
+    }
+);
+// Service workers: `sw` unregisters the site's workers.
+page_attack_test!(
+    injected_frame_text_cannot_unregister_service_workers,
+    format!(
+        "(function(){{var R={{sw:0}};Object.defineProperty(navigator,'serviceWorker',{{configurable:true,value:{{getRegistrations:function(){{R.sw++;return Promise.resolve([]);}}}}}});\
+var t={};document.write('<script data-c=\\''+{}+'\\'>'+t+'<'+'/script>');\
+setTimeout(function(){{window.__a=R;}},1800);}})();",
+        frame_text_literal(),
+        serde_json::to_string(r#"[{"sw":1},"","",""]"#).unwrap()
+    ),
+    ["csp.test##.ad"],
+    STRICT,
+    NO_HEAD,
+    |br, got| {
+        assert!(got.contains("\"sw\":0"), "{br}: service workers were touched: {got}");
+    }
+);
+// A page whose policy is only a `<meta>`: frames are still injected (the hash is added there too).
+page_attack_test!(
+    a_frame_is_injected_under_a_policy_that_comes_from_a_meta_tag,
+    format!(
+        "(function(){{{ATTACK_LIB}\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><div class=ad id=a2>AD</div>';document.body.appendChild(f);\
+setTimeout(function(){{fin(function(){{try{{var c=window[0],e=c.document.getElementById('a2');R.hidden=c.getComputedStyle(e).display;R.foo=c.foo===undefined?null:c.foo;}}catch(x){{R.hidden='err:'+x;}}}});}},2500);}})();"
+    ),
+    FRAME_RULES,
+    "",
+    |_| "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'nonce-page'\">".to_string(),
+    |br, got| {
+        assert!(
+            got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"),
+            "{br}: the frame was not injected under a meta policy: {got}"
+        );
+    }
+);
+// A frame page that replaces the realm's `HTMLIFrameElement` / `Document` globals with fakes (and keeps
+// the root's `load` listener from running) must not keep a nested frame from being reached.
+page_attack_test!(
+    fake_iframe_and_document_globals_in_the_frame_realm_do_not_hide_the_nested_frame,
+    format!(
+        "(function(){{{ATTACK_LIB}\
+var f=document.createElement('iframe');f.srcdoc='<p id=x>hi</p><iframe id=in srcdoc=\"<div class=ad id=a2>AD</div><img src=/slow.png>\"></iframe><img src=\"/slow.png\">';document.body.appendChild(f);\
+var iv=setInterval(function(){{var c=window[0];if(!c||!c.document||!c.document.body||String(c.location.href)!=='about:srcdoc')return;clearInterval(iv);\
+c.document.addEventListener('load',function(e){{e.stopImmediatePropagation();}},true);\
+Object.defineProperty(c,'HTMLIFrameElement',{{configurable:true,value:{{prototype:{{}}}}}});\
+Object.defineProperty(c,'Document',{{configurable:true,value:{{prototype:{{}}}}}});\
+R.patched=true;void f.contentWindow;\
+var iv2=setInterval(function(){{var d=window[0][0];if(!d||!d.document||!d.document.body||String(d.location.href)!=='about:srcdoc')return;clearInterval(iv2);\
+R.innerPatched=true;void c.document.getElementById('in').contentWindow;}},2);}},2);\
+setTimeout(function(){{fin(function(){{try{{var d=window[0][0],e=d.document.getElementById('a2');R.hidden=d.getComputedStyle(e).display;R.foo=d.foo===undefined?null:d.foo;}}catch(x){{R.hidden='err:'+x;}}}});}},3000);}})();"
+    ),
+    FRAME_RULES,
+    "script-src 'nonce-page'",
+    |_| String::new(),
+    |br, got| {
+        assert!(got.contains("\"innerPatched\":true"), "{br}: {got}");
+        assert!(
+            got.contains("\"hidden\":\"none\"") && got.contains("\"foo\":42"),
+            "{br}: the nested frame was not injected: {got}"
         );
     }
 );

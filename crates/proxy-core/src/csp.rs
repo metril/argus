@@ -408,6 +408,20 @@ pub fn adapt(
         }
     }
 
+    // A `<meta>` policy applies to what follows it, which includes the frames' inline script: it
+    // gets the frame hash like the header policies (our own tags precede it and need nothing).
+    if let (PolicyKind::Meta, Some(h)) = (kind, nonces.frame) {
+        if let Some(name) = p.effective(SCRIPT_ELEM) {
+            let list = p.get(name).cloned().unwrap_or_default();
+            let unsafe_inline_relied = list.iter().any(|t| is_kw(t, "unsafe-inline"))
+                && !list.iter().any(|t| is_nonce_or_hash(t))
+                && !list.iter().any(|t| is_kw(t, "strict-dynamic"));
+            if !unsafe_inline_relied && !list.iter().any(|t| t == h) {
+                grant(&mut p, SCRIPT_ELEM, name, h);
+            }
+        }
+    }
+
     if needs.style && kind != PolicyKind::Meta {
         if let Some(name) = p.effective(STYLE_ELEM) {
             let list = p.get(name).cloned().unwrap_or_default();
@@ -675,7 +689,7 @@ mod tests {
                 .next()
                 .unwrap()
         );
-        // Report-only gets it as well; a meta policy does not (our tags precede it).
+        // Report-only gets it as well; a meta policy gets the hash only (our tags precede it).
         let ro = adapt(
             "script-src 'self'",
             PolicyKind::ReportOnly,
@@ -685,7 +699,20 @@ mod tests {
         );
         assert!(ro.text.contains("sha256-FRAMEHASH"), "{}", ro.text);
         let meta = adapt("script-src 'self'", PolicyKind::Meta, &origin(), nn, ALL);
-        assert!(!meta.text.contains("sha256-FRAMEHASH"), "{}", meta.text);
+        assert!(
+            meta.text.contains("'self' 'sha256-FRAMEHASH='"),
+            "{}",
+            meta.text
+        );
+        assert!(!meta.text.contains("nonce-N0nce"), "{}", meta.text);
+        let meta = adapt(
+            "script-src 'unsafe-inline'",
+            PolicyKind::Meta,
+            &origin(),
+            nn,
+            ALL,
+        );
+        assert!(!meta.changed, "{}", meta.text);
     }
 
     #[test]

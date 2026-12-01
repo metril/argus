@@ -4091,29 +4091,35 @@ impl ProxyContext {
                         || panel_key.is_some()
                         || us.as_ref().is_some_and(|p| p.connect),
                 };
-                let meta_csp: Option<crate::rewrite::MetaCsp> = if needs.connect {
-                    let (origin, nonce, style_nonce) =
-                        (origin.clone(), nonce.clone(), style_nonce.clone());
-                    Some(Arc::new(move |c: &str| {
-                        let a = csp::adapt(
-                            c,
-                            csp::PolicyKind::Meta,
-                            &origin,
-                            csp::Nonces {
-                                script: &nonce,
-                                style: &style_nonce,
-                                frame: None,
-                            },
-                            csp::Needs {
-                                connect: true,
-                                ..Default::default()
-                            },
+                let meta_csp: Option<crate::rewrite::MetaCsp> =
+                    if needs.connect || frame_token.is_some() {
+                        let (origin, nonce, style_nonce, frame, connect) = (
+                            origin.clone(),
+                            nonce.clone(),
+                            style_nonce.clone(),
+                            frame_token.clone(),
+                            needs.connect,
                         );
-                        a.changed.then_some(a.text)
-                    }))
-                } else {
-                    None
-                };
+                        Some(Arc::new(move |c: &str| {
+                            let a = csp::adapt(
+                                c,
+                                csp::PolicyKind::Meta,
+                                &origin,
+                                csp::Nonces {
+                                    script: &nonce,
+                                    style: &style_nonce,
+                                    frame: frame.as_deref(),
+                                },
+                                csp::Needs {
+                                    connect,
+                                    ..Default::default()
+                                },
+                            );
+                            a.changed.then_some(a.text)
+                        }))
+                    } else {
+                        None
+                    };
                 let plan = HtmlPlan {
                     head_html: head.html,
                     injections: transforms.injections.clone(),

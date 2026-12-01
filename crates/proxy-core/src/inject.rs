@@ -512,11 +512,15 @@ fn scriptlet_fn(js: &str) -> String {
 
 /// The inline script a friendly frame (about:blank, srcdoc, blob:) runs, byte for byte what
 /// `friendly()` in `boot.js` builds (a test keeps the glue in step): the boot function with the
-/// frame's arguments from its own `data-c` attribute, then the scriptlet bundle and the
+/// frame's arguments, which the page's boot put on the frame's window as an own data property (named
+/// from the script's `data-r`; without it the boot does nothing), then the scriptlet bundle and the
 /// extended-rule script when the page has them. The text is the same for every frame of a
 /// document, so the page's policy admits it by its hash and no frame script carries a nonce.
-pub(crate) fn frame_script(scriptlets: Option<&str>, ext: Option<&str>) -> String {
-    let mut c = format!("({}{FRAME_BOOT_TAIL}", crate::internal::boot_function());
+pub fn frame_script(scriptlets: Option<&str>, ext: Option<&str>) -> String {
+    let mut c = format!(
+        "{FRAME_BOOT_HEAD}{}{FRAME_BOOT_TAIL}",
+        crate::internal::boot_function()
+    );
     if let Some(js) = scriptlets {
         c.push_str(FRAME_SL_HEAD);
         c.push_str(&scriptlet_fn(js));
@@ -529,12 +533,13 @@ pub(crate) fn frame_script(scriptlets: Option<&str>, ext: Option<&str>) -> Strin
     c
 }
 
-const FRAME_BOOT_TAIL: &str = ")(...JSON.parse(Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-c')));\n";
+const FRAME_BOOT_HEAD: &str = "(function(a){if(a)(";
+const FRAME_BOOT_TAIL: &str = ")(...a);})((function(n){var d=Object.getOwnPropertyDescriptor(self,n);if(d&&'value' in d&&Array.isArray(d.value)&&d.value.length===4){delete self[n];return d.value;}})('ab-'+Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r')));\n";
 const FRAME_SL_HEAD: &str = "(function(){var f=(";
 const FRAME_SL_TAIL: &str = ");f(Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r'));})();\n";
 
 /// The CSP source (`'sha256-...'`) that admits [`frame_script`].
-pub(crate) fn frame_hash(scriptlets: Option<&str>, ext: Option<&str>) -> String {
+pub fn frame_hash(scriptlets: Option<&str>, ext: Option<&str>) -> String {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     format!(
@@ -843,7 +848,8 @@ mod tests {
         let js = include_str!("../assets/boot.js");
         let lit = |g: &str| format!("\"{}\"", g.replace('\n', "\\n"));
         assert!(js.contains(&format!(
-            "\"(\"+RAF(FTS,argusBoot,[])+{}",
+            "{}+RAF(FTS,argusBoot,[])+{}",
+            lit(FRAME_BOOT_HEAD),
             lit(FRAME_BOOT_TAIL)
         )));
         assert!(js.contains(&format!(
@@ -854,9 +860,9 @@ mod tests {
         assert!(js.contains("c+=xsSrc+\"\\n\""));
         let t = frame_script(Some("a();"), Some("b();"));
         assert!(
-            t.starts_with("(function argusBoot(cfg0,nonce0,base0,css0){"),
+            t.starts_with("(function(a){if(a)(function argusBoot(cfg0,nonce0,base0,css0){"),
             "{}",
-            &t[..60]
+            &t[..80]
         );
         assert!(t.ends_with("(function(){var f=(function(argusGuardId){\nconst scriptletGlobals = {};\na();\n});f(Object.getOwnPropertyDescriptor(Document.prototype,'currentScript').get.call(document).getAttribute('data-r'));})();\nb();\n"));
         assert_eq!(frame_script(None, None), frame_script(None, None));
