@@ -439,22 +439,6 @@ async fn the_real_extension_binds_pages_relays_with_real_cookies_and_goes_direct
     );
     inc.close().await.ok();
 
-    // toggle off: the setting is cleared, nothing is answered, a new page is not bound
-    eval(
-        &ext_page,
-        "chrome.storage.local.set({ argusProxy: { enabled: false, stores: {} } })",
-    )
-    .await;
-    until("the proxy setting to be cleared", async || {
-        let v = eval(
-            &ext_page,
-            "new Promise(r => chrome.proxy.settings.get({}, d => r(d.value)))",
-        )
-        .await;
-        v["mode"] != "fixed_servers"
-    })
-    .await;
-
     // the real popup, opened for the active tab: it lists the command and clicking it runs it
     let page_target = page.target_id().as_ref().to_string();
     eval(&page, "document.documentElement.dataset.fired = '0'").await;
@@ -501,6 +485,28 @@ async fn the_real_extension_binds_pages_relays_with_real_cookies_and_goes_direct
         )
         .await
             == true
+    })
+    .await;
+
+    // toggle off: the setting is cleared, nothing is answered, a new page is not bound
+    // (After the popup, and over a second CDP connection like the popup's click: the command reaches
+    // the page on its long poll through the proxy, which the page cannot renew once the browser
+    // goes direct, so a command run after this point depends on the poll in flight.)
+    let ext_target = ext_page.target_id().as_ref().to_string();
+    cdp_eval(
+        &ws_url,
+        &ext_target,
+        "chrome.storage.local.set({ argusProxy: { enabled: false, stores: {} } })",
+    )
+    .await;
+    until("the proxy setting to be cleared", async || {
+        let v = cdp_eval(
+            &ws_url,
+            &ext_target,
+            "new Promise(r => chrome.proxy.settings.get({}, d => r(d.value)))",
+        )
+        .await;
+        v["mode"] != "fixed_servers"
     })
     .await;
 

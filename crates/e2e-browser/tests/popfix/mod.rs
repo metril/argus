@@ -721,6 +721,12 @@ pub async fn run_case<D: Drv>(d: &mut D, argus: &Argus, origin: &TestOrigin, por
                 !has(d, &["/ad?", &content]).await && !has(d, &["/pu", &content]).await
             })
             .await;
+            // (a tab that is still loading is listed without its address: wait until it shows it,
+            // and it must then stay)
+            until("the content tab to be listed", async || {
+                has(d, &["/content", &content]).await
+            })
+            .await;
             assert!(
                 has(d, &["/content", &content]).await,
                 "{tag}: the content tab must stay"
