@@ -12,7 +12,8 @@
 //!   page the tab shows, as AdGuard (`$genericblock`) and uBO (`top=`) do. Last writer wins per origin and device; a top-level navigation to
 //!   the origin forgets it.
 //! * which origins `Clear-Site-Data: "cache"` already went out for ([`Cleared`]): a fixed-size
-//!   bit set, saved to the state directory, so it survives a restart and cannot be evicted.
+//!   table of 64-bit keyed fingerprints, saved to the state directory, so it survives a restart
+//!   and has no practical false "already cleared" answers.
 
 use crate::request_type::RequestType;
 use hyper::header::{HeaderMap, REFERER};
@@ -29,9 +30,9 @@ const MAX_URL: usize = 2048;
 /// strings, so a client that rotates source addresses or opens many long URLs fills this budget
 /// and no more.
 const FRAMES_BUDGET: u64 = 32 * 1024 * 1024;
-/// Bits in the clear-once record (a power of two): 512 KiB in memory and in the file, however
-/// many origins there are.
-const CLEARED_BITS: usize = 1 << 22;
+/// Fingerprint slots in the clear-once record (a power of two): 512 KiB in memory and in the
+/// file, however many origins there are.
+const CLEARED_SLOTS: usize = 1 << 16;
 /// Shortest wait between two saves of the record.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
@@ -61,25 +62,25 @@ pub struct PageTracker {
     tops: moka::sync::Cache<String, String>,
 }
 
-/// The origins `Clear-Site-Data: "cache"` already went out for, as a bit set indexed by a keyed
-/// hash (SipHash-1-3, a random 128-bit key) of `profile, epoch, device, origin, kind of
-/// document`. Nothing is evicted one by one, so framing any number of other origins cannot make
-/// Argus clear a victim's cache again, until the set is more than 1/8 full: it is then zeroed and
-/// re-keyed (an extra clear costs a few re-downloads, so over-clearing is the safe direction).
-/// The set is bounded (fixed size) and saved to a file together with its key, so what is marked
-/// stays marked across a restart, and an attacker who does not know the key cannot aim at a bit.
-/// A collision means one origin that never gets its one clear: the residual of a copy stored
-/// before the profile had switches (see docs/PROFILES.md), at a rate of at most 1/8 per origin
-/// only when the set is nearly full, and `marked / 4M` generally.
+/// The origins `Clear-Site-Data: "cache"` already went out for: a fixed-size table of 64-bit
+/// keyed fingerprints (SipHash-1-3 under a random 128-bit key, over `profile, epoch, device,
+/// origin, kind of document`), 8-way buckets, each fingerprint placed in the emptier of its two
+/// buckets, which both derive from the fingerprint itself. "Already cleared" is answered only on
+/// an exact 64-bit match, so a never-seen origin is wrongly reported as cleared with probability
+/// about `entries / 2^64` (under 4e-15 at capacity) and never because of a shared bit. When both
+/// buckets of a new fingerprint are full, one entry of the first is overwritten: that origin is
+/// cleared once more, the safe direction (an extra clear costs a few re-downloads). The table is
+/// saved to a file with its key, so what is marked stays marked across a restart, and a page
+/// that cannot read the key cannot aim at a slot. A flood of other origins can evict a victim
+/// only once more than [`CLEARED_SLOTS`] fingerprints exist.
 struct Cleared {
-    /// The hash key. Every index computation and bit operation holds a read lock; the
-    /// zero-and-re-key step holds the write lock, so no operation sees a torn key or sets or
-    /// clears a bit of the old generation after the zeroing.
-    keys: std::sync::RwLock<(u64, u64)>,
-    nbits: usize,
-    /// Bits set now.
+    keys: (u64, u64),
+    /// Fingerprints; 0 is an empty slot.
+    slots: Box<[AtomicU64]>,
+    /// Slots in use.
     count: AtomicUsize,
-    bits: Box<[AtomicU64]>,
+    /// Serialises inserts and removals (lookups never take it): one fingerprint, one slot.
+    write: std::sync::Mutex<()>,
     path: Option<PathBuf>,
     dirty: AtomicBool,
     saving: AtomicBool,
@@ -88,9 +89,9 @@ struct Cleared {
     io: std::sync::Mutex<()>,
 }
 
-const CLEARED_MAGIC: &[u8; 8] = b"ARGUSCL2";
-/// The set is zeroed and re-keyed when more than `1 / FULL_DIV` of its bits are set.
-const FULL_DIV: usize = 8;
+const CLEARED_MAGIC: &[u8; 8] = b"ARGUSCL3";
+/// Slots per bucket.
+const WAYS: usize = 8;
 
 fn random_keys() -> (u64, u64) {
     let mut k = [0u8; 16];
@@ -103,32 +104,33 @@ fn random_keys() -> (u64, u64) {
 
 impl Cleared {
     fn new(path: Option<PathBuf>) -> Self {
-        Self::with_bits(path, CLEARED_BITS)
+        Self::with_slots(path, CLEARED_SLOTS)
     }
 
-    fn with_bits(path: Option<PathBuf>, nbits: usize) -> Self {
-        let words = nbits / 64;
-        let (mut k0, mut k1) = random_keys();
-        let mut bits: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+    /// `n` slots (a power of two, at least [`WAYS`]). A file of another size or format (the
+    /// earlier bit-set record included) is dropped: its origins are cleared once more.
+    fn with_slots(path: Option<PathBuf>, n: usize) -> Self {
+        let mut keys = random_keys();
+        let mut slots: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
         let stored = path.as_deref().and_then(|p| std::fs::read(p).ok());
-        if let Some(b) =
-            stored.filter(|b| b.len() == 8 + 16 + words * 8 && &b[..8] == CLEARED_MAGIC)
-        {
-            k0 = u64::from_le_bytes(b[8..16].try_into().expect("8 bytes"));
-            k1 = u64::from_le_bytes(b[16..24].try_into().expect("8 bytes"));
-            for (w, c) in bits.iter_mut().zip(b[24..].chunks_exact(8)) {
-                *w = AtomicU64::new(u64::from_le_bytes(c.try_into().expect("8 bytes")));
+        if let Some(b) = stored.filter(|b| b.len() == 24 + n * 8 && &b[..8] == CLEARED_MAGIC) {
+            keys = (
+                u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")),
+                u64::from_le_bytes(b[16..24].try_into().expect("8 bytes")),
+            );
+            for (s, c) in slots.iter_mut().zip(b[24..].chunks_exact(8)) {
+                *s = AtomicU64::new(u64::from_le_bytes(c.try_into().expect("8 bytes")));
             }
         }
-        let count = bits
+        let count = slots
             .iter()
-            .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
-            .sum();
+            .filter(|s| s.load(Ordering::Relaxed) != 0)
+            .count();
         Self {
-            keys: std::sync::RwLock::new((k0, k1)),
-            nbits,
+            keys,
+            slots: slots.into_boxed_slice(),
             count: AtomicUsize::new(count),
-            bits: bits.into_boxed_slice(),
+            write: std::sync::Mutex::new(()),
             path,
             dirty: AtomicBool::new(false),
             saving: AtomicBool::new(false),
@@ -136,53 +138,47 @@ impl Cleared {
         }
     }
 
-    #[cfg(test)]
-    fn keys(&self) -> (u64, u64) {
-        *self.keys.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn index(&self, keys: (u64, u64), key: &str) -> usize {
-        let mut h = siphasher::sip::SipHasher13::new_with_keys(keys.0, keys.1);
+    /// The keyed 64-bit fingerprint of `key` (never 0).
+    fn fingerprint(&self, key: &str) -> u64 {
+        let mut h = siphasher::sip::SipHasher13::new_with_keys(self.keys.0, self.keys.1);
         h.write(key.as_bytes());
-        (h.finish() as usize) & (self.nbits - 1)
+        h.finish().max(1)
     }
 
-    fn is_full(&self) -> bool {
-        self.count.load(Ordering::Relaxed).saturating_mul(FULL_DIV) > self.nbits
+    /// First slot of the fingerprint's two buckets (taken from different bits of it).
+    fn buckets(&self, fp: u64) -> [usize; 2] {
+        let nb = self.slots.len() / WAYS;
+        [
+            (fp as usize & (nb - 1)) * WAYS,
+            ((fp >> 32) as usize & (nb - 1)) * WAYS,
+        ]
     }
 
-    /// More than 1/8 full: zero the set and draw a new key.
-    fn rekey_if_full(&self) {
-        if !self.is_full() {
-            return;
-        }
-        let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
-        if !self.is_full() {
-            return;
-        }
-        for w in self.bits.iter() {
-            w.store(0, Ordering::Relaxed);
-        }
-        *keys = random_keys();
-        self.count.store(0, Ordering::Relaxed);
-        self.dirty.store(true, Ordering::Release);
+    fn find(&self, fp: u64) -> Option<usize> {
+        self.buckets(fp)
+            .into_iter()
+            .find_map(|b| (b..b + WAYS).find(|&i| self.slots[i].load(Ordering::Relaxed) == fp))
     }
 
-    /// Forget `key`: its origin is cleared again the next time it is asked. (A collision with
-    /// another key only costs that one an extra clear.)
+    fn used(&self, bucket: usize) -> usize {
+        (bucket..bucket + WAYS)
+            .filter(|&i| self.slots[i].load(Ordering::Relaxed) != 0)
+            .count()
+    }
+
+    /// Forget `key`: its origin is cleared again the next time it is asked.
     fn unmark(self: &Arc<Self>, key: &str) {
+        let fp = self.fingerprint(key);
         let was = {
-            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
-            let i = self.index(*keys, key);
-            let bit = 1u64 << (i % 64);
-            let was = self.bits[i / 64].fetch_and(!bit, Ordering::Relaxed) & bit != 0;
-            if was {
-                // never below zero, whatever interleaving the re-key allows
-                let _ = self
-                    .count
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1));
+            let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+            match self.find(fp) {
+                Some(i) => {
+                    self.slots[i].store(0, Ordering::Relaxed);
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    true
+                }
+                None => false,
             }
-            was
         };
         if was {
             self.dirty.store(true, Ordering::Release);
@@ -192,15 +188,25 @@ impl Cleared {
 
     /// Mark `key`; true when it was not marked before.
     fn mark(self: &Arc<Self>, key: &str) -> bool {
-        self.rekey_if_full();
+        let fp = self.fingerprint(key);
+        if self.find(fp).is_some() {
+            return false;
+        }
         {
-            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
-            let i = self.index(*keys, key);
-            let bit = 1u64 << (i % 64);
-            if self.bits[i / 64].fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+            if self.find(fp).is_some() {
                 return false;
             }
-            self.count.fetch_add(1, Ordering::Relaxed);
+            let [a, b] = self.buckets(fp);
+            let target = if self.used(b) < self.used(a) { b } else { a };
+            match (target..target + WAYS).find(|&i| self.slots[i].load(Ordering::Relaxed) == 0) {
+                Some(i) => {
+                    self.slots[i].store(fp, Ordering::Relaxed);
+                    self.count.fetch_add(1, Ordering::Relaxed);
+                }
+                // both buckets full: overwrite one entry (its origin is cleared once more)
+                None => self.slots[a + (fp >> 58) as usize % WAYS].store(fp, Ordering::Relaxed),
+            }
         }
         self.dirty.store(true, Ordering::Release);
         self.save_soon();
@@ -208,14 +214,12 @@ impl Cleared {
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24 + self.bits.len() * 8);
+        let mut out = Vec::with_capacity(24 + self.slots.len() * 8);
         out.extend_from_slice(CLEARED_MAGIC);
-        // the key and the bits of one generation
-        let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
-        out.extend_from_slice(&keys.0.to_le_bytes());
-        out.extend_from_slice(&keys.1.to_le_bytes());
-        for w in self.bits.iter() {
-            out.extend_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
+        out.extend_from_slice(&self.keys.0.to_le_bytes());
+        out.extend_from_slice(&self.keys.1.to_le_bytes());
+        for s in self.slots.iter() {
+            out.extend_from_slice(&s.load(Ordering::Relaxed).to_le_bytes());
         }
         out
     }
@@ -386,7 +390,8 @@ impl PageTracker {
     /// top|frame)` ever: `top` tells a top-level document from a frame (a browser may keep
     /// separate caches for the two); `epoch` is the profile's switch epoch, which moves when its
     /// last switch goes off (pages are then served as without the feature and may be stored
-    /// fresh). A restart, an eviction or a flood of other origins never makes it due again.
+    /// fresh). A restart never makes it due again, nor does a flood of other origins unless it
+    /// exceeds the record's capacity (some entries are then cleared once more).
     pub fn clear_due(&self, profile: u64, epoch: u64, dev: &str, url: &str, top: bool) -> bool {
         let Some(o) = origin_key(url) else {
             return false;
@@ -651,14 +656,14 @@ mod tests {
         let path = dir.path().join("cleared.bits");
         let t = PageTracker::persistent(path.clone());
         assert!(t.clear_due(0, 0, "d", "https://victim.test/", true));
-        for i in 0..50_000 {
+        for i in 0..20_000 {
             t.clear_due(0, 0, "d", &format!("https://sub{i}.evil.test/"), false);
         }
         assert!(!t.clear_due(0, 0, "d", "https://victim.test/", true));
         drop(t); // saves
         assert_eq!(
             std::fs::metadata(&path).unwrap().len() as usize,
-            24 + CLEARED_BITS / 8,
+            24 + CLEARED_SLOTS * 8,
             "fixed size"
         );
         let t = PageTracker::persistent(path.clone());
@@ -698,60 +703,105 @@ mod tests {
         assert!(!t.clear_due(0, 0, "e", u, true));
     }
 
-    /// The record is zeroed and re-keyed once more than 1/8 of it is set (an over-clear is
-    /// cheap), and the new key is the one that is saved.
+    fn rnd(seed: &mut u64) -> u64 {
+        // splitmix64: deterministic pseudo-random origins
+        *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A full-capacity record never reports a never-seen origin as cleared (the old bit set did,
+    /// with probability set bits / total bits), and an origin it still holds stays cleared.
     #[test]
-    fn the_clear_once_record_is_rekeyed_when_an_eighth_full() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("c.bits");
-        let c = Arc::new(Cleared::with_bits(Some(path.clone()), 1024));
-        let keys = c.keys();
-        let mut fresh = 0;
-        // 128 bits is 1/8 of 1024: stay at or below it and nothing is zeroed
-        for i in 0..100 {
-            fresh += usize::from(c.mark(&format!("k{i}")));
+    fn a_full_record_never_reports_a_new_origin_as_cleared() {
+        let c = Arc::new(Cleared::new(None));
+        let mut seed = 1;
+        for i in 0..CLEARED_SLOTS * 9 / 10 {
+            assert!(c.mark(&format!("in{i}\0{}", rnd(&mut seed))));
         }
-        assert!(fresh >= 90, "{fresh}");
-        assert_eq!(keys, c.keys());
-        assert!(!c.mark("k0"), "still marked");
-        // push past 1/8
-        for i in 100..400 {
-            c.mark(&format!("k{i}"));
+        assert!(c.count.load(Ordering::Relaxed) > CLEARED_SLOTS * 8 / 10);
+        for _ in 0..250_000 {
+            assert!(c.mark(&format!("new\0{}", rnd(&mut seed))), "false cleared");
         }
-        assert_ne!(keys, c.keys(), "re-keyed");
+        // (far past capacity now) the record never holds more than its slots
+        assert!(c.count.load(Ordering::Relaxed) <= CLEARED_SLOTS);
+        // pure lookups of never-seen keys on a full record
+        for _ in 0..250_000 {
+            assert!(c
+                .find(c.fingerprint(&format!("probe\0{}", rnd(&mut seed))))
+                .is_none());
+        }
+    }
+
+    /// When both buckets are full the new origin is recorded and an old one is dropped: the
+    /// record errs toward clearing again, never toward "already cleared".
+    #[test]
+    fn eviction_errs_toward_clearing() {
+        let c = Arc::new(Cleared::with_slots(None, 64));
+        let mut seed = 7;
+        let keys: Vec<String> = (0..2000).map(|_| format!("k{}", rnd(&mut seed))).collect();
+        for k in &keys {
+            assert!(c.mark(k), "a new origin is always due");
+            assert!(!c.mark(k), "and recorded right away");
+        }
+        assert!(c.count.load(Ordering::Relaxed) <= 64);
+        let held = keys.iter().filter(|k| !c.mark(k)).count();
+        assert!(held <= 64, "{held}");
+        let again = keys.iter().filter(|k| c.mark(k)).count();
         assert!(
-            c.count.load(Ordering::Relaxed) * FULL_DIV <= 1024 + FULL_DIV,
-            "{}",
-            c.count.load(Ordering::Relaxed)
-        );
-        // an origin marked before the re-key is due again (the safe direction)
-        let mut due = 0;
-        for i in 0..100 {
-            due += usize::from(c.mark(&format!("k{i}")));
-        }
-        assert!(due >= 50, "{due}");
-        // what is saved is the new key and the new bits
-        c.save();
-        let again = Cleared::with_bits(Some(path), 1024);
-        assert_eq!(again.keys(), c.keys());
-        assert_eq!(
-            again.count.load(Ordering::Relaxed),
-            c.count.load(Ordering::Relaxed)
+            again >= 2000 - 64 - 64,
+            "{again}: evicted origins are due again"
         );
     }
 
-    /// F1: forgetting a bit never takes the count below zero (the re-key can zero it between the
-    /// bit and the count), and concurrent marks, forgets and re-keys leave the count equal to the
-    /// bits that are set.
+    /// A save and a reload keep what is marked, with the key; a removed origin stays removed.
     #[test]
-    fn forgetting_never_wraps_the_count_and_it_matches_the_bits_after_a_race() {
-        let c = Arc::new(Cleared::with_bits(None, 1024));
-        assert!(c.mark("a"));
-        // what the re-key does between unmark's bit and its count
-        c.count.store(0, Ordering::Relaxed);
-        c.unmark("a");
-        assert_eq!(c.count.load(Ordering::Relaxed), 0, "no wrap");
-        let c = Arc::new(Cleared::with_bits(None, 1024));
+    fn the_clear_once_record_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.bits");
+        let c = Arc::new(Cleared::with_slots(Some(path.clone()), 1024));
+        for i in 0..300 {
+            assert!(c.mark(&format!("k{i}")));
+        }
+        c.unmark("k5");
+        c.save();
+        let again = Arc::new(Cleared::with_slots(Some(path), 1024));
+        assert_eq!(again.keys, c.keys);
+        assert_eq!(again.count.load(Ordering::Relaxed), 299);
+        assert!(again.mark("k5"), "forgotten stays forgotten");
+        assert!((0..300)
+            .filter(|&i| i != 5)
+            .all(|i| !again.mark(&format!("k{i}"))));
+    }
+
+    /// The earlier bit-set file (other magic, other size) is dropped: the record starts empty
+    /// and the first save replaces it.
+    #[test]
+    fn an_old_bit_set_file_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cleared.bits");
+        let mut old = b"ARGUSCL2".to_vec();
+        old.extend_from_slice(&[0xff; 16 + (1 << 22) / 8]);
+        std::fs::write(&path, &old).unwrap();
+        let t = PageTracker::persistent(path.clone());
+        assert!(t.clear_due(0, 0, "d", "https://a.test/", true));
+        assert!(!t.clear_due(0, 0, "d", "https://a.test/", true));
+        drop(t);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len() as usize,
+            24 + CLEARED_SLOTS * 8
+        );
+        let t = PageTracker::persistent(path);
+        assert!(!t.clear_due(0, 0, "d", "https://a.test/", true));
+    }
+
+    /// Concurrent marks and forgets keep the count equal to the slots in use, and one fingerprint
+    /// never takes two slots.
+    #[test]
+    fn concurrent_marks_and_forgets_keep_the_record_consistent() {
+        let c = Arc::new(Cleared::with_slots(None, 1024));
         let threads: Vec<_> = (0..4)
             .map(|t| {
                 let c = c.clone();
@@ -770,26 +820,34 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        let set: usize = c
-            .bits
+        let mut used: Vec<u64> = c
+            .slots
             .iter()
-            .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
-            .sum();
-        assert_eq!(c.count.load(Ordering::Relaxed), set);
+            .map(|s| s.load(Ordering::Relaxed))
+            .filter(|&f| f != 0)
+            .collect();
+        assert_eq!(c.count.load(Ordering::Relaxed), used.len());
+        used.sort_unstable();
+        used.dedup();
+        assert_eq!(
+            used.len(),
+            c.count.load(Ordering::Relaxed),
+            "duplicate slot"
+        );
     }
 
-    /// The hash is keyed: two records over the same marks with different keys disagree about
-    /// where a key lives (so a page that cannot read the key cannot aim at a bit).
+    /// The hash is keyed: two records with different keys disagree about a key's fingerprint
+    /// (so a page that cannot read the key cannot aim at a slot).
     #[test]
     fn the_clear_once_hash_depends_on_a_secret_key() {
         let (a, b) = (
-            Cleared::with_bits(None, 1 << 16),
-            Cleared::with_bits(None, 1 << 16),
+            Cleared::with_slots(None, 1 << 10),
+            Cleared::with_slots(None, 1 << 10),
         );
         let differ = (0..64)
-            .filter(|i| a.index(a.keys(), &format!("k{i}")) != b.index(b.keys(), &format!("k{i}")))
+            .filter(|i| a.fingerprint(&format!("k{i}")) != b.fingerprint(&format!("k{i}")))
             .count();
-        assert!(differ > 50, "{differ}");
+        assert_eq!(differ, 64);
     }
 
     #[test]

@@ -1545,13 +1545,17 @@ async fn lm_centre<D: Drv>(d: &mut D, needle: &str, id: &str) -> (f64, f64) {
     panic!("no centre of `{id}` in the tab with `{needle}`");
 }
 
-async fn lm_wait<D: Drv>(d: &mut D, what: &str, needle: &str, want: &str) {
-    // A browser defers the media of a tab that is not in front (with several browsers running at
-    // once the page of this one may not be): bring it forward, as `navigate` does.
+/// A browser defers the media of a tab that is not in front (with several browsers running at
+/// once the page of this one may not be): bring it forward, as `navigate` does.
+async fn lm_front<D: Drv>(d: &mut D, needle: &str) {
     d.ext_eval(&format!(
         "const t = (await api.tabs.query(J({{}}))).find(t => (t.url||'').includes({needle:?})); if (t) {{ await api.tabs.update(t.id, J({{ active: true }})); try {{ await api.windows.update(t.windowId, J({{ focused: true }})); }} catch (e) {{}} }} return true;"
     ))
     .await;
+}
+
+async fn lm_wait<D: Drv>(d: &mut D, what: &str, needle: &str, want: &str) {
+    lm_front(d, needle).await;
     for _ in 0..200 {
         if d.page_has(needle, want).await {
             return;
@@ -1662,6 +1666,7 @@ pub async fn large_media_click_to_load<D: Drv>(d: &mut D, argus: &Argus, origin:
     d.close_popup().await;
 
     // a click loads that element (a trusted click on its button), then the other
+    lm_front(d, &format!("c={tag}")).await;
     let (x, y) = lm_centre(d, &format!("c={tag}"), "big").await;
     d.click_at(&format!("c={tag}"), x, y).await;
     lm_wait(
@@ -1671,6 +1676,7 @@ pub async fn large_media_click_to_load<D: Drv>(d: &mut D, argus: &Argus, origin:
         "data-st=\"big=ok small=ok v=fail\"",
     )
     .await;
+    lm_front(d, &format!("c={tag}")).await;
     let (x, y) = lm_centre(d, &format!("c={tag}"), "v").await;
     d.click_at(&format!("c={tag}"), x, y).await;
     lm_wait(d, "the video to load", &format!("c={tag}"), LM_OK).await;

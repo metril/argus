@@ -249,17 +249,17 @@ a `304` to a request whose validators Argus removed is a 502, and every other `3
 origin's. The first document or frame response of an origin served under `no-scripting` (the
 origin's own switch, or one a frame inherits) adds `Clear-Site-Data: "cache"` (never `storage` or
 `cookies`), once per origin and kind of document (top-level or frame, as a browser may keep
-separate caches). The record is a fixed-size bit set (512 KiB, `cleared.bits` in the data
-directory) indexed by a keyed hash (SipHash with a random key saved beside it), so it survives a
-restart, a flood of other origins cannot make a victim's cache be cleared again, and a page that
-does not know the key cannot aim at a bit. When it is more than 1/8 full it is zeroed and re-keyed
-(every origin is then cleared once more: cheap). It starts afresh also when the profile has had no
+separate caches). The record is a fixed-size table of 64-bit keyed fingerprints (SipHash with a random
+key saved beside it; 65,536 slots, 512 KiB, `cleared.bits` in the data directory), so it survives a
+restart, and it answers "already cleared" only on an exact 64-bit match (a never-seen origin is
+taken for cleared with probability about entries / 2^64). A page that does not know the key cannot
+aim at a slot. Only when more origins than slots are recorded is an old entry overwritten, and that
+origin is then cleared once more (cheap). It starts afresh also when the profile has had no
 switch on at all (pages were then served as without the feature and may have been stored fresh),
 and an origin is forgotten, so that its next shaped document response clears again, whenever
 Argus serves or tunnels a document-like response of a host `no-scripting` is on for while shaping
 is suppressed (the engine or the listener is off, Argus is off for the site, the host is bypassed
-or tunnelled): the browser may have stored it with the origin's own max-age. A collision costs one
-origin its one clear (rate: marked origins / 4M). A service worker
+or tunnelled): the browser may have stored it with the origin's own max-age. A service worker
 script of a site `no-scripting` applies to (the script's own host, or the host of its `Referer`,
 which is the registering page; nothing recorded from other pages, so a top-level site's worker is
 never touched because another page framed it) is replaced by a worker that unregisters itself,
