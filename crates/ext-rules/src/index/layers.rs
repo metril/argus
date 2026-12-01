@@ -637,6 +637,12 @@ impl<'a> ExtLayers<'a> {
         }
     }
 
+    /// The two indexes as they are: the caller has already checked that `own` acts on requests
+    /// (see [`ExtIndex::acts_on_requests`]).
+    pub fn pair(base: Option<&'a ExtIndex>, own: Option<&'a ExtIndex>) -> Self {
+        Self { base, own }
+    }
+
     /// Just one index (a plain list index, no own layer).
     pub fn one(base: &'a ExtIndex) -> Self {
         Self {

@@ -661,3 +661,40 @@ fn an_empty_own_layer_changes_nothing() {
         );
     }
 }
+
+// ---- the rule viewer -----------------------------------------------------------------------------
+
+#[test]
+fn own_exceptions_that_reach_response_outputs_are_not_enforced() {
+    let flagged = |raw: &str| own_rule_not_enforced(&rule(raw)).is_some();
+    // Their request-side half works; what they would cancel on responses and pages is applied
+    // from the lists only, so nothing is cancelled there yet.
+    for raw in [
+        "@@||site.test^$content",
+        "@@||site.test^$specifichide",
+        "@@||site.test^$elemhide",
+        "@@||site.test^$jsinject",
+        "@@||site.test^$generichide",
+        "@@||site.test^$extension",
+        "@@||site.test^$replace",
+        "||site.test^$replace=/a/b/",
+        "||site.test^$replace=/a/b/,badfilter",
+        "||site.test^$csp=img-src 'none',badfilter",
+    ] {
+        assert!(flagged(raw), "{raw}");
+    }
+    // Request-side exceptions and rules, page-level ones the layers do cover, and header policies.
+    for raw in [
+        "@@||site.test^$removeparam=x",
+        // `@@$document` is a type: it cancels request-side rules (and the overlay engine's own
+        // document handling), with no response output of its own.
+        "@@||site.test^$document",
+        "@@||site.test^$genericblock",
+        "||site.test^$method=get",
+        "||site.test^$method=get,badfilter",
+        "||site.test^$csp=img-src 'none'",
+        "10.0.0.1$network",
+    ] {
+        assert!(!flagged(raw), "{raw}");
+    }
+}

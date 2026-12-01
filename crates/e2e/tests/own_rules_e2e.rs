@@ -336,3 +336,130 @@ e2e_test!(
         );
     }
 );
+
+e2e_test!(
+    own_network_rules_judge_plain_http_on_the_connect_gate,
+    rules = [],
+    |env| {
+        // Plain HTTP with no `$network` bypass is not pinned to an address: the connect-time gate
+        // judges whatever address is dialled, including a rebound one.
+        env.origin.route("/p", MockResponse::ok("plain"));
+        let c = own(&env, &format!("{}$network", endpoint_both(&env))).await;
+        let r = c
+            .request(
+                reqwest::Method::GET,
+                &env.origin.http_url("plain.test", "/p"),
+            )
+            .send()
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        assert!(env.origin.requests_for("/p").is_empty());
+        let d = env
+            .client()
+            .request(
+                reqwest::Method::GET,
+                &env.origin.http_url("plain.test", "/p"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(d.text().await.unwrap(), "plain");
+    }
+);
+
+e2e_test!(
+    an_own_badfilter_switches_off_a_list_network_rule,
+    rules = [],
+    |env| {
+        env.origin.route("/n", MockResponse::ok("hi"));
+        let ep = endpoint_both(&env);
+        let rule = format!("{ep}$network");
+        let c = own_over(&env, &[&rule], &format!("{rule},badfilter")).await;
+        let r = send(&env, &c, "net.test", "/n", "document", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(r.text().await.unwrap(), "hi");
+        // Without the `$badfilter` the same list rule drops the connection.
+        let h = env.proxy.profiles();
+        let p2 = h.profile("plain-own", "||nothing.test^");
+        h.device("d2", p2, &["127.0.0.32"]);
+        h.sync().await;
+        let live = env
+            .proxy
+            .ctx
+            .profiles()
+            .table()
+            .slot(p2)
+            .unwrap()
+            .load_full();
+        e2e::install_rules_text(&live.engine, format!("{rule}\n"), true);
+        let c2 = env.client_as(&ClientOpts::source("127.0.0.32"));
+        assert!(send(&env, &c2, "net.test", "/n", "document", &[], None)
+            .await
+            .is_err());
+    }
+);
+
+/// A WebSocket handshake to `host` from the device at `DEV`.
+async fn ws_as_device(env: &TestEnv, host: &str, headers: &[(&str, &str)]) -> Result<u16, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(format!("{DEV}:0").parse().unwrap()).unwrap();
+    let tcp = sock.connect(env.proxy.entry_addr()).await.unwrap();
+    let mut req = format!("ws://{host}:{}/ws", env.origin.http_port())
+        .into_client_request()
+        .unwrap();
+    for (n, v) in headers {
+        req.headers_mut().insert(
+            hyper::header::HeaderName::from_bytes(n.as_bytes()).unwrap(),
+            v.parse().unwrap(),
+        );
+    }
+    match tokio_tungstenite::client_async(req, tcp).await {
+        Ok((mut ws, r)) => {
+            let _ = ws.close(None).await;
+            Ok(r.status().as_u16())
+        }
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+e2e_test!(
+    an_own_engine_exception_lifts_a_list_extended_block_on_a_websocket,
+    rules = [],
+    |env| {
+        // (The engine reports an exception only next to a block it overrides, so the lists block
+        // the host too.)
+        let list = "||wsx.test^\n||wsx.test^$websocket,top=top.test";
+        let origin = [("origin", "http://top.test")];
+        // The list's extended block applies to the device's handshake ...
+        let c = own_over(&env, &list.lines().collect::<Vec<_>>(), "||nothing.test^").await;
+        let _ = c;
+        assert!(ws_as_device(&env, "wsx.test", &origin).await.is_err());
+        // ... until the profile's own engine excepts the host (an own exception outranks it).
+        let h = env.proxy.profiles();
+        let p = h.profile("own-exc", "@@||wsx.test^");
+        h.device("d3", p, &["127.0.0.33"]);
+        h.sync().await;
+        let live = env
+            .proxy
+            .ctx
+            .profiles()
+            .table()
+            .slot(p)
+            .unwrap()
+            .load_full();
+        e2e::install_rules_text(&live.engine, format!("{list}\n"), true);
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.33:0".parse().unwrap()).unwrap();
+        let tcp = sock.connect(env.proxy.entry_addr()).await.unwrap();
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://wsx.test:{}/ws", env.origin.http_port())
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("origin", "http://top.test".parse().unwrap());
+        let ok = tokio_tungstenite::client_async(req, tcp).await;
+        assert!(ok.is_ok(), "{:?}", ok.err());
+    }
+);

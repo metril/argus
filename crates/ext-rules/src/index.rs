@@ -235,7 +235,9 @@ pub const OWN_RULES_BLIND_WHY: &str = "this rule changes responses or pages, and
 /// [`OWN_RULES_BLIND_WHY`].
 pub fn own_rule_not_enforced(rule: &crate::ExtRule) -> Option<&'static str> {
     let p = parse_rule(rule).ok()?;
-    if p.badfilter || p.is_header_policy() || p.is_genericblock_exception() {
+    // Header policies and `$genericblock` exceptions are applied from own rules in full; a
+    // `$badfilter` of one is not (the layers' `$badfilter` reaches request-side rules only).
+    if !p.badfilter && (p.is_header_policy() || p.is_genericblock_exception()) {
         return None;
     }
     // (`$network` rules judge connections and have no stage.)
@@ -243,8 +245,30 @@ pub fn own_rule_not_enforced(rule: &crate::ExtRule) -> Option<&'static str> {
         p.stage & crate::parse::STAGE_REQ == 0 && !matches!(p.action, Action::Network(_));
     let page_scoped = p.dom.is_some();
     // A `$cookie` rule also edits what the server sets, which is a response rewrite.
-    (response_only || page_scoped || matches!(p.action, Action::Cookie(_)))
-        .then_some(OWN_RULES_BLIND_WHY)
+    let cookie = matches!(p.action, Action::Cookie(_));
+    // An exception that reaches response outputs (`$content`, `$specifichide`, `$extension`,
+    // the response half of `$generichide`, `@@$document`, exceptions of `$replace` or HTML
+    // filters) cancels nothing there: the response plan reads the lists' index alone.
+    const RESPONSE_OUTPUTS: u32 = target::REPLACE
+        | target::JSONPRUNE
+        | target::XMLPRUNE
+        | target::HLS
+        | target::HTML
+        | target::SNIPPET
+        | target::SCRIPTLET
+        | target::SPECIFICHIDE
+        | target::GENERICHIDE
+        | target::USERSCRIPT
+        | target::COOKIE;
+    let exception_reaches = p.exception && p.target_mask() & RESPONSE_OUTPUTS != 0;
+    let header_policy_badfilter = p.badfilter && p.is_header_policy();
+    (response_only
+        || page_scoped
+        || cookie
+        || exception_reaches
+        || header_policy_badfilter
+        || (p.badfilter && p.is_genericblock_exception()))
+    .then_some(OWN_RULES_BLIND_WHY)
 }
 
 static ORIGIN_IP_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -651,6 +675,8 @@ pub struct ExtIndex {
     hdr_exc: Vec<u32>,
     /// Does this index hold a (non-badfilter) `$requestheader` block?
     req_hdr_blocks: bool,
+    /// [`Self::acts_on_requests`], worked out once when the index is built.
+    acts: bool,
 }
 
 /// A rule whose regular expression compiles to more than half of [`crate::cache_cap`]: two such
@@ -797,6 +823,7 @@ impl ExtIndex {
             bad_keys: HashSet::new(),
             hdr_exc: Vec::new(),
             req_hdr_blocks: false,
+            acts: false,
         };
         // A `$header` exception also has to cancel `$requestheader` blocks (uBO keeps both in one
         // realm): it joins the request stage, but only when such a block exists.
@@ -857,6 +884,11 @@ impl ExtIndex {
             idx.insert(p);
         }
         idx.bad_keys = bad;
+        idx.acts = idx.req.len > 0
+            || !idx.network.is_empty()
+            || !idx.bad_keys.is_empty()
+            || !idx.hdr_exc.is_empty()
+            || idx.present & (target::GENERICHIDE | target::GENERICBLOCK) != 0;
         idx.stats = stats;
         idx.states = states;
         idx.order_buckets();
@@ -1038,11 +1070,7 @@ impl ExtIndex {
     /// `@@$header` exceptions (which also cancel the lists' `$requestheader` blocks) and the page-level `$generichide` / `$genericblock` exceptions do; rules that only act on
     /// responses leave the request side alone.
     pub fn acts_on_requests(&self) -> bool {
-        self.req.len > 0
-            || !self.network.is_empty()
-            || !self.bad_keys.is_empty()
-            || !self.hdr_exc.is_empty()
-            || self.present & (target::GENERICHIDE | target::GENERICBLOCK) != 0
+        self.acts
     }
     /// Any `$cname` rule?
     pub fn has_cname_rules(&self) -> bool {

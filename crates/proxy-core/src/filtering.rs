@@ -130,7 +130,7 @@ fn origin_of(scheme: &str, url_host: &str, port: u16) -> String {
 /// block wins over the base verdict (so an overlay block beats a base allow and an overlay
 /// exception beats a base block). Also says whether the result is the overlay engine's own
 /// verdict (a block or an exception it holds) rather than the base's.
-fn apply_overlay_from(
+pub(crate) fn apply_overlay_from(
     profile: &Profile,
     base: filter_engine::MatchResult,
     q: &filter_engine::Query<'_>,
@@ -275,7 +275,20 @@ impl<'a> GbPage<'a> {
     /// The reach of the `$genericblock` exception of `g` or the profile's overlay on this page.
     fn level(&self, profile: &Profile) -> Option<filter_engine::GenericOff> {
         let page = self.url();
-        profile.ext_gens().layers().genericblock(page)
+        // Borrowed from the two live generations: no reference counts touched.
+        let over = |bg: &filter_engine::Generation, og: Option<&filter_engine::Generation>| {
+            ext_rules::ExtLayers::new(
+                bg.aux::<ext_rules::ExtIndex>(),
+                og.and_then(|g| g.aux::<ext_rules::ExtIndex>()),
+            )
+            .genericblock(page)
+        };
+        profile.engine.with_generation(|bg| {
+            match profile.overlay.as_ref().filter(|o| o.is_enabled()) {
+                Some(o) => o.with_generation(|og| over(bg, Some(og))),
+                None => over(bg, None),
+            }
+        })
     }
 }
 

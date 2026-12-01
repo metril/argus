@@ -66,7 +66,7 @@ pub fn judge_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
 
 /// [`judge_ext`] for a profile's own rules: the rules that act on responses or pages, which a
 /// profile's own rules do not carry (see [`ext_rules::OWN_RULES_BLIND_WHY`]), are reported as not
-/// enforced instead of enforced, and a `$badfilter` says that it switches off the lists' rules.
+/// enforced instead of enforced, and a `$badfilter` says that it switches off the lists' request-side rules.
 pub fn judge_own_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
     let mut out = judge_ext(rules);
     for (v, r) in out.iter_mut().zip(rules) {
@@ -78,7 +78,7 @@ pub fn judge_own_ext(rules: &[ExtRule]) -> Vec<ExtVerdict> {
                 };
             } else if v.reason.as_deref() == Some("a $badfilter rule") {
                 v.reason = Some(
-                    "a $badfilter rule: it switches off the same rule in the profile's lists"
+                    "a $badfilter rule: it switches off the same request-side rule in the profile's lists (not response rewrites)"
                         .to_string(),
                 );
             }

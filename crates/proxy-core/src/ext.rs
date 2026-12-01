@@ -186,7 +186,8 @@ impl ExtGens {
 
     /// The lists' index and the own one, as one set.
     pub fn layers(&self) -> ExtLayers<'_> {
-        ExtLayers::new(
+        // `own` was checked in `new`.
+        ExtLayers::pair(
             self.base.aux::<ExtIndex>(),
             self.own.as_ref().and_then(|g| g.aux::<ExtIndex>()),
         )
@@ -1159,6 +1160,63 @@ mod enforce_tests {
         assert!(c.verdict(at("10.0.0.2:443")).is_none());
         let c = arm("https://a.example/x", Excepted::Base).unwrap();
         assert!(c.verdict(at("10.0.0.1:443")).is_none(), "engine exception");
+    }
+
+    /// The network engines' exception by layer: the own engine's outranks the lists' `$ipaddress`
+    /// rule (even `$important`) and not its own `$important` one; the lists' never touches an
+    /// own rule.
+    #[test]
+    fn an_own_engine_exception_reaches_the_ip_check_by_layer() {
+        let gens = |base_rule: &str, own_rule: &str| {
+            let eng = filter_engine::SharedEngine::new();
+            eng.install_set_with(
+                Arc::new(Vec::new()),
+                filter_engine::build_engine(&[], &[]),
+                Some(Arc::new(idx(&[base_rule], false))),
+                Arc::new(Vec::new()),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            );
+            let ov = filter_engine::overlay_from_rules(&format!("{own_rule}\n"))
+                .unwrap()
+                .unwrap();
+            index_overlay(&ov);
+            ExtGens::new(eng.generation(), Some(ov.generation()), true)
+        };
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let hit = |g: &ExtGens, exc| {
+            IpCheck::arm(
+                g,
+                "https://a.example/x",
+                "GET",
+                "",
+                RequestType::Script,
+                exc,
+            )
+            .and_then(|c| c.verdict(at("10.0.0.1:443")))
+        };
+        let (list, own) = (
+            "||a.example/x^$ipaddress=10.0.0.1,important",
+            "||a.example/x^$ipaddress=10.0.0.1",
+        );
+        // List rule only matters: own rule is for another path.
+        let g = gens(list, "||other.example/y^$ipaddress=10.0.0.9");
+        assert!(hit(&g, Excepted::No).is_some());
+        assert!(hit(&g, Excepted::Base).is_some(), "important list rule");
+        assert!(
+            hit(&g, Excepted::Own).is_none(),
+            "own exception outranks it"
+        );
+        // An own rule survives the lists' exception, and the own one when it is `$important`.
+        let g = gens("||b.example/z^$ipaddress=10.0.0.9", own);
+        assert!(hit(&g, Excepted::Base).is_some());
+        assert!(hit(&g, Excepted::Own).is_none());
+        let g = gens(
+            "||b.example/z^$ipaddress=10.0.0.9",
+            &format!("{own},important"),
+        );
+        assert!(hit(&g, Excepted::Own).is_some());
     }
 }
 
