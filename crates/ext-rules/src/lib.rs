@@ -20,11 +20,15 @@
 //! request, the new tab's URL its source); only such a request matches `$popunder` rules.
 
 mod cookie;
+mod extension;
 mod headers;
 mod hls;
+pub mod htmlfilter;
 mod index;
 mod jsonprune;
 mod location;
+mod meter;
+pub use location::APP_BLIND_WHY;
 mod parse;
 mod pattern;
 mod permissions;
@@ -40,25 +44,28 @@ mod types;
 mod urlskip;
 mod util;
 mod xmlprune;
+mod xpath;
 
 pub use cookie::{
     apply_set_cookie, apply_set_cookie_traced, apply_set_cookie_traced_with, filter_request_cookie,
     filter_request_cookie_with, removed_request_cookies, removed_request_cookies_with, Applied,
     CookieName, CookieSpec, SameSite, SetCookie,
 };
+pub use extension::{UserscriptOff, UserscriptSpec};
 pub use filter_engine::formats::{ExtKind, ExtRule};
 pub use headers::{is_removable_header, HeaderEdit};
 pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};
 #[cfg(feature = "regex-stats")]
 pub use index::CAND;
 pub use index::{
-    layered_header_plan, set_origin_ip_unknown, BuildOptions, CnameDecision, ExtIndex, ExtStats,
-    HeavyRegex, KindStats, RuleIssue, RuleState, IP_BLIND_WHY,
+    layered_header_plan, own_rule_not_enforced, set_origin_ip_unknown, BuildOptions, CnameDecision,
+    ExtIndex, ExtStats, HeavyRegex, KindStats, NetworkVerdict, RuleIssue, RuleState, IP_BLIND_WHY,
+    NETWORK_BLIND_WHY, OWN_RULES_BLIND_WHY,
 };
 pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
 pub use parse::{
-    parse_rule, target, Action, HeaderMatch, HtmlRemoval, Injection, ParsedRule, RuleError,
-    TextPred, DEFAULT_MAX_ELEMENT_LEN,
+    parse_rule, target, Action, Endpoint, HeaderMatch, HtmlRemoval, Injection, ParsedRule,
+    RuleError, TextPred, DEFAULT_MAX_ELEMENT_LEN,
 };
 pub use re::{
     cache_cap, cache_stats, set_cache_cap, set_time_bound, time_bound, Budget, SharedBudget,
@@ -77,6 +84,11 @@ pub use types::{
 };
 pub use urlskip::UrlSkip;
 pub use xmlprune::{apply_xmlprune, XmlPrune, MAX_XML_BYTES};
+
+/// Does the extended-rule index of `g` hold a rule that needs the request's top page (`top=`)?
+pub fn generation_has_top_rules(g: &filter_engine::Generation) -> bool {
+    g.aux::<ExtIndex>().is_some_and(|i| i.has_top_rules())
+}
 
 /// Does the extended-rule index of `g` hold a `$genericblock` exception (so a page can need the
 /// build's second engine)?

@@ -181,14 +181,14 @@ impl ExtIndex {
     }
 
     /// Page-scoped rules (cosmetics, scriptlets, HTML filters) that apply to the document at
-    /// `host` with `pq` as its path plus query.
-    pub(super) fn ref_dom_ids(&self, rf: &RefIdx, host: &str, pq: &str) -> Vec<u32> {
+    /// `url` (host `host`, `pq` its path plus query).
+    pub(super) fn ref_dom_ids(&self, rf: &RefIdx, url: &str, host: &str, pq: &str) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if rf.dom.len == 0 {
             return out;
         }
         let mut check = |i: u32| {
-            if self.rules[i as usize].applies_to_page(host, pq) && !out.contains(&i) {
+            if self.rules[i as usize].applies_to_page(url, host, pq) && !out.contains(&i) {
                 out.push(i)
             }
         };
@@ -203,7 +203,13 @@ impl ExtIndex {
     }
 
     /// Positive rules in `ids` covered by `mask` and not disabled by an exception in `ids`.
-    pub(super) fn ref_survivors(&self, rf: &RefIdx, ids: &[u32], mask: u32) -> Vec<u32> {
+    pub(super) fn ref_survivors(
+        &self,
+        rf: &RefIdx,
+        ids: &[u32],
+        mask: u32,
+        hdrs: Option<&[(&str, &str)]>,
+    ) -> Vec<u32> {
         ids.iter()
             .copied()
             .filter(|&i| {
@@ -215,7 +221,10 @@ impl ExtIndex {
                     let e = &self.rules[j as usize];
                     e.exception
                         && e.target_mask() & r.target_mask() != 0
-                        && (e.value.is_empty() || same_value(e, r))
+                        && match (&e.exc_header, hdrs) {
+                            (Some(h), Some(headers)) => h.matches(headers),
+                            _ => e.value.is_empty() || same_value(e, r),
+                        }
                         && (!r.important || e.important || super::document_level_for(e, r))
                 })
             })
@@ -268,7 +277,9 @@ impl ExtIndex {
                 | target::COOKIE
                 | target::REMOVEHEADER
                 | target::REMOVEPARAM
-                | target::REDIRECT,
+                | target::REDIRECT
+                | target::HEADER,
+            Some(req.headers),
         );
         let mut cur: Cow<'_, str> = Cow::Borrowed(req.url);
         // `$removeparam` first (so `$urltransform` sees the cleaned URL); all rules in one pass.
@@ -309,6 +320,13 @@ impl ExtIndex {
             match &self.rules[id as usize].action {
                 Action::Block => {
                     d.block.get_or_insert(id);
+                }
+                Action::Header(h) if h.request => {
+                    if h.matches(req.headers) {
+                        d.block.get_or_insert(id);
+                    } else {
+                        continue;
+                    }
                 }
                 Action::Redirect {
                     resource,
@@ -394,7 +412,7 @@ impl ExtIndex {
         let own = std::cell::OnceCell::new();
         let ctx = Ctx::new(req, &own)?;
         let ids = self.ref_net_ids(rf, &rf.req, &ctx);
-        self.ref_survivors(rf, &ids, target::URLSKIP)
+        self.ref_survivors(rf, &ids, target::URLSKIP, None)
             .into_iter()
             .find_map(|id| match &self.rules[id as usize].action {
                 Action::UrlSkip(u) if !blocked || u.allow_blocked => {
@@ -419,7 +437,7 @@ impl ExtIndex {
         let mut ctx = Ctx::new(req, &own)?;
         ctx.ip = Some(ip);
         let ids = self.ref_net_ids(rf, &rf.req, &ctx);
-        self.ref_survivors(rf, &ids, target::BLOCK)
+        self.ref_survivors(rf, &ids, target::BLOCK, None)
             .into_iter()
             .find(|&i| {
                 let r = &self.rules[i as usize];
@@ -457,7 +475,7 @@ impl ExtIndex {
             r.exception && r.value.is_empty() && r.target_mask() & target::BLOCK != 0
         });
         out.block = self
-            .ref_survivors(rf, &ids, target::BLOCK)
+            .ref_survivors(rf, &ids, target::BLOCK, None)
             .into_iter()
             .next();
         out
@@ -544,15 +562,16 @@ impl ExtIndex {
             .filter(|r| r.exception && r.value.is_empty())
             .filter(|r| matches!(r.action, Action::Disable { .. }))
             .fold(0, |m, r| m | r.target_mask());
+        plan.userscripts_off = super::userscripts_off(&self.rules, &ids);
         if is_html {
             let pq = crate::util::path_and_query(ctx.url);
-            ids.extend(self.ref_dom_ids(rf, &ctx.host, &pq));
+            ids.extend(self.ref_dom_ids(rf, ctx.url, &ctx.host, &pq));
         }
         if ids.is_empty() {
             return plan;
         }
         let mime = mime_raw.to_ascii_lowercase();
-        let mut live = self.ref_survivors(rf, &ids, target::ALL);
+        let mut live = self.ref_survivors(rf, &ids, target::ALL, Some(resp.headers));
         if plan.disabled & target::GENERICHIDE != 0 {
             live.retain(|&i| !self.rules[i as usize].is_generic_cosmetic());
         }

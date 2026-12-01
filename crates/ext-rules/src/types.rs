@@ -62,6 +62,11 @@ pub struct RequestInfo<'a> {
     /// URL of the page that issued the request (`Referer`/initiator); `None` for top-level
     /// navigations (then the request counts as first-party and domain options match its own host).
     pub source_url: Option<&'a str>,
+    /// URL of the top document of the tab the request belongs to (uBO `top=` reads its host):
+    /// the request's own URL for a navigation, else the page the caller resolved. `None` when
+    /// unknown, which reads as uBO's empty `$topHostname`: no positive `top=` entry matches and
+    /// every `~` entry does.
+    pub top_url: Option<&'a str>,
     pub resource_type: ResourceType,
     /// Precomputed third-party flag (e.g. from the network engine); computed lazily when `None`.
     pub third_party: Option<bool>,
@@ -98,6 +103,7 @@ impl<'a> RequestInfo<'a> {
             url,
             method,
             source_url: None,
+            top_url: None,
             resource_type,
             third_party: None,
             opened_as_popup: false,
@@ -233,6 +239,8 @@ pub struct ResponsePlan<'a> {
     /// (`@@||x^$elemhide`, `$specifichide`, `$jsinject`, `$content`, `$document`...). Besides
     /// masking this index's own rules, a caller applies them to other engines' output.
     pub disabled: u32,
+    /// Userscripts the page's `$extension` exceptions switch off (all, or by name).
+    pub userscripts_off: crate::extension::UserscriptOff,
     /// Which `Set-Cookie` lines `$cookie` rules removed or changed, and by which rule.
     pub cookie_touches: Vec<CookieTouch>,
     /// `$csp` and `$inline-*` policies to add, one `Content-Security-Policy` header each, after

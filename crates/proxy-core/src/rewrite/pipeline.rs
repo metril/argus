@@ -30,6 +30,147 @@ const YIELD_EVERY: usize = 256 * 1024;
 /// Largest decoded document buffered for body transforms / content-dependent removals.
 const MAX_HTML_BUFFER: usize = 4 * 1024 * 1024;
 
+/// Largest decoded document the parsed-document HTML filters (`##^` with operators, `$$` with
+/// ancestor context) will take. Beyond it the document is passed on without them and the skip is
+/// logged and counted ([`dom_skipped_total`]). Memory per such document: the raw bytes and their
+/// UTF-8 text (two copies), the parsed tree and the serialised result. The tree and the result
+/// were measured at 13 times the document for a text-heavy page and 22 times for the densest
+/// markup there is (a seven-byte element per seven bytes; `ext-rules` test `htmlfilter_memory`):
+/// a 3 MiB document takes at most about 65 MiB, and [`DOM_SLOTS`] documents at a time bound the total at
+/// about 200 MiB.
+pub const MAX_DOM_DOCUMENT: usize = 3 * 1024 * 1024;
+/// Parsed-document filterings running at once; the next one waits.
+const DOM_SLOTS: usize = 3;
+/// Documents that may wait for a slot (each holds its buffered body, at most 3 MiB). One more is
+/// passed through unfiltered at once.
+const DOM_WAITERS: usize = 8;
+/// Longest a document waits for a slot before it is passed through unfiltered.
+const DOM_ACQUIRE: Duration = Duration::from_millis(1000);
+/// Time one filtering may run (parse, evaluation and serialisation; the work checks the clock
+/// itself, see `ext_rules::htmlfilter::Limits`).
+const DOM_JOB: Duration = Duration::from_millis(2000);
+/// How long past [`DOM_JOB`] the caller waits for the job before it gives the page up (the job
+/// stops itself at its deadline; this is only a backstop).
+const DOM_JOIN_GRACE: Duration = Duration::from_millis(1000);
+
+static DOM_DOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DOM_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Why a document went through without its parsed-document filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipKind {
+    /// Larger than [`MAX_DOM_DOCUMENT`], or more nodes than the parser accepts.
+    TooLarge,
+    /// Elements nested deeper than the parser accepts.
+    TooDeep,
+    /// The filters ran out of time (or the allowance of work), or no slot came free in time.
+    TimedOut,
+    /// Every slot was busy and the waiting line was full.
+    Busy,
+    /// Not in an encoding the filters can take, or bytes invalid in it.
+    Encoding,
+    /// The filter job did not finish (the runtime was shutting down).
+    Failed,
+}
+
+impl SkipKind {
+    pub const ALL: [SkipKind; 6] = [
+        SkipKind::TooLarge,
+        SkipKind::TooDeep,
+        SkipKind::TimedOut,
+        SkipKind::Busy,
+        SkipKind::Encoding,
+        SkipKind::Failed,
+    ];
+
+    /// A stable name (metric key, API field).
+    pub fn label(self) -> &'static str {
+        match self {
+            SkipKind::TooLarge => "too_large",
+            SkipKind::TooDeep => "too_deep",
+            SkipKind::TimedOut => "timed_out",
+            SkipKind::Busy => "busy",
+            SkipKind::Encoding => "encoding",
+            SkipKind::Failed => "failed",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A document that was not filtered, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomSkipped {
+    pub kind: SkipKind,
+    pub why: String,
+}
+
+static DOM_SKIPS_BY_KIND: [std::sync::atomic::AtomicU64; 6] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Count a skipped document and return its report.
+fn skipped(kind: SkipKind, why: impl Into<String>) -> DomSkipped {
+    DOM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    DOM_SKIPS_BY_KIND[kind.index()].fetch_add(1, Ordering::Relaxed);
+    DomSkipped {
+        kind,
+        why: why.into(),
+    }
+}
+
+/// Documents that went through the parsed-document HTML filters since start.
+pub fn dom_documents_total() -> u64 {
+    DOM_DOCS.load(Ordering::Relaxed)
+}
+
+/// Documents whose parsed-document HTML filters were skipped (too large, too deep, too slow, no
+/// free slot, or in an encoding the filters cannot take) since start.
+pub fn dom_skipped_total() -> u64 {
+    DOM_SKIPPED.load(Ordering::Relaxed)
+}
+
+/// [`dom_skipped_total`] by reason.
+pub fn dom_skipped_by_kind() -> Vec<(SkipKind, u64)> {
+    SkipKind::ALL
+        .iter()
+        .map(|&k| (k, DOM_SKIPS_BY_KIND[k.index()].load(Ordering::Relaxed)))
+        .collect()
+}
+
+/// Tell the process-wide fault tracker that a document of `host` was skipped for `kind`: it is
+/// counted in the stats API (`faults.html_filter_skips`) and the rate-limited log summary names
+/// the host that had the most.
+pub fn note_host_skip(host: &str, kind: SkipKind) {
+    use common::faults::Fault;
+    let f = match kind {
+        SkipKind::TooLarge => Fault::HtmlSkipTooLarge,
+        SkipKind::TooDeep => Fault::HtmlSkipTooDeep,
+        SkipKind::TimedOut => Fault::HtmlSkipTimedOut,
+        SkipKind::Busy => Fault::HtmlSkipBusy,
+        SkipKind::Encoding => Fault::HtmlSkipEncoding,
+        SkipKind::Failed => Fault::HtmlSkipFailed,
+    };
+    common::faults::note(f, host);
+}
+
+/// What the parsed-document HTML filters did to one response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomReport {
+    /// Elements removed.
+    pub removed: usize,
+    /// Why the filters were not applied to a document they matched (never silent: the caller
+    /// logs it).
+    pub skipped: Option<DomSkipped>,
+}
+
 static PEAK_BUFFERED: AtomicUsize = AtomicUsize::new(0);
 static OVER_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -131,6 +272,8 @@ pub enum Outcome {
         utf8_charset: bool,
         /// A body transform or removal changed the document's own bytes (not just injections).
         body_changed: bool,
+        /// What the parsed-document HTML filters did (default when none matched).
+        dom: DomReport,
     },
     /// A rewritten whole-body (JSON/text) response.
     Text { body: ProxyBody },
@@ -209,10 +352,14 @@ pub async fn transform_html(
         return Outcome::Untouched(raw.replay());
     };
     let mut changed_body = false;
-    if pre.is_some() || !plan.element_filters.is_empty() {
-        let cap = pre
+    let mut dom = DomReport::default();
+    if pre.is_some() || !plan.element_filters.is_empty() || plan.dom_filters.is_some() {
+        let mut cap = pre
             .as_ref()
             .map_or(MAX_HTML_BUFFER, |p| p.max_body_bytes().min(MAX_HTML_BUFFER));
+        if plan.dom_filters.is_some() && pre.is_none() && plan.element_filters.is_empty() {
+            cap = MAX_DOM_DOCUMENT;
+        }
         let mut buf: Vec<u8> = Vec::new();
         let mut too_big = false;
         loop {
@@ -233,18 +380,44 @@ pub async fn transform_html(
         }
         if too_big {
             note_over_cap();
+            if plan.dom_filters.is_some() {
+                dom.skipped = Some(skipped(
+                    SkipKind::TooLarge,
+                    format!("the document is larger than {cap} bytes, the most the HTML filters that need the parsed document take"),
+                ));
+            }
             reader = Box::pin(tokio::io::AsyncReadExt::chain(io::Cursor::new(buf), reader));
         } else {
             note_buffered(buf.len());
             let det = charset::detect(content_type.as_deref(), &buf[..buf.len().min(PEEK_LEN)]);
-            let eligible = !charset::is_unusable(det.encoding)
-                && !charset::needs_transcode(det.encoding)
-                && sniff_html(&buf[..buf.len().min(PEEK_LEN)]);
+            let html_like =
+                !charset::is_unusable(det.encoding) && sniff_html(&buf[..buf.len().min(PEEK_LEN)]);
+            let eligible = html_like && !charset::needs_transcode(det.encoding);
             if eligible {
                 if let Some(t) = &pre {
                     if let Some(new) = t.apply(&buf) {
                         buf = new;
                         changed_body = true;
+                    }
+                }
+                if let Some(d) = &plan.dom_filters {
+                    if buf.len() > MAX_DOM_DOCUMENT {
+                        dom.skipped = Some(skipped(
+                            SkipKind::TooLarge,
+                            format!("the document is larger than {MAX_DOM_DOCUMENT} bytes, the most the HTML filters that need the parsed document take"),
+                        ));
+                    } else {
+                        let (back, res) = run_dom(buf, det.encoding, det.bom_len, d.clone()).await;
+                        buf = back;
+                        match res {
+                            Ok(Some((new, removed))) => {
+                                buf = new;
+                                changed_body = true;
+                                dom.removed = removed;
+                            }
+                            Ok(None) => {}
+                            Err(why) => dom.skipped = Some(why),
+                        }
                     }
                 }
                 if !plan.element_filters.is_empty() {
@@ -257,6 +430,14 @@ pub async fn transform_html(
                         buf = new;
                     }
                 }
+            } else if html_like && plan.dom_filters.is_some() {
+                dom.skipped = Some(skipped(
+                    SkipKind::Encoding,
+                    format!(
+                        "the document is in {}, which the HTML filters that need the parsed document cannot take",
+                        det.encoding.name()
+                    ),
+                ));
             }
             reader = Box::pin(io::Cursor::new(buf));
         }
@@ -302,7 +483,215 @@ pub async fn transform_html(
         body,
         utf8_charset: transcode,
         body_changed: changed_body,
+        dom,
     }
+}
+
+/// The slots, the waiting line and the clocks of the parsed-document filtering.
+///
+/// A slot (a permit) belongs to the blocking job, not to the future that started it: when the
+/// client goes away and the future is dropped the job still runs to its end (it stops itself at
+/// its deadline), and the slot stays taken until then. So `slots` bounds the real work.
+pub(crate) struct DomPool {
+    permits: Arc<tokio::sync::Semaphore>,
+    waiting: AtomicUsize,
+    max_waiting: usize,
+    acquire: Duration,
+    job: Duration,
+    running: AtomicUsize,
+    peak: AtomicUsize,
+    /// Test only: how long a job sleeps before it starts (to hold a slot).
+    #[cfg(test)]
+    hold: Duration,
+}
+
+/// Decrements the waiting count when the waiter goes away, however it goes.
+struct Waiting<'a>(&'a AtomicUsize);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Decrements the running count when the job ends.
+struct Running(Arc<DomPool>);
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static DOM_POOL: std::sync::LazyLock<Arc<DomPool>> = std::sync::LazyLock::new(|| {
+    Arc::new(DomPool::new(DOM_SLOTS, DOM_WAITERS, DOM_ACQUIRE, DOM_JOB))
+});
+
+impl DomPool {
+    pub(crate) fn new(slots: usize, max_waiting: usize, acquire: Duration, job: Duration) -> Self {
+        DomPool {
+            permits: Arc::new(tokio::sync::Semaphore::new(slots)),
+            waiting: AtomicUsize::new(0),
+            max_waiting,
+            acquire,
+            job,
+            running: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            #[cfg(test)]
+            hold: Duration::ZERO,
+        }
+    }
+
+    /// Test only: every job sleeps `d` first.
+    #[cfg(test)]
+    pub(crate) fn with_hold(mut self, d: Duration) -> Self {
+        self.hold = d;
+        self
+    }
+
+    /// Most jobs that ever ran at once.
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> usize {
+        self.peak.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> usize {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Parse the buffered document, run the parsed-document filters, and write it back in its own
+    /// encoding. Returns the buffer (unchanged) and, when elements were removed, the new bytes and
+    /// how many; or why the document was passed through unfiltered.
+    pub(crate) async fn run(
+        self: &Arc<Self>,
+        buf: Vec<u8>,
+        encoding: &'static encoding_rs::Encoding,
+        bom_len: usize,
+        filters: super::DomFilters,
+    ) -> (Vec<u8>, Result<Option<(Vec<u8>, usize)>, DomSkipped>) {
+        // The line for a slot is short: no unbounded queue of buffered bodies.
+        if self.waiting.fetch_add(1, Ordering::AcqRel) >= self.max_waiting {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+            return (
+                buf,
+                Err(skipped(
+                    SkipKind::Busy,
+                    "every slot for the parsed-document filters is busy and the line is full",
+                )),
+            );
+        }
+        let wait = Waiting(&self.waiting);
+        let permit =
+            match tokio::time::timeout(self.acquire, self.permits.clone().acquire_owned()).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => return (buf, Ok(None)),
+                Err(_) => {
+                    return (
+                        buf,
+                        Err(skipped(
+                            SkipKind::TimedOut,
+                            format!(
+                                "no slot for the parsed-document filters came free within {:?}",
+                                self.acquire
+                            ),
+                        )),
+                    )
+                }
+            };
+        drop(wait);
+        DOM_DOCS.fetch_add(1, Ordering::Relaxed);
+        let doc = Arc::new(buf);
+        let job_doc = doc.clone();
+        let pool = self.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            // The slot is this job's until it ends, whatever became of the caller.
+            let _permit = permit;
+            let now = pool.running.fetch_add(1, Ordering::AcqRel) + 1;
+            pool.peak.fetch_max(now, Ordering::AcqRel);
+            let _running = Running(pool.clone());
+            #[cfg(test)]
+            if !pool.hold.is_zero() {
+                std::thread::sleep(pool.hold);
+            }
+            dom_job(&job_doc, encoding, bom_len, &filters, pool.job)
+        });
+        let joined = tokio::time::timeout(self.job + DOM_JOIN_GRACE, handle).await;
+        // The job is over (or abandoned): take the bytes back without a copy when we can.
+        let back = move || Arc::try_unwrap(doc).unwrap_or_else(|a| (*a).clone());
+        match joined {
+            Ok(Ok(r)) => (back(), r),
+            Ok(Err(_)) => (
+                back(),
+                Err(skipped(
+                    SkipKind::Failed,
+                    "the HTML filter task did not finish",
+                )),
+            ),
+            Err(_) => (
+                back(),
+                Err(skipped(
+                    SkipKind::TimedOut,
+                    "the HTML filter task did not finish within its time",
+                )),
+            ),
+        }
+    }
+}
+
+/// The blocking part: decode, filter, encode. Nothing here panics or recurses on the document
+/// (the build aborts on a panic): every loop is metered by `ext_rules::htmlfilter::Limits`.
+fn dom_job(
+    buf: &[u8],
+    encoding: &'static encoding_rs::Encoding,
+    bom_len: usize,
+    filters: &super::DomFilters,
+    timeout: Duration,
+) -> Result<Option<(Vec<u8>, usize)>, DomSkipped> {
+    let bom = bom_len.min(buf.len());
+    let (text, had_errors) = encoding.decode_without_bom_handling(&buf[bom..]);
+    if had_errors {
+        return Err(skipped(
+            SkipKind::Encoding,
+            format!(
+                "the document has bytes that are not valid {}",
+                encoding.name()
+            ),
+        ));
+    }
+    let rules: Vec<&ext_rules::HtmlRemoval> = filters.rules.iter().collect();
+    let limits = ext_rules::htmlfilter::Limits::within(timeout);
+    let applied = {
+        let mut b = filters.budget.lock().unwrap_or_else(|e| e.into_inner());
+        ext_rules::htmlfilter::apply(&text, &rules, &mut b, &limits)
+    };
+    let applied = match applied {
+        Ok(a) => a,
+        Err(why) => {
+            let kind = match why {
+                ext_rules::htmlfilter::Skip::TooDeep => SkipKind::TooDeep,
+                ext_rules::htmlfilter::Skip::TooLarge => SkipKind::TooLarge,
+                ext_rules::htmlfilter::Skip::TimedOut => SkipKind::TimedOut,
+            };
+            return Err(skipped(kind, why.reason()));
+        }
+    };
+    let removed: usize = applied.removed.iter().sum();
+    Ok(applied.html.map(|html| {
+        let (bytes, _, _) = encoding.encode(&html);
+        let mut out = Vec::with_capacity(bom + bytes.len());
+        out.extend_from_slice(&buf[..bom]);
+        out.extend_from_slice(&bytes);
+        (out, removed)
+    }))
+}
+
+/// [`DomPool::run`] on the process's pool.
+pub(crate) async fn run_dom(
+    buf: Vec<u8>,
+    encoding: &'static encoding_rs::Encoding,
+    bom_len: usize,
+    filters: super::DomFilters,
+) -> (Vec<u8>, Result<Option<(Vec<u8>, usize)>, DomSkipped>) {
+    DOM_POOL.run(buf, encoding, bom_len, filters).await
 }
 
 fn rewrite_stream(
@@ -503,5 +892,138 @@ mod tests {
                 "{coding:?}: one poll held the async worker for {worst} us of CPU"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dom_pool_tests {
+    use super::*;
+
+    fn filters() -> super::super::DomFilters {
+        use ext_rules::{parse_rule, Action, ExtKind, ExtRule};
+        let rule = match parse_rule(&ExtRule::new(ExtKind::Other, "x.test##^b:upward(1)"))
+            .unwrap()
+            .action
+        {
+            Action::HtmlRemove(h) => h,
+            a => panic!("{a:?}"),
+        };
+        super::super::DomFilters {
+            rules: vec![rule],
+            budget: Arc::new(ext_rules::SharedBudget::default()),
+        }
+    }
+
+    const DOC: &[u8] = b"<html><body><div><b>x</b></div></body></html>";
+
+    async fn go(pool: Arc<DomPool>) -> (Vec<u8>, Result<Option<(Vec<u8>, usize)>, DomSkipped>) {
+        pool.run(DOC.to_vec(), encoding_rs::UTF_8, 0, filters())
+            .await
+    }
+
+    /// The slot belongs to the blocking job: clients that go away (their futures dropped) do not
+    /// free slots, so the limit bounds the real work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_permit_bounds_concurrent_jobs_when_clients_disconnect() {
+        let pool = Arc::new(
+            DomPool::new(2, 16, Duration::from_secs(5), Duration::from_secs(5))
+                .with_hold(Duration::from_millis(300)),
+        );
+        let gone: Vec<_> = (0..6).map(|_| tokio::spawn(go(pool.clone()))).collect();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        for h in &gone {
+            h.abort();
+        }
+        // Two jobs are still sleeping in the blocking pool; four more clients arrive.
+        assert_eq!(pool.running(), 2);
+        let later: Vec<_> = (0..4).map(|_| tokio::spawn(go(pool.clone()))).collect();
+        for h in later {
+            let (back, res) = h.await.unwrap();
+            assert_eq!(back, DOC);
+            assert_eq!(res.unwrap().map(|(_, n)| n), Some(1));
+        }
+        assert_eq!(pool.peak(), 2, "never more jobs than slots");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_line_passes_the_document_through_at_once() {
+        let pool = Arc::new(
+            DomPool::new(1, 2, Duration::from_secs(5), Duration::from_secs(5))
+                .with_hold(Duration::from_millis(400)),
+        );
+        let before = dom_skipped_by_kind();
+        let mut hs = Vec::new();
+        for _ in 0..3 {
+            hs.push(tokio::spawn(go(pool.clone())));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        // One job runs, two wait: the fourth finds the line full.
+        let t = std::time::Instant::now();
+        let (back, res) = go(pool.clone()).await;
+        assert!(t.elapsed() < Duration::from_millis(200));
+        assert_eq!(back, DOC);
+        assert_eq!(res.unwrap_err().kind, SkipKind::Busy);
+        for h in hs {
+            assert!(h.await.unwrap().1.is_ok());
+        }
+        let n = |v: &[(SkipKind, u64)]| v.iter().find(|(k, _)| *k == SkipKind::Busy).unwrap().1;
+        assert!(n(&dom_skipped_by_kind()) > n(&before));
+        assert_eq!(pool.peak(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_document_that_waits_too_long_for_a_slot_passes_through() {
+        let pool = Arc::new(
+            DomPool::new(1, 8, Duration::from_millis(100), Duration::from_secs(5))
+                .with_hold(Duration::from_millis(600)),
+        );
+        let first = tokio::spawn(go(pool.clone()));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let t = std::time::Instant::now();
+        let (back, res) = go(pool.clone()).await;
+        assert!(
+            t.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(back, DOC);
+        let why = res.unwrap_err();
+        assert_eq!(why.kind, SkipKind::TimedOut);
+        assert!(why.why.contains("slot"));
+        assert!(first.await.unwrap().1.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_over_its_deadline_passes_the_document_through_untouched() {
+        let pool = Arc::new(DomPool::new(
+            1,
+            8,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        ));
+        // Small enough to finish well inside the caller's backstop (a second): the job's own
+        // deadline is what stops it.
+        let big = "<div><b>x</b></div>".repeat(20_000).into_bytes();
+        let (back, res) = pool
+            .run(big.clone(), encoding_rs::UTF_8, 0, filters())
+            .await;
+        assert_eq!(back, big, "the bytes come back as they went in");
+        assert_eq!(res.unwrap_err().kind, SkipKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_hostile_nesting_is_skipped_with_its_reason() {
+        let pool = Arc::new(DomPool::new(
+            1,
+            8,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let deep = format!("<body>{}", "<div>".repeat(100_000)).into_bytes();
+        let (back, res) = pool
+            .run(deep.clone(), encoding_rs::UTF_8, 0, filters())
+            .await;
+        assert_eq!(back, deep);
+        assert_eq!(res.unwrap_err().kind, SkipKind::TooDeep);
     }
 }

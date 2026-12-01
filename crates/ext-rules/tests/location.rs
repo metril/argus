@@ -168,13 +168,8 @@ fn exception_with_prefix_is_never_global() {
 }
 
 #[test]
-fn other_modifiers_are_unsupported_never_ignored() {
-    for raw in [
-        "[$app=firefox.exe]##.ad",
-        "[$url=/x/]example.com##.ad",
-        "[$path=/x,app=a]##.ad",
-        "[$weird=1]##.ad",
-    ] {
+fn unknown_modifiers_are_unsupported_never_ignored() {
+    for raw in ["[$weird=1]##.ad", "[$path=/x,weird=a]##.ad"] {
         let i = build(&[raw]);
         assert!(
             matches!(i.state_of(0), Some(RuleState::Unsupported(r)) if r.contains("modifier")),
@@ -183,6 +178,119 @@ fn other_modifiers_are_unsupported_never_ignored() {
         );
         assert!(i.is_empty(), "{raw}");
     }
+}
+
+// `[$url=]` (AdGuard KB "$url"): a basic-rule pattern against the document's whole URL.
+const URL_HOST: &str = "[$url=||example.com/content/*]##.textad";
+const URL_RE: &str = r"[$url=/^https:\/\/[0-9a-z]{5}\.cc\/e\/[0-9A-Za-z]{10}$/]#%#//scriptlet('prevent-window-open')";
+
+#[test]
+fn url_modifier_matches_the_whole_document_url() {
+    let i = build(&[URL_HOST]);
+    for (u, want) in [
+        ("https://example.com/content/article.html", 1),
+        ("https://sub.example.com/content/a?x=1", 1),
+        ("https://example.com/other", 0),
+        ("https://example.org/content/a", 0),
+        ("https://other.test/?u=example.com/content/x", 0),
+    ] {
+        assert_eq!(hits(&i, u), want, "{u}");
+    }
+    // The scheme is part of what a pattern sees, and a regex is anchored in it.
+    let i = build(&[URL_RE]);
+    assert_eq!(hits(&i, "https://abcde.cc/e/AbCdEfGhIj"), 1);
+    assert_eq!(hits(&i, "http://abcde.cc/e/AbCdEfGhIj"), 0);
+    assert_eq!(hits(&i, "https://abcde.cc/e/AbCdEfGhIjK"), 0);
+    // A pattern that starts with the scheme.
+    let i = build(&["[$url=|https://a.test/x]##.ad"]);
+    assert_eq!(hits(&i, "https://a.test/x"), 1);
+    assert_eq!(hits(&i, "http://a.test/x"), 0);
+}
+
+#[test]
+fn url_modifier_combines_with_domain_and_path_and_exceptions() {
+    // The AdGuard Browser Extension refuses the combination; the apps do not, and neither do we.
+    let i = build(&["[$url=/category/*]example.com###textad"]);
+    assert_eq!(hits(&i, "https://example.com/category/x"), 1);
+    assert_eq!(hits(&i, "https://example.com/other"), 0);
+    assert_eq!(hits(&i, "https://other.com/category/x"), 0);
+    let i = build(&["[$url=||a.test^,path=/p]##.ad"]);
+    assert_eq!(hits(&i, "https://a.test/p"), 1);
+    assert_eq!(hits(&i, "https://a.test/q"), 0);
+    // An exception carries its own URL scope.
+    let i = build(&["a.test##.ad", "[$url=||a.test/keep/]#@#.ad"]);
+    assert_eq!(hits(&i, "https://a.test/x"), 1);
+    assert_eq!(hits(&i, "https://a.test/keep/x"), 0);
+    // A frame is judged by its own URL.
+    assert_eq!(hits(&i, "https://a.test/x?u=https://a.test/keep/"), 1);
+}
+
+#[test]
+fn url_modifier_errors_and_equivalence() {
+    let st = |raw: &str| build(&[raw]).state_of(0).cloned();
+    assert!(matches!(
+        st("[$url]##.ad"),
+        Some(RuleState::Invalid(_)) | Some(RuleState::Unsupported(_))
+    ));
+    assert!(matches!(
+        st("[$url=/(?<=x+)y/]##.ad"),
+        Some(RuleState::Unsupported(_))
+    ));
+    assert!(matches!(
+        st("[$url=a,url=b]##.ad"),
+        Some(RuleState::Invalid(_))
+    ));
+    let i = build(&[URL_HOST, URL_RE, "[$url=||a.test^,path=/p]##.ad"]);
+    for u in [
+        "https://example.com/content/article.html",
+        "https://abcde.cc/e/AbCdEfGhIj",
+        "https://a.test/p",
+        "https://zzz.test/",
+    ] {
+        let url = u.to_string();
+        assert_eq!(
+            i.debug_dom_matches_url(&url, true),
+            i.debug_dom_matches_url(&url, false),
+            "{u}"
+        );
+    }
+}
+
+// `$app` / `[$app=]`: the process is invisible to a proxy.
+#[test]
+fn app_scoped_rules_are_reported_and_inert() {
+    for raw in [
+        "[$app=firefox.exe]##.ad",
+        "[$app=org.example.*]example.com##.ad",
+        "[$app=/org\\.example\\.[a-z]+/]example.com#%#//scriptlet('x')",
+        "[$app=a.exe,domain=x.com]##.ad",
+        "[$app=a.exe]#@#.ad",
+    ] {
+        let i = build(&[raw]);
+        assert!(
+            matches!(i.state_of(0), Some(RuleState::NotEnforced(w)) if w == APP_BLIND_WHY),
+            "{raw}: {:?}",
+            i.state_of(0)
+        );
+        assert!(i.is_empty(), "{raw}");
+    }
+    // A list of exclusions: the proxied client is not one of them, so the rule applies.
+    let i = build(&["[$app=~chrome.exe|~firefox.exe]example.com##.ad"]);
+    assert!(matches!(i.state_of(0), Some(RuleState::Active)));
+    assert_eq!(hits(&i, "https://example.com/"), 1);
+    // Mixed lists are ambiguous (KB): refused.
+    for raw in ["[$app=a.exe|~b.exe]##.ad", "[$app]##.ad", "[$app=]##.ad"] {
+        let i = build(&[raw]);
+        assert!(
+            matches!(i.state_of(0), Some(RuleState::Invalid(_))),
+            "{raw}: {:?}",
+            i.state_of(0)
+        );
+    }
+    // The network form from the real lists.
+    let i = build(&["@@||msn.com^$app=msedgewebview2.exe,removeparam=ocid"]);
+    assert!(matches!(i.state_of(0), Some(RuleState::NotEnforced(_))));
+    assert!(i.is_empty());
 }
 
 #[test]
@@ -736,4 +844,87 @@ fn quoted_replace_and_urlskip_regex_with_steps_parse() {
         i.urlskip_target(&r, false).map(|t| t.0),
         Some("https://dest.example/x".into())
     );
+}
+
+// `##+js(...):matches-path(...)` (uBO syntax; the one real rule is a yandex exception).
+#[test]
+fn scriptlet_rules_and_exceptions_take_a_matches_path_scope() {
+    let yandex = r"yandex.*#@#+js(aopr, Object.prototype.renderDirect):matches-path(/\/(?:weather\/|pogoda\/|hava\/)/)";
+    let r = rule(yandex, true);
+    let parsed = ext_rules::parse_rule(&r).unwrap();
+    assert!(parsed.exception);
+    // The call text, without the suffix, is what the exception pairs on.
+    assert_eq!(parsed.value, "+js(aopr, Object.prototype.renderDirect)");
+    // A positive rule with the same call text is cancelled on those paths only.
+    let i = build(&[
+        "yandex.ru##+js(aopr, Object.prototype.renderDirect)",
+        r"yandex.*#@#+js(aopr, Object.prototype.renderDirect):matches-path(/\/(?:weather\/|pogoda\/)/)",
+    ]);
+    assert_eq!(hits(&i, "https://yandex.ru/search?text=x"), 1);
+    assert_eq!(hits(&i, "https://yandex.ru/weather/city"), 0);
+    // A positive rule restricted by path.
+    let i = build(&["a.test##+js(set-constant, x, true):matches-path(/promo)"]);
+    assert_eq!(hits(&i, "https://a.test/promo/1"), 1);
+    assert_eq!(hits(&i, "https://a.test/other"), 0);
+    // The plain form is a case-sensitive substring of the path plus query.
+    let i = build(&["a.test##+js(nowoif):matches-path(/a/b)"]);
+    assert_eq!(hits(&i, "https://a.test/x/a/b"), 1);
+    assert_eq!(hits(&i, "https://a.test/x/A/B"), 0);
+}
+
+// `$extension` (AdGuard): exceptions that switch userscripts off, judged like any network rule.
+#[test]
+fn extension_exceptions_build_the_off_set_of_a_page() {
+    let off = |i: &ExtIndex, url: &str| {
+        let req = RequestInfo::new(url, "GET", ResourceType::Document);
+        let h = [("Content-Type", "text/html")];
+        i.response_plan(
+            &req,
+            &ResponseInfo {
+                status: 200,
+                headers: &h,
+            },
+        )
+        .userscripts_off
+    };
+    let i = build(&[
+        "@@||all.test^$extension",
+        "@@||some.test^$extension=\"A b\"|'C'|D",
+        "@@||most.test^$extension=~\"A b\"|~C",
+        "@@||both.test^$extension=\"A b\"",
+        "@@||both.test^$extension=~\"A b\"|~E",
+        "@@||elsewhere.test^$document",
+    ]);
+    assert!(off(&i, "https://all.test/x").is_all());
+    assert!(off(&i, "https://www.all.test/x").is_all(), "subdomains too");
+    let some = off(&i, "https://some.test/");
+    assert!(
+        some.disables("A b") && some.disables("C") && some.disables("D") && !some.disables("E")
+    );
+    let most = off(&i, "https://most.test/");
+    assert!(!most.disables("A b") && !most.disables("C") && most.disables("E"));
+    // Two exceptions on one page: a name one lists is off (`A b`), a name the other spares stays on
+    // (`E`), everything else the second one covers is off (`Z`).
+    let both = off(&i, "https://both.test/");
+    assert!(both.disables("A b") && !both.disables("E") && both.disables("Z"));
+    assert!(off(&i, "https://other.test/").is_empty());
+    // `$document` does not switch userscripts off here.
+    assert!(off(&i, "https://elsewhere.test/").is_empty());
+    // Only exceptions mean anything; a named one cannot ride on other exception modifiers.
+    for raw in [
+        "||a.test^$extension",
+        "@@||a.test^$extension=\"A\",elemhide",
+        "@@||a.test^$extension=\"A\"|~B",
+        "@@||a.test^$~extension",
+    ] {
+        let i = build(&[raw]);
+        assert!(
+            matches!(i.state_of(0), Some(RuleState::Invalid(_))),
+            "{raw}: {:?}",
+            i.state_of(0)
+        );
+    }
+    // Bare `$extension` with other modifiers is fine and keeps them.
+    let i = build(&["@@||a.test^$extension,elemhide"]);
+    assert!(matches!(i.state_of(0), Some(RuleState::Active)));
 }

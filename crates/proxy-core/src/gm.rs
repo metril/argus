@@ -772,11 +772,42 @@ impl GmHost {
         ext_session: Option<u64>,
         store: &str,
     ) -> Option<DocPlan> {
+        self.plan_document_filtered(
+            index,
+            profile,
+            host,
+            url,
+            origin,
+            is_top_frame,
+            ext_session,
+            store,
+            &ext_rules::UserscriptOff::default(),
+        )
+    }
+
+    /// [`Self::plan_document_bound`] leaving out the userscripts `off` switches off (AdGuard
+    /// `$extension` exceptions name them by their `@name`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_document_filtered(
+        &self,
+        index: &Arc<ScriptIndex>,
+        profile: &str,
+        host: &str,
+        url: &str,
+        origin: &str,
+        is_top_frame: bool,
+        ext_session: Option<u64>,
+        store: &str,
+        off: &ext_rules::UserscriptOff,
+    ) -> Option<DocPlan> {
         let guard = index;
-        if guard.is_empty() {
+        if guard.is_empty() || off.is_all() {
             return None;
         }
         let mut cands = guard.candidates(host, url, is_top_frame);
+        if !off.is_empty() {
+            cands.retain(|c| !off.disables(&c.script.metadata.name));
+        }
         if cands.is_empty() {
             return None;
         }

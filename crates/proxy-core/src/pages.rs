@@ -7,9 +7,9 @@
 //! * per-site switches a frame inherits: origin of a frame document -> the document switches that
 //!   were in force for it (one `u8`, only ever OR-ed), plus a per-device register for frames the
 //!   browser sent no `Referer` for. Bounded in bytes and expiring when idle.
-//! * frame origin -> the top page that framed it (only kept while a `$genericblock` exception
-//!   exists), so a request made inside a cross-origin frame can be judged by the page the tab
-//!   shows, as AdGuard does. Last writer wins per origin and device; a top-level navigation to
+//! * frame origin -> the top page that framed it (only kept while a `$genericblock` exception or
+//!   a `top=` rule exists), so a request made inside a cross-origin frame can be judged by the
+//!   page the tab shows, as AdGuard (`$genericblock`) and uBO (`top=`) do. Last writer wins per origin and device; a top-level navigation to
 //!   the origin forgets it.
 //! * which origins `Clear-Site-Data: "cache"` already went out for ([`Cleared`]): a fixed-size
 //!   table of 64-bit keyed fingerprints, saved to the state directory, so it survives a restart
@@ -471,6 +471,45 @@ impl PageTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain of frames (top > a > b > c, each named by the `Referer` of the next): every level
+    /// resolves to the top page, a frame of the top page's own origin is no frame, and a
+    /// navigation that names no parent drops what was known of that origin.
+    #[test]
+    fn a_chain_of_frames_resolves_to_the_top_page_at_every_level() {
+        let t = PageTracker::default();
+        t.note_frame_top("d", "https://a.test/x", "https://top.test/p");
+        t.note_frame_top("d", "https://b.test/x", "https://a.test/x");
+        t.note_frame_top("d", "https://c.test/x", "https://b.test/x");
+        for f in ["https://a.test/", "https://b.test/y", "https://c.test/"] {
+            assert_eq!(
+                t.top_of("d", f).as_deref(),
+                Some("https://top.test/p"),
+                "{f}"
+            );
+        }
+        assert_eq!(
+            t.top_of("d", "https://top.test/p"),
+            None,
+            "the top page is no frame"
+        );
+        // the top page framing a document of its own origin records nothing
+        t.note_frame_top("d", "https://top.test/other", "https://top.test/p");
+        assert_eq!(t.top_of("d", "https://top.test/"), None);
+        // another tab's chain under another top page replaces the claim (last writer wins)
+        t.note_frame_top("d", "https://b.test/x", "https://other.test/");
+        assert_eq!(
+            t.top_of("d", "https://b.test/").as_deref(),
+            Some("https://other.test/")
+        );
+        // a Referer-less navigation of b is forgotten
+        t.forget_top("d", "https://b.test/x");
+        assert_eq!(t.top_of("d", "https://b.test/"), None);
+        assert_eq!(
+            t.top_of("d", "https://c.test/").as_deref(),
+            Some("https://top.test/p")
+        );
+    }
 
     /// A frame's top page: found by the frame's origin and device, through nested frames, never
     /// for a frame of the top page's own origin, and forgotten by a navigation to the origin.

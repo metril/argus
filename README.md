@@ -363,7 +363,7 @@ Rules the network engine cannot express are handed to the extended-rule index (`
 built in the same off-thread compile step as the engine, persisted with it (same cache key) and
 swapped in together with it, so a request never pairs one build's engine with another build's
 extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 forward path
-(plain and MITM); WebSocket handshakes see the network engine and the `$ipaddress` check only
+(plain and MITM); WebSocket handshakes see the network engine, the extended blocks (`top=`, `requestheader=` on the handshake's own headers, and the like) and the `$ipaddress` / `$network` checks; `$redirect`, `$removeparam`, `$urltransform`, `$cookie` and `$removeheader` do not apply to them (there is no resource to serve or request to rewrite)
 (Argus never speaks HTTP/3 upstream and strips `Alt-Svc`, so there is no QUIC path).
 
 | Modifier / syntax | Status | Needs a trusted list |
@@ -385,14 +385,57 @@ extended rules. *Enforced* means it changes traffic on the HTTP/1.1 and HTTP/2 f
 | `$cname` rules and `@@...$cname` exceptions (the canonical name the dial already resolved, no extra lookup; while CNAME uncloaking is on) | enforced | no |
 | `$generichide` combined with other options, `$specifichide`, `$elemhide` | enforced (`$generichide` + `$specifichide` hides nothing, as `$elemhide`; none of them switches HTML filtering `##^` off, only `$content` does, as in AdGuard; uBlock Origin agrees: its `elemhide` is `specifichide` plus `generichide`, which only gate its CSS cosmetic filtering) | no |
 | `$genericblock` (AdGuard; uBO does not know it) | enforced: on a page an `@@...$genericblock` exception covers, rules with no permitted `$domain=` (a `~domain`-only rule counts as generic) do not block; `$redirect`, `$csp`, `$removeparam`, `$header`, `$popup` and `@@` rules keep applying, and so do `$important` rules unless the exception is `$important` too, as in AdGuard. A frame's requests are judged by the page that framed it when the proxy saw that navigation (AdGuard uses the tab's top frame). The exception may come from a list, the custom rules or a profile's own rules. See `docs/PROFILES.md` | no |
-| `$header` (blocks a response whose header matches) | enforced | no |
-| HTML filters `##^`, `$$` (`:has-text`, `tag-content`, `min/max-length`) | enforced (`parent-elements` ignored: partial) | no |
+| `$header` (blocks a response whose header matches) | enforced. In uBlock Origin lists the value is a case-insensitive substring with `*` / `?` globs, `/re/` or `/re/i`, `~` to negate (absent header: only a negated condition holds); in AdGuard lists the whole value, as its KB says (see "Request context" below) | no |
+| `top=` (uBO: the hostname of the tab's top page; `\|` lists, `~`, `entity.*`, `/regex/`) | enforced: a navigation is its own top page, a request of the top document is judged by its `Referer`, a frame's requests by the page that framed it when the proxy saw that navigation; an unknown top reads as uBO's empty `$topHostname` (positive entries miss, `~` entries pass); a WebSocket handshake's page is its `Origin`. Not applied from a profile's own rules (shown as not enforced there) | no |
+| `requestheader=` (uBO; same value forms as `$header`) | enforced before the request is sent upstream, on the headers the browser sent (a WebSocket handshake's too); request headers are collected only while such a rule exists. Not applied from a profile's own rules (shown as not enforced there) | no |
+| `$network` (AdGuard: `IP`, `IP:port`, `[v6]:port`, `/regex/` on `IP:port`; `@@` is "bypass data") | enforced on the connection's real address: a block drops the connection (explicit CONNECT and SOCKS, transparent, plain HTTP and the upstream connect of every decrypted request, WebSocket handshakes included); `@@` tunnels the endpoint without decryption (plain HTTP to it is forwarded unfiltered). Not judged, and shown as not enforced, while an upstream proxy is set. Not applied from a profile's own rules (shown as not enforced there) | `@@` exceptions only: they switch filtering off for the endpoint, so an untrusted list's is dropped (blocks are fine from any list) |
+| HTML filters `##^` and `$$`: `:has-text` / `:contains`, `tag-content`, `wildcard`, `min-length` / `max-length` on a stream; `:has()`, `:is()`, `:upward()` / `:nth-ancestor()`, `:if()`, `:if-not()`, `:not()` with operators, `:min-text-length()`, `:xpath()`, `:content()`, selectors after an operator, `parent-elements` / `parent-search-level` on the parsed document (see [HTML filters](#html-filters)) | enforced | no |
+| `[$url=pattern]` page scope of cosmetic rules and scriptlets (AdGuard; a basic-rule pattern or `/regex/` against the document's whole URL, alone or with `$domain` / `$path`) | enforced | no |
+| `$app=`, `[$app=]` (AdGuard; the process that sent the request) | a list of applications: shown as not enforced, the rule is inert (a proxy cannot see the process); a list of `~` exclusions applies as if `$app` were absent | n/a |
+| `@@...$extension` (AdGuard; switches off all userscripts, or the named ones, `~"name"` all but those) | enforced for Argus userscripts, by their `@name` (a `$document` exception does not reach userscripts) | no |
 | `#%#` JavaScript | enforced (runs before page scripts, after the boot runtime) | yes |
 | AdGuard scriptlets (all 101 documented, with every alias; AdGuard Scriptlets 2.6.0 bundled) | enforced: the ones uBO also has run uBO's code unless a rule's arguments are ones only AdGuard's code reads as documented, the rest AdGuard's own (`+js(ag:<name>)`); `trusted-*` need a trusted list | yes |
 | ABP snippets (`#$#`) | enforced for the ten names AdGuard implements (`abort-current-inline-script`, `abort-on-property-read`/`-write`, `abort-on-stack-trace`, `json-prune`, `log`, `prevent-listener`, `cookie-remover`, `strip-fetch-query-parameter`, `override-property-read`), one scriptlet per `;`-separated call, no trust needed; any other name is unsupported (neither uBO nor AdGuard has it), `log-addEventListener` still runs from a trusted list | yes |
 | Extended CSS the engine rejected (`#?#`, `#$?#`) | partial: in-page evaluator (`:has-text`, `:matches-css*`, `:matches-attr`, `:matches-path`, `:min-text-length`, `:upward`, `:xpath`) | no |
 | `$popup` | parsed only (no opener information in request headers) | n/a |
-| `$stealth`, `$network`, other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
+| `$stealth` and other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
+
+**Request context (`top=`, `requestheader=`, `$network`).** Sources checked: uBlock Origin
+`static-net-filtering.js` (`FilterTopDomain*` read `$topHostname = fctxt.getTabHostname()`;
+`FilterOnHeaders` / `FilterOnRequestHeaders`; `matchHeaders` orders a header block, then a
+`HEADERS|ALLOW` or plain `ALLOW` exception, then `HEADERS|BLOCKIMPORTANT`), `static-filtering-parser.js`
+(`parseHeaderValue`) and uBlock-issues #3151; AdGuard KB "$header" and "$network". uBO reads the
+`$header` / `requestheader` value as a case-insensitive unanchored substring in which `*` is `.*` and
+`?` is `.?` (an escaped one is literal text), `/re/` or `/re/i` as a regex, a leading `~` negates;
+the AdGuard KB compares a string whole and documents neither a glob nor a negation, so rules from
+AdGuard lists keep that reading. Argus differs from uBO in three ways, all on the safe side: uBO
+captures request headers after the request has gone out and blocks the response, Argus judges them
+before it is sent; uBO looks a header up in the response headers and then the request headers for
+both options, Argus uses the response's for `$header` and the request's for `requestheader`; uBO
+tests only the first header of a name, Argus any of them (a `~` condition holds when none matches).
+In uBO lists an `@@...$header=` or `@@...$requestheader=` exception is judged on its own
+condition (`FilterOnHeaders` in the allow realm, run by `matchHeaders` on the same headers as the
+blocks): it cancels any header block of the matching URLs when the response (`$header`) or request
+(`$requestheader`) carries what it asks for, whatever the block's value; a `$header` exception also
+cancels `requestheader` blocks, judged on the request's headers, because the response does not
+exist yet. In AdGuard lists an exception cancels the rule with the same value text. Exceptions that
+carry an extended option and no value (`@@||host^$script,method=get`) cancel both kinds. An
+`$important` block beats a non-`$important` exception. A plain `@@||host^` is held by the network
+engine, which reports an exception only against a block of its own, so it cancels an extended block
+(`$header`, `requestheader` and the other extended blocks alike) only for a request the engine blocks
+too.
+The value glob is translated as uBO's `parseHeaderValue` does: the text is split at `*` / `?` not
+preceded by a backslash, and each part is escaped with `escapeForRegex`, backslash included, so `\*`
+is a backslash and a star.
+A `$network` rule names an address and, optionally, a port (the port must be equal: `:3478` does not
+cover `:34788`); the regex is searched in `IP:port` (an IPv6 address in brackets). A matching
+exception beats a block unless the block is `$important` and the exception is not. `$network` never
+matches a host name; rules that name one are invalid. An `@@` exception turns decryption and filtering
+off for the endpoint, so only a trusted list (or the user's own rules) may carry one. The tunnel is
+judged on the address it dials: Argus resolves the name once more at the tunnel, judges that address,
+and connects to exactly it; when the exception no longer covers it (the name resolves differently
+than at the CONNECT) the connection is refused, never tunnelled unfiltered. A plain HTTP request
+resolves its host once, judges that address, and is sent to it.
 
 **Response-header modifiers.** Sources: uBlock Origin's Static filter syntax wiki ("csp",
 "inline-script", "inline-font") and its `traffic.js` (`injectCSP`) and `static-net-filtering.js`
@@ -599,6 +642,67 @@ example.com#$#.sidebar { width: 0 !important; }
 # Disable CSS injection on specific domain
 example.com#@$#.container
 ```
+
+### HTML filters
+
+`##^selector` (uBlock Origin) and `$$` (AdGuard) remove elements from the HTML before the browser
+sees it. A document is rewritten as a stream unless a matching rule needs more than that; then
+the document is buffered, parsed the way a browser parses it, filtered, and written back.
+
+- **Streamed**: a selector `lol_html` can run (type, class, id, attribute, `:not()`, `:nth-child()`,
+  `>`, descendant), with `:has-text()` / `:contains()` / `:-abp-contains()`, `tag-content`,
+  `wildcard`, `min-length`, `max-length` on `script` and `style`.
+- **Parsed document** (uBO `html-filtering.js` `PSelector`): everything else. uBO's operators are
+  `:has()`, `:has-text()`, `:if()`, `:if-not()`, `:min-text-length()`, `:not()`, `:nth-ancestor()` /
+  `:upward()` (a number of levels, or a selector: the nearest ancestor), `:xpath()` (XPath 1.0; a `namespace::` axis or a namespace prefix is refused when the rule is
+  loaded, never silently selecting nothing) and
+  `:content()` (a `<template>`'s content), and the selector text that follows an operator
+  (`html > body:not(.x):upward(1) > head > script:has-text(gtm)`) is evaluated from each node the
+  operator gave. The CSS selector may use anything a browser does (`:has()`, `:is()`, sibling
+  combinators, `:nth-*`). A plain `:has-text(text)` ignores case, as in uBO; `/regex/` does not
+  unless it says `i`. uBO's cosmetic operators that its HTML filtering ignores (`:matches-css()`,
+  `:matches-path()`, `:matches-attr()`, `:others()`, `:shadow()`, `:watch-attr()`, `:remove()`,
+  `:style()`...) can never match there; Argus lists such a rule as `unsupported` with that reason.
+  AdGuard's `$$` takes `tag-content`, `wildcard`, `min-length`, `max-length` (about the element's
+  markup, 8192 by default once a content condition is given), `:contains()`, `[attr="v"]` (a
+  substring test, `[attr]` tests presence) and, from AdGuard's own extension, `parent-elements`
+  (the nearest listed ancestor within `parent-search-level`, default 3, is removed instead) .
+- **Generic rules.** uBO rejects every generic `##^` filter (`html-filtering.js`: "Only exception
+  filters are allowed to be global"). AdGuard's `$$` allows an empty domain list, and Argus enforces
+  every such rule that the stream can decide from the element alone, on every site and without
+  buffering a document: `$$tag[attr="v"]`, `$$script[tag-content="banner"]` (AdGuard's own example),
+  `wildcard`, `min-length` and `max-length` on a `script` or `style`, and `:contains()` /
+  `:has-text()` on any tag (the element's own text, up to the same size cap as with a site). A
+  generic rule that needs ancestors, siblings or the whole document (`parent-elements`, `:upward()`,
+  `:has()` or `:xpath()`, `tag-content` / `wildcard` / lengths on a tag other than `script` and
+  `style`) would make Argus parse every page of every site, so it is listed `unsupported` with that
+  reason and must name its sites.
+- **Limits.** Only a document that a rule of the second kind matched is buffered, and the work is
+  bounded so that no page can hurt the proxy (a panic or a stack overflow would end the process,
+  so neither is caught: the code cannot reach them):
+  at most 3 MiB decoded, in an ASCII-compatible encoding; at most 500 000 nodes and 512 levels of
+  nesting (the parser is fed 4 KiB at a time and stopped as soon as the tree passes either);
+  every loop over the document is metered, and one filtering gets 2 seconds and a fixed amount of
+  work (an element's text is read from one string built once per document; `:has()`, descendant
+  combinators, `~` and `:nth-*` are charged by the document's depth or fan-out before they run
+  (`+` costs one neighbour and is not), and string comparisons in `:xpath()` read slices of that
+  one string and are charged by length; `:xpath()` is an
+  XPath 1.0 evaluator of our own, with no recursion on the document, whose expression is capped
+  when the rule is compiled); at most three filterings run at once and the slot belongs to the
+  job, so a client that disconnects frees nothing early; at most eight documents wait for a slot,
+  for at most one second. When any bound is hit the document is passed through without those rules,
+  a warning names the site and the reason, and the skip is counted: `dom_skipped_total`, and in
+  the stats API `faults.html_filter_skips` by reason (`too_large`, `too_deep`, `timed_out`, `busy`,
+  `encoding`, `failed`); the log summary names the host with the most skips. Memory is about 13
+  times the document for a text-heavy page and 22 times for the densest markup (at most about
+  65 MiB each, about 200 MiB for the three). Every other HTML document is rewritten as a stream,
+  as before.
+
+Sources: uBlock Origin `src/js/html-filtering.js` and `static-filtering-parser.js`
+(`proceduralOperatorNames`, `normalizedOperators`); AdGuard Knowledge Base "HTML filtering rules"
+and "Modifiers for non-basic type of rules" (`$url`, `$app`), "`$extension`"; AdGuard's browser
+extension `ContentFilterRule` for `parent-elements`, `parent-search-level` and the 8192 default
+(the Knowledge Base no longer documents the two ancestor attributes).
 
 ### Cosmetic Filtering Best Practices
 

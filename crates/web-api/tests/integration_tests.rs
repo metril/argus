@@ -777,6 +777,7 @@ async fn proxy_stats_and_filter_stats() {
     ::common::faults::note(::common::faults::Fault::DnsFailure, "nx.test");
     ::common::faults::note(::common::faults::Fault::PolicyRefusal, "lo.test");
     ::common::faults::note(::common::faults::Fault::UpstreamError, "bad.test");
+    ::common::faults::note(::common::faults::Fault::HtmlSkipTimedOut, "slow-page.test");
     let p: Value = admin.get("/api/v1/stats/proxy").await.json();
     for k in [
         "upstream_timeouts",
@@ -786,6 +787,14 @@ async fn proxy_stats_and_filter_stats() {
     ] {
         assert!(p["faults"][k].as_u64().unwrap() >= 1, "{k}: {p}");
     }
+    // Documents served without their parsed-document HTML filters are counted by reason.
+    assert!(
+        p["faults"]["html_filter_skips"]["timed_out"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{p}"
+    );
     let f: Value = admin.get("/api/v1/stats/filter").await.json();
     assert!(f["total_requests"].is_number() && f["top_blocked_domains"].is_array());
     let recent: Value = admin.get("/api/v1/stats/blocked/recent").await.json();

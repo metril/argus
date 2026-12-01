@@ -82,7 +82,17 @@ pub use iplist::{IpRange, IpSet};
 /// 18: every `$csp` rule and exception, `$inline-script` / `$inline-font` and `$referrerpolicy`
 /// is handed to the extended-rule index (none is compiled into the engine any more), so the
 /// compiled engine and the stored extended-rule states change.
-pub const CONVERTER_VERSION: u32 = 18;
+///
+/// 19: `[$url=]`, `$app` / `[$app=]` (shown as not enforced) and `$extension` are understood, and
+/// the HTML filters `##^` / `$$` with operators, `:has()` or `parent-elements` are applied on a
+/// parsed document, so stored extended-rule states change from unsupported to enforced or
+/// not enforced.
+///
+/// 20: `top=`, `requestheader=` and AdGuard `$network` rules are enforced (stored extended-rule
+/// states change from unsupported to enforced), `$header` / `$requestheader` values of uBO lists
+/// are substring-and-glob matches instead of whole-value ones (stored rule text is unchanged, the
+/// decisions are not), and `requestheader` rules are classed with the other header rules.
+pub const CONVERTER_VERSION: u32 = 20;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;

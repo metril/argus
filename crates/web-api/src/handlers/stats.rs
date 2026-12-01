@@ -77,6 +77,14 @@ pub fn proxy_stats(state: &AppState) -> ProxyStatsResponse {
                 dns_failures: f.dns_failures,
                 destination_refusals: f.policy_refusals,
                 trust_anchor_retries: f.trust_anchor_retries,
+                html_filter_skips: api_types::HtmlFilterSkips {
+                    too_large: f.html_filter_skips[0],
+                    too_deep: f.html_filter_skips[1],
+                    timed_out: f.html_filter_skips[2],
+                    busy: f.html_filter_skips[3],
+                    encoding: f.html_filter_skips[4],
+                    failed: f.html_filter_skips[5],
+                },
             }
         },
         mitm: state.proxy_state.mitm_enabled.then(|| MitmStats {

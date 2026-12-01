@@ -3678,6 +3678,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "html_filter_skips": {
+            "$ref": "#/components/schemas/HtmlFilterSkips",
+            "description": "Documents served without the HTML filters (`##^` with operators, `$$`) that needed the\nparsed page, since start. The log names the most frequent host of each interval."
+          },
           "trust_anchor_retries": {
             "description": "Handshakes that failed certificate verification with the `trust_anchors` extension and\nwere retried once without it.",
             "format": "int64",
@@ -4012,6 +4016,56 @@
           "unwrap_noscript",
           "strip_scripts",
           "rules"
+        ],
+        "type": "object"
+      },
+      "HtmlFilterSkips": {
+        "description": "Why documents went through without their parsed-document HTML filters.",
+        "properties": {
+          "busy": {
+            "description": "Every slot was busy and the waiting line was full.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "encoding": {
+            "description": "Not in an encoding the filters can take, or bytes invalid in it.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "description": "The filter job did not finish.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timed_out": {
+            "description": "The filters ran out of time, or no slot came free in time.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "too_deep": {
+            "description": "Elements nested deeper than 512 levels.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "too_large": {
+            "description": "Larger than 3 MiB, or more nodes than the parser takes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "too_large",
+          "too_deep",
+          "timed_out",
+          "busy",
+          "encoding",
+          "failed"
         ],
         "type": "object"
       },
