@@ -743,10 +743,29 @@ impl ChromiumDrv {
         if self.ext_page.evaluate("1").await.is_ok() {
             return;
         }
-        let page = self.browser.new_page("about:blank").await.unwrap();
-        page.goto(format!("chrome-extension://{}/options.html", self.id))
+        // In the background: a new tab in front would hide the tab under test, and a browser
+        // defers the media of a hidden tab (the 5 s click-to-load window could pass meanwhile).
+        let page = self
+            .browser
+            .new_page(
+                CreateTargetParams::builder()
+                    .url("about:blank")
+                    .background(true)
+                    .build()
+                    .unwrap(),
+            )
             .await
             .unwrap();
+        // `Page.navigate` only: `goto` also waits for the frame's lifecycle events and timed out
+        // (30 s) under load; the poll below waits for what is actually needed.
+        page.execute(
+            chromiumoxide::cdp::browser_protocol::page::NavigateParams::new(format!(
+                "chrome-extension://{}/options.html",
+                self.id
+            )),
+        )
+        .await
+        .unwrap();
         until("the extension APIs on a fresh page", async || {
             page.evaluate("typeof chrome !== 'undefined' && !!chrome.storage && !!chrome.scripting")
                 .await
