@@ -162,6 +162,11 @@ impl ProfileHandles {
 
     /// Create a device on `profile` selected by `ips`; returns its id.
     pub fn device(&self, name: &str, profile: u64, ips: &[&str]) -> u64 {
+        self.device_tagged(name, profile, ips, &[])
+    }
+
+    /// [`Self::device`] carrying client `tags` (see `common::profile_store::CLIENT_TAGS`).
+    pub fn device_tagged(&self, name: &str, profile: u64, ips: &[&str], tags: &[&str]) -> u64 {
         use common::profile_store::DeviceRecord;
         self.store
             .put_device(DeviceRecord {
@@ -178,6 +183,7 @@ impl ProfileHandles {
                     .collect(),
                 token_digest: None,
                 token_hint: None,
+                tags: tags.iter().map(|t| t.to_string()).collect(),
                 created_at: chrono_now(),
             })
             .expect("put device")
@@ -328,6 +334,8 @@ impl TestProxy {
                 connection_timeout_secs: 10,
                 request_timeout_secs: 10,
                 connection_rate_limit: Some(100_000),
+                rewrite_max_body_mib: 10,
+                rewrite_memory_mib: 256,
             },
             adblock: AdblockSettings {
                 data_dir: PathBuf::from(dir.path()).join("adblock"),

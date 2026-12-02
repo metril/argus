@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
 use crate::compile::compile_lists;
+use crate::dnsrules::DnsRules;
 use crate::domainset::{DomainHit, DomainSet, Scheme};
 use crate::events::{
     BlockLog, EventAction, EventMode, EventOutcome, EventRef, RequestEvent, DEFAULT_CAPACITY,
@@ -27,6 +28,7 @@ use crate::precheck;
 use crate::redirect_resources::builtin_redirect_resources;
 use crate::stats::FilterStats;
 use crate::ubo_redirects::{ScriptletPolicy, ScriptletVerdict};
+use crate::variantset::GenExtras;
 
 /// What the resource library says about a scriptlet call an extended rule makes (see
 /// [`SharedEngine::scriptlet_script`]).
@@ -184,6 +186,8 @@ pub struct Generation {
     /// An engine of just this build's `@@...$document` exceptions, built on first use (see
     /// [`SharedEngine::document_exception`]).
     doc_engine: std::sync::OnceLock<Option<Arc<AdblockEngine>>>,
+    /// The build's browser-variant overlays and DNS rules (empty for most builds).
+    extras: Arc<GenExtras>,
     /// Strictly increasing per install; equal ids mean the same build.
     pub id: u64,
 }
@@ -200,6 +204,7 @@ impl Drop for Generation {
         if let Some(Some(e)) = self.doc_engine.take() {
             crate::reaper::retire(e);
         }
+        crate::reaper::retire(std::mem::take(&mut self.extras));
         // A shared empty engine takes the real one's place so it can move out of `self`.
         static EMPTY: std::sync::OnceLock<Arc<AdblockEngine>> = std::sync::OnceLock::new();
         let empty = EMPTY.get_or_init(|| build_engine(&[], &[])).clone();
@@ -265,6 +270,31 @@ impl Generation {
                 }
             })
             .as_ref()
+    }
+
+    /// Does this build have rules for some browser variants only (see [`crate::variant`])?
+    pub fn has_variants(&self) -> bool {
+        !self.extras.variants.is_empty()
+    }
+
+    /// The build's DNS rules (`$dnsrewrite`, `$dnstype`, ...; see [`crate::dnsrules`]).
+    pub fn dns(&self) -> &Arc<DnsRules> {
+        &self.extras.dns
+    }
+
+    /// The build's variant overlays and DNS rules, as built (for persisting).
+    pub fn extras(&self) -> &Arc<GenExtras> {
+        &self.extras
+    }
+
+    /// Scriptlet exception texts (`name, arg, ...`) of the base's rules and the overlays that a
+    /// browser of `variant` sees, that cover the page at `url`; an empty text excepts every
+    /// scriptlet. Nothing is looked up for a build without overlays.
+    pub fn variant_scriptlet_exceptions(&self, url: &str, variant: u8) -> Vec<String> {
+        if self.extras.variants.is_empty() {
+            return Vec::new();
+        }
+        self.extras.variants.scriptlet_exceptions(url, variant)
     }
 
     /// The companion data as `T`, if present and of that type.
@@ -399,7 +429,7 @@ fn overlay_with(
     {
         return Ok(None);
     }
-    let built = crate::build_set(&[crate::ListInput {
+    let mut built = crate::build_set(&[crate::ListInput {
         id: crate::origins::OVERLAY_ID.into(),
         content: rules.to_string(),
         format: crate::ListFormat::Abp,
@@ -423,7 +453,12 @@ fn overlay_with(
     for e in &mut ext {
         e.trusted = true;
     }
-    engine.install_set_full(
+    let extras = GenExtras::from_parts(
+        std::mem::take(&mut built.variants),
+        std::mem::take(&mut built.base_sx),
+        &ext,
+    );
+    engine.install_set_extras(
         Arc::new(built.blob),
         Arc::new(built.specific),
         live,
@@ -432,7 +467,9 @@ fn overlay_with(
         Arc::new(built.ip),
         Arc::new(built.domains),
         Arc::new(built.origins),
+        extras,
     );
+    engine.warm_variants(&engine.generation());
     if let Some(x) = scriptlet_exceptions_of(rules) {
         let _ = engine.script_exc.set(x);
     }
@@ -477,6 +514,7 @@ impl SharedEngine {
                 specific_by: std::sync::OnceLock::new(),
                 specific: std::sync::OnceLock::new(),
                 doc_engine: std::sync::OnceLock::new(),
+                extras: Arc::default(),
                 id: 0,
             })),
             next_gen: std::sync::atomic::AtomicU64::new(1),
@@ -543,6 +581,8 @@ impl SharedEngine {
             specific: std::sync::OnceLock::new(),
             specific_by: std::sync::OnceLock::new(),
             doc_engine: std::sync::OnceLock::new(),
+            // The overlays' engines are built again with the new library.
+            extras: Arc::new(cur.extras.rebuilt()),
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
         info!("Loaded {n} scriptlet/redirect resources");
@@ -804,6 +844,34 @@ impl SharedEngine {
         domains: Arc<DomainSet>,
         origins: Arc<crate::origins::RuleOrigins>,
     ) {
+        self.install_set_extras(
+            blob,
+            specific,
+            engine,
+            aux,
+            ext,
+            ip,
+            domains,
+            origins,
+            GenExtras::default(),
+        );
+    }
+
+    /// [`Self::install_set_full`] plus the build's browser-variant overlays and DNS rules,
+    /// swapped in with the engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_set_extras(
+        &self,
+        blob: Arc<Vec<u8>>,
+        specific: Arc<Vec<u8>>,
+        engine: Arc<AdblockEngine>,
+        aux: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        ext: Arc<Vec<ExtRule>>,
+        ip: Arc<IpFilter>,
+        domains: Arc<DomainSet>,
+        origins: Arc<crate::origins::RuleOrigins>,
+        extras: GenExtras,
+    ) {
         let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = blob.len();
         let n = domains.len();
@@ -820,6 +888,7 @@ impl SharedEngine {
             specific: std::sync::OnceLock::new(),
             specific_by: std::sync::OnceLock::new(),
             doc_engine: std::sync::OnceLock::new(),
+            extras: Arc::new(extras),
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
         crate::reaper::retire(self.ext_rules.swap(ext));
@@ -934,6 +1003,7 @@ impl SharedEngine {
             specific,
             specific_by,
             doc_engine: std::sync::OnceLock::new(),
+            extras: cur.extras.clone(),
             id: self.next_gen.fetch_add(1, Ordering::Relaxed),
         })));
     }
@@ -1000,6 +1070,24 @@ impl SharedEngine {
                 exceptions: res.exceptions.into_iter().collect(),
             }
         })
+    }
+
+    /// The engines of the overlays of `g` that a browser of `variant` is also judged by (see
+    /// [`crate::variant`]), built on first use with the loaded resources. Empty for a build with
+    /// no browser-variant rules.
+    pub fn variant_engines(&self, g: &Generation, variant: u8) -> Vec<Arc<AdblockEngine>> {
+        if g.extras.variants.is_empty() {
+            return Vec::new();
+        }
+        g.extras.variants.engines(variant, &self.resources.load())
+    }
+
+    /// Build every variant overlay of `g` now (blocking: for `spawn_blocking`, right after an
+    /// install, so no request pays for it).
+    pub fn warm_variants(&self, g: &Generation) {
+        for v in 0..8 {
+            let _ = self.variant_engines(g, 1 << v);
+        }
     }
 
     /// The scriptlet text (`name, arg, ...`) of every `#@#+js(...)` exception in this overlay's

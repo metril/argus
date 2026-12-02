@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use super::ext::{
     is_css_injection, parse_abp_snippets, scriptlet_target, snippet_target, ExtKind, ExtRule,
 };
-use super::{ConvertOptions, Converted, ListMeta, Out};
+use super::{ConvertOptions, Converted, ListMeta, Out, VariantPart};
+
+use crate::variant::ALL;
 
 const MAX_INCLUDE_DEPTH: usize = 3;
 const MAX_INCLUDES: usize = 64;
@@ -810,11 +812,32 @@ pub(crate) struct PreTokens {
     pub origin: Origin,
     /// The list is trusted (uBO origin: `cap_html_filtering`).
     pub trusted: bool,
+    /// The one browser variant (a single bit, see [`crate::variant`]) the `env_*` and
+    /// `adguard_ext_*` tokens are evaluated for; [`PreTokens::mask_of`] runs every variant.
+    pub variant: u8,
 }
 
 impl PreTokens {
     pub(crate) fn new(origin: Origin, trusted: bool) -> Self {
-        PreTokens { origin, trusted }
+        PreTokens {
+            origin,
+            trusted,
+            variant: crate::variant::DEFAULT,
+        }
+    }
+
+    /// The condition `expr` of an `!#if` as the mask of the variants it holds for; `None` when
+    /// it is unknown (uBO origin: a token uBO does not know, an expression it cannot read).
+    fn mask_of(self, expr: &str) -> Option<u8> {
+        let mut mask = 0u8;
+        for bit in 0..8 {
+            let v = 1u8 << bit;
+            // Unknown is the same for every variant: no token's knownness depends on it.
+            if eval_cond(expr, PreTokens { variant: v, ..self })? {
+                mask |= v;
+            }
+        }
+        Some(mask)
     }
 
     /// uBO's preparser environment (`preparserTokens` in static-filtering-parser.js against the
@@ -823,18 +846,16 @@ impl PreTokens {
     /// know is known-false).
     fn ubo_token(&self, name: &str) -> Option<bool> {
         Some(match name {
-            "ext_ublock" | "cap_ipaddress" | "env_chromium" => true,
-            "adguard_ext_chromium" | "adguard_ext_opera" => true,
+            "ext_ublock" | "cap_ipaddress" => true,
+            n if crate::variant::token_mask(n).is_some() => {
+                crate::variant::token_mask(n).is_some_and(|m| m & self.variant != 0)
+            }
             "cap_html_filtering" => self.trusted,
             "ext_ubol"
             | "ext_devbuild"
             | "env_brave"
-            | "env_edge"
-            | "env_firefox"
             | "env_legacy"
-            | "env_mobile"
             | "env_mv3"
-            | "env_safari"
             | "false"
             | "ext_abp"
             | "adguard"
@@ -844,10 +865,7 @@ impl PreTokens {
             | "adguard_app_mac"
             | "adguard_app_windows"
             | "adguard_ext_android_cb"
-            | "adguard_ext_chromium_mv3"
-            | "adguard_ext_edge"
-            | "adguard_ext_firefox"
-            | "adguard_ext_safari" => false,
+            | "adguard_ext_chromium_mv3" => false,
             n if n.starts_with("cap_") => false,
             _ => return None,
         })
@@ -859,6 +877,11 @@ impl PreTokens {
         match name {
             b"adguard" | b"adguard_app_cli" => true,
             b"cap_html_filtering" => self.trusted,
+            // AdGuard's extension flavours follow the browser, as uBO maps them.
+            n if n.starts_with(b"adguard_ext_") => std::str::from_utf8(n)
+                .ok()
+                .and_then(crate::variant::token_mask)
+                .is_some_and(|m| m & self.variant != 0),
             _ => false,
         }
     }
@@ -1039,6 +1062,9 @@ pub(crate) enum Pre {
     Active,
     /// Inside a branch whose `!#if` is false.
     Inactive,
+    /// Handed to rule conversion, but only for the browser variants of the mask (see
+    /// [`crate::variant`]).
+    Variant(u8),
     /// `!#if`, `!#else`, `!#endif` or `!#include`.
     Directive,
 }
@@ -1052,13 +1078,16 @@ fn preprocess_into<'a>(
     base_line: Option<usize>,
     tokens: PreTokens,
     keep_next: &mut bool,
-    out: &mut Vec<(usize, &'a str)>,
+    out: &mut Vec<(usize, &'a str, u8)>,
     mut trace: Option<&mut Vec<(usize, &'a str, Pre)>>,
 ) {
-    // Stack of (this branch active, any branch taken, parent active, condition known). An
-    // unknown condition (uBO origin) keeps both branches, like uBO's `splitter`.
-    let mut stack: Vec<(bool, bool, bool, bool)> = Vec::new();
-    let active = |s: &Vec<(bool, bool, bool, bool)>| s.last().is_none_or(|t| t.0);
+    // Stack of (variants this branch is active for, variants a branch was taken for, variants the
+    // parent is active for, condition known). An unknown condition (uBO origin) keeps both
+    // branches, like uBO's `splitter`.
+    type Frame = (u8, u8, u8, bool);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mask = |s: &Vec<Frame>| s.last().map_or(ALL, |t| t.0);
+    let active = |s: &Vec<Frame>| mask(s) != 0;
     for (n, line) in content.lines().enumerate() {
         let t = line.trim();
         if base_line.is_none() {
@@ -1076,16 +1105,16 @@ fn preprocess_into<'a>(
             }
         }
         if let Some(rest) = t.strip_prefix("!#if") {
-            let parent = active(&stack);
-            match eval_cond(rest, tokens) {
-                Some(v) => stack.push((parent && v, parent && v, parent, true)),
+            let parent = mask(&stack);
+            match tokens.mask_of(rest) {
+                Some(v) => stack.push((parent & v, parent & v, parent, true)),
                 None => stack.push((parent, parent, parent, false)),
             }
         } else if t.starts_with("!#else") {
             if let Some(top) = stack.last_mut() {
                 if top.3 {
-                    let v = top.2 && !top.1;
-                    *top = (v, top.1 || v, top.2, true);
+                    let v = top.2 & !top.1;
+                    *top = (v, top.1 | v, top.2, true);
                 }
             }
         } else if t.starts_with("!#endif") {
@@ -1123,9 +1152,18 @@ fn preprocess_into<'a>(
                 continue;
             }
             let at = base_line.unwrap_or(n + 1);
-            out.push((at, line));
+            let m = mask(&stack);
+            out.push((at, line, m));
             if let Some(tr) = trace.as_deref_mut() {
-                tr.push((at, line, Pre::Active));
+                tr.push((
+                    at,
+                    line,
+                    if m == ALL {
+                        Pre::Active
+                    } else {
+                        Pre::Variant(m)
+                    },
+                ));
             }
         }
     }
@@ -1184,7 +1222,13 @@ pub fn preprocess_and_meta_for(
         &mut lines,
         None,
     );
-    let text: String = lines.iter().flat_map(|(_, l)| [*l, "\n"]).collect();
+    // The text the default browser sees; the other variants' lines are built apart (see
+    // [`convert_abp`]).
+    let text: String = lines
+        .iter()
+        .filter(|(_, _, m)| m & crate::variant::DEFAULT != 0)
+        .flat_map(|(_, l, _)| [*l, "\n"])
+        .collect();
     (text, scan_meta(content))
 }
 
@@ -1201,6 +1245,13 @@ pub(crate) enum Rule {
 }
 
 fn network_rule(t: &str) -> Rule {
+    // AdGuard Home's DNS modifiers: enforced on the host of a request (see `crate::dnsrules`).
+    if crate::dnsrules::is_dns_line(t) {
+        return match crate::dnsrules::DnsRule::parse(t) {
+            Ok(_) => Rule::Ext(ExtRule::new(ExtKind::Dns, t)),
+            Err(_) => Rule::Error("invalid DNS rule"),
+        };
+    }
     let (pattern, Some(opts)) = split_options(t) else {
         // A rule with no pattern (`||`, `@@`) would match every request.
         if t.trim_matches(['|', '^', '*', '@']).is_empty() {
@@ -2016,35 +2067,51 @@ pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
         &mut lines,
         None,
     );
-    for (line_no, raw) in lines {
+    // Rules of an `!#if env_*` branch that does not hold for every browser variant go to the
+    // overlay of their variant mask, never to the rules every variant gets.
+    let mut parts: Vec<VariantPart> = Vec::new();
+    for (line_no, raw, mask) in lines {
         let Some(rule) = convert_line_in(raw, opts.allowlist, opts.origin, opts.adguard_syntax)
         else {
             continue;
         };
+        let mut part_buf = String::new();
+        let mut part_ext: Vec<ExtRule> = Vec::new();
+        let (buf, exts) = if mask == ALL {
+            (&mut out.buf, &mut out.ext)
+        } else {
+            (&mut part_buf, &mut part_ext)
+        };
         match rule {
-            Rule::Split(rules, e) => {
+            Rule::Split(rules, mut e) => {
                 out.stats.translated += 1;
                 for r in rules {
-                    out.buf.push_str(&r);
-                    out.buf.push('\n');
+                    buf.push_str(&r);
+                    buf.push('\n');
                     out.stats.converted += 1;
                 }
                 out.stats.ext(e.kind);
-                out.ext.push(e);
+                if mask != ALL {
+                    e.variants = mask;
+                }
+                exts.push(e);
             }
             Rule::Emit(rules, translated) => {
                 if translated {
                     out.stats.translated += 1;
                 }
                 for r in rules {
-                    out.buf.push_str(&r);
-                    out.buf.push('\n');
+                    buf.push_str(&r);
+                    buf.push('\n');
                     out.stats.converted += 1;
                 }
             }
-            Rule::Ext(e) => {
+            Rule::Ext(mut e) => {
                 out.stats.ext(e.kind);
-                out.ext.push(e);
+                if mask != ALL {
+                    e.variants = mask;
+                }
+                exts.push(e);
             }
             Rule::Error(reason) => {
                 out.stats.error(line_no, reason);
@@ -2053,8 +2120,24 @@ pub(crate) fn convert_abp(content: &str, opts: &ConvertOptions) -> Converted {
                 }
             }
         }
+        if mask != ALL && (!part_buf.is_empty() || !part_ext.is_empty()) {
+            let at = match parts.iter().position(|p| p.mask == mask) {
+                Some(i) => i,
+                None => {
+                    parts.push(VariantPart {
+                        mask,
+                        ..Default::default()
+                    });
+                    parts.len() - 1
+                }
+            };
+            parts[at].rules.push_str(&part_buf);
+            parts[at].ext.extend(part_ext);
+        }
     }
-    out.finish(scan_meta(content))
+    let mut c = out.finish(scan_meta(content));
+    c.variants = parts;
+    c
 }
 
 #[cfg(test)]
@@ -2828,10 +2911,27 @@ mod tests {
                     !#if ext_ublock\nubo\n!#endif\n!#if adguard_app_windows\nwin\n!#endif\n\
                     !#if adguard && !adguard_ext_chromium\nnot_ext\n!#endif\n\
                     !#if cap_html_filtering\nhtml\n!#endif\n!#if env_chromium\nchrome\n!#endif\n";
+        // The text the default (Chromium) browser sees: AdGuard's `adguard_ext_chromium` follows
+        // the browser, so `not_ext` is for the other browsers (a variant overlay).
         assert_eq!(
             active(list, Origin::AdguardRaw, true),
-            ["cli", "ag", "not_ext", "html"]
+            ["cli", "ag", "html"]
         );
+        let c = crate::formats::convert(
+            list,
+            &crate::formats::ConvertOptions {
+                origin: Origin::AdguardRaw,
+                trusted: true,
+                ..Default::default()
+            },
+        );
+        let part = c
+            .variants
+            .iter()
+            .find(|p| p.rules.contains("not_ext"))
+            .unwrap();
+        assert_eq!(part.mask & crate::variant::FIREFOX, crate::variant::FIREFOX);
+        assert_eq!(part.mask & crate::variant::CHROMIUM, 0);
         assert!(!active(list, Origin::AdguardRaw, false).contains(&"html".to_string()));
     }
 

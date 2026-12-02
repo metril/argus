@@ -83,6 +83,12 @@ struct Sidecar {
     ip_block: Vec<IpRange>,
     ip_allow: Vec<IpRange>,
     summary: BuildSummary,
+    /// The browser-variant overlays and the base's scriptlet exception lines (see
+    /// `filter_engine::variant`).
+    #[serde(default)]
+    variants: Vec<filter_engine::VariantSource>,
+    #[serde(default)]
+    base_sx: Vec<String>,
 }
 
 /// What [`load`] returns.
@@ -95,6 +101,8 @@ pub(crate) struct Persisted {
     pub ext: Vec<ExtRule>,
     pub ip: IpFilter,
     pub summary: BuildSummary,
+    pub variants: Vec<filter_engine::VariantSource>,
+    pub base_sx: Vec<String>,
 }
 
 /// Atomically write the engine: temp file in the same directory, fsync, rename.
@@ -109,12 +117,16 @@ pub(crate) fn save(
     ext: &[ExtRule],
     ip: &IpFilter,
     summary: &BuildSummary,
+    extras: &filter_engine::GenExtras,
 ) -> std::io::Result<()> {
+    let (variants, base_sx) = extras.variants.sources();
     let sidecar = serde_json::to_vec(&Sidecar {
         ext: ext.to_vec(),
         ip_block: ip.block.ranges(),
         ip_allow: ip.allow.ranges(),
         summary: summary.clone(),
+        variants,
+        base_sx,
     })
     .map_err(std::io::Error::other)?;
     let dom = domains.to_bytes();
@@ -202,6 +214,8 @@ pub(crate) fn load(path: &Path, key: &Key) -> Result<Persisted, String> {
         ext: side.ext,
         ip: IpFilter::from_ranges(&side.ip_block, &side.ip_allow),
         summary: side.summary,
+        variants: side.variants,
+        base_sx: side.base_sx,
     })
 }
 
@@ -235,6 +249,7 @@ mod tests {
             &[],
             &ip,
             &summary,
+            &filter_engine::GenExtras::default(),
         )
         .unwrap();
         let p = load(&path, &key(1)).unwrap();
@@ -320,6 +335,7 @@ mod tests {
             &[],
             &IpFilter::default(),
             &BuildSummary::default(),
+            &filter_engine::GenExtras::default(),
         )
         .unwrap();
         let good = std::fs::read(&path).unwrap();

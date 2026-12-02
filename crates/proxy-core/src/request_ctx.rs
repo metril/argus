@@ -174,9 +174,34 @@ pub struct RequestCtx {
     /// The device this connection belongs to (token device, else extension session, else client
     /// IP): the scope within which TLS sessions are resumed.
     pub device: Option<Arc<str>>,
+    /// The browser variant of the connection (see [`filter_engine::variant`]; 0: not seen yet),
+    /// worked out once from the headers of its first request that names a browser. Clones of
+    /// the context share it.
+    variant: Arc<std::sync::atomic::AtomicU8>,
+    /// The stored device the connection belongs to, for the DNS rules' `$client` / `$ctag`
+    /// (`None`: no stored device; the rules then see the peer address alone).
+    pub dns_ident: Option<Arc<crate::profiles::DnsIdentity>>,
 }
 
 impl RequestCtx {
+    /// The connection's browser variant: 0 until a request named a browser, which the filters
+    /// take for Chromium on desktop.
+    #[inline]
+    pub fn variant(&self) -> u8 {
+        self.variant.load(Ordering::Relaxed)
+    }
+
+    /// Learn the browser from a request's headers (once per connection).
+    #[inline]
+    pub fn note_headers(&self, headers: &hyper::HeaderMap) {
+        if self.variant.load(Ordering::Relaxed) == 0 {
+            let v = crate::browser_profile::variant_of(headers);
+            if v != 0 {
+                self.variant.store(v, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Where this request's upstream connections are pooled and its TLS sessions resumed.
     pub fn upstream_scope(&self) -> Option<crate::upstream::UpstreamScope> {
         (self.conn_id != 0).then(|| crate::upstream::UpstreamScope {
@@ -197,6 +222,8 @@ impl RequestCtx {
             ext_store: None,
             conn_id: 0,
             device: None,
+            variant: Arc::default(),
+            dns_ident: None,
         }
     }
 
@@ -283,6 +310,7 @@ impl ConnCtx {
     /// explicit connection).
     pub fn new(profiles: &Profiles, client_addr: SocketAddr) -> Self {
         let (slot, epoch) = profiles.resolve_by_digest(client_addr.ip(), None);
+        let dns_ident = profiles.resolve_ident(client_addr.ip(), None);
         let id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let device: Arc<str> = Arc::from(format!(
             "i:{}",
@@ -291,11 +319,12 @@ impl ConnCtx {
         Self {
             client_addr,
             digest: OnceLock::new(),
-            cur: ArcSwap::from_pointee(
-                RequestCtx::new(slot, client_addr, None)
+            cur: ArcSwap::from_pointee(RequestCtx {
+                dns_ident,
+                ..RequestCtx::new(slot, client_addr, None)
                     .at_epoch(epoch)
-                    .with_conn(id, device),
-            ),
+                    .with_conn(id, device)
+            }),
             id,
             traffic: OnceLock::new(),
             on_close: OnceLock::new(),
@@ -476,6 +505,7 @@ impl ConnCtx {
             );
         ctx.ext = self.ext_session();
         ctx.ext_store = self.ext_store.get().cloned();
+        ctx.dns_ident = profiles.resolve_ident(self.client_addr.ip(), d);
         self.cur.store(Arc::new(ctx));
     }
 

@@ -85,6 +85,10 @@ pub fn proxy_stats(state: &AppState) -> ProxyStatsResponse {
                     encoding: f.html_filter_skips[4],
                     failed: f.html_filter_skips[5],
                 },
+                rewrite_skips: api_types::RewriteSkips {
+                    over_cap: f.rewrite_skips[0],
+                    over_budget: f.rewrite_skips[1],
+                },
             }
         },
         mitm: state.proxy_state.mitm_enabled.then(|| MitmStats {

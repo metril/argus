@@ -1,3 +1,4 @@
+// Modified by Argus: `Service<ConnectionDescriptor>` wraps the stream in `SplitFirstWrite` (DPI split).
 use std::{
     fmt::Debug,
     future::Future,
@@ -13,6 +14,7 @@ use tower::{BoxError, Service};
 use super::{EstablishedConn, HttpsConnector, MaybeHttpsStream};
 use crate::{
     conn::{Connection, descriptor::ConnectionDescriptor},
+    dpi::SplitFirstWrite,
     ext::UriExt,
 };
 
@@ -70,7 +72,8 @@ where
     S::Future: Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Connection + Unpin + Debug + Sync + Send + 'static,
 {
-    type Response = MaybeHttpsStream<T>;
+    // Modified by Argus (DPI split): the stream splits its first write when the descriptor asks.
+    type Response = MaybeHttpsStream<SplitFirstWrite<T>>;
     type Error = BoxError;
     type Future = BoxFuture<Self::Response, Self::Error>;
 
@@ -85,7 +88,7 @@ where
         let tls = self.tls.clone();
 
         let f = async move {
-            let conn = connect.await.map_err(Into::into)?;
+            let conn = SplitFirstWrite::new(connect.await.map_err(Into::into)?, descriptor.dpi_split());
 
             // Early return if it is not a tls scheme
             if uri.is_http() {

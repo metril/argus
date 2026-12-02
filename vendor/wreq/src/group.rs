@@ -1,4 +1,4 @@
-// Modified by Argus: `Group::session` / `Group::session_scope` (per-device TLS session cache, patch 3) and `Group::in_request_group` (pool eviction, patch 4) and `Group::fresh` (fresh connection for a re-send, patch 6).
+// Modified by Argus: `Group::session` / `Group::session_scope` (per-device TLS session cache, patch 3) and `Group::in_request_group` (pool eviction, patch 4) and `Group::fresh` (fresh connection for a re-send, patch 6) and `Group::dpi_split` (DPI split) and `Group::connect_addrs` (request address override).
 //! # Request Grouping Mechanism
 //!
 //! This module provides the [`Group`] structure, which defines the logical boundaries
@@ -19,7 +19,7 @@
 //! 3. **Resource Affinity**: Resource management (such as connection pooling) respects these
 //!    boundaries, ensuring that resources are never leaked across different request groups.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use http::{Uri, Version};
 use name::GroupId;
@@ -50,6 +50,8 @@ impl_group_variants! {
     Proxy(Matcher),
     SocketBind(Option<SocketBindOptions>),
     Fresh(u64),
+    DpiSplit(bool),
+    Addrs(Arc<[SocketAddr]>),
 }
 
 /// A logical identifier for request grouping.
@@ -71,6 +73,29 @@ impl Group {
         )]))
     }
 
+    /// Asks for the first bytes of each new connection of this group to leave in two TCP segments,
+    /// cut inside the host name ([`crate::dpi`]). It is part of the group, so such connections are
+    /// never pooled with plain ones.
+    #[inline]
+    pub fn dpi_split(mut self, on: bool) -> Self {
+        if on {
+            self.0
+                .insert(GroupKey::DpiSplit, GroupVariant::DpiSplit(true));
+        } else {
+            self.0.remove(&GroupKey::DpiSplit);
+        }
+        self
+    }
+
+    /// Whether this group, or the request group nested in it, asks for the DPI split.
+    pub(crate) fn dpi_split_on(&self) -> bool {
+        matches!(self.0.get(&GroupKey::DpiSplit), Some(GroupVariant::DpiSplit(true)))
+            || matches!(
+                self.0.get(&GroupKey::Request),
+                Some(GroupVariant::Request(inner)) if inner.dpi_split_on()
+            )
+    }
+
     /// Tags this group with a TLS session scope. Connections of different request groups that
     /// carry the same scope share TLS session resumption (the session cache key drops the
     /// request group and keeps the scope); connections never share sessions across scopes.
@@ -85,6 +110,8 @@ impl Group {
     /// with its request group replaced by the request group's session scope when it has one.
     pub(crate) fn session_scope(&self) -> Group {
         let mut out = self.clone();
+        // The address override does not split the TLS session cache: the host is the same.
+        out.0.remove(&GroupKey::Addrs);
         if let Some(GroupVariant::Request(inner)) = self.0.get(&GroupKey::Request) {
             if let Some(scope) = inner.0.get(&GroupKey::Session) {
                 out.0.remove(&GroupKey::Request);
@@ -131,6 +158,12 @@ impl Group {
     #[inline]
     pub(crate) fn proxy(&mut self, proxy: Option<Matcher>) -> &mut Self {
         self.extend(GroupKey::Proxy, proxy.map(GroupVariant::Proxy))
+    }
+
+    /// Groups the request by the addresses it connects to instead of resolving its host.
+    #[inline]
+    pub(crate) fn connect_addrs(&mut self, addrs: Option<Arc<[SocketAddr]>>) -> &mut Self {
+        self.extend(GroupKey::Addrs, addrs.map(GroupVariant::Addrs))
     }
 
     /// Groups the request by its resolved socket bind options.

@@ -102,8 +102,8 @@ struct Tracked {
     fell_back: bool,
 }
 
-/// `(device id, profile id, addresses, token digest)`.
-type DeviceSig = (u64, u64, Vec<IpNet>, Option<[u8; 32]>);
+/// `(device id, profile id, addresses, token digest, name, tags)`.
+type DeviceSig = (u64, u64, Vec<IpNet>, Option<[u8; 32]>, String, Vec<String>);
 
 /// The part of the stored state that decides the table: which profiles exist and what each
 /// device resolves to.
@@ -386,7 +386,16 @@ impl Inner {
         ids.sort_unstable();
         let mut devs: Vec<_> = devices
             .iter()
-            .map(|d| (d.id, d.profile_id, d.ips.clone(), d.token_digest))
+            .map(|d| {
+                (
+                    d.id,
+                    d.profile_id,
+                    d.ips.clone(),
+                    d.token_digest,
+                    d.name.clone(),
+                    d.tags.clone(),
+                )
+            })
             .collect();
         devs.sort_by_key(|d| d.0);
         let map = MapSig { ids, devices: devs };
@@ -397,15 +406,26 @@ impl Inner {
             }
             for d in &devices {
                 let seen = Some(profiles.seen_cell(d.id));
+                // What DNS rules know of the device: its name, its single addresses and its tags.
+                let ident = Some(Arc::new(crate::profiles::DnsIdentity {
+                    name: d.name.clone(),
+                    addrs: d
+                        .ips
+                        .iter()
+                        .filter(|n| n.prefix_len() == n.max_prefix_len())
+                        .map(|n| n.addr())
+                        .collect(),
+                    tags: d.tags.clone(),
+                }));
                 for net in &d.ips {
                     b = if net.prefix_len() == net.max_prefix_len() {
-                        b.ip_for(net.addr(), d.profile_id, seen.clone())
+                        b.ip_dev(net.addr(), d.profile_id, seen.clone(), ident.clone())
                     } else {
-                        b.prefix_for(*net, d.profile_id, seen.clone())
+                        b.prefix_dev(*net, d.profile_id, seen.clone(), ident.clone())
                     };
                 }
                 if let Some(digest) = d.token_digest {
-                    b = b.token_for(digest, d.profile_id, seen.clone());
+                    b = b.token_dev(digest, d.profile_id, seen.clone(), ident.clone());
                 }
             }
             profiles.retain_seen(&devices.iter().map(|d| d.id).collect());

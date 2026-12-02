@@ -108,6 +108,10 @@ pub struct DeviceDto {
     /// Last 4 characters of the current token, to tell tokens apart.
     #[serde(default)]
     pub token_hint: Option<String>,
+    /// Client tags (`device_phone`, `os_android`, `user_child`, ...): what DNS rules with
+    /// `$ctag=` match this device by.
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// When a connection last resolved to this device (RFC 3339, second resolution). Kept in
     /// proxy memory: absent until the device connects after a proxy start.
     #[serde(default)]
@@ -154,6 +158,10 @@ pub struct CreateDeviceRequest {
     #[serde(default)]
     #[cfg_attr(feature = "server", validate(length(max = 64)))]
     pub ips: Vec<String>,
+    /// Client tags (see [`DeviceDto::tags`]).
+    #[serde(default)]
+    #[cfg_attr(feature = "server", validate(length(max = 32)))]
+    pub tags: Vec<String>,
 }
 
 /// Update a device; omitted fields are unchanged.
@@ -165,6 +173,9 @@ pub struct UpdateDeviceRequest {
     pub profile_id: Option<String>,
     #[cfg_attr(feature = "server", validate(length(max = 64)))]
     pub ips: Option<Vec<String>>,
+    /// Replace the device's client tags.
+    #[cfg_attr(feature = "server", validate(length(max = 32)))]
+    pub tags: Option<Vec<String>>,
 }
 
 /// A freshly issued device token. The raw value is shown once and never stored.

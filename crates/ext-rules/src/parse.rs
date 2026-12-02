@@ -781,6 +781,8 @@ pub struct ParsedRule {
     /// Why this rule is understood but cannot act here (`$app`: the process is invisible to a
     /// proxy). Such a rule is not indexed.
     pub(crate) not_enforced: Option<&'static str>,
+    /// The browser variants the rule applies to (0: every one), see `filter_engine::variant`.
+    pub(crate) variants: u8,
 }
 
 impl ParsedRule {
@@ -945,6 +947,21 @@ pub fn parse_rule(r: &ExtRule) -> Result<ParsedRule, RuleError> {
     if raw.is_empty() {
         return inv("empty rule");
     }
+    if r.kind == ExtKind::Dns {
+        // Enforced on the host of a request by the DNS table (`filter_engine::dnsrules`); the
+        // index holds the rule as an inert entry so it has a state of its own.
+        return match filter_engine::dnsrules::judge(raw) {
+            Ok(()) => {
+                let mut rule = blank(raw, Action::Disable { mask: 0 }, false);
+                rule.src_kind = ExtKind::Dns;
+                rule.list = r.list.clone();
+                rule.trusted = r.trusted;
+                Ok(rule)
+            }
+            Err(Ok(why)) => Err(RuleError::NotApplicable(why)),
+            Err(Err(why)) => Err(RuleError::Invalid(why)),
+        };
+    }
     let mut rule = if let Some(c) = split_cosmetic(raw) {
         let ex =
             raw[c.prefix.len() + c.domains.len()..].starts_with("$@$") || c.sep.starts_with("#@");
@@ -987,6 +1004,7 @@ pub fn parse_rule(r: &ExtRule) -> Result<ParsedRule, RuleError> {
     rule.src_kind = r.kind;
     rule.list = r.list.clone();
     rule.trusted = r.trusted;
+    rule.variants = r.variants;
     if let Action::Inject(Injection::Scriptlet { trusted, .. }) = &mut rule.action {
         *trusted = r.trusted;
     }
@@ -1011,6 +1029,7 @@ fn blank(raw: &str, action: Action, exception: bool) -> ParsedRule {
         loc: None,
         exc_header: None,
         not_enforced: None,
+        variants: 0,
     }
 }
 

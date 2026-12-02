@@ -228,6 +228,28 @@ const SECTIONS: &[Section] = &[
                 },
                 dep: None,
             },
+            Def {
+                key: "rewrite_body",
+                label: "Largest body to rewrite",
+                desc: "Pages and responses bigger than this go through unchanged, so rules that edit a body (replace, JSON/XML prune, HLS) skip them. Applies at once.",
+                kind: Kind::Num {
+                    unit: "MiB",
+                    min: 1,
+                    max: 64,
+                },
+                dep: None,
+            },
+            Def {
+                key: "rewrite_mem",
+                label: "Rewrite memory",
+                desc: "Memory all responses being rewritten may hold at once. When it is used up, further responses go through unchanged until room frees up. Applies at once.",
+                kind: Kind::Num {
+                    unit: "MiB",
+                    min: 32,
+                    max: 4096,
+                },
+                dep: None,
+            },
         ],
     },
     Section {
@@ -436,6 +458,13 @@ const SECTIONS: &[Section] = &[
         sub: "",
         fields: &[
             Def {
+                key: "st_dpi",
+                label: "Protect from DPI",
+                desc: "The first bytes of each connection to a site (the TLS handshake, or a plain request) leave in two packets, cut inside the site's name, so a network box that looks for the name in the first packet misses it. Not a guarantee against every DPI system. Needs a direct connection to the site, so it does nothing behind an upstream proxy. Off by default.",
+                kind: Kind::Switch,
+                dep: Some("st_on"),
+            },
+            Def {
                 key: "st_search",
                 label: "Hide search queries",
                 desc: "When you open a site from a search engine's results, the site gets its own address as the Referer instead of the search page, so it cannot see your search words. Also applies to document.referrer.",
@@ -591,6 +620,13 @@ const SECTIONS: &[Section] = &[
                 dep: Some("st_on"),
             },
             Def {
+                key: "st_fp",
+                label: "Block fingerprinting",
+                desc: "Reading pixels back from a canvas or WebGL gets a tiny change that is the same for a site until Argus restarts and differs between sites, so the same device cannot be recognised by how it draws. Images a web app saves from a canvas may differ by a hair. Off by default; exempt a site with @@||example.org^$stealth=fingerprinting.",
+                kind: Kind::Switch,
+                dep: Some("st_on"),
+            },
+            Def {
                 key: "st_flash",
                 label: "Block Flash",
                 desc: "Kept for parity: browsers no longer run Flash, so this changes nothing.",
@@ -655,6 +691,8 @@ fn defaults(key: &str) -> Val {
         "req_timeout" => Val::S("60".into()),
         "max_conns" => Val::S("0".into()),
         "log_cap" => Val::S("1000".into()),
+        "rewrite_body" => Val::S("10".into()),
+        "rewrite_mem" => Val::S("256".into()),
         "allow_clients" => Val::T(
             [
                 "127.0.0.0/8",
@@ -689,7 +727,7 @@ fn defaults(key: &str) -> Val {
         "auto_update" => Val::B(true),
         "lists_url" | "lists_key" => Val::S(String::new()),
         "st_on" | "st_c1p" | "st_ua" | "st_ip" | "st_auth" | "st_params" | "st_webrtc"
-        | "st_push" | "st_location" => Val::B(false),
+        | "st_push" | "st_location" | "st_dpi" | "st_fp" => Val::B(false),
         "st_search" | "st_dnt" | "st_referer" | "st_xcd" | "st_c3p" | "st_etag" | "st_flash"
         | "st_java" => Val::B(true),
         "st_referer_custom" | "st_ua_custom" | "st_ip_addr" => Val::S(String::new()),
@@ -719,6 +757,8 @@ fn from_config(c: &ProxyConfigResponse) -> Vec<(&'static str, Val)> {
         ("req_timeout", Val::S(c.request_timeout_secs.to_string())),
         ("max_conns", Val::S(c.max_connections.to_string())),
         ("log_cap", Val::S(c.request_log_capacity.to_string())),
+        ("rewrite_body", Val::S(c.rewrite_max_body_mib.to_string())),
+        ("rewrite_mem", Val::S(c.rewrite_memory_mib.to_string())),
         ("allow_clients", Val::T(c.allowed_clients.clone())),
         ("allow_dest", Val::T(c.allowed_destinations.clone())),
         ("block_private", Val::B(c.block_private_destinations)),
@@ -790,6 +830,8 @@ fn from_config(c: &ProxyConfigResponse) -> Vec<(&'static str, Val)> {
         ("st_location", Val::B(c.stealth.block_location)),
         ("st_flash", Val::B(c.stealth.block_flash)),
         ("st_java", Val::B(c.stealth.block_java)),
+        ("st_dpi", Val::B(c.stealth.protect_dpi)),
+        ("st_fp", Val::B(c.stealth.block_fingerprinting)),
     ]
 }
 
@@ -806,6 +848,8 @@ fn backend_names(key: &str) -> &'static [&'static str] {
         "req_timeout" => &["request_timeout_secs"],
         "max_conns" => &["max_connections"],
         "log_cap" => &["request_log_capacity"],
+        "rewrite_body" => &["rewrite_max_body_mib"],
+        "rewrite_mem" => &["rewrite_memory_mib"],
         "allow_clients" => &["allowed_clients"],
         "allow_dest" => &["allowed_destinations"],
         "block_private" => &["block_private_destinations"],
@@ -1079,6 +1123,12 @@ fn build_request(all: &[F]) -> UpdateProxyConfigRequest {
     if dirty("log_cap") {
         r.request_log_capacity = Some(num("log_cap") as u32);
     }
+    if dirty("rewrite_body") {
+        r.rewrite_max_body_mib = Some(num("rewrite_body") as u32);
+    }
+    if dirty("rewrite_mem") {
+        r.rewrite_memory_mib = Some(num("rewrite_mem") as u32);
+    }
     if dirty("allow_clients") {
         r.allowed_clients = Some(val("allow_clients").t());
     }
@@ -1167,6 +1217,8 @@ fn build_request(all: &[F]) -> UpdateProxyConfigRequest {
         "st_location",
         "st_flash",
         "st_java",
+        "st_dpi",
+        "st_fp",
     ]
     .iter()
     .any(|k| dirty(k))
@@ -1196,6 +1248,8 @@ fn build_request(all: &[F]) -> UpdateProxyConfigRequest {
             block_location: dirty("st_location").then(|| val("st_location").b()),
             block_flash: dirty("st_flash").then(|| val("st_flash").b()),
             block_java: dirty("st_java").then(|| val("st_java").b()),
+            protect_dpi: dirty("st_dpi").then(|| val("st_dpi").b()),
+            block_fingerprinting: dirty("st_fp").then(|| val("st_fp").b()),
         });
     }
     r
@@ -1805,6 +1859,51 @@ mod tests {
         assert!(log_cap_hint("abc").contains("per entry"));
     }
     use api_types::UpstreamProxyKind;
+
+    #[test]
+    fn settings_perf_fields_roundtrip() {
+        let mut c: ProxyConfigResponse = serde_json::from_str(
+            r#"{"host":"::","port":8080,"max_connections":1,"enable_http2":true,"enable_websockets":true,"enable_mitm":true,"connection_timeout_secs":30,"request_timeout_secs":60,"enable_adblock":true}"#,
+        )
+        .unwrap();
+        // A response from an older server has neither field: the defaults show.
+        for key in ["rewrite_body", "rewrite_mem"] {
+            let shown = from_config(&c)
+                .into_iter()
+                .find(|(k, _)| *k == key)
+                .unwrap()
+                .1;
+            assert_eq!(shown.s(), defaults(key).s(), "{key}");
+        }
+        c.rewrite_max_body_mib = 20;
+        c.rewrite_memory_mib = 512;
+        let shown = |key: &str| {
+            from_config(&c)
+                .into_iter()
+                .find(|(k, _)| *k == key)
+                .unwrap()
+                .1
+                .s()
+        };
+        assert_eq!(
+            (
+                shown("rewrite_body").as_str(),
+                shown("rewrite_mem").as_str()
+            ),
+            ("20", "512")
+        );
+        assert_eq!(backend_names("rewrite_body"), ["rewrite_max_body_mib"]);
+        assert_eq!(backend_names("rewrite_mem"), ["rewrite_memory_mib"]);
+        let keys: Vec<_> = SECTIONS
+            .iter()
+            .find(|s| s.id == "timeouts")
+            .unwrap()
+            .fields
+            .iter()
+            .map(|d| d.key)
+            .collect();
+        assert!(keys.contains(&"rewrite_body") && keys.contains(&"rewrite_mem"));
+    }
 
     #[test]
     fn userscripts_and_filtering_have_their_own_sections() {

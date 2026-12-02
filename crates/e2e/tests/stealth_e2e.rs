@@ -580,3 +580,106 @@ async fn blocking_off_with_stealth_on_injects_only_the_shim() {
     assert!(!body.contains("sw:1") && !body.contains("\"sw\""));
     assert!(!body.contains("__adblock_cosmetic"), "{body}");
 }
+
+/// The split counter is process-wide: the two DPI tests take turns.
+static DPI_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn dpi_on() -> StealthSettings {
+    StealthSettings {
+        enabled: true,
+        protect_dpi: true,
+        ..Default::default()
+    }
+}
+
+/// "Protect from DPI" is off by default, follows the live setting, applies to a connection to
+/// the origin only when no `$stealth` exception covers the page, and the split first bytes still
+/// complete a handshake and an exchange.
+#[tokio::test]
+async fn dpi_toggle_live() {
+    let _turn = DPI_LOCK.lock().await;
+    let env = env_with(&["@@||exempt.test^$stealth=dpi"], |_| {}).await;
+    let n0 = proxy_core::dpi::splits_total();
+    assert_eq!(
+        third_party(&env, "cdn.test", "/a.js", &[]).await.status(),
+        200
+    );
+    assert_eq!(proxy_core::dpi::splits_total(), n0, "off by default");
+
+    env.proxy.ctx.set_stealth(dpi_on());
+    assert_eq!(
+        third_party(&env, "cdn.test", "/a.js", &[]).await.status(),
+        200
+    );
+    assert!(
+        proxy_core::dpi::splits_total() > n0,
+        "the live setting gives the next connection a split hello"
+    );
+    let n1 = proxy_core::dpi::splits_total();
+    // A `$stealth=dpi` exception for the site: no split.
+    let r = third_party(&env, "exempt.test", "/a.js", &[]).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(proxy_core::dpi::splits_total(), n1, "exempt by rule");
+
+    // Off again, live.
+    env.proxy.ctx.set_stealth(StealthSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    third_party(&env, "other.test", "/a.js", &[]).await;
+    assert_eq!(proxy_core::dpi::splits_total(), n1);
+}
+
+/// A tunnelled (bypassed) connection splits the client's ClientHello too, and a `$stealth=dpi`
+/// exception for the host keeps it whole.
+#[tokio::test]
+async fn tunnel_dpi_split() {
+    let _turn = DPI_LOCK.lock().await;
+    let env = env_with(&["@@||exempt.test^$stealth=dpi"], |s| {
+        s.protect_dpi = true;
+    })
+    .await;
+    for host in ["tun.test", "exempt.test"] {
+        env.proxy
+            .ctx
+            .bypass()
+            .update(|s| {
+                s.entries.push(Entry {
+                    id: new_id(),
+                    pattern: host.into(),
+                    mode: BypassMode::Full,
+                    source: "custom".into(),
+                    note: None,
+                    updated_at: 0,
+                });
+                Ok(())
+            })
+            .unwrap();
+    }
+    let direct = e2e::TestClient::trusting(
+        &env.proxy,
+        e2e::HttpVersion::Http1,
+        &[env.origin.ca_pem().as_bytes()],
+    );
+    let go = |host: &'static str| {
+        let url = env.origin.https_url(host, "/a.js");
+        let direct = &direct;
+        async move {
+            direct
+                .request(reqwest::Method::GET, &url)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let n0 = proxy_core::dpi::splits_total();
+    assert_eq!(go("tun.test").await, 200);
+    assert!(
+        proxy_core::dpi::splits_total() > n0,
+        "the tunnel split the hello"
+    );
+    let n1 = proxy_core::dpi::splits_total();
+    assert_eq!(go("exempt.test").await, 200);
+    assert_eq!(proxy_core::dpi::splits_total(), n1, "exempt by rule");
+}

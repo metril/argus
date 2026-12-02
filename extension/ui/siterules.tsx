@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { fetchSiteRules, postExtRule, type Settings } from '../lib/api';
-import { gridState, resetSite, setGridState, type GridState, type SiteRule } from '../lib/siterules';
+import { resetSite, type SiteRule } from '../lib/siterules';
 
 export interface SiteRules {
   rules: SiteRule[] | undefined;
@@ -10,7 +10,7 @@ export interface SiteRules {
   reload(): void;
 }
 
-/** The custom rules that mention this site (`GET /ext/rules?site=`), shared by the grid and the rules card. */
+/** The custom rules that mention this site (`GET /ext/rules?site=`), for the rules card. */
 export function useSiteRules(settings: Settings | null, site: string, onScope: () => void): SiteRules {
   const [rules, setRules] = useState<SiteRule[]>();
   const [failed, setFailed] = useState(false);
@@ -32,29 +32,6 @@ export function useSiteRules(settings: Settings | null, site: string, onScope: (
     return { ok: r.ok };
   }, [settings?.argusUrl, settings?.token]);
   return { rules, failed, post, set: setRules, reload: () => setN((x) => x + 1) };
-}
-
-const LABELS: [GridState, string][] = [['block', 'Block'], ['default', 'Default'], ['allow', 'Allow']];
-
-/** Block / default / allow for one third-party host on this site (`||host^$domain=site`). */
-export function GridToggle({ host, site, sr }: { host: string; site: string; sr: SiteRules }) {
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState(false);
-  if (!sr.rules) return null;
-  const cur = gridState(sr.rules.map((x) => x.rule), host, site);
-  const pick = async (next: GridState) => {
-    if (busy || next === cur) return;
-    setBusy(true); setErr(false);
-    const out = await setGridState(sr.post, sr.rules!, host, site, next);
-    setBusy(false);
-    if (out) sr.set(out); else { setErr(true); sr.reload(); }
-  };
-  return (
-    <span class="grid" role="group" aria-label={`Rule for ${host}`} data-testid="grid">
-      {LABELS.map(([v, t]) => <button key={v} type="button" class="lnk" data-state={v} aria-pressed={cur === v} disabled={busy} onClick={() => void pick(v)}>{t}</button>)}
-      {err && <span class="note">failed</span>}
-    </span>
-  );
 }
 
 /** "Your rules on this site": each can be removed; "Reset" removes them all. */

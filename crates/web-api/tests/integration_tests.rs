@@ -520,6 +520,69 @@ async fn request_log_capacity_changes_live_via_config_put() {
     assert_eq!(e.recent_blocked(1000).len(), 100);
 }
 
+/// The rewrite body cap and memory budget change live through a config PUT, are bounded, and
+/// persist.
+#[tokio::test]
+async fn cap_setting_live() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    let cfg = admin.get("/api/v1/config").await.json::<Value>();
+    assert_eq!(cfg["rewrite_max_body_mib"], 10);
+    assert_eq!(cfg["rewrite_memory_mib"], 256);
+    for bad in [
+        json!({"rewrite_max_body_mib": 0}),
+        json!({"rewrite_max_body_mib": 65}),
+        json!({"rewrite_memory_mib": 31}),
+        json!({"rewrite_memory_mib": 4097}),
+    ] {
+        let r = put_config(&admin, bad.clone()).await;
+        assert_eq!(r.status_code(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let r = put_config(
+        &admin,
+        json!({"rewrite_max_body_mib": 20, "rewrite_memory_mib": 512}),
+    )
+    .await;
+    r.assert_status_ok();
+    let body = r.json::<Value>();
+    assert_eq!(body["rewrite_max_body_mib"], 20);
+    let applied = body["applied"].as_array().unwrap();
+    assert!(applied.iter().any(|v| v == "rewrite_max_body_mib"));
+    assert!(applied.iter().any(|v| v == "rewrite_memory_mib"));
+    assert_eq!(ext_rules::body_cap(), 20 << 20);
+    let c = ctx.state.proxy_state.config.read().performance.clone();
+    assert_eq!((c.rewrite_max_body_mib, c.rewrite_memory_mib), (20, 512));
+}
+
+/// The two Stealth options that are off by default round-trip through the config API.
+#[tokio::test]
+async fn stealth_dpi_and_fingerprinting_roundtrip() {
+    let ctx = TestContext::new().await.unwrap();
+    let admin = ctx.admin().await;
+    let cfg = admin.get("/api/v1/config").await.json::<Value>();
+    assert_eq!(cfg["stealth"]["protect_dpi"], false);
+    assert_eq!(cfg["stealth"]["block_fingerprinting"], false);
+    let r = put_config(
+        &admin,
+        json!({"stealth": {"protect_dpi": true, "block_fingerprinting": true}}),
+    )
+    .await;
+    r.assert_status_ok();
+    let body = r.json::<Value>();
+    assert_eq!(body["stealth"]["protect_dpi"], true);
+    assert_eq!(body["stealth"]["block_fingerprinting"], true);
+    let c = ctx.state.proxy_state.config.read().stealth.clone();
+    assert!(c.protect_dpi && c.block_fingerprinting);
+    put_config(&admin, json!({"stealth": {"protect_dpi": false}}))
+        .await
+        .assert_status_ok();
+    let c = ctx.state.proxy_state.config.read().stealth.clone();
+    assert!(
+        !c.protect_dpi && c.block_fingerprinting,
+        "only the named field changes"
+    );
+}
+
 /// `userscripts_enabled` and `cookie_provenance` apply to the proxy's live switches at once and
 /// persist in the overlay, which a reload reads back.
 #[tokio::test]

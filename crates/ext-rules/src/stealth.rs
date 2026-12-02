@@ -18,10 +18,14 @@ pub const IP: u32 = 1 << 13;
 pub const X_CLIENT_DATA: u32 = 1 << 14;
 /// Tracking-parameter removal has no AdGuard name; only a bare `$stealth` turns it off.
 pub const TRACKING_PARAMS: u32 = 1 << 15;
+/// Protect from DPI (`$stealth=dpi`).
+pub const DPI: u32 = 1 << 16;
+/// Block fingerprinting (`$stealth=fingerprinting`).
+pub const FINGERPRINTING: u32 = 1 << 17;
 /// Every option.
-pub const ALL: u32 = (1 << 16) - 1;
+pub const ALL: u32 = (1 << 18) - 1;
 
-/// Bit of one option name (`$stealth=` spelling); `fingerprinting` is accepted and ignored.
+/// Bit of one option name (`$stealth=` spelling).
 pub fn option_bit(name: &str) -> Option<u32> {
     Some(match name {
         "searchqueries" => SEARCH_QUERIES,
@@ -39,8 +43,8 @@ pub fn option_bit(name: &str) -> Option<u32> {
         "useragent" => USER_AGENT,
         "ip" => IP,
         "xclientdata" => X_CLIENT_DATA,
-        // Accepted, nothing to switch: fingerprinting and DPI protection are not implemented.
-        "fingerprinting" | "dpi" => 0,
+        "fingerprinting" => FINGERPRINTING,
+        "dpi" => DPI,
         _ => return None,
     })
 }
@@ -69,10 +73,51 @@ mod tests {
     }
 
     #[test]
+    fn stealth_dpi_and_fingerprinting_bits_parse() {
+        assert_eq!(DPI, 1 << 16);
+        assert_eq!(FINGERPRINTING, 1 << 17);
+        assert_eq!(ALL & DPI, DPI);
+        assert_eq!(ALL & FINGERPRINTING, FINGERPRINTING);
+        assert_eq!(option_bit("dpi"), Some(DPI));
+        assert_eq!(option_bit("fingerprinting"), Some(FINGERPRINTING));
+        assert_eq!(
+            parse_value("fingerprinting|dpi"),
+            Some(DPI | FINGERPRINTING)
+        );
+        // A bare `$stealth` covers both.
+        assert_eq!(
+            parse_value("").unwrap() & (DPI | FINGERPRINTING),
+            DPI | FINGERPRINTING
+        );
+    }
+
+    #[test]
+    fn dpi_exempt_by_stealth_rule() {
+        let i = idx(&["@@||dpi.test^$stealth=dpi", "@@||all.test^$stealth"]);
+        let doc = |u| i.stealth_off(&req(u, None, ResourceType::Document));
+        assert_eq!(doc("https://dpi.test/"), DPI);
+        assert_eq!(doc("https://all.test/") & DPI, DPI);
+        assert_eq!(doc("https://other.test/"), 0);
+    }
+
+    #[test]
+    fn fingerprinting_exempt_by_stealth_rule() {
+        let i = idx(&[
+            "@@||fp.test^$stealth=fingerprinting",
+            "@@||all.test^$stealth",
+        ]);
+        let doc = |u| i.stealth_off(&req(u, None, ResourceType::Document));
+        assert_eq!(doc("https://fp.test/"), FINGERPRINTING);
+        assert_eq!(doc("https://all.test/") & FINGERPRINTING, FINGERPRINTING);
+        assert_eq!(doc("https://other.test/"), 0);
+    }
+
+    #[test]
     fn value_parsing() {
         assert_eq!(parse_value(""), Some(ALL));
         assert_eq!(parse_value("webrtc|push"), Some(WEBRTC | PUSH));
-        assert_eq!(parse_value("fingerprinting"), Some(0));
+        assert_eq!(parse_value("fingerprinting"), Some(FINGERPRINTING));
+        assert_eq!(parse_value("dpi|webrtc"), Some(DPI | WEBRTC));
         assert_eq!(parse_value("nope"), None);
         assert_eq!(parse_value("webrtc||push"), Some(WEBRTC | PUSH));
     }
@@ -102,8 +147,8 @@ mod tests {
         assert_eq!(doc("https://e.test/"), 0, "unknown option is invalid");
         assert_eq!(
             doc("https://f.test/"),
-            COOKIES_1P,
-            "plural alias, dpi no-op"
+            COOKIES_1P | DPI,
+            "plural alias, dpi named"
         );
         // A request to the excepted host from any other site.
         assert_eq!(

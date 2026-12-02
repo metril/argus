@@ -1115,6 +1115,10 @@ pub struct ListLine {
     /// A `network` line that is an IP or CIDR range.
     #[serde(default)]
     pub ip: bool,
+    /// The browsers the rule is for when it sits in an `!#if env_firefox`-style branch, as
+    /// text (`firefox, safari-mobile`); absent for a rule every browser gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 /// A page of [`ListLine`]s with the filter counts of the whole list.

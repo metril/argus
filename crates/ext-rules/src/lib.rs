@@ -26,6 +26,7 @@ mod hls;
 pub mod htmlfilter;
 mod index;
 mod jsonprune;
+pub mod limits;
 mod location;
 mod meter;
 pub use location::APP_BLIND_WHY;
@@ -54,14 +55,15 @@ pub use cookie::{
 pub use extension::{UserscriptOff, UserscriptSpec};
 pub use filter_engine::formats::{ExtKind, ExtRule};
 pub use headers::{is_removable_header, HeaderEdit};
-pub use hls::{apply_hls, apply_hls_with, HlsPrune, MAX_HLS_BYTES};
+pub use hls::{apply_hls, apply_hls_with, HlsPrune};
 #[cfg(feature = "regex-stats")]
 pub use index::CAND;
 pub use index::{
     set_origin_ip_unknown, BuildOptions, CnameDecision, Excepted, ExtIndex, ExtLayers, ExtStats,
     HeavyRegex, KindStats, NetworkVerdict, RuleIssue, RuleState, IP_BLIND_WHY, NETWORK_BLIND_WHY,
 };
-pub use jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
+pub use jsonprune::{apply_jsonprune, JsonPrune};
+pub use limits::{body_cap, set_body_cap};
 pub use parse::{
     parse_rule, target, Action, Endpoint, HeaderMatch, HtmlRemoval, Injection, ParsedRule,
     RuleError, TextPred, DEFAULT_MAX_ELEMENT_LEN,
@@ -73,16 +75,14 @@ pub use re::{
 #[cfg(feature = "regex-stats")]
 pub use re::{regex_stats, regex_stats_by_rule, reset_regex_stats};
 pub use removeparam::{apply as apply_removeparam, restore_exempt, RemoveParam};
-pub use replace::{
-    apply_replace, apply_replace_with, is_textual_content_type, ReplaceSpec, MAX_REPLACE_BYTES,
-};
+pub use replace::{apply_replace, apply_replace_with, is_textual_content_type, ReplaceSpec};
 pub use style::{is_safe_media_query, is_safe_style};
 pub use types::{
     BodyTransform, CookieTouch, PageExceptions, PageOff, RequestDecision, RequestInfo,
     ResourceType, ResponseInfo, ResponsePlan, RuleId,
 };
 pub use urlskip::UrlSkip;
-pub use xmlprune::{apply_xmlprune, XmlPrune, MAX_XML_BYTES};
+pub use xmlprune::{apply_xmlprune, XmlPrune};
 
 /// Does the extended-rule index of `g` hold a rule that needs the request's top page (`top=`)?
 pub fn generation_has_top_rules(g: &filter_engine::Generation) -> bool {

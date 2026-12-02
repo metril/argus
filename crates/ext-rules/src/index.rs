@@ -414,6 +414,8 @@ struct Ctx<'a> {
     ip: Option<IpAddr>,
     /// Evaluating a CNAME-uncloaked request: only `$cname` rules apply (and only then).
     cname: bool,
+    /// The client's browser variant (never 0, see [`filter_engine::variant::effective`]).
+    variant: u8,
     /// Candidate test for `$ipaddress` rules: the address condition is assumed to hold.
     ip_any: bool,
     /// Allowance of backtracking-regex work: the caller's, shared with its other evaluations of
@@ -454,6 +456,7 @@ impl<'a> Ctx<'a> {
             third: Cell::new(r.third_party),
             ip: None,
             cname: false,
+            variant: filter_engine::variant::effective(r.variant),
             ip_any: false,
             shared: r.budget,
             own,
@@ -1171,6 +1174,10 @@ impl ExtIndex {
             }
             cand!(1);
             let r = &self.rules[i as usize];
+            // A rule written for some browsers only.
+            if r.variants != 0 && r.variants & ctx.variant == 0 {
+                return;
+            }
             if let Some(n) = &r.net {
                 if n.pat_last {
                     cand!(3);

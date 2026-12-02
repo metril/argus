@@ -12,6 +12,7 @@ pub mod certs;
 pub mod devices;
 pub mod dns;
 pub mod downloads;
+pub mod dynamic;
 pub mod ext;
 pub mod health;
 pub mod lines;

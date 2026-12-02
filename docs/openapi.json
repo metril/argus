@@ -1818,6 +1818,13 @@
           },
           "profile_id": {
             "type": "string"
+          },
+          "tags": {
+            "description": "Client tags (see [`DeviceDto::tags`]).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -2045,6 +2052,13 @@
           },
           "profile_id": {
             "type": "string"
+          },
+          "tags": {
+            "description": "Client tags (`device_phone`, `os_android`, `user_child`, ...): what DNS rules with\n`$ctag=` match this device by.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "token_hint": {
             "description": "Last 4 characters of the current token, to tell tokens apart.",
@@ -2574,6 +2588,44 @@
         "required": [
           "name",
           "reason"
+        ],
+        "type": "object"
+      },
+      "DynAction": {
+        "description": "What a dynamic filtering or URL rule does (uBlock Origin's `block`, `allow`, `noop`).",
+        "enum": [
+          "block",
+          "allow",
+          "noop"
+        ],
+        "type": "string"
+      },
+      "DynLayer": {
+        "description": "Which layer of the dynamic rules a request reads or writes.",
+        "enum": [
+          "session",
+          "permanent"
+        ],
+        "type": "string"
+      },
+      "DynamicRules": {
+        "description": "The two layers of a profile's dynamic filtering and URL rules, as uBO text (`src des type\naction`, `src url type action`).",
+        "properties": {
+          "dirty": {
+            "description": "The session differs from the permanent rules: there is something to commit or revert.",
+            "type": "boolean"
+          },
+          "permanent": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "permanent",
+          "session",
+          "dirty"
         ],
         "type": "object"
       },
@@ -3292,6 +3344,30 @@
         ],
         "type": "object"
       },
+      "ExtMatrix": {
+        "description": "The matrix of one site: the rows of the types and of the hosts the page has seen, with the\nglobal and local columns.",
+        "properties": {
+          "dirty": {
+            "description": "The session has edits that are not committed.",
+            "type": "boolean"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/MatrixRow"
+            },
+            "type": "array"
+          },
+          "site": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "site",
+          "dirty",
+          "rows"
+        ],
+        "type": "object"
+      },
       "ExtMenuCommand": {
         "description": "One userscript menu command of a document.",
         "properties": {
@@ -3685,6 +3761,10 @@
           "html_filter_skips": {
             "$ref": "#/components/schemas/HtmlFilterSkips",
             "description": "Documents served without the HTML filters (`##^` with operators, `$$`) that needed the\nparsed page, since start. The log names the most frequent host of each interval."
+          },
+          "rewrite_skips": {
+            "$ref": "#/components/schemas/RewriteSkips",
+            "description": "Responses whose body rules did not run for lack of room, since start."
           },
           "trust_anchor_retries": {
             "description": "Handshakes that failed certificate verification with the `trust_anchors` extension and\nwere retried once without it.",
@@ -4121,12 +4201,12 @@
         "description": "What an import did.",
         "properties": {
           "applied": {
-            "description": "Switch lines stored.",
+            "description": "Switch, dynamic filtering and URL rule lines stored.",
             "minimum": 0,
             "type": "integer"
           },
           "skipped": {
-            "description": "Lines not stored: dynamic filtering and URL rules, unsupported switches, bad hosts (at\nmost 100 listed).",
+            "description": "Lines not stored: unsupported switches, bad hosts, lines that are no rule (at\nmost 100 listed).",
             "items": {
               "$ref": "#/components/schemas/SkippedRule"
             },
@@ -4269,6 +4349,13 @@
           "status": {
             "description": "`comment` (blank, header, comment, directive), `inactive` (in a false `!#if` branch),\n`network`, `cosmetic`, `extended`, `duplicate`, `covered`, `disabled` (a domain rule a\n`$badfilter` rule switches off), `unsupported` or `invalid`.",
             "type": "string"
+          },
+          "variant": {
+            "description": "The browsers the rule is for when it sits in an `!#if env_firefox`-style branch, as\ntext (`firefox, safari-mobile`); absent for a rule every browser gets.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4794,6 +4881,69 @@
           "user",
           "expires_in",
           "message"
+        ],
+        "type": "object"
+      },
+      "MatrixCell": {
+        "description": "One cell of the extension's matrix: the rule set at exactly this cell and the one in force.",
+        "properties": {
+          "effective": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DynAction",
+                "description": "What the walk of this column's source finds for the row (an inherited rule included)."
+              }
+            ]
+          },
+          "from": {
+            "description": "The source scope (`*` or a host) of the rule that gives `effective`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "own": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DynAction",
+                "description": "The action set at exactly this cell; absent when the cell has no rule of its own."
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "MatrixRow": {
+        "description": "One row of the matrix: a destination host (type `*`), or a type row (destination `*`).",
+        "properties": {
+          "global": {
+            "$ref": "#/components/schemas/MatrixCell",
+            "description": "Column of the rules for every site (source `*`)."
+          },
+          "host": {
+            "description": "The destination: a host, or `*` for the type rows.",
+            "type": "string"
+          },
+          "local": {
+            "$ref": "#/components/schemas/MatrixCell",
+            "description": "Column of the rules for this site."
+          },
+          "type": {
+            "description": "`*` for a host row; `3p`, `image`, `3p-script`, `3p-frame`, `inline-script` or\n`1p-script` for a type row, and `*` with host `*` for the \"all\" row.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "type",
+          "global",
+          "local"
         ],
         "type": "object"
       },
@@ -6301,6 +6451,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "rewrite_max_body_mib": {
+            "description": "Largest response body, in MiB, that body rules and content-dependent HTML removals\nbuffer; a larger one goes through untouched.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rewrite_memory_mib": {
+            "description": "Memory, in MiB, all responses being rewritten may hold at once; when it is spent a\nresponse goes through untouched.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "stealth": {
             "$ref": "#/components/schemas/StealthDto",
             "description": "Stealth Mode."
@@ -6406,6 +6568,53 @@
         "required": [
           "connections",
           "requests"
+        ],
+        "type": "object"
+      },
+      "PutDynamicRules": {
+        "description": "Replace one layer of the dynamic rules with text (at most 256 KiB, 50000 rules). Replacing\nthe permanent layer makes the session the same; replacing the session leaves the permanent\nrules alone.",
+        "properties": {
+          "layer": {
+            "$ref": "#/components/schemas/DynLayer"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "PutDynamicRulesResult": {
+        "description": "What a dynamic rules replacement did.",
+        "properties": {
+          "applied": {
+            "description": "Rules stored.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "$ref": "#/components/schemas/DynamicRules"
+          },
+          "skipped": {
+            "description": "Lines that are not dynamic rules (at most 100 listed).",
+            "items": {
+              "$ref": "#/components/schemas/SkippedRule"
+            },
+            "type": "array"
+          },
+          "skipped_count": {
+            "description": "Exact number of lines not stored.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "applied",
+          "skipped",
+          "skipped_count",
+          "rules"
         ],
         "type": "object"
       },
@@ -6721,6 +6930,28 @@
         ],
         "type": "object"
       },
+      "RewriteSkips": {
+        "description": "Why responses were left unrewritten although a body rule wanted them.",
+        "properties": {
+          "over_budget": {
+            "description": "The rewrite memory budget (`rewrite_memory_mib`) was spent.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "over_cap": {
+            "description": "The body was larger than the body cap (`rewrite_max_body_mib`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "over_cap",
+          "over_budget"
+        ],
+        "type": "object"
+      },
       "RootsStatusDto": {
         "description": "State of the trusted root set used to verify upstream servers.",
         "properties": {
@@ -6916,6 +7147,51 @@
         },
         "required": [
           "enabled"
+        ],
+        "type": "object"
+      },
+      "SetMatrixCell": {
+        "description": "Set or clear one matrix cell in the session layer (live at once, not yet stored).",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DynAction",
+                "description": "The new action; absent clears the cell."
+              }
+            ]
+          },
+          "dst": {
+            "description": "The row's destination: a host or `*`.",
+            "type": "string"
+          },
+          "hosts": {
+            "description": "Hosts of the rows to return (see `GET /ext/matrix`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "site": {
+            "type": "string"
+          },
+          "src": {
+            "description": "The column: `*` (every site) or the site itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The row's type; a host row takes `*`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "site",
+          "src",
+          "dst",
+          "type"
         ],
         "type": "object"
       },
@@ -7324,6 +7600,10 @@
           "block_etag": {
             "type": "boolean"
           },
+          "block_fingerprinting": {
+            "description": "Add tiny stable per-site noise to canvas and WebGL pixel reads.",
+            "type": "boolean"
+          },
           "block_flash": {
             "type": "boolean"
           },
@@ -7367,6 +7647,10 @@
           },
           "mask_ip_address": {
             "type": "string"
+          },
+          "protect_dpi": {
+            "description": "Split the first bytes of upstream connections inside the host name (anti-DPI).",
+            "type": "boolean"
           },
           "referer_custom": {
             "type": "string"
@@ -7422,6 +7706,12 @@
         "description": "Partial update of [`StealthDto`]; omitted fields keep their value. Applied live.",
         "properties": {
           "block_etag": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "block_fingerprinting": {
             "type": [
               "boolean",
               "null"
@@ -7510,6 +7800,12 @@
           "mask_ip_address": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "protect_dpi": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -8521,6 +8817,16 @@
               "string",
               "null"
             ]
+          },
+          "tags": {
+            "description": "Replace the device's client tags.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -8856,6 +9162,24 @@
           },
           "request_timeout_secs": {
             "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rewrite_max_body_mib": {
+            "description": "Largest body, in MiB (1 to 64), that body rules buffer; applied live.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rewrite_memory_mib": {
+            "description": "Memory, in MiB (32 to 4096), all responses being rewritten may hold at once; applied\nlive.",
+            "format": "int32",
             "minimum": 0,
             "type": [
               "integer",
@@ -15433,6 +15757,450 @@
         ]
       }
     },
+    "/api/v1/ext/matrix": {
+      "get": {
+        "operationId": "get_matrix",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page's site (its host name, lowercase punycode): the local column.",
+            "in": "query",
+            "name": "site",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated destination hosts the page has seen: the host rows.",
+            "in": "query",
+            "name": "hosts",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtMatrix"
+                }
+              }
+            },
+            "description": "The matrix"
+          },
+          "400": {
+            "description": "Not a host name"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:ext"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:read"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:ext"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:read"
+            ]
+          }
+        ],
+        "summary": "The page's matrix: the rows of every type and of the hosts the page has seen, each with the\nrule set at the cell and the rule in force, for the global column (every site) and the local\none (this site). Reads the session layer.",
+        "tags": [
+          "ext"
+        ]
+      },
+      "put": {
+        "operationId": "put_matrix",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetMatrixCell"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtMatrix"
+                }
+              }
+            },
+            "description": "The matrix after the change"
+          },
+          "400": {
+            "description": "Not a valid cell"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:ext"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:ext"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Set or clear one cell of the matrix in the session layer: live at once, not yet permanent\n(commit it with `POST /ext/matrix/commit`). The column is `*` or the page's site.",
+        "tags": [
+          "ext"
+        ]
+      }
+    },
+    "/api/v1/ext/matrix/commit": {
+      "post": {
+        "operationId": "commit_matrix",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page's site (its host name, lowercase punycode): the local column.",
+            "in": "query",
+            "name": "site",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated destination hosts the page has seen: the host rows.",
+            "in": "query",
+            "name": "hosts",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtMatrix"
+                }
+              }
+            },
+            "description": "The matrix after the commit"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:ext"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:ext"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Make the session rules permanent (the padlock).",
+        "tags": [
+          "ext"
+        ]
+      }
+    },
+    "/api/v1/ext/matrix/revert": {
+      "post": {
+        "operationId": "revert_matrix",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page's site (its host name, lowercase punycode): the local column.",
+            "in": "query",
+            "name": "site",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated destination hosts the page has seen: the host rows.",
+            "in": "query",
+            "name": "hosts",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtMatrix"
+                }
+              }
+            },
+            "description": "The matrix after the revert"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:ext"
+            ]
+          },
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:ext"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Throw the session edits away.",
+        "tags": [
+          "ext"
+        ]
+      }
+    },
     "/api/v1/ext/menu": {
       "get": {
         "operationId": "menu",
@@ -17664,6 +18432,353 @@
         ]
       }
     },
+    "/api/v1/my-rules/dynamic": {
+      "get": {
+        "operationId": "get_dynamic",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DynamicRules"
+                }
+              }
+            },
+            "description": "The permanent and session rules"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:read"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:read"
+            ]
+          }
+        ],
+        "summary": "Both layers of the profile's dynamic filtering and URL rules, as uBO text.",
+        "tags": [
+          "rules"
+        ]
+      },
+      "put": {
+        "operationId": "put_dynamic",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutDynamicRules"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PutDynamicRulesResult"
+                }
+              }
+            },
+            "description": "What was stored and the layers after the change"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "413": {
+            "description": "The text is too large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Replace the permanent or the session layer with uBO text (`src des type action` and `src url\ntype action`; at most 256 KiB and 50000 rules). Lines that are not dynamic rules are reported\nas skipped and not stored. Replacing the permanent layer also resets the session to it.",
+        "tags": [
+          "rules"
+        ]
+      }
+    },
+    "/api/v1/my-rules/dynamic/commit": {
+      "post": {
+        "operationId": "commit_dynamic",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DynamicRules"
+                }
+              }
+            },
+            "description": "The layers after the commit"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Make the session rules permanent (what the extension's padlock does).",
+        "tags": [
+          "rules"
+        ]
+      }
+    },
+    "/api/v1/my-rules/dynamic/revert": {
+      "post": {
+        "operationId": "revert_dynamic",
+        "parameters": [
+          {
+            "description": "Profile id (decimal). Omitted: the default profile, `0`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DynamicRules"
+                }
+              }
+            },
+            "description": "The layers after the revert"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing scope, or CSRF check failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": [
+              "rules:write"
+            ]
+          },
+          {
+            "cookie_auth": [
+              "rules:write"
+            ]
+          }
+        ],
+        "summary": "Throw the session edits away: the permanent rules apply again.",
+        "tags": [
+          "rules"
+        ]
+      }
+    },
     "/api/v1/my-rules/settings": {
       "get": {
         "operationId": "get_my_rules_settings",
@@ -18354,7 +19469,7 @@
             ]
           }
         ],
-        "summary": "The profile's switches as uBlock Origin \"My rules\" text (`name: host true|false`, sorted).",
+        "summary": "The profile's My rules as uBlock Origin text: the switches (`name: host true|false`), then the\npermanent dynamic filtering rules (`src des type action`) and URL rules (`src url type action`).",
         "tags": [
           "rules"
         ]
@@ -18449,7 +19564,7 @@
             ]
           }
         ],
-        "summary": "Import uBlock Origin \"My rules\" text (at most 256 KiB, 4096 sites): merge it into the\nswitches or replace them. Dynamic filtering lines, URL rules and unsupported switches are\nreported as skipped and not stored; `behind-the-scene` lines are kept and never apply.",
+        "summary": "Import uBlock Origin \"My rules\" text (at most 256 KiB, 4096 sites): merge it into the\nswitches and dynamic rules or replace them (the permanent and the session layer both).\nUnsupported switches and lines that are no rule are reported as skipped and not stored;\n`behind-the-scene` switch lines are kept and never apply.",
         "tags": [
           "rules"
         ]

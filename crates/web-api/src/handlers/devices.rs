@@ -36,6 +36,7 @@ pub fn device_dto(state: &AppState, d: &DeviceRecord) -> DeviceDto {
         ips: d.ips.iter().map(|n| n.to_string()).collect(),
         has_token: d.token_digest.is_some(),
         token_hint: d.token_hint.clone(),
+        tags: d.tags.clone(),
         last_seen: state
             .profile_runtime
             .as_ref()
@@ -240,6 +241,7 @@ pub async fn create_device(
                 ips,
                 token_digest: None,
                 token_hint: None,
+                tags: req.tags,
                 created_at: Utc::now(),
             },
             allowed.as_deref(),
@@ -308,6 +310,9 @@ pub async fn update_device(
             }
             if let Some(ips) = new_ips {
                 rec.ips = ips;
+            }
+            if let Some(tags) = req.tags {
+                rec.tags = tags;
             }
             Ok(())
         })?)

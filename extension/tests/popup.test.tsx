@@ -21,6 +21,7 @@ let deferred: Record<string, (r: Response) => void>;
 let hold: Set<string>;
 let scopeless: boolean;
 let extRules: string[];
+let mx: { cells: Record<string, string>; saved: Record<string, string>; asked: string[] };
 
 beforeEach(() => {
   (globalThis as any).browser = fakeBrowser;
@@ -31,7 +32,7 @@ beforeEach(() => {
   page = { id: 1, url: 'https://www.a.example/' };
   tabStats = { 1: stat(3, 5, { 'ads.a.example': { blocked: 3, allowed: 0 }, 'www.a.example': { blocked: 0, allowed: 5 } }) };
   exceptions = new Set();
-  extRules = []; calls = []; deferred = {}; hold = new Set(); scopeless = false;
+  extRules = []; mx = { cells: {}, saved: {}, asked: [] }; calls = []; deferred = {}; hold = new Set(); scopeless = false;
   settings.value = { argusUrl: 'https://argus.lan', token: 'tok' };
   const b: any = fakeBrowser;
   b.tabs.query = async () => [{ id: page.id, url: page.url }];
@@ -63,6 +64,22 @@ beforeEach(() => {
       if (b.op === 'add' && !had) extRules.push(b.rule);
       if (b.op === 'remove') extRules = extRules.filter((r) => r !== b.rule);
       return Promise.resolve(json(200, { rule_count: extRules.length, changed: true }));
+    }
+    if (path.startsWith('/ext/matrix')) {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      const site = body?.site ?? u.searchParams.get('site') ?? '';
+      const hosts: string[] = body?.hosts ?? (u.searchParams.get('hosts') ?? '').split(',').filter(Boolean);
+      mx.asked.push(`${method} ${path} ${hosts.join(',')}`);
+      if (method === 'PUT') {
+        const k = `${body.src} ${body.dst} ${body.type}`;
+        if (body.action) mx.cells[k] = body.action; else delete mx.cells[k];
+      }
+      if (path.endsWith('/commit')) mx.saved = { ...mx.cells };
+      if (path.endsWith('/revert')) mx.cells = { ...mx.saved };
+      const cell = (src: string, dst: string, type: string) => ({ ...(mx.cells[`${src} ${dst} ${type}`] ? { own: mx.cells[`${src} ${dst} ${type}`], effective: mx.cells[`${src} ${dst} ${type}`] } : {}) });
+      const row = (host: string, type: string) => ({ host, type, global: cell('*', host, type), local: cell(site, host, type) });
+      const rows = [...['*', '3p', 'image', '3p-script', '3p-frame', 'inline-script', '1p-script'].map((t) => row('*', t)), ...hosts.map((h) => row(h, '*'))];
+      return Promise.resolve(json(200, { site, dirty: JSON.stringify(mx.cells) !== JSON.stringify(mx.saved), rows }));
     }
     const m = path.match(/^\/rules\/site-exceptions\/(.+)$/);
     if (m) {
@@ -201,30 +218,43 @@ describe('following the active tab', () => {
   });
 });
 
-describe('per-domain grid and site rules', () => {
+describe('dynamic rules matrix and site rules', () => {
   beforeEach(() => { tabStats[1] = stat(4, 2, { 'ads.t.example': { blocked: 4, allowed: 0 }, 'cdn.u.example': { blocked: 0, allowed: 2 }, 'www.a.example': { blocked: 0, allowed: 0 } }); });
-  const state = (h: string) => root.querySelector(`[data-host="${h}"] [aria-pressed="true"]`)?.getAttribute('data-state');
-  const btn = (h: string, st: string) => root.querySelector<HTMLButtonElement>(`[data-host="${h}"] [data-state="${st}"]`)!;
+  const mountMatrix = async () => { await mount(); await tick(); await tick(); };
+  const cellOf = (row: string, col: string) => root.querySelector<HTMLButtonElement>(`[data-host="${row}"] [data-col="${col}"], [data-row="${row}"] [data-col="${col}"]`)!;
 
-  it('shows the state of existing rules, only for third-party hosts', async () => {
-    extRules = ['||ads.t.example^$domain=a.example', '@@||cdn.u.example^$domain=a.example'];
-    await mount();
-    expect(state('ads.t.example')).toBe('block');
-    expect(state('cdn.u.example')).toBe('allow');
-    expect(root.querySelector('[data-host="www.a.example"] [data-testid="grid"]')).toBeNull();
+  it('lists the types and the third-party hosts, with both columns', async () => {
+    mx.cells = { 'a.example ads.t.example *': 'block', '* * 3p-script': 'allow' };
+    await mountMatrix();
+    expect(root.querySelector('[data-testid="matrix"]')).not.toBeNull();
+    expect(cellOf('ads.t.example', 'local').dataset.action).toBe('block');
+    expect(cellOf('ads.t.example', 'global').dataset.action).toBe('none');
+    expect(cellOf('3p-script', 'global').dataset.action).toBe('allow');
+    // only third parties are rows
+    expect(root.querySelector('[data-testid="matrix"] [data-host="www.a.example"]')).toBeNull();
+    expect(mx.asked.at(-1)).toContain('ads.t.example,cdn.u.example');
   });
 
-  it('writes block, allow and removes on default', async () => {
-    await mount();
-    expect(state('ads.t.example')).toBe('default');
-    await act(async () => { btn('ads.t.example', 'block').click(); }); await tick();
-    expect(extRules).toEqual(['||ads.t.example^$domain=a.example']);
-    expect(state('ads.t.example')).toBe('block');
-    await act(async () => { btn('ads.t.example', 'allow').click(); }); await tick(); await tick();
-    expect(extRules).toEqual(['@@||ads.t.example^$domain=a.example']);
-    await act(async () => { btn('ads.t.example', 'default').click(); }); await tick(); await tick();
-    expect(extRules).toEqual([]);
-    expect(state('ads.t.example')).toBe('default');
+  it('a click cycles block, allow, noop and clears; the padlock commits', async () => {
+    await mountMatrix();
+    const seen: (string | undefined)[] = [];
+    for (let i = 0; i < 4; i++) {
+      await act(async () => { cellOf('cdn.u.example', 'local').click(); }); await tick(); await tick();
+      seen.push(cellOf('cdn.u.example', 'local').dataset.action);
+    }
+    expect(seen).toEqual(['block', 'allow', 'noop', 'none']);
+    await act(async () => { cellOf('3p', 'global').click(); }); await tick();
+    expect(mx.cells).toEqual({ '* * 3p': 'block' });
+    const lock = root.querySelector<HTMLButtonElement>('[data-testid="matrix-lock"]')!;
+    expect(lock.disabled).toBe(false);
+    await act(async () => { lock.click(); }); await tick();
+    expect(mx.saved).toEqual({ '* * 3p': 'block' });
+    expect(root.querySelector<HTMLButtonElement>('[data-testid="matrix-lock"]')!.disabled).toBe(true);
+    // revert drops an edit that was not committed
+    await act(async () => { cellOf('cdn.u.example', 'local').click(); }); await tick();
+    await act(async () => { root.querySelector<HTMLButtonElement>('[data-testid="matrix-revert"]')!.click(); }); await tick();
+    expect(cellOf('cdn.u.example', 'local').dataset.action).toBe('none');
+    expect(cellOf('3p', 'global').dataset.action).toBe('block');
   });
 
   it('lists the site rules, removes one, and resets all', async () => {

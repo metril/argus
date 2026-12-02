@@ -206,6 +206,30 @@ fn safari_version(ua: &str) -> Option<(u32, u32)> {
     ))
 }
 
+/// The browser variant of a request (see [`filter_engine::variant`]): the browser family and
+/// whether it runs on a mobile device (`Sec-CH-UA-Mobile: ?1`, or `Mobile` / `Android` in the
+/// `User-Agent`). 0 when the request names no browser at all.
+pub fn variant_of(headers: &HeaderMap) -> u8 {
+    use filter_engine::variant as v;
+    let text = |n: &str| headers.get(n).and_then(|x| x.to_str().ok());
+    if text("sec-ch-ua").is_none() && text("user-agent").is_none() {
+        return 0;
+    }
+    let family = match BrowserProfile::classify(headers).family {
+        Family::Chrome => v::CHROMIUM,
+        Family::Edge => v::EDGE,
+        Family::Firefox => v::FIREFOX,
+        Family::Safari => v::SAFARI,
+    };
+    let mobile = match text("sec-ch-ua-mobile") {
+        Some(m) => m.trim() == "?1",
+        None => {
+            text("user-agent").is_some_and(|ua| ua.contains("Mobile") || ua.contains("Android"))
+        }
+    };
+    v::of_client(family, mobile)
+}
+
 impl BrowserProfile {
     /// Classify by `Sec-CH-UA` first, then the `User-Agent`; anything unrecognised gets the
     /// default (latest Chrome).
@@ -625,5 +649,48 @@ mod tests {
             "{got:?}"
         );
         assert!(got.contains(&"X-Custom-Thing".to_string()), "{got:?}");
+    }
+
+    #[test]
+    fn variant_of_follows_browser_and_mobile_hint() {
+        use filter_engine::variant::{CHROMIUM, EDGE, FIREFOX, MOBILE_SHIFT, SAFARI};
+        let v = |h: &[(&str, &str)]| variant_of(&headers(h));
+        assert_eq!(v(&[("user-agent", CHROME_UA)]), CHROMIUM);
+        // Unknown client: no variant (the filters take it for Chromium on desktop).
+        assert_eq!(v(&[]), 0);
+        assert_eq!(
+            v(&[(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+            )]),
+            FIREFOX
+        );
+        assert_eq!(
+            v(&[
+                ("user-agent", CHROME_UA),
+                (
+                    "sec-ch-ua",
+                    "\"Microsoft Edge\";v=\"146\", \"Chromium\";v=\"146\""
+                ),
+            ]),
+            EDGE
+        );
+        // The mobile hint wins over the user agent; without it `Mobile` / `Android` decide.
+        assert_eq!(
+            v(&[("user-agent", CHROME_UA), ("sec-ch-ua-mobile", "?1")]),
+            CHROMIUM << MOBILE_SHIFT
+        );
+        assert_eq!(
+            v(&[("user-agent", "Mozilla/5.0 (Linux; Android 14; Pixel) AppleWebKit/537.36 Chrome/146.0.0.0 Mobile Safari/537.36")]),
+            CHROMIUM << MOBILE_SHIFT
+        );
+        assert_eq!(
+            v(&[("user-agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1")]),
+            SAFARI << MOBILE_SHIFT
+        );
+        assert_eq!(
+            v(&[("user-agent", CHROME_UA), ("sec-ch-ua-mobile", "?0")]),
+            CHROMIUM
+        );
     }
 }

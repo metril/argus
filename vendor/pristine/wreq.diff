@@ -142,7 +142,7 @@
 --- a/src/client/layer/client.rs
 +++ b/src/client/layer/client.rs
 @@ -1,3 +1,4 @@
-+// Modified by Argus: `ConnectGate` check before sending (connect gate); `HttpClient::group_evictor` (patch 4); one internal re-send of unstarted requests, flagged (patch 5), on a fresh connection (patch 6).
++// Modified by Argus: request address override (`connect_addrs`); `ConnectGate` check before sending (connect gate); `HttpClient::group_evictor` (patch 4); one internal re-send of unstarted requests, flagged (patch 5), on a fresh connection (patch 6).
  //! Much of this codebase is adapted and refined from [hyper](https://github.com/hyperium/hyper-util),
  
  mod lazy;
@@ -197,7 +197,32 @@
  impl HttpClient<(), ()> {
      /// Create a builder to configure a new [`HttpClient`].
      #[inline]
-@@ -206,20 +222,26 @@
+@@ -184,6 +200,7 @@
+                 http1_options,
+                 http2_options,
+                 socket_bind_options,
++                connect_addrs,
+             } = RequestConfig::<RequestOptions>::remove(req.extensions_mut()).unwrap_or_default();
+ 
+             if let Some(opts) = http1_options {
+@@ -193,7 +210,15 @@
+                 this.h2_builder = this.h2_builder.options(opts);
+             }
+ 
+-            ConnectionDescriptor::new(uri, group, proxy, version, tls_options, socket_bind_options)
++            ConnectionDescriptor::new(
++                uri,
++                group,
++                proxy,
++                version,
++                tls_options,
++                socket_bind_options,
++                connect_addrs,
++            )
+         };
+ 
+         Box::pin(this.send_request(req, descriptor).map_err(Into::into))
+@@ -206,20 +231,26 @@
      ) -> Result<Response<Incoming>, Error> {
          let uri = req.uri().clone();
  
@@ -227,7 +252,7 @@
  
                      trace!(
                          "unstarted request canceled, trying again (reason={:?})",
-@@ -245,6 +267,21 @@
+@@ -245,6 +276,21 @@
              // it returns an error, there's not much else to retry
              .map_err(TrySendError::Nope)?;
  
@@ -249,7 +274,7 @@
          let uri = req.uri().clone();
  
          if pooled.is_http1() {
-@@ -1006,6 +1043,7 @@
+@@ -1006,6 +1052,7 @@
              kind,
              source: Some(error),
              connect_info: None,
@@ -257,7 +282,7 @@
          }
      }
  
-@@ -1022,6 +1060,17 @@
+@@ -1022,6 +1069,17 @@
      }
  
      #[inline]
@@ -397,14 +422,31 @@
 +        }
 +    }
  }
+--- a/src/client/layer/config.rs
++++ b/src/client/layer/config.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: `RequestOptions::connect_addrs` (request address override).
+ use std::{
+     sync::Arc,
+     task::{Context, Poll},
+@@ -29,6 +30,9 @@
+     pub http1_options: Option<Http1Options>,
+     pub http2_options: Option<Http2Options>,
+     pub socket_bind_options: Option<SocketBindOptions>,
++    /// Addresses the connection is made to instead of resolving the host (request address
++    /// override); a pool key part.
++    pub connect_addrs: Option<Arc<[std::net::SocketAddr]>>,
+ }
+ 
+ /// Configuration for the [`ConfigService`].
 --- a/src/client/request.rs
 +++ b/src/client/request.rs
 @@ -1,3 +1,4 @@
-+// Modified by Argus: `RequestBuilder::connect_gate` (connect gate).
++// Modified by Argus: `RequestBuilder::connect_gate` (connect gate); `RequestBuilder::connect_addrs` (request address override).
  use std::{
      convert::TryFrom,
      fmt,
-@@ -792,6 +793,15 @@
+@@ -792,6 +793,35 @@
          }
          self
      }
@@ -414,6 +456,26 @@
 +    pub fn connect_gate(mut self, gate: crate::ConnectGate) -> RequestBuilder {
 +        if let Ok(ref mut req) = self.request {
 +            req.extensions_mut().insert(gate);
++        }
++        self
++    }
++
++    /// Connect to `addrs` instead of resolving the request's host (request address override).
++    ///
++    /// The addresses are tried like a resolver's answer (a port of 0 takes the URI's port); the
++    /// client's DNS resolver is not asked. The URI keeps the host name, so SNI, certificate
++    /// verification and the `Host` header are unchanged. The addresses are part of the pool key:
++    /// a connection made for them is never reused by a request that names others (or none), and
++    /// the TLS session cache is not split by them. With an HTTP CONNECT or SOCKS proxy the
++    /// addresses are the ones the proxy is asked to reach (resolved locally); with a proxy that
++    /// resolves the name itself they do not apply. An empty list is no override.
++    pub fn connect_addrs(mut self, addrs: Vec<std::net::SocketAddr>) -> RequestBuilder {
++        if let Ok(ref mut req) = self.request {
++            if !addrs.is_empty() {
++                req.config_mut::<RequestOptions>()
++                    .get_or_insert_default()
++                    .connect_addrs = Some(addrs.into());
++            }
 +        }
 +        self
 +    }
@@ -472,7 +534,7 @@
 --- a/src/conn/connector.rs
 +++ b/src/conn/connector.rs
 @@ -1,12 +1,15 @@
-+// Modified by Argus: connections through a CONNECT tunnel or SOCKS are flagged as tunnelled (connect gate); tunnel via HTTP CONNECT to a locally resolved IP when `Proxy::resolve_locally` is set (patch 2).
++// Modified by Argus: DPI split (nodelay, wrapped stream); request address override (`connect_addrs`); connections through a CONNECT tunnel or SOCKS are flagged as tunnelled (connect gate); tunnel via HTTP CONNECT to a locally resolved IP when `Proxy::resolve_locally` is set (patch 2).
  use std::{
      borrow::Cow,
      future::Future,
@@ -528,7 +590,29 @@
              resolver: resolver.clone(),
              http: HttpConnector::new(resolver, TcpConnector::new()),
              builder: TlsConnector::builder(),
-@@ -293,11 +292,13 @@
+@@ -243,12 +242,19 @@
+         https: bool,
+         descriptor: &ConnectionDescriptor,
+     ) -> Result<HttpsConnector<HttpConnector>, BoxError> {
+-        let mut http = self.http.clone();
++        // Request address override: the host is not resolved, the request's addresses are used.
++        let mut http = match descriptor.connect_addrs() {
++            Some(addrs) => self.http.with_resolver(DynResolver::new(Arc::new(
++                crate::dns::FixedAddrs(addrs.clone()),
++            ))),
++            None => self.http.clone(),
++        };
+ 
+         // Disable Nagle's algorithm for TLS handshake
+         //
+         // https://www.openssl.org/docs/man1.1.1/man3/SSL_connect.html#NOTES
+-        if https && !self.config.nodelay {
++        // Modified by Argus (DPI split): the two halves of the first write must leave at once.
++        if (https || descriptor.dpi_split()) && !self.config.nodelay {
+             http.set_nodelay(true);
+         }
+ 
+@@ -293,11 +299,13 @@
                  stream: self.config.verbose.wrap(stream),
                  tls_info: false,
                  proxy: None,
@@ -542,7 +626,7 @@
              },
          };
  
-@@ -320,6 +321,7 @@
+@@ -320,6 +328,7 @@
              stream: conn,
              tls_info: self.config.tls_info,
              proxy: proxy.into(),
@@ -550,7 +634,55 @@
          })
      }
  
-@@ -410,7 +412,9 @@
+@@ -329,6 +338,7 @@
+         proxy: P,
+     ) -> Result<Conn, BoxError> {
+         let is_https = descriptor.uri().is_https();
++        let split = descriptor.dpi_split();
+         let proxy = proxy.into();
+ 
+         trace!("connect with maybe proxy: {:?}", proxy);
+@@ -344,8 +354,8 @@
+ 
+         // Re-enable Nagle's algorithm if it was disabled earlier
+         if_tokio_rt!(block:{
+-            if is_https && !self.config.nodelay {
+-                io.as_ref().set_nodelay(false)?;
++            if (is_https || split) && !self.config.nodelay {
++                io.as_ref().get_ref().set_nodelay(false)?;
+             }
+         });
+ 
+@@ -354,10 +364,18 @@
+ 
+     async fn connect_via_proxy(
+         self,
+-        mut descriptor: ConnectionDescriptor,
++        descriptor: ConnectionDescriptor,
+         proxy: Intercepted,
+     ) -> Result<Conn, BoxError> {
++        // A connection through a proxy is never split (the first bytes are not the origin's).
++        let mut descriptor = descriptor.without_dpi_split();
+         let uri = descriptor.uri().clone();
++        // The address override is for the origin, never for the proxy's own address: the proxy
++        // is dialled as configured, the origin's address comes from the override.
++        let target_resolver = match descriptor.take_connect_addrs() {
++            Some(addrs) => DynResolver::new(Arc::new(crate::dns::FixedAddrs(addrs))),
++            None => self.resolver.clone(),
++        };
+ 
+         match proxy {
+             Intercepted::Proxy(proxy) => {
+@@ -383,7 +401,7 @@
+                             let mut socks = SocksConnector::new(
+                                 proxy_uri,
+                                 self.http.clone(),
+-                                self.resolver.clone(),
++                                target_resolver.clone(),
+                             );
+                             socks.set_auth(proxy.raw_auth());
+                             socks.set_version(version);
+@@ -410,7 +428,9 @@
                      }
                  }
  
@@ -561,14 +693,14 @@
                      trace!("tunneling over HTTP(s) proxy: {:?}", proxy_uri);
  
                      // Build an HTTPS connector.
-@@ -431,11 +435,19 @@
+@@ -431,11 +451,19 @@
                              tunnel = tunnel.with_headers(headers.clone());
                          }
  
 +                        // With `resolve_locally`, CONNECT to the vetted `ip:port`; the descriptor
 +                        // keeps the hostname for SNI, verification and the Host header.
 +                        let target = if resolve_locally {
-+                            resolve_connect_target(&self.resolver, &uri).await?
++                            resolve_connect_target(&target_resolver, &uri).await?
 +                        } else {
 +                            uri
 +                        };
@@ -583,7 +715,7 @@
                      let io = connector
                          .call(EstablishedConn::new(tunneled, descriptor))
                          .await?;
-@@ -531,6 +543,36 @@
+@@ -531,6 +559,36 @@
      }
  }
  
@@ -622,12 +754,15 @@
      type Error = BoxError;
 --- a/src/conn/descriptor.rs
 +++ b/src/conn/descriptor.rs
-@@ -1,3 +1,4 @@
-+// Modified by Argus: `ConnectionDescriptor::session_id` (per-device TLS session cache, patch 3) and `ConnectionId::in_request_group` (pool eviction, patch 4) and `ConnectionDescriptor::fresh` (patch 6) and `resend_descriptor`.
+@@ -1,5 +1,7 @@
++// Modified by Argus: `ConnectionDescriptor::session_id` (per-device TLS session cache, patch 3) and `ConnectionId::in_request_group` (pool eviction, patch 4) and `ConnectionDescriptor::fresh` (patch 6) and `resend_descriptor` and `ConnectionDescriptor::dpi_split` (DPI split) and `ConnectionDescriptor::connect_addrs` (request address override).
  use std::{
      hash::{BuildHasher, Hash, Hasher},
++    net::SocketAddr,
      num::NonZeroU64,
-@@ -20,6 +21,13 @@
+     sync::{
+         Arc, LazyLock,
+@@ -20,6 +22,13 @@
  #[derive(Debug, Clone)]
  pub(crate) struct ConnectionId(Arc<(Group, AtomicU64)>);
  
@@ -641,26 +776,34 @@
  /// A blueprint for creating a new client connection, containing all necessary parameters.
  ///
  /// This descriptor bundles the target `Uri`, HTTP version, `TlsOptions`, proxy settings,
-@@ -33,6 +41,7 @@
+@@ -33,6 +42,10 @@
      tls_options: Option<TlsOptions>,
      socket_bind: Option<SocketBindOptions>,
      connection_id: ConnectionId,
 +    session_id: ConnectionId,
++    dpi_split: bool,
++    /// Where to connect instead of resolving the host (request address override).
++    connect_addrs: Option<Arc<[SocketAddr]>>,
  }
  
  // ===== impl ConnectionId =====
-@@ -81,13 +90,17 @@
+@@ -80,14 +93,21 @@
+         version: Option<Version>,
          tls_options: Option<TlsOptions>,
          socket_bind: Option<SocketBindOptions>,
++        connect_addrs: Option<Arc<[SocketAddr]>>,
      ) -> ConnectionDescriptor {
 -        let connection_id = {
++        let dpi_split = group.dpi_split_on();
 +        let (connection_id, session_id) = {
              group
                  .uri(uri.clone())
                  .version(version)
                  .proxy(proxy.clone())
-                 .socket_bind(socket_bind.clone());
+-                .socket_bind(socket_bind.clone());
 -            ConnectionId(Arc::new((group, AtomicU64::new(u64::MIN))))
++                .socket_bind(socket_bind.clone())
++                .connect_addrs(connect_addrs.clone());
 +            let session = group.session_scope();
 +            (
 +                ConnectionId(Arc::new((group, AtomicU64::new(u64::MIN)))),
@@ -669,12 +812,26 @@
          };
  
          ConnectionDescriptor {
-@@ -97,9 +110,28 @@
+@@ -97,15 +117,61 @@
              tls_options,
              socket_bind,
              connection_id,
 +            session_id,
++            dpi_split,
++            connect_addrs,
 +        }
++    }
++
++    /// Whether the first write of the connection is to be split (see [`Group::dpi_split`]).
++    #[inline]
++    pub(crate) fn dpi_split(&self) -> bool {
++        self.dpi_split
++    }
++
++    /// The same descriptor without the DPI split (a connection to a proxy, not to the origin).
++    pub(crate) fn without_dpi_split(mut self) -> ConnectionDescriptor {
++        self.dpi_split = false;
++        self
 +    }
 +
 +    /// The same descriptor under a unique pool key: its connection is a new one, never an idle
@@ -698,7 +855,26 @@
      /// Returns a [`ConnectionId`] group ID for this descriptor.
      #[inline]
      pub(crate) fn id(&self) -> ConnectionId {
-@@ -141,3 +173,39 @@
+         self.connection_id.clone()
+     }
+ 
++    /// The addresses to connect to instead of resolving the host, if the request names some.
++    #[inline]
++    pub(crate) fn connect_addrs(&self) -> Option<&Arc<[SocketAddr]>> {
++        self.connect_addrs.as_ref()
++    }
++
++    /// Takes the address override out of the descriptor (the pool key keeps it): for a
++    /// connection whose first hop is a proxy, which must not be sent to the override.
++    #[inline]
++    pub(crate) fn take_connect_addrs(&mut self) -> Option<Arc<[SocketAddr]>> {
++        self.connect_addrs.take()
++    }
++
+     /// Returns a reference to the [`Uri`].
+     #[inline]
+     pub(crate) fn uri(&self) -> &Uri {
+@@ -141,3 +207,92 @@
          self.socket_bind.as_ref()
      }
  }
@@ -724,7 +900,60 @@
 +            None,
 +            None,
 +            None,
++            None,
 +        )
++    }
++
++    fn with_addrs(addrs: &[&str]) -> ConnectionDescriptor {
++        ConnectionDescriptor::new(
++            Uri::from_static("https://example.test/"),
++            Group::default(),
++            None,
++            None,
++            None,
++            None,
++            (!addrs.is_empty()).then(|| addrs.iter().map(|a| a.parse().unwrap()).collect()),
++        )
++    }
++
++    #[test]
++    fn wreq_connect_addrs_pool_key() {
++        let (none, a, a2, b) = (
++            with_addrs(&[]),
++            with_addrs(&["192.0.2.1:0"]),
++            with_addrs(&["192.0.2.1:0"]),
++            with_addrs(&["192.0.2.2:0"]),
++        );
++        // The addresses are part of the pool key: only requests naming the same ones share a
++        // connection, and none shares with a request that names none.
++        assert_eq!(a.id(), a2.id());
++        assert_ne!(a.id(), b.id());
++        assert_ne!(a.id(), none.id());
++        // They do not split the TLS session cache: the host is the same.
++        assert_eq!(a.session_id(), b.session_id());
++        assert_eq!(a.session_id(), none.session_id());
++    }
++
++    #[test]
++    fn dpi_group_not_pooled_with_plain() {
++        let make = |g: Group| {
++            ConnectionDescriptor::new(Uri::from_static("https://example.test/"), g, None, None, None, None, None)
++        };
++        let plain = make(Group::new("c1"));
++        let split = make(Group::new("c1").dpi_split(true));
++        assert!(!plain.dpi_split() && split.dpi_split());
++        assert_ne!(plain.id(), split.id(), "must not share the pool key");
++        // As the request group nested in the client's own group, the way a request carries it.
++        let mut outer = Group::default();
++        outer.request(Group::new("c1").dpi_split(true));
++        let mut outer_plain = Group::default();
++        outer_plain.request(Group::new("c1"));
++        assert!(make(outer.clone()).dpi_split());
++        assert_ne!(make(outer).id(), make(outer_plain).id());
++        // Turned off again, it is the plain group.
++        assert_eq!(make(Group::new("c1").dpi_split(true).dpi_split(false)).id(), plain.id());
++        assert!(!split.clone().without_dpi_split().dpi_split());
++        assert!(!split.fresh().dpi_split() == false, "a re-send keeps the split");
 +    }
 +
 +    #[test]
@@ -738,6 +967,32 @@
 +        assert_ne!(resend_descriptor(&original).id(), resend.id());
 +    }
 +}
+--- a/src/conn/http.rs
++++ b/src/conn/http.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: `HttpConnector::with_resolver` (request address override).
+ use std::{
+     future::Future,
+     marker::PhantomData,
+@@ -172,6 +173,18 @@
+         }
+     }
+ 
++    /// The same connector resolving through `resolver` (request address override).
++    pub(crate) fn with_resolver<R2>(&self, resolver: R2) -> HttpConnector<R2, S>
++    where
++        S: Clone,
++    {
++        HttpConnector {
++            options: self.options.clone(),
++            resolver,
++            connector: self.connector.clone(),
++        }
++    }
++
+     fn config_mut(&mut self) -> &mut TcpOptions {
+         // If the are HttpConnector clones, this will clone the inner
+         // config. So mutating the config won't ever affect previous
 --- a/src/conn/proxy/socks.rs
 +++ b/src/conn/proxy/socks.rs
 @@ -1,3 +1,6 @@
@@ -794,6 +1049,57 @@
              match version {
                  Version::V4 => {
                      // For SOCKS4, we connect directly to the target address.
+--- a/src/conn/tls_info.rs
++++ b/src/conn/tls_info.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: `TlsInfoFactory` for the DPI-split stream wrapper (DPI split).
+ use bytes::Bytes;
+ use tokio_btls::SslStream;
+ 
+@@ -45,3 +46,6 @@
+         }
+     }
+ }
++
++// The DPI-split wrapper carries no TLS state of its own.
++impl<T> TlsInfoFactory for crate::dpi::SplitFirstWrite<T> {}
+--- a/src/dns.rs
++++ b/src/dns.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: export `FixedAddrs` (request address override).
+ //! DNS resolution
+ 
+ use std::{
+@@ -16,7 +17,7 @@
+     resolve::{Addrs, IntoResolve, Name, Resolve, Resolving},
+ };
+ pub(crate) use self::{
+-    resolve::{DnsResolverWithOverrides, DynResolver},
++    resolve::{DnsResolverWithOverrides, DynResolver, FixedAddrs},
+     sealed::{DnsResolver, resolve},
+ };
+ 
+--- a/src/dns/resolve.rs
++++ b/src/dns/resolve.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: `FixedAddrs` (request address override).
+ use std::{
+     borrow::Cow,
+     collections::HashMap,
+@@ -150,3 +151,13 @@
+         }
+     }
+ }
++
++/// A resolver that answers every name with the same addresses (request address override).
++pub(crate) struct FixedAddrs(pub(crate) Arc<[SocketAddr]>);
++
++impl Resolve for FixedAddrs {
++    fn resolve(&self, _: Name) -> Resolving {
++        let addrs: Addrs = Box::new(self.0.to_vec().into_iter());
++        Box::pin(std::future::ready(Ok(addrs)))
++    }
++}
 --- a/src/error.rs
 +++ b/src/error.rs
 @@ -1,3 +1,4 @@
@@ -868,10 +1174,19 @@
 --- a/src/group.rs
 +++ b/src/group.rs
 @@ -1,3 +1,4 @@
-+// Modified by Argus: `Group::session` / `Group::session_scope` (per-device TLS session cache, patch 3) and `Group::in_request_group` (pool eviction, patch 4) and `Group::fresh` (fresh connection for a re-send, patch 6).
++// Modified by Argus: `Group::session` / `Group::session_scope` (per-device TLS session cache, patch 3) and `Group::in_request_group` (pool eviction, patch 4) and `Group::fresh` (fresh connection for a re-send, patch 6) and `Group::dpi_split` (DPI split) and `Group::connect_addrs` (request address override).
  //! # Request Grouping Mechanism
  //!
  //! This module provides the [`Group`] structure, which defines the logical boundaries
+@@ -18,7 +19,7 @@
+ //! 3. **Resource Affinity**: Resource management (such as connection pooling) respects these
+ //!    boundaries, ensuring that resources are never leaked across different request groups.
+ 
+-use std::collections::BTreeMap;
++use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+ 
+ use http::{Uri, Version};
+ use name::GroupId;
 @@ -40,6 +41,7 @@
  }
  
@@ -880,18 +1195,43 @@
      Request(Group),
      Emulate(Group),
      Named(GroupId),
-@@ -47,6 +49,7 @@
+@@ -47,6 +49,9 @@
      Version(Version),
      Proxy(Matcher),
      SocketBind(Option<SocketBindOptions>),
 +    Fresh(u64),
++    DpiSplit(bool),
++    Addrs(Arc<[SocketAddr]>),
  }
  
  /// A logical identifier for request grouping.
-@@ -68,6 +71,50 @@
+@@ -68,6 +73,75 @@
          )]))
      }
  
++    /// Asks for the first bytes of each new connection of this group to leave in two TCP segments,
++    /// cut inside the host name ([`crate::dpi`]). It is part of the group, so such connections are
++    /// never pooled with plain ones.
++    #[inline]
++    pub fn dpi_split(mut self, on: bool) -> Self {
++        if on {
++            self.0
++                .insert(GroupKey::DpiSplit, GroupVariant::DpiSplit(true));
++        } else {
++            self.0.remove(&GroupKey::DpiSplit);
++        }
++        self
++    }
++
++    /// Whether this group, or the request group nested in it, asks for the DPI split.
++    pub(crate) fn dpi_split_on(&self) -> bool {
++        matches!(self.0.get(&GroupKey::DpiSplit), Some(GroupVariant::DpiSplit(true)))
++            || matches!(
++                self.0.get(&GroupKey::Request),
++                Some(GroupVariant::Request(inner)) if inner.dpi_split_on()
++            )
++    }
++
 +    /// Tags this group with a TLS session scope. Connections of different request groups that
 +    /// carry the same scope share TLS session resumption (the session cache key drops the
 +    /// request group and keeps the scope); connections never share sessions across scopes.
@@ -906,6 +1246,8 @@
 +    /// with its request group replaced by the request group's session scope when it has one.
 +    pub(crate) fn session_scope(&self) -> Group {
 +        let mut out = self.clone();
++        // The address override does not split the TLS session cache: the host is the same.
++        out.0.remove(&GroupKey::Addrs);
 +        if let Some(GroupVariant::Request(inner)) = self.0.get(&GroupKey::Request) {
 +            if let Some(scope) = inner.0.get(&GroupKey::Session) {
 +                out.0.remove(&GroupKey::Request);
@@ -939,14 +1281,355 @@
      /// Groups the request by a specific target [`Uri`].
      #[inline]
      pub(crate) fn uri(&mut self, uri: Uri) -> &mut Self {
+@@ -86,6 +160,12 @@
+         self.extend(GroupKey::Proxy, proxy.map(GroupVariant::Proxy))
+     }
+ 
++    /// Groups the request by the addresses it connects to instead of resolving its host.
++    #[inline]
++    pub(crate) fn connect_addrs(&mut self, addrs: Option<Arc<[SocketAddr]>>) -> &mut Self {
++        self.extend(GroupKey::Addrs, addrs.map(GroupVariant::Addrs))
++    }
++
+     /// Groups the request by its resolved socket bind options.
+     #[inline]
+     pub(crate) fn socket_bind(&mut self, opts: Option<SocketBindOptions>) -> &mut Self {
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -1,3 +1,4 @@
-+// Modified by Argus: export `ConnectGate` (connect gate).
++// Modified by Argus: export `ConnectGate` (connect gate); `pub mod dpi`, the DPI split (inline here so the reviewed diff carries it).
  #![deny(unused)]
  #![deny(unsafe_code)]
  #![deny(missing_docs)]
-@@ -335,7 +336,7 @@
+@@ -315,6 +316,327 @@
+ 
+ #[cfg(feature = "cookies")]
+ pub mod cookie;
++pub mod dpi {
++//! Splitting the first bytes of a connection in two TCP segments, cut inside the host name, so a
++//! middlebox that looks for the name in the first packet does not see all of it.
++//!
++//! [`SplitFirstWrite`] wraps a stream. Its first write (the TLS ClientHello, or the head of a plain
++//! HTTP request) is cut at [`split_point`]: the first `poll_write` takes the part before the cut
++//! only, the next one the rest, and every later write passes through. With `TCP_NODELAY` on the
++//! socket the two writes leave as two segments.
++
++use std::{
++    io,
++    pin::Pin,
++    task::{Context, Poll},
++};
++
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++
++static SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// How many first writes have been cut in two since the process started.
++pub fn splits_total() -> u64 {
++    SPLITS.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Where to cut the first write `first` (a prefix of the connection's first bytes), or `None` to
++/// leave it whole.
++///
++/// * A TLS ClientHello: in the middle of the `server_name` host name (at least one byte of the
++///   name before the cut); when the record has no readable name, after its second byte.
++/// * A plain HTTP/1 request head: in the middle of the `Host:` value.
++/// * Anything else: no cut.
++///
++/// The cut is always after at least one byte and before the last one.
++pub fn split_point(first: &[u8]) -> Option<usize> {
++    if first.len() < 2 {
++        return None;
++    }
++    let cut = if first[0] == 0x16 {
++        sni_range(first)
++            .map(|(at, len)| at + (len / 2).max(1))
++            .unwrap_or(2)
++    } else {
++        host_value_range(first).map(|(at, len)| at + (len / 2).max(1))?
++    };
++    (cut >= 1 && cut < first.len()).then_some(cut)
++}
++
++/// Offset and length of the host name in the `server_name` extension of a ClientHello record.
++fn sni_range(b: &[u8]) -> Option<(usize, usize)> {
++    // Record header (5), handshake header (4: type, length), version (2), random (32).
++    if b.len() < 5 + 4 + 2 + 32 + 1 || b[5] != 1 {
++        return None;
++    }
++    let mut i = 5 + 4 + 2 + 32;
++    let u8_at = |i: usize| b.get(i).map(|&v| v as usize);
++    let u16_at = |i: usize| Some(((*b.get(i)? as usize) << 8) | *b.get(i + 1)? as usize);
++    i += 1 + u8_at(i)?; // session id
++    i += 2 + u16_at(i)?; // cipher suites
++    i += 1 + u8_at(i)?; // compression methods
++    let ext_end = (i + 2 + u16_at(i)?).min(b.len());
++    i += 2;
++    while i + 4 <= ext_end {
++        let (ty, len) = (u16_at(i)?, u16_at(i + 2)?);
++        let body = i + 4;
++        if ty == 0 {
++            // server_name_list: list length (2), then name type (1), name length (2), name.
++            if u8_at(body + 2)? != 0 {
++                return None;
++            }
++            let n = u16_at(body + 3)?;
++            let at = body + 5;
++            return (n > 0 && at + n <= b.len()).then_some((at, n));
++        }
++        i = body + len;
++    }
++    None
++}
++
++/// Offset and length of the `Host:` value of an HTTP/1 request head.
++fn host_value_range(b: &[u8]) -> Option<(usize, usize)> {
++    const METHODS: [&[u8]; 9] = [
++        b"GET ", b"HEAD ", b"POST ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ",
++        b"TRACE ",
++    ];
++    if !METHODS.iter().any(|m| b.starts_with(m)) {
++        return None;
++    }
++    let mut line = 0;
++    while line < b.len() {
++        let end = b[line..]
++            .windows(2)
++            .position(|w| w == b"\r\n")
++            .map_or(b.len(), |p| line + p);
++        let l = &b[line..end];
++        if l.len() > 5 && l[..5].eq_ignore_ascii_case(b"host:") {
++            let skip = l[5..].iter().take_while(|c| **c == b' ' || **c == b'\t').count();
++            let start = line + 5 + skip;
++            return (end > start).then_some((start, end - start));
++        }
++        if end == line {
++            return None; // end of the head
++        }
++        line = end + 2;
++    }
++    None
++}
++
++/// A stream whose first write is cut in two (see the [module](self)). Reads, flushes and every
++/// later write pass through.
++#[derive(Debug)]
++pub struct SplitFirstWrite<T> {
++    inner: T,
++    armed: bool,
++}
++
++impl<T> SplitFirstWrite<T> {
++    /// Wrap `inner`. With `enabled` false the wrapper is transparent.
++    pub fn new(inner: T, enabled: bool) -> Self {
++        SplitFirstWrite {
++            inner,
++            armed: enabled,
++        }
++    }
++
++    /// The wrapped stream.
++    pub fn get_ref(&self) -> &T {
++        &self.inner
++    }
++
++    /// The wrapped stream, mutably.
++    pub fn get_mut(&mut self) -> &mut T {
++        &mut self.inner
++    }
++
++    /// Unwrap.
++    pub fn into_inner(self) -> T {
++        self.inner
++    }
++}
++
++impl<T: AsyncRead + Unpin> AsyncRead for SplitFirstWrite<T> {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.inner).poll_read(cx, buf)
++    }
++}
++
++impl<T: AsyncWrite + Unpin> AsyncWrite for SplitFirstWrite<T> {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        let this = &mut *self;
++        if !this.armed {
++            return Pin::new(&mut this.inner).poll_write(cx, buf);
++        }
++        let cut = split_point(buf);
++        let part = cut.map_or(buf, |c| &buf[..c]);
++        let r = Pin::new(&mut this.inner).poll_write(cx, part);
++        if r.is_ready() {
++            this.armed = false;
++            if cut.is_some() && matches!(r, Poll::Ready(Ok(_))) {
++                SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
++        }
++        r
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.inner).poll_flush(cx)
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.inner).poll_shutdown(cx)
++    }
++
++    fn poll_write_vectored(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        bufs: &[io::IoSlice<'_>],
++    ) -> Poll<io::Result<usize>> {
++        if self.armed {
++            let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
++            return self.poll_write(cx, first);
++        }
++        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
++    }
++
++    fn is_write_vectored(&self) -> bool {
++        !self.armed && self.inner.is_write_vectored()
++    }
++}
++
++impl<T: crate::conn::Connection> crate::conn::Connection for SplitFirstWrite<T> {
++    fn connected(&self) -> crate::conn::Connected {
++        self.inner.connected()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::{Arc, Mutex};
++
++    use tokio::io::AsyncWriteExt;
++
++    use super::*;
++
++    /// A minimal TLS 1.3 ClientHello record for `host` (extensions: supported_versions first, so
++    /// the name is not the first extension, then server_name).
++    pub(crate) fn client_hello(host: &str) -> Vec<u8> {
++        let mut ext = Vec::new();
++        ext.extend([0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]); // supported_versions
++        let name = host.as_bytes();
++        let list = 3 + name.len();
++        ext.extend([0x00, 0x00]);
++        ext.extend(((list + 2) as u16).to_be_bytes());
++        ext.extend((list as u16).to_be_bytes());
++        ext.push(0);
++        ext.extend((name.len() as u16).to_be_bytes());
++        ext.extend(name);
++        let mut body = vec![0x03, 0x03];
++        body.extend([7u8; 32]);
++        body.push(0); // session id
++        body.extend([0x00, 0x02, 0x13, 0x01]); // one cipher suite
++        body.extend([0x01, 0x00]); // compression
++        body.extend((ext.len() as u16).to_be_bytes());
++        body.extend(ext);
++        let mut hs = vec![0x01, 0, (body.len() >> 8) as u8, body.len() as u8];
++        hs.extend(body);
++        let mut rec = vec![0x16, 0x03, 0x01];
++        rec.extend((hs.len() as u16).to_be_bytes());
++        rec.extend(hs);
++        rec
++    }
++
++    /// Records every `poll_write` call separately.
++    #[derive(Default, Clone)]
++    struct Segments(Arc<Mutex<Vec<Vec<u8>>>>);
++
++    impl AsyncWrite for Segments {
++        fn poll_write(
++            self: Pin<&mut Self>,
++            _: &mut Context<'_>,
++            buf: &[u8],
++        ) -> Poll<io::Result<usize>> {
++            self.0.lock().unwrap().push(buf.to_vec());
++            Poll::Ready(Ok(buf.len()))
++        }
++        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    #[test]
++    fn split_point_inside_sni() {
++        let host = "www.example.com";
++        let hello = client_hello(host);
++        let cut = split_point(&hello).unwrap();
++        let at = hello
++            .windows(host.len())
++            .position(|w| w == host.as_bytes())
++            .unwrap();
++        assert!(cut > at && cut < at + host.len(), "cut {cut}, name at {at}");
++        // A one-letter name at the very end of the record cannot be cut; never a bad cut.
++        let tiny = client_hello("a");
++        assert!(split_point(&tiny).is_none_or(|c| c >= 1 && c < tiny.len()));
++        // No readable name: byte 2 of the record.
++        let mut broken = hello.clone();
++        broken[5] = 2; // not a ClientHello
++        assert_eq!(split_point(&broken), Some(2));
++        assert_eq!(split_point(&hello[..3]), Some(2));
++        assert_eq!(split_point(&[0x16]), None);
++        // A truncated hello that does not reach the name.
++        assert_eq!(split_point(&hello[..60]), Some(2));
++    }
++
++    #[test]
++    fn http1_host_split() {
++        let head = b"GET /x HTTP/1.1\r\nAccept: */*\r\nhOsT: example.org:8080\r\n\r\n";
++        let cut = split_point(head).unwrap();
++        let at = head.windows(11).position(|w| w == b"example.org").unwrap();
++        assert!(cut > at && cut < at + "example.org:8080".len());
++        assert_eq!(split_point(b"GET / HTTP/1.1\r\nAccept: x\r\n\r\n"), None, "no Host");
++        assert_eq!(split_point(b"\x00\x01\x02 not a protocol"), None);
++        assert_eq!(split_point(b"GET / HTTP/1.1\r\n\r\nHost: late\r\n"), None, "after the head");
++    }
++
++    #[tokio::test]
++    async fn clienthello_split_two_segments() {
++        let host = "split.example.net";
++        let hello = client_hello(host);
++        let seg = Segments::default();
++        let mut s = SplitFirstWrite::new(seg.clone(), true);
++        s.write_all(&hello).await.unwrap();
++        s.write_all(b"later").await.unwrap();
++        s.flush().await.unwrap();
++        let w = seg.0.lock().unwrap().clone();
++        assert_eq!(w.len(), 3, "the hello in two writes, then the next one whole");
++        assert_eq!(w[0].len() + w[1].len(), hello.len());
++        assert_eq!([w[0].clone(), w[1].clone()].concat(), hello);
++        let name_at = hello
++            .windows(host.len())
++            .position(|x| x == host.as_bytes())
++            .unwrap();
++        assert!(w[0].len() > name_at && w[0].len() < name_at + host.len());
++        assert_eq!(w[2], b"later");
++        // Off: one write.
++        let seg = Segments::default();
++        let mut s = SplitFirstWrite::new(seg.clone(), false);
++        s.write_all(&hello).await.unwrap();
++        assert_eq!(seg.0.lock().unwrap().len(), 1);
++    }
++}
++}
+ pub mod dns;
+ pub mod header;
+ pub mod redirect;
+@@ -335,7 +657,7 @@
          upgrade::Upgraded,
      },
      error::{Error, Result},
@@ -1306,3 +1989,37 @@
              key_shares: opts.key_shares.clone(),
              random_aes_hw_override: opts.random_aes_hw_override,
          };
+--- a/src/tls/conn/service.rs
++++ b/src/tls/conn/service.rs
+@@ -1,3 +1,4 @@
++// Modified by Argus: `Service<ConnectionDescriptor>` wraps the stream in `SplitFirstWrite` (DPI split).
+ use std::{
+     fmt::Debug,
+     future::Future,
+@@ -13,6 +14,7 @@
+ use super::{EstablishedConn, HttpsConnector, MaybeHttpsStream};
+ use crate::{
+     conn::{Connection, descriptor::ConnectionDescriptor},
++    dpi::SplitFirstWrite,
+     ext::UriExt,
+ };
+ 
+@@ -70,7 +72,8 @@
+     S::Future: Unpin + Send + 'static,
+     T: AsyncRead + AsyncWrite + Connection + Unpin + Debug + Sync + Send + 'static,
+ {
+-    type Response = MaybeHttpsStream<T>;
++    // Modified by Argus (DPI split): the stream splits its first write when the descriptor asks.
++    type Response = MaybeHttpsStream<SplitFirstWrite<T>>;
+     type Error = BoxError;
+     type Future = BoxFuture<Self::Response, Self::Error>;
+ 
+@@ -85,7 +88,7 @@
+         let tls = self.tls.clone();
+ 
+         let f = async move {
+-            let conn = connect.await.map_err(Into::into)?;
++            let conn = SplitFirstWrite::new(connect.await.map_err(Into::into)?, descriptor.dpi_split());
+ 
+             // Early return if it is not a tls scheme
+             if uri.is_http() {

@@ -11,6 +11,7 @@ pub mod adguard_scriptlets;
 pub mod bundled;
 pub mod compile;
 pub mod cookie_log;
+pub mod dnsrules;
 pub mod domainset;
 pub mod error;
 pub mod events;
@@ -28,6 +29,9 @@ pub mod session_log;
 pub mod shared;
 pub mod stats;
 pub mod ubo_redirects;
+pub mod variant;
+pub(crate) mod variantbuild;
+pub mod variantset;
 
 pub use adguard_scriptlets::{
     adguard_snapshot_to_json, bundled_adguard_snapshot, bundled_extras_json,
@@ -77,3 +81,4 @@ pub use ubo_redirects::{
     ubo_redirects_to_json, with_adguard_redirects, RedirectEntry, ScriptletPolicy,
     ScriptletVerdict, ADGUARD_REDIRECT_ALIASES,
 };
+pub use variantset::{GenExtras, VariantSet, VariantSource};

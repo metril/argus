@@ -62,6 +62,23 @@ as well, the host is not retried for five minutes. Every retry is counted in `fa
 (`GET /stats/proxy`), summarised in the log with the other faults and logged at info level. A request
 with a streamed body larger than the replay limit cannot be sent again and gets the TLS error.
 
+## Protect from DPI (the wreq patch "DPI split")
+
+Stealth's "Protect from DPI" needs a hook between the TCP connect and the TLS handshake, which
+`wreq` does not offer, so the vendored `wreq` carries a named patch, "DPI split" (documented in
+`vendor/README.md`). `wreq::Group::dpi_split(true)` is a part of the request group, hence of the
+pool key: a split connection is never reused for a plain request. For such a connection the
+connector wraps the TCP stream in `wreq::dpi::SplitFirstWrite` before the handshake (and sets
+`TCP_NODELAY` for it): the first write, the ClientHello, is cut by `split_point` in the middle of the
+`server_name` host name (at least one byte before the cut); a record without a readable name is cut
+after its second byte; a plain HTTP/1 head is cut inside the `Host:` value. The cut is two `write`
+calls, so two TCP segments. Later writes pass through. The fingerprint is unchanged: the same bytes
+are sent, only their packetisation differs. Argus (`upstream.rs`) sets it when the Stealth mask has
+`DPI` and no upstream proxy is on; `crates/proxy-core/src/dpi.rs` applies the same wrapper to the
+server half of tunnels (`tunnel_with`). Connections through a proxy are never split.
+Tests: `wreq::dpi` unit tests (`vendor/wreq`, run by the `wreq-patches` CI job) and `stealth_e2e`
+(`dpi_toggle_live`, `tunnel_dpi_split`, which count cut first writes).
+
 ## The BoringSSL patch (`vendor/btls-sys`)
 
 The vendored `btls-sys` carries `patches/argus-chrome-tls.patch` (applied after the others by

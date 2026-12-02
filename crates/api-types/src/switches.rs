@@ -125,9 +125,9 @@ pub struct SkippedRule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct ImportMyRulesResult {
-    /// Switch lines stored.
+    /// Switch, dynamic filtering and URL rule lines stored.
     pub applied: usize,
-    /// Lines not stored: dynamic filtering and URL rules, unsupported switches, bad hosts (at
+    /// Lines not stored: unsupported switches, bad hosts, lines that are no rule (at
     /// most 100 listed).
     pub skipped: Vec<SkippedRule>,
     /// Exact number of lines not stored.
@@ -141,4 +141,124 @@ pub struct MyRulesSettings {
     /// What "large media" means, in KiB: images and media at or above it are held back where
     /// `no-large-media` is on (0 holds back all of them). Default 50.
     pub large_media_kib: u32,
+}
+
+/// What a dynamic filtering or URL rule does (uBlock Origin's `block`, `allow`, `noop`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DynAction {
+    Block,
+    Allow,
+    /// Static filtering decides; less specific rules are not consulted.
+    Noop,
+}
+
+/// Which layer of the dynamic rules a request reads or writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DynLayer {
+    /// What requests are judged by: the permanent rules plus the edits not yet committed.
+    #[default]
+    Session,
+    /// What is stored (and what the My rules export holds).
+    Permanent,
+}
+
+/// The two layers of a profile's dynamic filtering and URL rules, as uBO text (`src des type
+/// action`, `src url type action`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct DynamicRules {
+    pub permanent: String,
+    pub session: String,
+    /// The session differs from the permanent rules: there is something to commit or revert.
+    pub dirty: bool,
+}
+
+/// Replace one layer of the dynamic rules with text (at most 256 KiB, 50000 rules). Replacing
+/// the permanent layer makes the session the same; replacing the session leaves the permanent
+/// rules alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct PutDynamicRules {
+    #[serde(default)]
+    pub layer: DynLayer,
+    pub text: String,
+}
+
+/// What a dynamic rules replacement did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct PutDynamicRulesResult {
+    /// Rules stored.
+    pub applied: usize,
+    /// Lines that are not dynamic rules (at most 100 listed).
+    pub skipped: Vec<SkippedRule>,
+    /// Exact number of lines not stored.
+    pub skipped_count: usize,
+    pub rules: DynamicRules,
+}
+
+/// One cell of the extension's matrix: the rule set at exactly this cell and the one in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct MatrixCell {
+    /// The action set at exactly this cell; absent when the cell has no rule of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<DynAction>,
+    /// What the walk of this column's source finds for the row (an inherited rule included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<DynAction>,
+    /// The source scope (`*` or a host) of the rule that gives `effective`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// One row of the matrix: a destination host (type `*`), or a type row (destination `*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct MatrixRow {
+    /// The destination: a host, or `*` for the type rows.
+    pub host: String,
+    /// `*` for a host row; `3p`, `image`, `3p-script`, `3p-frame`, `inline-script` or
+    /// `1p-script` for a type row, and `*` with host `*` for the "all" row.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// Column of the rules for every site (source `*`).
+    pub global: MatrixCell,
+    /// Column of the rules for this site.
+    pub local: MatrixCell,
+}
+
+/// The matrix of one site: the rows of the types and of the hosts the page has seen, with the
+/// global and local columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct ExtMatrix {
+    pub site: String,
+    /// The session has edits that are not committed.
+    pub dirty: bool,
+    pub rows: Vec<MatrixRow>,
+}
+
+/// Set or clear one matrix cell in the session layer (live at once, not yet stored).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct SetMatrixCell {
+    pub site: String,
+    /// Hosts of the rows to return (see `GET /ext/matrix`).
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// The column: `*` (every site) or the site itself.
+    pub src: String,
+    /// The row's destination: a host or `*`.
+    pub dst: String,
+    /// The row's type; a host row takes `*`.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// The new action; absent clears the cell.
+    #[serde(default)]
+    pub action: Option<DynAction>,
 }

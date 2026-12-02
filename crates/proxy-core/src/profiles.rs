@@ -39,6 +39,16 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
 pub struct Entry {
     slot: ProfileSlot,
     seen: Option<Arc<AtomicU64>>,
+    ident: Option<Arc<DnsIdentity>>,
+}
+
+/// What the DNS rules (`$client`, `$ctag`) know of the device a connection belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsIdentity {
+    pub name: String,
+    /// The device's single addresses (the addresses it is selected by, no prefixes).
+    pub addrs: Vec<IpAddr>,
+    pub tags: Vec<String>,
 }
 
 impl Entry {
@@ -156,21 +166,51 @@ impl TableBuilder {
     }
     /// Like [`Self::ip`], recording resolutions in `seen` (a device's last-seen cell, see
     /// [`Profiles::seen_cell`]).
-    pub fn ip_for(mut self, addr: IpAddr, id: u64, seen: Option<Arc<AtomicU64>>) -> Self {
+    pub fn ip_for(self, addr: IpAddr, id: u64, seen: Option<Arc<AtomicU64>>) -> Self {
+        self.ip_dev(addr, id, seen, None)
+    }
+    pub fn prefix_for(self, net: IpNet, id: u64, seen: Option<Arc<AtomicU64>>) -> Self {
+        self.prefix_dev(net, id, seen, None)
+    }
+    pub fn token_for(self, digest: [u8; 32], id: u64, seen: Option<Arc<AtomicU64>>) -> Self {
+        self.token_dev(digest, id, seen, None)
+    }
+    /// [`Self::ip_for`] for a stored device, which the DNS rules identify by `ident`.
+    pub fn ip_dev(
+        mut self,
+        addr: IpAddr,
+        id: u64,
+        seen: Option<Arc<AtomicU64>>,
+        ident: Option<Arc<DnsIdentity>>,
+    ) -> Self {
         if let Some(slot) = self.get(id) {
-            self.ips.insert(normalize_ip(addr), Entry { slot, seen });
+            self.ips
+                .insert(normalize_ip(addr), Entry { slot, seen, ident });
         }
         self
     }
-    pub fn prefix_for(mut self, net: IpNet, id: u64, seen: Option<Arc<AtomicU64>>) -> Self {
+    pub fn prefix_dev(
+        mut self,
+        net: IpNet,
+        id: u64,
+        seen: Option<Arc<AtomicU64>>,
+        ident: Option<Arc<DnsIdentity>>,
+    ) -> Self {
         if let Some(slot) = self.get(id) {
-            self.prefixes.push((net.trunc(), Entry { slot, seen }));
+            self.prefixes
+                .push((net.trunc(), Entry { slot, seen, ident }));
         }
         self
     }
-    pub fn token_for(mut self, digest: [u8; 32], id: u64, seen: Option<Arc<AtomicU64>>) -> Self {
+    pub fn token_dev(
+        mut self,
+        digest: [u8; 32],
+        id: u64,
+        seen: Option<Arc<AtomicU64>>,
+        ident: Option<Arc<DnsIdentity>>,
+    ) -> Self {
         if let Some(slot) = self.get(id) {
-            self.tokens.insert(digest, Entry { slot, seen });
+            self.tokens.insert(digest, Entry { slot, seen, ident });
         }
         self
     }
@@ -255,6 +295,16 @@ impl Profiles {
             .get(&id)
             .map(|c| c.load(Ordering::Relaxed))
             .filter(|&t| t != 0)
+    }
+
+    /// The device the DNS rules see for a connection: a known token wins over the address, as
+    /// in [`Self::resolve`]. `None` for a connection that is no stored device's.
+    pub fn resolve_ident(&self, ip: IpAddr, digest: Option<&[u8; 32]>) -> Option<Arc<DnsIdentity>> {
+        let t = self.table.load();
+        if let Some(e) = digest.and_then(|d| t.tokens.get(d)) {
+            return e.ident.clone();
+        }
+        t.find_ip(ip).and_then(|e| e.ident.clone())
     }
 
     /// Resolve a device: a known token wins over the address. Returns the slot and the epoch it

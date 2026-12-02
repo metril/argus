@@ -961,14 +961,47 @@ impl ConnectionHandler {
             && !self.host_block_check(&target, false)
         {
             use crate::ev::EvVerdict;
-            match ctx
-                .ev_verdict(
-                    &target.host,
-                    target.port,
-                    self.shared.timeouts.load().handshake,
-                )
-                .await
-            {
+            let limit = self.shared.timeouts.load().handshake;
+            // A DNS rule that decides where the name goes decides what is probed: the rewritten
+            // address (the shared verdict cache is per name, not per device), nothing for a name
+            // the request is answered for without an upstream.
+            let rctx = self
+                .conn
+                .current(ctx.profiles(), ctx.require_device_token());
+            let dns_effect = crate::dnspolicy::effect(
+                &rctx.profile.load_full(),
+                &rctx,
+                &target.host,
+                ctx.dns().as_deref(),
+            )
+            .await;
+            let verdict = match dns_effect {
+                crate::dnspolicy::DnsEffect::None => {
+                    ctx.ev_verdict(&target.host, target.port, limit).await
+                }
+                crate::dnspolicy::DnsEffect::Block { .. }
+                | crate::dnspolicy::DnsEffect::Fail { .. } => EvVerdict::NotEv,
+                crate::dnspolicy::DnsEffect::Dial { addrs, .. } => {
+                    let ok = crate::dnspolicy::vet(ctx.policy(), &addrs, target.port)
+                        .unwrap_or_default();
+                    let mut v = EvVerdict::Unknown;
+                    for ip in &ok {
+                        let probed = crate::ev::probe(
+                            &target.host,
+                            SocketAddr::new(*ip, target.port),
+                            limit,
+                            ctx.proxy_handle().load().as_deref(),
+                        )
+                        .await;
+                        if let Some(ev) = probed {
+                            v = if ev { EvVerdict::Ev } else { EvVerdict::NotEv };
+                            break;
+                        }
+                    }
+                    v
+                }
+            };
+            match verdict {
                 EvVerdict::Ev => {
                     ct.set_handling(crate::traffic::Handling::Tunnelled);
                     return self.tunnel_with(io, &target, Some("ev"), None).await;
@@ -1142,14 +1175,82 @@ impl ConnectionHandler {
                 target.host
             )));
         }
+        // DNS rules that decide where the name resolves: a block or a failing answer ends the
+        // tunnel, a rewrite is the address it is made to (judged by the destination policy).
+        let ctx = &self.shared.ctx;
+        let mut dns_addrs: Vec<std::net::IpAddr> = Vec::new();
+        if vetted.is_none() {
+            let rctx = self
+                .conn
+                .current(ctx.profiles(), ctx.require_device_token());
+            let prof = rctx.profile.load_full();
+            match crate::dnspolicy::effect(&prof, &rctx, &target.host, ctx.dns().as_deref()).await {
+                crate::dnspolicy::DnsEffect::None => {}
+                crate::dnspolicy::DnsEffect::Block { rule } => {
+                    self.log_connection(
+                        filter_engine::EventAction::Blocked,
+                        target,
+                        Some("dns rule"),
+                        None,
+                    );
+                    return Err(Error::Connection(format!(
+                        "{} is blocked (DNS rule {rule})",
+                        target.host
+                    )));
+                }
+                crate::dnspolicy::DnsEffect::Fail { rcode, rule } => {
+                    self.log_connection(
+                        filter_engine::EventAction::Error,
+                        target,
+                        source,
+                        Some(filter_engine::ErrorKind::Other),
+                    );
+                    return Err(Error::Connection(crate::dnspolicy::fail_text(
+                        rcode,
+                        &target.host,
+                        &rule,
+                    )));
+                }
+                crate::dnspolicy::DnsEffect::Dial { addrs, .. } => {
+                    match crate::dnspolicy::vet(ctx.policy(), &addrs, target.port) {
+                        Ok(ok) => dns_addrs = ok,
+                        Err(r) => {
+                            common::faults::note(
+                                common::faults::Fault::PolicyRefusal,
+                                &target.host,
+                            );
+                            self.log_connection(
+                                filter_engine::EventAction::Blocked,
+                                target,
+                                source,
+                                None,
+                            );
+                            return Err(Error::DestinationRefused(r.to_string()));
+                        }
+                    }
+                }
+            }
+        }
         // Resolve once, check the policy on the resolved address and connect to exactly that
         // address (DNS rebinding cannot swap it afterwards).
-        let ctx = &self.shared.ctx;
+        let ctx_via_proxy = vetted.is_none() && ctx.proxy_handle().load().is_some();
         let dial = async {
             if let Some(addr) = vetted {
                 // Judged just before, at the entry of this connection; no upstream proxy is in
                 // play (`$network` is not judged behind one).
                 crate::upstream_proxy::connect_vetted(None, addr).await
+            } else if !dns_addrs.is_empty() {
+                // The rewritten addresses, in order: the first that accepts the connection.
+                let proxy = ctx.proxy_handle().load();
+                let mut last = None;
+                for ip in &dns_addrs {
+                    let addr = SocketAddr::new(*ip, target.port);
+                    match crate::upstream_proxy::connect_vetted(proxy.as_deref(), addr).await {
+                        Ok(s) => return Ok(s),
+                        Err(e) => last = Some(e),
+                    }
+                }
+                Err(last.unwrap_or_else(|| Error::Connection("no address".into())))
             } else {
                 crate::upstream_proxy::dial(
                     ctx.policy(),
@@ -1161,7 +1262,7 @@ impl ConnectionHandler {
                 .await
             }
         };
-        let mut server = match tokio::time::timeout(t.handshake, dial).await {
+        let server = match tokio::time::timeout(t.handshake, dial).await {
             Ok(Ok(s)) => s,
             Ok(Err(e @ Error::DestinationRefused(_))) => {
                 common::faults::note(common::faults::Fault::PolicyRefusal, &target.host);
@@ -1224,6 +1325,18 @@ impl ConnectionHandler {
             None,
         );
         let mut client = IdleIo::new(client, t.tunnel_idle);
+        // Stealth "Protect from DPI": the client's first bytes (its ClientHello) leave in two
+        // segments, cut inside the host name.
+        let split = crate::dpi::tunnel_splits(
+            &self.shared.ctx.stealth_handle().load(),
+            &self.conn.current(
+                self.shared.ctx.profiles(),
+                self.shared.ctx.require_device_token(),
+            ),
+            &target.host,
+            ctx_via_proxy,
+        );
+        let mut server = crate::dpi::SplitFirstWrite::new(server, split);
         match tokio::io::copy_bidirectional(&mut client, &mut server).await {
             Ok((up, down)) => {
                 debug!(

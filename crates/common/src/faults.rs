@@ -37,10 +37,14 @@ pub enum Fault {
     HtmlSkipEncoding,
     /// ... the filter job did not finish.
     HtmlSkipFailed,
+    /// A response's body was left unrewritten: larger than the body cap.
+    RewriteSkipOverCap,
+    /// ... the global rewrite memory budget was spent.
+    RewriteSkipOverBudget,
 }
 
 impl Fault {
-    const ALL: [Fault; 12] = [
+    const ALL: [Fault; 14] = [
         Fault::UpstreamTimeout,
         Fault::UpstreamError,
         Fault::DnsFailure,
@@ -53,6 +57,8 @@ impl Fault {
         Fault::HtmlSkipBusy,
         Fault::HtmlSkipEncoding,
         Fault::HtmlSkipFailed,
+        Fault::RewriteSkipOverCap,
+        Fault::RewriteSkipOverBudget,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -68,6 +74,8 @@ impl Fault {
             Fault::HtmlSkipBusy => "HTML filter skips (busy)",
             Fault::HtmlSkipEncoding => "HTML filter skips (encoding)",
             Fault::HtmlSkipFailed => "HTML filter skips (failed)",
+            Fault::RewriteSkipOverCap => "rewrite skips (body too large)",
+            Fault::RewriteSkipOverBudget => "rewrite skips (memory budget spent)",
         }
     }
 }
@@ -84,18 +92,21 @@ pub struct FaultSnapshot {
     /// Documents passed through without their parsed-document HTML filters, by reason: too
     /// large, too deep, timed out, busy, encoding, failed.
     pub html_filter_skips: [u64; 6],
+    /// Responses whose body rules did not run, by reason: over the body cap, over the memory
+    /// budget.
+    pub rewrite_skips: [u64; 2],
 }
 
 #[derive(Default)]
 struct Window {
     last_summary: Option<Instant>,
     per_host: HashMap<(Fault, String), u64>,
-    counts: [u64; 12],
+    counts: [u64; 14],
 }
 
 pub struct FaultTracker {
     interval: Duration,
-    totals: [AtomicU64; 12],
+    totals: [AtomicU64; 14],
     window: Mutex<Window>,
 }
 
@@ -163,6 +174,10 @@ impl FaultTracker {
                 t(Fault::HtmlSkipBusy),
                 t(Fault::HtmlSkipEncoding),
                 t(Fault::HtmlSkipFailed),
+            ],
+            rewrite_skips: [
+                t(Fault::RewriteSkipOverCap),
+                t(Fault::RewriteSkipOverBudget),
             ],
         }
     }

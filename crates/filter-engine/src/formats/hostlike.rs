@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::str::FromStr;
 
-use super::{is_local_name, norm_host, ConvertOptions, Converted, ListMeta, Out};
+use super::{is_local_name, norm_host, ConvertOptions, Converted, ExtKind, ExtRule, ListMeta, Out};
 
 /// Strip a `#` comment (at line start or preceded by whitespace).
 fn strip_hash_comment(line: &str) -> &str {
@@ -488,6 +488,24 @@ pub(crate) fn convert_agh(content: &str, opts: &ConvertOptions) -> Converted {
         if line.is_empty() || line.starts_with(['!', '#']) {
             continue;
         }
+        // The DNS modifiers make the line a DNS rule: judged on the host of each request, not
+        // compiled into the engine (see `crate::dnsrules`).
+        if crate::dnsrules::is_dns_line(line) || crate::dnsrules::has_denyallow(line) {
+            let text = if opts.allowlist && !line.starts_with("@@") {
+                format!("@@{line}")
+            } else {
+                line.to_string()
+            };
+            match crate::dnsrules::DnsRule::parse(&text) {
+                Ok(_) => {
+                    out.stats.ext(ExtKind::Dns);
+                    out.stats.converted += 1;
+                    out.ext.push(ExtRule::new(ExtKind::Dns, &text));
+                }
+                Err(e) => out.stats.error(i + 1, format!("invalid DNS rule: {e}")),
+            }
+            continue;
+        }
         let (exc, rule) = match line.strip_prefix("@@") {
             Some(r) => (true, r),
             None => (false, line),
@@ -513,9 +531,6 @@ pub(crate) fn convert_agh(content: &str, opts: &ConvertOptions) -> Converted {
             match name {
                 "important" => important = true,
                 "badfilter" => {}
-                "dnstype" | "client" | "dnsrewrite" | "ctag" | "denyallow" => {
-                    skip_reason = Some(name.to_string())
-                }
                 other => skip_reason = Some(format!("modifier-{other}")),
             }
         }

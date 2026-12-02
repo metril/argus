@@ -266,3 +266,14 @@ ul.rules code{font-family:var(--font-mono);word-break:break-all}
 .dlg .seg{display:flex;align-self:stretch;width:100%}
 .dlg .seg button{flex:1 1 0}
 .sel-b,.sel-l{text-align:left}
+
+/* popup: the dynamic filtering matrix */
+.mxbar{display:flex;gap:12px;justify-content:flex-end}
+table.mxt th{font-weight:500;color:var(--text-2);text-align:right;padding:2px 4px;font-size:11px}
+table.mxt th.hn{text-align:left;font-family:var(--font-mono);word-break:break-all}
+table.mxt td{width:56px}
+button.mx{min-width:32px;height:22px;border:1px solid var(--line-strong);border-radius:4px;background:transparent;color:var(--text);font:600 11px var(--font-ui)}
+button.mx[data-action="block"]{background:var(--block-soft);color:var(--block);border-color:var(--block)}
+button.mx[data-action="allow"]{background:var(--allow-soft);color:var(--allow);border-color:var(--allow)}
+button.mx[data-action="noop"]{background:var(--pass-soft);color:var(--pass);border-color:var(--pass)}
+button.mx[data-inherited="true"]{border-style:dashed;opacity:.7}

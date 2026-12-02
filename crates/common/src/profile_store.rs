@@ -92,6 +92,33 @@ pub struct ProfileRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The client tags a device may carry (AdGuard Home's `$ctag` values): what kind of device it is,
+/// its operating system and who uses it. A DNS rule with `$ctag=` applies to the devices tagged
+/// so (see `filter_engine::dnsrules`).
+pub const CLIENT_TAGS: &[&str] = &[
+    "device_audio",
+    "device_camera",
+    "device_gameconsole",
+    "device_laptop",
+    "device_nas",
+    "device_pc",
+    "device_phone",
+    "device_printer",
+    "device_securityalarm",
+    "device_tablet",
+    "device_tv",
+    "device_other",
+    "os_android",
+    "os_ios",
+    "os_linux",
+    "os_macos",
+    "os_windows",
+    "os_other",
+    "user_admin",
+    "user_regular",
+    "user_child",
+];
+
 /// A stored device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
@@ -106,6 +133,9 @@ pub struct DeviceRecord {
     /// Last 4 characters of the current token.
     pub token_hint: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Client tags (see [`CLIENT_TAGS`]) that `$ctag` rules of the lists match this device by.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// BLAKE3 digest of a token as presented (the whole `abd_...` string's bytes).
@@ -509,6 +539,21 @@ impl ProfileStore {
             nets.push(n);
         }
         d.ips = nets;
+        let mut tags: Vec<String> = Vec::with_capacity(d.tags.len());
+        for t in &d.tags {
+            let t = t.trim();
+            if !CLIENT_TAGS.contains(&t) {
+                return invalid(format!(
+                    "unknown device tag `{t}` (one of {})",
+                    CLIENT_TAGS.join(", ")
+                ));
+            }
+            if tags.iter().any(|x| x == t) {
+                return invalid(format!("tag `{t}` listed twice"));
+            }
+            tags.push(t.to_string());
+        }
+        d.tags = tags;
         Ok(d)
     }
 
@@ -730,8 +775,44 @@ mod tests {
                 .collect(),
             token_digest: None,
             token_hint: None,
+            tags: Vec::new(),
             created_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn device_tags_validated() {
+        let (_d, _db, s) = store();
+        let mut d = dev("phone", 0, &["10.0.0.5"]);
+        d.tags = vec![
+            "device_phone".into(),
+            "os_android".into(),
+            "user_child".into(),
+        ];
+        let saved = s.put_device(d).unwrap();
+        assert_eq!(saved.tags, ["device_phone", "os_android", "user_child"]);
+        // Stored with the device, and an old record without tags reads as untagged.
+        assert_eq!(s.device(saved.id).unwrap().unwrap().tags, saved.tags);
+        let old: DeviceRecord = serde_json::from_str(
+            &serde_json::to_string(&serde_json::json!({
+                "id": 9, "name": "old", "profile_id": 0, "ips": [], "token_digest": null,
+                "token_hint": null, "created_at": "2024-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(old.tags.is_empty());
+        for bad in ["device_toaster", "Device_Phone", "", "os_android os_ios"] {
+            let mut d = dev("bad", 0, &["10.0.0.6"]);
+            d.tags = vec![bad.into()];
+            assert!(
+                matches!(s.put_device(d), Err(ProfileError::Invalid(_))),
+                "{bad:?}"
+            );
+        }
+        let mut dup = dev("dup", 0, &["10.0.0.7"]);
+        dup.tags = vec!["os_ios".into(), "os_ios".into()];
+        assert!(matches!(s.put_device(dup), Err(ProfileError::Invalid(_))));
     }
 
     #[test]

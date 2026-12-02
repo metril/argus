@@ -537,6 +537,8 @@ struct GbPage<'a> {
     source: &'a str,
     tops: Option<(&'a crate::pages::PageTracker, &'a str)>,
     top: std::sync::OnceLock<Vec<String>>,
+    /// The client's browser variant (0: unknown), see [`filter_engine::variant`].
+    variant: u8,
 }
 
 impl<'a> GbPage<'a> {
@@ -546,7 +548,16 @@ impl<'a> GbPage<'a> {
             source,
             tops: None,
             top: std::sync::OnceLock::new(),
+            variant: 0,
         }
+    }
+
+    /// The same page for a client of browser `variant`: the lists' browser-variant overlays that
+    /// hold it judge the request too.
+    #[must_use]
+    fn with_variant(mut self, variant: u8) -> Self {
+        self.variant = variant;
+        self
     }
 
     /// Judged by the top page `pages` knows of `source` (device `dev`), and keeping that record
@@ -700,12 +711,13 @@ fn apply_overlay_on(
     let Some(ov) = profile.overlay.as_ref().filter(|o| o.is_enabled()) else {
         return Ok((base, false));
     };
-    let (o, _) = ov
+    let (o, og) = ov
         .check_gen_deferred_gb_ready_q(q, &|_| page.level(profile))
         .map_err(|generation| NeedSpecific {
             engine: ov.clone(),
             generation,
         })?;
+    let o = ov.merge_variants(&og, page.variant, q, o);
     Ok(overlay_tail(ov, base, q, o))
 }
 
@@ -763,6 +775,7 @@ async fn judge_on(
     let (base, g) = profile
         .engine
         .check_gen_deferred_gb_q(&q, &|_| page.level(profile));
+    let base = profile.engine.merge_variants(&g, page.variant, &q, base);
     let (v, own) = match apply_overlay_on(profile, base.clone(), &q, page) {
         Ok(v) => v,
         Err(need) => {
@@ -770,7 +783,7 @@ async fn judge_on(
             apply_overlay_on(profile, base.clone(), &q, page).unwrap_or((base, false))
         }
     };
-    (v, gens_of(profile, g, own))
+    (v, gens_of(profile, g, own).with_variant(page.variant))
 }
 
 /// The extended-rule snapshot of one judgement: the base generation it was made with, the
@@ -804,8 +817,9 @@ fn try_judge_on(
             engine: profile.engine.clone(),
             generation,
         })?;
+    let base = profile.engine.merge_variants(&g, page.variant, q, base);
     let (v, own) = apply_overlay_on(profile, base, q, page)?;
-    Ok((v, gens_of(profile, g, own)))
+    Ok((v, gens_of(profile, g, own).with_variant(page.variant)))
 }
 
 /// Merge overlay cosmetic resources into the base's. The overlay wins: its `site#@#selector`
@@ -1590,9 +1604,15 @@ impl ProxyContext {
             return None;
         }
         let host = host.to_ascii_lowercase();
-        let cn = self
-            .uncloaked_name(&host, source, rtype == RequestType::Document)
-            .await?;
+        // A DNS rule that rewrites the name to another says what its canonical name is.
+        let rewritten = crate::dnspolicy::rewritten_name(&rctx.profile.load(), rctx, &host);
+        let cn = match rewritten {
+            Some(c) => c,
+            None => {
+                self.uncloaked_name(&host, source, rtype == RequestType::Document)
+                    .await?
+            }
+        };
         let replay = self.cname.replay_url(url, &host, &cn)?;
         let profile = rctx.profile.load();
         let has = profile_tracks_pages(&profile);
@@ -1604,9 +1624,11 @@ impl ProxyContext {
             url,
             source,
             rtype,
-        );
+        )
+        .with_variant(rctx.variant());
         let (mut verdict, replayed) =
             judge_on(&profile, &replay, source, rtype.as_str(), &gb).await;
+        crate::dynamic::apply(&profile, &replay, source, rtype, &mut verdict);
         let lift = PageLift::default();
         let pc = PageCtx {
             pages: &self.internal.pages,
@@ -2332,6 +2354,7 @@ impl ProxyContext {
         resource_type: &str,
         headers: &hyper::HeaderMap,
     ) -> UpgradeVerdict {
+        rctx.note_headers(headers);
         let profile = rctx.profile.load();
         if !(profile.engine.is_enabled() && rctx.adblock_on()) {
             return UpgradeVerdict::default();
@@ -2346,7 +2369,8 @@ impl ProxyContext {
             url,
             source_url,
             RequestType::Websocket,
-        );
+        )
+        .with_variant(rctx.variant());
         let (mut v, generation) = judge_on(&profile, url, source_url, resource_type, &gb).await;
         let lift = PageLift::default();
         let pc = PageCtx {
@@ -2367,6 +2391,17 @@ impl ProxyContext {
                 ws_lift = Some(hit.clone());
                 v = filter_engine::MatchResult::allowed_by_exception(hit.rule.clone());
                 v.list_id = hit.list.clone();
+            }
+        }
+        crate::dynamic::apply(&profile, url, source_url, RequestType::Websocket, &mut v);
+        // A DNS rule that blocks the host's name blocks the handshake too.
+        if !v.blocked {
+            let ws_host = url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            if let Some(rule) = crate::dnspolicy::block_rule(&profile, rctx, &ws_host) {
+                v = filter_engine::MatchResult::blocked(rule);
             }
         }
         let excepted = generation.excepted(&v);
@@ -2635,6 +2670,7 @@ impl ProxyContext {
         fallback_authority: Option<(String, u16)>,
         rctx: &RequestCtx,
     ) -> Result<Response<ProxyBody>> {
+        rctx.note_headers(req.headers());
         let method = req.method().clone();
         let is_head = method == hyper::Method::HEAD;
         let uri = req.uri().clone();
@@ -3094,7 +3130,8 @@ impl ProxyContext {
                         }
                     }
                 }
-                let gb = GbPage::of(&self.internal.pages, &dev, &profile, &url, source, rtype);
+                let gb = GbPage::of(&self.internal.pages, &dev, &profile, &url, source, rtype)
+                    .with_variant(rctx.variant());
                 let lift = PageLift::default();
                 let pc = PageCtx {
                     pages: &self.internal.pages,
@@ -3129,6 +3166,15 @@ impl ProxyContext {
                         verdict =
                             filter_engine::MatchResult::allowed_by_exception(hit.rule.clone());
                         verdict.list_id = hit.list.clone();
+                    }
+                }
+                // uBO's dynamic filtering outranks every static verdict, page exceptions included.
+                crate::dynamic::apply(&profile, &url, source, rtype, &mut verdict);
+                // A DNS rule that blocks the host's name (`$client`, `$ctag`, `$dnstype`,
+                // `$denyallow` of a DNS list): a block like any other.
+                if !verdict.blocked && !bypass_full {
+                    if let Some(rule) = crate::dnspolicy::block_rule(&profile, rctx, &host) {
+                        verdict = filter_engine::MatchResult::blocked(rule);
                     }
                 }
                 let is_nav_get =
@@ -3630,6 +3676,7 @@ impl ProxyContext {
         let st = self.stealth.load_full();
         let mut stealth_mask = 0u32;
         let mut stealth_third = false;
+        let mut stealth_seed = 0u32;
         let mut orig_referer: Option<String> = None;
         if st.enabled && !bypass_full {
             let src = source_url_hinted(&headers, &url, rtype, page_hint.as_deref()).to_string();
@@ -3640,6 +3687,7 @@ impl ProxyContext {
                 src.clone()
             };
             let mut m = stealth::mask(&st);
+            stealth_seed = stealth::site_seed(&page);
             if m != 0 {
                 let profile = rctx.profile.load();
                 let probe = SharedEngine::site_probe(&page);
@@ -3738,8 +3786,72 @@ impl ProxyContext {
                 }
             }
         }
+        // Stealth "Protect from DPI": split the first bytes of a direct connection to the origin
+        // (never through an upstream proxy, where the first bytes are not the origin's).
+        let dpi_split = stealth_mask & ext_rules::stealth::DPI != 0 && self.proxy.load().is_none();
+        // DNS rules that decide where the name resolves: a rewrite connects to the rewritten
+        // address (judged by the destination policy like any resolved one), a failing answer fails
+        // the request like a failed lookup.
+        let mut dns_dial: Vec<IpAddr> = Vec::new();
+        if !bypass_full {
+            let prof = rctx.profile.load_full();
+            match crate::dnspolicy::effect(&prof, rctx, &host, self.dns().as_deref()).await {
+                crate::dnspolicy::DnsEffect::None => {}
+                crate::dnspolicy::DnsEffect::Block { rule } => {
+                    let v = filter_engine::MatchResult::blocked(rule);
+                    return block_outcome(self.block_response(), rtype, &v, &url).into_result();
+                }
+                crate::dnspolicy::DnsEffect::Fail { rcode, rule } => {
+                    let note = crate::dnspolicy::fail_text(rcode, &host, &rule);
+                    debug!("{note}");
+                    let abort = crate::redirect::aborts_upstream_failure(
+                        self.block_response(),
+                        rtype,
+                        &headers,
+                    );
+                    log_request(
+                        None,
+                        rctx,
+                        filter_engine::EventAction::Error,
+                        method.as_str(),
+                        &url,
+                        src_of(&orig_referer, &headers, &url, rtype, page_hint.as_deref()),
+                        rtype,
+                        (!abort).then_some(502),
+                        Some(filter_engine::ErrorKind::Other),
+                    );
+                    if abort {
+                        return Err(Error::upstream_unreachable());
+                    }
+                    return Ok(bad_gateway(&note));
+                }
+                crate::dnspolicy::DnsEffect::Dial { addrs, rule } => {
+                    match crate::dnspolicy::vet(&self.policy, &addrs, port) {
+                        Ok(ok) => dns_dial = ok,
+                        Err(r) => {
+                            common::faults::note(common::faults::Fault::PolicyRefusal, &host);
+                            debug!("Refused destination {host}:{port} (DNS rule {rule}): {r}");
+                            log_local(
+                                rctx,
+                                filter_engine::EventAction::Blocked,
+                                method.as_str(),
+                                &url,
+                                "",
+                                rtype.as_str(),
+                                403,
+                                "destination policy",
+                            );
+                            return Ok(refused_response());
+                        }
+                    }
+                }
+            }
+        }
         let make_rb = |headers: &HeaderMap| {
             let mut rb = client.request(method.clone(), &dial_url);
+            if !dns_dial.is_empty() {
+                rb = rb.connect_addrs(&dns_dial);
+            }
             if let Some(c) = &ip_check {
                 let c = c.clone();
                 rb = rb.endpoint_gate(move |a| c.verdict(a));
@@ -3747,6 +3859,7 @@ impl ProxyContext {
             if let Some(s) = rctx.upstream_scope() {
                 rb = rb.scope(s);
             }
+            rb = rb.dpi_split(dpi_split);
             if let Some(h) = &host_override {
                 rb = rb.header(HOST, h.clone());
             }
@@ -4127,7 +4240,7 @@ impl ProxyContext {
             };
         // The in-page shim (WebRTC, Push, Location, DNT/GPC properties) goes into frames only.
         let stealth_js = if rtype.is_frame() && kind == BodyKind::Html && !challenge {
-            stealth::script(&st, stealth_mask)
+            stealth::script(&st, stealth_mask, stealth_seed)
         } else {
             None
         };
@@ -4167,8 +4280,11 @@ impl ProxyContext {
             // The lists' engine output and the profile's own are kept apart until the page-level
             // exceptions are known: each is masked by what reaches it, then they are merged.
             let cos = (enabled && !page_off && kind == BodyKind::Html && body_allowed).then(|| {
-                let c = profile.engine.cosmetic_for(&url);
-                let ov = profile.overlay.as_ref().map(|ov| ov.cosmetic_for(&url));
+                let c = profile.engine.cosmetic_for_variant(&url, rctx.variant());
+                let ov = profile
+                    .overlay
+                    .as_ref()
+                    .map(|ov| ov.cosmetic_for_variant(&url, rctx.variant()));
                 (c, ov)
             });
             (enabled, cos)
@@ -4785,8 +4901,10 @@ impl ProxyContext {
                             body,
                             utf8_charset: u,
                             dom,
+                            skip,
                             ..
                         } => {
+                            crate::rewrite::pipeline::note_skip(&host, skip);
                             if let Some(skip) = &dom.skipped {
                                 // Never silent: a rule that matched this page did not run.
                                 tracing::warn!(
@@ -4806,9 +4924,10 @@ impl ProxyContext {
                             }
                             body
                         }
-                        Outcome::Untouched(b) => {
+                        Outcome::Untouched(b, why) => {
                             csp_values.clear();
                             csp_ro_values.clear();
+                            crate::rewrite::pipeline::note_skip(&host, why);
                             b
                         }
                         Outcome::Text { body } => body,
@@ -4827,7 +4946,10 @@ impl ProxyContext {
                         text_changed = true;
                         body
                     }
-                    Outcome::Untouched(b) => b,
+                    Outcome::Untouched(b, why) => {
+                        crate::rewrite::pipeline::note_skip(&host, why);
+                        b
+                    }
                     Outcome::Html { body, .. } => body,
                 }
             }
@@ -5011,6 +5133,31 @@ impl ProxyContext {
                 .or(own_csp)
                 .filter(|_| !revalidated_doc)
                 .and_then(|c| HeaderValue::from_str(&c).ok())
+        {
+            builder = builder.header("content-security-policy", v);
+        }
+        // `inline-script` dynamic rules: one more policy header, no inline code on the page.
+        if let Some(v) = (!revalidated_doc && !bypass_full && rctx.adblock_on())
+            .then(|| {
+                let profile = rctx.profile.load();
+                profile.engine.is_enabled().then(|| {
+                    let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
+                    crate::dynamic::inline_script_csp(
+                        &profile,
+                        &url,
+                        source,
+                        rtype,
+                        status,
+                        &resp_headers,
+                        content_type.as_deref(),
+                        injected_nonce.as_deref(),
+                        frame_token.as_deref(),
+                    )
+                })
+            })
+            .flatten()
+            .flatten()
+            .and_then(|c| HeaderValue::from_str(&c).ok())
         {
             builder = builder.header("content-security-policy", v);
         }

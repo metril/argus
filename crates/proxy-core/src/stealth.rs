@@ -39,6 +39,8 @@ pub fn mask(s: &StealthSettings) -> u32 {
         (s.block_location, o::LOCATION),
         (s.block_flash, o::FLASH),
         (s.block_java, o::JAVA),
+        (s.protect_dpi, o::DPI),
+        (s.block_fingerprinting, o::FINGERPRINTING),
     ]
     .into_iter()
     .fold(0, |m, (on, b)| if on { m | b } else { m })
@@ -588,9 +590,53 @@ pub fn apply_response(s: &StealthSettings, m: u32, headers: &mut HeaderMap, thir
     }
 }
 
+/// The per-process key the fingerprinting noise is seeded with: random at start, so the noise of
+/// one run cannot be matched with the noise of another, and never leaves the process.
+fn noise_key() -> &'static std::hash::RandomState {
+    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    KEY.get_or_init(std::hash::RandomState::new)
+}
+
+/// The noise seed of the site of the page at `page_url`: a keyed hash (SipHash-1-3, random
+/// per-process key) of its registrable domain. The same site gets the same seed until Argus
+/// restarts; two sites get unrelated ones.
+pub fn site_seed(page_url: &str) -> u32 {
+    use std::hash::BuildHasher;
+    let host = host_of(page_url).unwrap_or_default();
+    let h = noise_key().hash_one(site(&host));
+    (h as u32) ^ ((h >> 32) as u32)
+}
+
+/// Canvas and WebGL pixel-read noise. A pixel's noise depends only on its index and the seed: one
+/// LSB of one colour channel flips for about one pixel in eight (fully transparent pixels are
+/// left alone), so reading the same canvas twice gives the same bytes, and two sites differ.
+fn fingerprint_js(seed: u32) -> String {
+    format!(
+        "(function(){{var S={seed}>>>0;\
+var hh=function(p){{var x=(p^S)>>>0;x=Math.imul(x^(x>>>16),0x45d9f3b);x=Math.imul(x^(x>>>16),0x45d9f3b);return(x^(x>>>16))>>>0}};\
+var nz=function(a,st,al){{try{{for(var p=0,n=Math.floor(a.length/st);p<n;p++){{var h=hh(p);if((h&7)===0){{if(al&&a[p*st+3]===0)continue;a[p*st+(h>>>3)%3]^=1}}}}}}catch(e){{}}}};\
+var C=w.CanvasRenderingContext2D&&w.CanvasRenderingContext2D.prototype;\
+var gid=C&&C.getImageData;\
+if(gid){{C.getImageData=function(){{var r=gid.apply(this,arguments);try{{nz(r.data,4,true)}}catch(e){{}}return r}}}}\
+var copy=function(c){{try{{var W=c.width,H=c.height;if(!(W>0&&H>0)||!gid)return null;\
+var t=typeof w.OffscreenCanvas==='function'&&c instanceof w.OffscreenCanvas?new w.OffscreenCanvas(W,H):w.document.createElement('canvas');t.width=W;t.height=H;\
+var x=t.getContext('2d');x.drawImage(c,0,0);var id=gid.call(x,0,0,W,H);nz(id.data,4,true);x.putImageData(id,0,0);return t}}catch(e){{return null}}}};\
+var H=w.HTMLCanvasElement&&w.HTMLCanvasElement.prototype;\
+if(H){{var tdu=H.toDataURL,tb=H.toBlob;\
+if(tdu)H.toDataURL=function(){{var c=copy(this);return tdu.apply(c||this,arguments)}};\
+if(tb)H.toBlob=function(){{var c=copy(this);return tb.apply(c||this,arguments)}}}}\
+var O=w.OffscreenCanvas&&w.OffscreenCanvas.prototype;\
+if(O&&O.convertToBlob){{var ctb=O.convertToBlob;O.convertToBlob=function(){{var c=copy(this);return ctb.apply(c||this,arguments)}}}}\
+['WebGLRenderingContext','WebGL2RenderingContext'].forEach(function(n){{var P=w[n]&&w[n].prototype;if(!P||!P.readPixels)return;var rp=P.readPixels;\
+P.readPixels=function(x,y,wd,ht,f,t,px){{var r=rp.apply(this,arguments);try{{if(t===0x1401&&(f===0x1908||f===0x1907)&&px&&px.length)nz(px,f===0x1908?4:3,f===0x1908)}}catch(e){{}}return r}}}});\
+}})();\n"
+    )
+}
+
 /// The in-page shim for the options in `m` (`None` when none needs one). Runs for the page and
-/// for same-origin frames the page reaches through `contentWindow` / `contentDocument`.
-pub fn script(s: &StealthSettings, m: u32) -> Option<String> {
+/// for same-origin frames the page reaches through `contentWindow` / `contentDocument`. `seed` is
+/// [`site_seed`] of the page's site (it seeds the fingerprinting noise).
+pub fn script(s: &StealthSettings, m: u32, seed: u32) -> Option<String> {
     let mut js = String::new();
     let d = "var d=function(o,k,v){try{Object.defineProperty(o,k,{get:function(){return v},configurable:true})}catch(e){}};var N=w.Navigator&&w.Navigator.prototype;";
     if m & o::DNT != 0 {
@@ -638,6 +684,9 @@ Object.defineProperty(G,'getCurrentPosition',{value:deny,configurable:true,writa
     }
     if m & o::JAVA != 0 {
         js.push_str("if(N){try{Object.defineProperty(N,'javaEnabled',{value:function(){return false},configurable:true,writable:true})}catch(e){}}\n");
+    }
+    if m & o::FINGERPRINTING != 0 {
+        js.push_str(&fingerprint_js(seed));
     }
     if js.is_empty() {
         return None;
@@ -1016,11 +1065,64 @@ mod tests {
     }
 
     #[test]
+    fn dpi_and_fingerprinting_are_off_by_default_and_follow_their_switches() {
+        let m = mask(&on());
+        assert_eq!(m & (o::DPI | o::FINGERPRINTING), 0);
+        let mut s = on();
+        s.protect_dpi = true;
+        assert_eq!(mask(&s) & (o::DPI | o::FINGERPRINTING), o::DPI);
+        s.block_fingerprinting = true;
+        assert_eq!(
+            mask(&s) & (o::DPI | o::FINGERPRINTING),
+            o::DPI | o::FINGERPRINTING
+        );
+        s.enabled = false;
+        assert_eq!(mask(&s), 0, "the master switch gates both");
+        // Fingerprinting alone needs the in-page shim; DPI alone does not.
+        assert!(script(&on(), o::DPI, 1).is_none());
+        let js = script(&on(), o::FINGERPRINTING, 7).unwrap();
+        for api in [
+            "getImageData",
+            "toDataURL",
+            "toBlob",
+            "convertToBlob",
+            "readPixels",
+        ] {
+            assert!(js.contains(api), "{api}");
+        }
+    }
+
+    #[test]
+    fn canvas_noise_stable_per_site() {
+        let a = site_seed("https://www.example.com/page");
+        assert_eq!(
+            a,
+            site_seed("https://shop.example.com/other?x=1"),
+            "one site, one seed"
+        );
+        assert_eq!(a, site_seed("https://example.com/"));
+        let one = script(&on(), o::FINGERPRINTING, a).unwrap();
+        let two = script(&on(), o::FINGERPRINTING, a).unwrap();
+        assert_eq!(one, two, "the same seed gives the same shim");
+    }
+
+    #[test]
+    fn canvas_noise_differs_across_sites() {
+        let seeds: std::collections::HashSet<u32> = (0..32)
+            .map(|i| site_seed(&format!("https://site{i}.test/")))
+            .collect();
+        assert!(seeds.len() >= 31, "unrelated sites get unrelated seeds");
+        let a = script(&on(), o::FINGERPRINTING, site_seed("https://a.test/")).unwrap();
+        let b = script(&on(), o::FINGERPRINTING, site_seed("https://b.test/")).unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn script_covers_exactly_the_enabled_api_options() {
         let s = on();
-        assert!(script(&s, 0).is_none());
-        assert!(script(&s, o::FLASH | o::IP).is_none());
-        let js = script(&s, o::WEBRTC).unwrap();
+        assert!(script(&s, 0, 1).is_none());
+        assert!(script(&s, o::FLASH | o::IP, 1).is_none());
+        let js = script(&s, o::WEBRTC, 1).unwrap();
         assert!(
             js.contains("RTCPeerConnection")
                 && !js.contains("Geolocation")
@@ -1032,7 +1134,7 @@ mod tests {
             block_location: true,
             ..on()
         };
-        let js = script(&all, mask(&all)).unwrap();
+        let js = script(&all, mask(&all), 1).unwrap();
         for k in [
             "globalPrivacyControl",
             "PushManager",
@@ -1048,7 +1150,7 @@ mod tests {
         // The custom Referer reaches the script as a JSON string.
         let mut c = on();
         c.referer_custom = "https://example.org/\"x".into();
-        assert!(script(&c, mask(&c))
+        assert!(script(&c, mask(&c), 1)
             .unwrap()
             .contains(r#""https://example.org/\"x""#));
     }

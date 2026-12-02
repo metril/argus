@@ -32,6 +32,11 @@ use crate::{Error, Result};
 /// the deserialization. A profile's overlay or another list set that makes the base need it is
 /// warmed by the proxy once it knows the pair.
 pub(crate) async fn warm_genericblock(engine: &Arc<SharedEngine>) {
+    // The browser-variant overlays are built here too, so no request pays for them.
+    if engine.with_generation(|g| g.has_variants()) {
+        let e = engine.clone();
+        let _ = tokio::task::spawn_blocking(move || e.warm_variants(&e.generation())).await;
+    }
     if !engine.with_generation(|g| g.has_specific() && ext_rules::generation_has_genericblock(g)) {
         return;
     }
@@ -1027,6 +1032,8 @@ impl ListService {
         }
         summary.domain_set = built.domains.len();
         summary.ext_stats = Some(index.stats().clone());
+        let extras = built.extras();
+        let persist_extras = extras.rebuilt();
         let (ext, ip, blob, specific, domains, origins) = (
             Arc::new(built.ext),
             Arc::new(built.ip),
@@ -1041,7 +1048,7 @@ impl ListService {
             summary.duplicates, summary.compressed, summary.duration_ms
         );
         // Engine and extended-rule index are one generation: swapped together.
-        self.engine.install_set_full(
+        self.engine.install_set_extras(
             blob.clone(),
             specific.clone(),
             engine,
@@ -1050,6 +1057,7 @@ impl ListService {
             ip.clone(),
             domains.clone(),
             origins.clone(),
+            extras,
         );
         warm_genericblock(&self.engine).await;
         self.installed_once.store(true, Ordering::Release);
@@ -1066,7 +1074,16 @@ impl ListService {
             let path = self.cfg.data_dir.join(persist::FILE_NAME);
             let res = tokio::task::spawn_blocking(move || {
                 persist::save(
-                    &path, &key, &blob, &specific, &domains, &origins, &ext, &ip, &summary,
+                    &path,
+                    &key,
+                    &blob,
+                    &specific,
+                    &domains,
+                    &origins,
+                    &ext,
+                    &ip,
+                    &summary,
+                    &persist_extras,
                 )
             })
             .await;
@@ -1103,7 +1120,8 @@ impl ListService {
                     summary.network, summary.cosmetic
                 );
                 summary.ext_stats = Some(index.stats().clone());
-                self.engine.install_set_full(
+                let extras = filter_engine::GenExtras::from_parts(p.variants, p.base_sx, &p.ext);
+                self.engine.install_set_extras(
                     Arc::new(p.blob),
                     Arc::new(p.specific),
                     engine,
@@ -1112,6 +1130,7 @@ impl ListService {
                     Arc::new(p.ip),
                     Arc::new(p.domains),
                     Arc::new(p.origins),
+                    extras,
                 );
                 warm_genericblock(&self.engine).await;
                 self.installed_once.store(true, Ordering::Release);

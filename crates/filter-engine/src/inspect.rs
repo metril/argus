@@ -188,6 +188,8 @@ pub struct Record {
     /// For a [`Kind::Duplicate`] repeated inside its own list: the source line of the first copy
     /// (0 when unknown or not applicable).
     pub dup_of: u32,
+    /// The browser variants the rule applies to (see [`crate::variant`]); 0 for every one.
+    pub variant: u8,
 }
 
 const NO_REASON: u32 = u32::MAX;
@@ -502,6 +504,8 @@ enum What<'a> {
 }
 
 struct Item<'a> {
+    /// The browser variants the line is for (see [`crate::variant`]); 0 for every one.
+    variant: u8,
     line: u32,
     /// The rule text when it is not the source line (an included rule).
     extra: Option<Box<str>>,
@@ -562,7 +566,12 @@ fn items_of<'a>(
                 let line = line as u32;
                 let extra = (!is_in(content, raw)).then(|| raw.trim().into());
                 let mut out: Vec<Item<'a>> = Vec::new();
+                let variant = match p {
+                    Pre::Variant(m) => m,
+                    _ => 0,
+                };
                 let one = |what| Item {
+                    variant,
                     line,
                     extra: extra.clone(),
                     what,
@@ -570,7 +579,7 @@ fn items_of<'a>(
                 match p {
                     Pre::Directive => out.push(one(What::Comment)),
                     Pre::Inactive => out.push(one(What::Inactive)),
-                    Pre::Active => {
+                    Pre::Active | Pre::Variant(_) => {
                         match convert_line_in(raw, input.allowlist, input.origin(), adguard_syntax)
                         {
                             None => out.push(one(What::Comment)),
@@ -648,6 +657,7 @@ fn items_of<'a>(
             crate::formats::Ev::Error(r) => What::Invalid(r.into()),
         };
         items.push(Item {
+            variant: 0,
             line: line as u32,
             extra: None,
             what,
@@ -656,6 +666,7 @@ fn items_of<'a>(
     for (i, s) in seen.iter().enumerate().take(n_lines + 1).skip(1) {
         if !s {
             items.push(Item {
+                variant: 0,
                 line: i as u32,
                 extra: None,
                 what: What::Comment,
@@ -764,6 +775,7 @@ fn record(line: u32, kind: Kind) -> Record {
         extra: NO_EXTRA,
         reason: NO_REASON,
         dup_of: 0,
+        variant: 0,
     }
 }
 
@@ -806,7 +818,8 @@ pub fn classify_list_with(
                 return None;
             };
             let t = rule.trim();
-            if !matches!(route(t), Route::Engine) {
+            // An overlay rule is never a domain-set entry.
+            if it.variant == 0 && !matches!(route(t), Route::Engine) {
                 return None;
             }
             let origin = live.and_then(|l| l.origins.lookup_index(t));
@@ -866,6 +879,7 @@ pub fn classify_list_with(
     let mut ext_at: Vec<usize> = Vec::new();
     for (it, eng) in items.iter_mut().zip(engine) {
         let mut r = record(it.line, Kind::Comment);
+        r.variant = it.variant;
         if let Some(x) = it.extra.take() {
             r.extra = extras.len() as u32;
             extras.push(x.into());
@@ -909,7 +923,11 @@ pub fn classify_list_with(
                     r.translated = true;
                 }
                 let t = rule.trim();
-                match route(t) {
+                match if it.variant != 0 {
+                    Route::Engine
+                } else {
+                    route(t)
+                } {
                     Route::Engine => {
                         let eng = eng.expect("engine rule evaluated");
                         let owner = eng.origin.filter(|o| *o != me);

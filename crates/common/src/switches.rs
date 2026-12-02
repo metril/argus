@@ -277,7 +277,7 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
-    fn skip(&mut self, line: usize, text: &str, reason: impl Into<String>) {
+    pub(crate) fn skip(&mut self, line: usize, text: &str, reason: impl Into<String>) {
         self.skipped_count += 1;
         if self.skipped.len() < MAX_REPORTED_SKIPS {
             self.skipped.push(SkippedLine {
@@ -388,14 +388,23 @@ impl SwitchRules {
     }
 
     /// Read uBO text. Switch lines are stored (`*` and `behind-the-scene` included); everything
-    /// else that is not blank or a comment is reported as skipped.
+    /// else that is not blank or a comment is reported as skipped. Dynamic filtering and URL
+    /// rules are dropped (see [`Self::parse_all`]).
     pub fn parse(text: &str) -> Result<(SwitchRules, ImportReport)> {
+        let (rules, _, rep) = Self::parse_all(text)?;
+        Ok((rules, rep))
+    }
+
+    /// Read a whole "My rules" text: the switch lines, and the dynamic filtering and URL rules
+    /// (`src des type action`, `src url type action`). The report counts both kinds.
+    pub fn parse_all(text: &str) -> Result<(SwitchRules, crate::dynamic::DynRules, ImportReport)> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(SwitchError::TooLarge(format!(
                 "the text exceeds {MAX_TEXT_BYTES} bytes"
             )));
         }
         let mut rules = SwitchRules::new();
+        let mut dynr = crate::dynamic::DynRules::new();
         let mut rep = ImportReport::default();
         for (i, raw) in text.lines().enumerate() {
             let line = i + 1;
@@ -405,15 +414,10 @@ impl SwitchRules {
             }
             let parts: Vec<&str> = t.split_whitespace().collect();
             let Some(name) = parts[0].strip_suffix(':') else {
-                rep.skip(
-                    line,
-                    t,
-                    if parts.len() >= 3 {
-                        "dynamic filtering rule: not supported (only switches are)"
-                    } else {
-                        "not a switch line"
-                    },
-                );
+                match dynr.add_line(&parts) {
+                    Ok(()) => rep.applied += 1,
+                    Err(e) => rep.skip(line, t, e),
+                }
                 continue;
             };
             if parts.len() < 3 {
@@ -459,7 +463,13 @@ impl SwitchRules {
                 Err(e) => rep.skip(line, t, e.to_string()),
             }
         }
-        Ok((rules, rep))
+        if dynr.len() > crate::dynamic::MAX_RULES {
+            return Err(SwitchError::TooLarge(format!(
+                "at most {} dynamic rules",
+                crate::dynamic::MAX_RULES
+            )));
+        }
+        Ok((rules, dynr, rep))
     }
 
     /// Fold `other` in: its entries override the same host and switch here.
@@ -572,9 +582,16 @@ pub struct SwitchCell {
     /// copy of a page stored then may be fresh: whatever was done for an origin before such a
     /// change (`Clear-Site-Data`) does not hold after it.
     epoch: AtomicU64,
+    /// The profile's dynamic filtering and URL rules (session layer), compiled.
+    pub(crate) dynamic: crate::dynamic::DynCell,
 }
 
 impl SwitchCell {
+    /// The live dynamic filtering rules (`None` while the profile has none).
+    pub fn dynamic(&self) -> arc_swap::Guard<Option<Arc<crate::dynamic::DynTable>>> {
+        self.dynamic.load()
+    }
+
     /// The live table, `None` while no switch is on.
     pub fn load(&self) -> arc_swap::Guard<Option<Arc<SwitchTable>>> {
         self.table.load()
@@ -651,10 +668,14 @@ const EPOCH_KEY: u64 = 1 << 63;
 /// profile) and their live cells. Writes are `Immediate` commits; the live cell is swapped after
 /// the commit.
 pub struct SwitchStore {
-    db: Arc<Db>,
+    pub(crate) db: Arc<Db>,
     cells: Mutex<HashMap<u64, Arc<SwitchCell>>>,
     /// Orders a write against the cell swap that follows it.
     write: Mutex<()>,
+    /// The dynamic filtering layers of every profile that was touched (see [`crate::dynamic`]).
+    pub(crate) dyn_layers: Mutex<HashMap<u64, crate::dynamic::Layers>>,
+    /// Orders a dynamic-rules write against the cell swap that follows it.
+    pub(crate) dyn_write: Mutex<()>,
 }
 
 impl SwitchStore {
@@ -663,6 +684,8 @@ impl SwitchStore {
             db: db.clone(),
             cells: Mutex::new(HashMap::new()),
             write: Mutex::new(()),
+            dyn_layers: Mutex::new(HashMap::new()),
+            dyn_write: Mutex::new(()),
         }
     }
 
@@ -688,6 +711,7 @@ impl SwitchStore {
             Ok(s) => cell.install(s.rules.compile(s.large_media_kib)),
             Err(e) => tracing::warn!("switches of profile {id} could not be read: {e}"),
         }
+        self.dyn_install_loaded(id, &cell);
         cells.insert(id, cell.clone());
         cell
     }
@@ -776,7 +800,7 @@ impl SwitchStore {
 
     /// Import uBO text into profile `id`.
     pub fn import(&self, id: u64, text: &str, mode: ImportMode) -> Result<ImportReport> {
-        let (rules, report) = SwitchRules::parse(text)?;
+        let (rules, dynr, report) = SwitchRules::parse_all(text)?;
         self.modify(id, |s| {
             match mode {
                 ImportMode::Replace => s.rules = rules.clone(),
@@ -784,6 +808,7 @@ impl SwitchStore {
             }
             Ok(())
         })?;
+        self.dynamic_import(id, &dynr, mode)?;
         Ok(report)
     }
 
@@ -806,14 +831,17 @@ impl SwitchStore {
         let mut t = txn.open_table(tables::SWITCHES)?;
         t.remove(id)?;
         t.remove(id ^ EPOCH_KEY)?;
+        txn.open_table(tables::DYNAMIC)?.remove(id)?;
         Ok(())
     }
 
     /// Forget the live cell of a deleted profile (its table is emptied first, for anything still
     /// holding the cell).
     pub(crate) fn forget(&self, id: u64) {
+        self.dyn_forget(id);
         if let Some(c) = self.cells.lock().remove(&id) {
             c.install(None);
+            c.dynamic.install(None);
         }
     }
 }
@@ -962,21 +990,30 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_lines_reported_not_stored() {
-        let (r, rep) = SwitchRules::parse(
-            "behind-the-scene * * noop\n* * 3p-script block\nexample.com * * allow\n\
-             no-strict-blocking: example.com true\nno-bogus: example.com true\n\
-             no-popups: example.com maybe\nno-popups: bad/host true\nno-popups: ok.example true\n\
-             https-strict: x\n",
-        )
-        .unwrap();
-        assert_eq!(rep.applied, 1);
-        assert_eq!(rep.skipped_count, 8);
-        assert_eq!(rep.skipped[0].line, 1);
-        assert!(rep.skipped[0].reason.contains("dynamic filtering"));
-        assert!(rep.skipped[3].reason.contains("no-strict-blocking"));
-        assert_eq!(r.len(), 1);
+    fn my_rules_text_roundtrip_switches_and_dynamic() {
+        let text = "no-popups: ok.example true\nbehind-the-scene * * noop\n* * 3p-script block\n\
+                    example.com * * allow\nexample.com https://cdn.example/lib/ script allow\n\
+                    no-strict-blocking: example.com true\nno-bogus: example.com true\n\
+                    no-popups: example.com maybe\nno-popups: bad/host true\n\
+                    https-strict: x\nexample.com ads.example script block\n";
+        let (r, d, rep) = SwitchRules::parse_all(text).unwrap();
+        // 2 switch lines (ok.example, ...) are stored: only `ok.example`; 4 dynamic lines
+        assert_eq!(rep.applied, 5);
+        assert_eq!(rep.skipped_count, 6);
+        assert!(rep
+            .skipped
+            .iter()
+            .any(|s| s.reason.contains("no-strict-blocking")));
+        assert!(rep
+            .skipped
+            .iter()
+            .any(|s| s.text.starts_with("example.com ads.example")));
         assert_eq!(r.to_text(), "no-popups: ok.example true\n");
+        assert_eq!(d.len(), 4);
+        let (r2, d2, rep2) =
+            SwitchRules::parse_all(&format!("{}{}", r.to_text(), d.to_text())).unwrap();
+        assert_eq!((r2, d2), (r, d));
+        assert_eq!(rep2.skipped_count, 0);
     }
 
     #[test]
@@ -1123,7 +1160,7 @@ mod tests {
         let rep = s
             .import(
                 0,
-                "no-scripting: a.test false\nno-popups: b.test true\n* * * noop\n",
+                "no-scripting: a.test false\nno-popups: b.test true\nno-bogus: a.test true\n",
                 ImportMode::Merge,
             )
             .unwrap();
