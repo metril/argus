@@ -95,7 +95,11 @@ pub use iplist::{IpRange, IpSet};
 ///
 /// 21: the rule-origins table also records whether the build holds an `@@...$document` exception
 /// (a page it covers may have the blocking of its requests lifted).
-pub const CONVERTER_VERSION: u32 = 21;
+///
+/// 22: per-browser list variants (rules of an `!#if env_firefox`-style branch are built into
+/// overlays) and the DNS rules (`$dnsrewrite`, `$dnstype`, `$client`, `$ctag`, hostlike
+/// `$denyallow`) kept in the engine build.
+pub const CONVERTER_VERSION: u32 = 22;
 
 /// Max number of per-line errors kept in [`ConvertStats::errors`].
 pub const MAX_ERRORS: usize = 50;
@@ -316,6 +320,20 @@ pub struct Converted {
     pub ip_allow: Vec<IpRange>,
     pub stats: ConvertStats,
     pub meta: ListMeta,
+    /// Rules written for some browser variants only (an `!#if env_firefox` branch), one entry
+    /// per distinct variant mask; empty for a list with no such branch. Not part of
+    /// [`Self::rules`] / [`Self::ext`], which hold the rules every variant gets.
+    pub variants: Vec<VariantPart>,
+}
+
+/// The rules of a list that apply to the browser variants of `mask` only (see
+/// [`crate::variant`]).
+#[derive(Debug, Clone, Default)]
+pub struct VariantPart {
+    pub mask: u8,
+    /// ABP/uBO rule text, one rule per line.
+    pub rules: String,
+    pub ext: Vec<ExtRule>,
 }
 
 /// Guess the format of `content` from a sample of its lines.
@@ -710,6 +728,7 @@ impl Out {
             ip_allow: self.ip_allow,
             stats: self.stats,
             meta,
+            variants: Vec::new(),
         }
     }
 }

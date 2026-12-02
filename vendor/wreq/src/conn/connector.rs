@@ -1,4 +1,4 @@
-// Modified by Argus: connections through a CONNECT tunnel or SOCKS are flagged as tunnelled (connect gate); tunnel via HTTP CONNECT to a locally resolved IP when `Proxy::resolve_locally` is set (patch 2).
+// Modified by Argus: DPI split (nodelay, wrapped stream); request address override (`connect_addrs`); connections through a CONNECT tunnel or SOCKS are flagged as tunnelled (connect gate); tunnel via HTTP CONNECT to a locally resolved IP when `Proxy::resolve_locally` is set (patch 2).
 use std::{
     borrow::Cow,
     future::Future,
@@ -242,12 +242,19 @@ impl ConnectorService {
         https: bool,
         descriptor: &ConnectionDescriptor,
     ) -> Result<HttpsConnector<HttpConnector>, BoxError> {
-        let mut http = self.http.clone();
+        // Request address override: the host is not resolved, the request's addresses are used.
+        let mut http = match descriptor.connect_addrs() {
+            Some(addrs) => self.http.with_resolver(DynResolver::new(Arc::new(
+                crate::dns::FixedAddrs(addrs.clone()),
+            ))),
+            None => self.http.clone(),
+        };
 
         // Disable Nagle's algorithm for TLS handshake
         //
         // https://www.openssl.org/docs/man1.1.1/man3/SSL_connect.html#NOTES
-        if https && !self.config.nodelay {
+        // Modified by Argus (DPI split): the two halves of the first write must leave at once.
+        if (https || descriptor.dpi_split()) && !self.config.nodelay {
             http.set_nodelay(true);
         }
 
@@ -331,6 +338,7 @@ impl ConnectorService {
         proxy: P,
     ) -> Result<Conn, BoxError> {
         let is_https = descriptor.uri().is_https();
+        let split = descriptor.dpi_split();
         let proxy = proxy.into();
 
         trace!("connect with maybe proxy: {:?}", proxy);
@@ -342,12 +350,24 @@ impl ConnectorService {
             connector.no_alpn();
         }
 
-        let io = connector.call(descriptor).await?;
+        let mut io = connector.call(descriptor).await?;
 
-        // Re-enable Nagle's algorithm if it was disabled earlier
+        // Re-enable Nagle's algorithm if it was disabled earlier. Modified by Argus (DPI split):
+        // a plain HTTP stream is still to write its two halves (the TLS handshake of an https one
+        // has written its hello), so Nagle comes back only after them.
         if_tokio_rt!(block:{
-            if is_https && !self.config.nodelay {
-                io.as_ref().set_nodelay(false)?;
+            if !self.config.nodelay {
+                match &mut io {
+                    MaybeHttpsStream::Http(s) if split => {
+                        s.after_split(|inner| {
+                            let _ = inner.set_nodelay(false);
+                        });
+                    }
+                    _ if is_https || split => {
+                        io.as_ref().get_ref().set_nodelay(false)?;
+                    }
+                    _ => {}
+                }
             }
         });
 
@@ -356,10 +376,23 @@ impl ConnectorService {
 
     async fn connect_via_proxy(
         self,
-        mut descriptor: ConnectionDescriptor,
+        descriptor: ConnectionDescriptor,
         proxy: Intercepted,
     ) -> Result<Conn, BoxError> {
+        // A connection through a proxy is never split (the first bytes are not the origin's).
+        let mut descriptor = descriptor.without_dpi_split();
         let uri = descriptor.uri().clone();
+        // The address override is for the origin, never for the proxy's own address: the proxy
+        // is dialled as configured, the origin's address comes from the override.
+        let override_addrs = descriptor.take_connect_addrs();
+        let aimed = override_addrs.is_some();
+        let target_resolver = match override_addrs {
+            Some(addrs) => DynResolver::new(Arc::new(crate::dns::FixedAddrs(addrs))),
+            None => self.resolver.clone(),
+        };
+        // Modified by Argus: with an address override the proxy is sent the address, never the
+        // name: a proxy that resolves names itself (socks5h, socks4a, HTTP CONNECT) would drop it.
+        // The descriptor keeps the name for SNI, verification and the Host header.
 
         match proxy {
             Intercepted::Proxy(proxy) => {
@@ -372,9 +405,11 @@ impl ConnectorService {
 
                     if let Some((version, dns_resolve)) = match proxy_uri.scheme_str() {
                         Some("socks4") => Some((Version::V4, DnsResolve::Local)),
-                        Some("socks4a") => Some((Version::V4, DnsResolve::Remote)),
+                        Some("socks4a") if !aimed => Some((Version::V4, DnsResolve::Remote)),
+                        Some("socks4a") => Some((Version::V4, DnsResolve::Local)),
                         Some("socks5") => Some((Version::V5, DnsResolve::Local)),
-                        Some("socks5h") => Some((Version::V5, DnsResolve::Remote)),
+                        Some("socks5h") if !aimed => Some((Version::V5, DnsResolve::Remote)),
+                        Some("socks5h") => Some((Version::V5, DnsResolve::Local)),
                         _ => None,
                     } {
                         trace!("connecting via SOCKS proxy: {:?}", proxy_uri);
@@ -385,7 +420,7 @@ impl ConnectorService {
                             let mut socks = SocksConnector::new(
                                 proxy_uri,
                                 self.http.clone(),
-                                self.resolver.clone(),
+                                target_resolver.clone(),
                             );
                             socks.set_auth(proxy.raw_auth());
                             socks.set_version(version);
@@ -413,7 +448,7 @@ impl ConnectorService {
                 }
 
                 // `resolve_locally` tunnels plain http too (never absolute-form).
-                let resolve_locally = proxy.resolve_locally();
+                let resolve_locally = proxy.resolve_locally() || aimed;
                 if is_https || resolve_locally {
                     trace!("tunneling over HTTP(s) proxy: {:?}", proxy_uri);
 
@@ -438,7 +473,7 @@ impl ConnectorService {
                         // With `resolve_locally`, CONNECT to the vetted `ip:port`; the descriptor
                         // keeps the hostname for SNI, verification and the Host header.
                         let target = if resolve_locally {
-                            resolve_connect_target(&self.resolver, &uri).await?
+                            resolve_connect_target(&target_resolver, &uri).await?
                         } else {
                             uri
                         };

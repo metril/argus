@@ -19,11 +19,14 @@ pub mod config;
 pub mod connection;
 pub mod csp;
 pub mod dns;
+pub mod dnspolicy;
+pub mod dynamic;
 pub mod error;
 pub mod ev;
 pub mod ext;
 pub mod ext_bridge;
 
+pub mod dpi;
 pub mod filtering;
 pub mod gm;
 pub mod http2;

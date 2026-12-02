@@ -37,7 +37,7 @@ hash in `crates.sha256` (the hash is the one in `Cargo.lock` of a registry build
 
 | Crate | Upstream | Version | Local patches |
 |---|---|---|---|
-| `wreq` | <https://github.com/0x676e67/wreq> | 6.0.0-rc.31 | 1, 2, 3, 4, 5, 6, 7, 8, connect gate |
+| `wreq` | <https://github.com/0x676e67/wreq> | 6.0.0-rc.31 | 1, 2, 3, 4, 5, 6, 7, 8, connect gate, DPI split, request address override |
 | `wreq-util` | <https://github.com/0x676e67/wreq-util> | 3.0.0-rc.14 | A (Chrome 151, 153 and 156 profiles) |
 | `btls-sys` | <https://github.com/0x676e67/btls> | 0.5.6 | B (BoringSSL: ML-DSA signature algorithms, GREASE signature algorithm, `server_padding`) |
 
@@ -103,6 +103,24 @@ because the build applies the patches to a copy of those sources.
    `SSL_CTX_set1_requested_trust_anchors`). Needs the patched `btls-sys` (patch B). The `foreign-types`
    dependency gives `Ssl::as_ptr`. Files: `src/tls.rs`, `src/tls/conn.rs`, `Cargo.toml`.
 
+- **Request address override** (named, not numbered). `wreq::RequestBuilder::connect_addrs(Vec<SocketAddr>)`
+  makes one request connect to the given addresses instead of resolving its host (Argus uses it for a
+  DNS list's `$dnsrewrite` and `$dnstype`, after judging the addresses against its destination policy).
+  The addresses travel as `RequestOptions::connect_addrs`, become part of the pool key
+  (`Group::connect_addrs`, `ConnectionDescriptor::connect_addrs`: only requests naming the same
+  addresses share a connection, none shares with a request that names none) but not of the TLS session
+  cache key (the host is the same). The connector swaps the client's resolver for a fixed one
+  (`dns::FixedAddrs`, `HttpConnector::with_resolver`) when the descriptor carries addresses, so the
+  client's DNS resolver is not asked; the URI keeps the host name, so SNI, certificate verification and
+  the `Host` header are unchanged. A port of 0 takes the URI's port. Through an HTTP CONNECT or SOCKS
+  proxy the addresses are what the proxy is asked to reach (resolved locally, as with
+  `Proxy::resolve_locally`), and the proxy itself is always dialled as configured; with a proxy that
+  resolves the name itself they do not apply. An empty list is no override. A unit test
+  (`wreq_connect_addrs_pool_key`, in `src/conn/descriptor.rs`) pins the pool and session keys. Files:
+  `src/client/request.rs`, `src/client/layer/config.rs`, `src/client/layer/client.rs`,
+  `src/group.rs`, `src/conn/descriptor.rs`, `src/conn/connector.rs`, `src/conn/http.rs`,
+  `src/dns.rs`, `src/dns/resolve.rs`.
+
 A. **Chrome 151, 153 and 156 profiles (wreq-util).** `Profile::Chrome151`, `Chrome153` and `Chrome156`:
    the ML-DSA signature algorithms (`SIGALGS_LIST_ML_DSA`), the GREASE signature algorithm, and the
    trust anchor lists captured from real builds. Files: `src/emulate.rs`,
@@ -132,6 +150,18 @@ Local patch without a number (named so it cannot collide with another branch's n
   `tunnel_conn_from_stream`. Argus uses the gate to judge `$ipaddress` rules on the address
   actually connected to, and skips proxied connections. Files: `src/ext.rs`, `src/lib.rs`,
   `src/client/request.rs`, `src/client/layer/client.rs`, `src/conn.rs`, `src/conn/connector.rs`.
+
+- **DPI split** (named, not numbered). `wreq::Group::dpi_split(bool)` (a group variant, so part of
+  the pool key; `ConnectionDescriptor::dpi_split` reads it from the request group), and the new
+  public module `wreq::dpi` (inline in `src/lib.rs`): `split_point` (where to cut the first write:
+  inside the SNI host name of a ClientHello, else after byte 2 of the record; inside the `Host:`
+  value of an HTTP/1 head), `SplitFirstWrite<T>` (a stream wrapper whose first `poll_write` takes the
+  part before the cut and the next one the rest) and `splits_total`. The direct connector wraps the
+  TCP stream in it before the TLS handshake (`Service<ConnectionDescriptor> for HttpsConnector`
+  now yields `MaybeHttpsStream<SplitFirstWrite<T>>`), sets `TCP_NODELAY` for it, and never splits a
+  connection through a proxy. Argus sets it for Stealth's "Protect from DPI"; its tunnels use the
+  same wrapper. Files: `src/lib.rs`, `src/group.rs`, `src/conn/descriptor.rs`,
+  `src/conn/connector.rs`, `src/conn/tls_info.rs`, `src/tls/conn/service.rs`. See `docs/UPSTREAM-TLS.md`.
 
 ## Updating
 

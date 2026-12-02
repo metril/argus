@@ -169,7 +169,12 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
     let reach = [off[0] | off[1], off[1]];
     if is_html {
         let pq = crate::util::path_and_query(ctx.url);
-        ids.extend(l.dom_ids(ctx.url, &ctx.host, &pq));
+        let mut dom = l.dom_ids(ctx.url, &ctx.host, &pq);
+        dom.retain(|&i| {
+            let v = l.rule(i).variants;
+            v == 0 || v & ctx.variant != 0
+        });
+        ids.extend(dom);
     }
     if ids.is_empty() {
         return plan;
@@ -242,13 +247,12 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
                 }
             }
             Action::Replace(s)
-                if is_textual_content_type(&mime)
-                    && fits(clen, crate::replace::MAX_REPLACE_BYTES) =>
+                if is_textual_content_type(&mime) && fits(clen, crate::limits::body_cap()) =>
             {
                 plan.body.push(BodyTransform::Replace(s))
             }
             Action::JsonPrune(s)
-                if mime.contains("json") && fits(clen, crate::jsonprune::MAX_JSON_BYTES) =>
+                if mime.contains("json") && fits(clen, crate::limits::body_cap()) =>
             {
                 match plan.body.iter_mut().find_map(|t| {
                     if let BodyTransform::JsonPrune(v) = t {
@@ -262,7 +266,7 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
                 }
             }
             Action::XmlPrune(s)
-                if mime.contains("xml") && fits(clen, crate::xmlprune::MAX_XML_BYTES) =>
+                if mime.contains("xml") && fits(clen, crate::limits::body_cap()) =>
             {
                 match plan.body.iter_mut().find_map(|t| {
                     if let BodyTransform::XmlPrune(v) = t {
@@ -275,7 +279,7 @@ pub(super) fn response_plan_in<'a, L: Lookup<'a>>(
                     None => plan.body.push(BodyTransform::XmlPrune(vec![s])),
                 }
             }
-            Action::Hls(s) if mime.contains("mpegurl") && fits(clen, crate::hls::MAX_HLS_BYTES) => {
+            Action::Hls(s) if mime.contains("mpegurl") && fits(clen, crate::limits::body_cap()) => {
                 match plan.body.iter_mut().find_map(|t| {
                     if let BodyTransform::Hls(v) = t {
                         Some(v)

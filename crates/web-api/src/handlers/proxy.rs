@@ -63,6 +63,8 @@ pub fn proxy_config_response(config: &ProxyConfig) -> ProxyConfigResponse {
         stealth: stealth_dto(&config.stealth),
         cname: cname_dto(&config.adblock.cname),
         request_log_capacity: config.adblock.request_log_capacity as u32,
+        rewrite_max_body_mib: config.performance.rewrite_max_body_mib as u32,
+        rewrite_memory_mib: config.performance.rewrite_memory_mib as u32,
         userscripts_enabled: config.userscripts.enabled,
         cookie_provenance: config.privacy.cookie_provenance,
         bind: None,
@@ -155,6 +157,8 @@ fn stealth_dto(s: &common::config::StealthSettings) -> api_types::StealthDto {
         block_location: s.block_location,
         block_flash: s.block_flash,
         block_java: s.block_java,
+        protect_dpi: s.protect_dpi,
+        block_fingerprinting: s.block_fingerprinting,
     }
 }
 
@@ -225,6 +229,12 @@ fn merge_stealth(s: &mut common::config::StealthSettings, u: api_types::StealthU
     }
     if let Some(v) = u.block_java {
         s.block_java = v;
+    }
+    if let Some(v) = u.protect_dpi {
+        s.protect_dpi = v;
+    }
+    if let Some(v) = u.block_fingerprinting {
+        s.block_fingerprinting = v;
     }
 }
 
@@ -689,6 +699,18 @@ async fn apply_update_locked(
         req.request_log_capacity.map(|v| v as usize),
         true
     );
+    field!(
+        "rewrite_max_body_mib",
+        config.performance.rewrite_max_body_mib,
+        req.rewrite_max_body_mib.map(|v| v as usize),
+        true
+    );
+    field!(
+        "rewrite_memory_mib",
+        config.performance.rewrite_memory_mib,
+        req.rewrite_memory_mib.map(|v| v as usize),
+        true
+    );
     for (name, slot, val) in [
         (
             "userscripts_enabled",
@@ -941,6 +963,10 @@ async fn apply_update_locked(
         );
     }
     apply_live(state, &config);
+    // The memory budget is resized by the proxy runtime (`apply_access`, which runs above).
+    if applied.iter().any(|n| n == "rewrite_max_body_mib") {
+        ext_rules::set_body_cap(config.performance.rewrite_max_body_mib << 20);
+    }
     let mut response = proxy_config_response(&config);
     let lists_changed = old.bypass != config.bypass;
     *state.proxy_state.config.write() = config;
@@ -1169,6 +1195,9 @@ pub async fn reload_config(
     let old = state.proxy_state.config.read().clone();
     apply_runtime(&state, &old, &new_config).await?;
     apply_live(&state, &new_config);
+    if old.performance.rewrite_max_body_mib != new_config.performance.rewrite_max_body_mib {
+        ext_rules::set_body_cap(new_config.performance.rewrite_max_body_mib << 20);
+    }
     let lists_changed = old.bypass != new_config.bypass;
     *state.proxy_state.config.write() = new_config;
     if lists_changed {

@@ -3,6 +3,8 @@
 
 mod build;
 mod catalogue;
+mod dynamic;
+mod dynamic_logic;
 mod guard;
 mod lists;
 mod logic;

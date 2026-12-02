@@ -709,6 +709,9 @@ pub(super) fn request_decision_in<'a, L: Lookup<'a>>(
 pub struct ExtLayers<'a> {
     base: Option<&'a ExtIndex>,
     own: Option<&'a ExtIndex>,
+    /// The client's browser variant, given to every request judged here that names none (see
+    /// [`RequestInfo::variant`]).
+    variant: u8,
 }
 
 enum View<'a> {
@@ -735,6 +738,7 @@ impl<'a> ExtLayers<'a> {
         Self {
             base,
             own: own.filter(|o| o.acts_on_requests()),
+            variant: 0,
         }
     }
 
@@ -745,13 +749,38 @@ impl<'a> ExtLayers<'a> {
         Self {
             base,
             own: own.filter(|o| o.acts_on_responses()),
+            variant: 0,
         }
     }
 
     /// The two indexes as they are: the caller has already checked that `own` acts on requests
     /// (see [`ExtIndex::acts_on_requests`]).
     pub fn pair(base: Option<&'a ExtIndex>, own: Option<&'a ExtIndex>) -> Self {
-        Self { base, own }
+        Self {
+            base,
+            own,
+            variant: 0,
+        }
+    }
+
+    /// The same view for a client of browser `variant` (see [`RequestInfo::variant`]).
+    #[must_use]
+    pub fn with_variant(mut self, variant: u8) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    /// `req` with this view's browser variant when it names none.
+    #[inline]
+    fn rq<'r>(&self, req: &RequestInfo<'r>) -> RequestInfo<'r> {
+        if req.variant == 0 && self.variant != 0 {
+            RequestInfo {
+                variant: self.variant,
+                ..*req
+            }
+        } else {
+            *req
+        }
     }
 
     /// Just one index (a plain list index, no own layer).
@@ -759,6 +788,7 @@ impl<'a> ExtLayers<'a> {
         Self {
             base: Some(base),
             own: None,
+            variant: 0,
         }
     }
 
@@ -840,11 +870,13 @@ impl<'a> ExtLayers<'a> {
     }
     /// Could a live `$ipaddress` blocking rule apply to `req` once its address is known?
     pub fn ip_candidate(&self, req: &RequestInfo<'_>) -> bool {
+        let req = &self.rq(req);
         self.any(|i| i.ip_candidate(req))
     }
 
     /// See [`ExtIndex::request_decision`]; `exc` is the network engine's exception, if any.
     pub fn request_decision(&self, req: &RequestInfo<'_>, exc: Excepted) -> RequestDecision {
+        let req = &self.rq(req);
         view!(self, l => request_decision_in(l, req, exc), RequestDecision::default())
     }
     /// [`Self::request_decision`] for a request that may belong to any of several tabs, one top
@@ -881,19 +913,23 @@ impl<'a> ExtLayers<'a> {
     }
     /// See [`ExtIndex::stealth_off`].
     pub fn stealth_off(&self, req: &RequestInfo<'_>) -> u32 {
+        let req = &self.rq(req);
         view!(self, l => stealth_off_in(l, req), 0)
     }
     /// See [`ExtIndex::urlskip_target`]; the own layer's target comes first.
     pub fn urlskip_target(&self, req: &RequestInfo<'_>, blocked: bool) -> Option<(String, RuleId)> {
+        let req = &self.rq(req);
         view!(self, l => urlskip_target_in(l, req, blocked), None)
     }
     /// See [`ExtIndex::ip_decision`]; `exc` is the network engine's exception, if any.
     pub fn ip_decision(&self, req: &RequestInfo<'_>, ip: IpAddr, exc: Excepted) -> Option<RuleId> {
+        let req = &self.rq(req);
         view!(self, l => ip_decision_in(l, req, ip, exc), None)
     }
     /// See [`ExtIndex::cname_decision`]. An own exemption beats a base block; a base exemption
     /// never cancels an own `$cname` block.
     pub fn cname_decision(&self, req: &RequestInfo<'_>, cname_host: &str) -> CnameDecision {
+        let req = &self.rq(req);
         view!(self, l => cname_decision_in(l, req, cname_host), CnameDecision::default())
     }
     /// See [`ExtIndex::removeparam_exemption`]. `own_only`: only an own exemption counts (the
@@ -903,10 +939,12 @@ impl<'a> ExtLayers<'a> {
         req: &RequestInfo<'_>,
         own_only: bool,
     ) -> Option<(bool, Vec<String>)> {
+        let req = &self.rq(req);
         view!(self, l => removeparam_exemption_in(l, req, own_only as u8), None)
     }
     /// See [`ExtIndex::page_exempt`].
     pub fn page_exempt(&self, req: &RequestInfo<'_>) -> bool {
+        let req = &self.rq(req);
         view!(self, l => page_exempt_in(l, req), false)
     }
     /// See [`ExtIndex::generichide`].
@@ -935,6 +973,7 @@ impl<'a> ExtLayers<'a> {
         req: &RequestInfo<'_>,
         resp: &ResponseInfo<'_>,
     ) -> ResponsePlan<'a> {
+        let req = &self.rq(req);
         view!(self, l => response::response_plan_in(l, req, resp), ResponsePlan::default())
     }
     /// [`Self::response_plan`] for a response that may belong to any of several tabs (see

@@ -256,6 +256,7 @@ fn line_of(c: &Classified, r: &Record, pop: PopState) -> ListLine {
         list: other,
         of_line: (r.kind == Kind::Duplicate && r.dup_of > 0).then_some(r.dup_of as usize),
         ip: r.ip,
+        variant: (r.variant != 0).then(|| filter_engine::variant::describe(r.variant)),
     }
 }
 

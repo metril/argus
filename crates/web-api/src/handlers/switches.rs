@@ -276,7 +276,8 @@ async fn change_site(
     ))
 }
 
-/// The profile's switches as uBlock Origin "My rules" text (`name: host true|false`, sorted).
+/// The profile's My rules as uBlock Origin text: the switches (`name: host true|false`), then the
+/// permanent dynamic filtering rules (`src des type action`) and URL rules (`src url type action`).
 #[utoipa::path(
     get, path = "/my-rules/text", tag = "rules",
     security(("bearer_auth" = ["rules:read"])),
@@ -288,13 +289,15 @@ pub async fn get_my_rules_text(
     profile: ProfileParam,
 ) -> ApiResult<Json<MyRulesText>> {
     let (st, id) = (state.clone(), profile.id);
-    let text = blocking(move || Ok(st.profiles.switches().get(id)?.rules.to_text())).await?;
+    let text = blocking(move || Ok(st.profiles.switches().export_text(id)?)).await?;
     Ok(Json(MyRulesText { text }))
 }
 
 /// Import uBlock Origin "My rules" text (at most 256 KiB, 4096 sites): merge it into the
-/// switches or replace them. Dynamic filtering lines, URL rules and unsupported switches are
-/// reported as skipped and not stored; `behind-the-scene` lines are kept and never apply.
+/// switches and dynamic rules or replace them (with `scope` `all`, the permanent and the session
+/// dynamic layer both; the default scope `switches` leaves the dynamic rules alone).
+/// Unsupported switches and lines that are no rule are reported as skipped and not stored;
+/// `behind-the-scene` switch lines are kept and never apply.
 #[utoipa::path(
     put, path = "/my-rules/text", tag = "rules",
     security(("bearer_auth" = ["rules:write"])),
@@ -315,8 +318,18 @@ pub async fn put_my_rules_text(
         api_types::ImportMode::Merge => sw::ImportMode::Merge,
         api_types::ImportMode::Replace => sw::ImportMode::Replace,
     };
+    let scope = match req.scope {
+        api_types::ImportScope::Switches => sw::ImportScope::Switches,
+        api_types::ImportScope::All => sw::ImportScope::All,
+    };
     let (st, id) = (state.clone(), profile.id);
-    let rep = blocking(move || Ok(st.profiles.switches().import(id, &req.text, mode)?)).await?;
+    let rep = blocking(move || {
+        Ok(st
+            .profiles
+            .switches()
+            .import_scoped(id, &req.text, mode, scope)?)
+    })
+    .await?;
     info!(
         "My rules imported ({} stored, {} skipped, {:?}) into profile {} by {}",
         rep.applied, rep.skipped_count, mode, profile.id, p.username

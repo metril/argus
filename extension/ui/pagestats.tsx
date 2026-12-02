@@ -1,17 +1,15 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { CATEGORIES, CATEGORY_LABELS, fetchFilterStats, fetchTimeseries, getSiteState, setSiteOff, type FilterStats, type Series, type SeriesRange, type Settings } from '../lib/api';
 import { chartData, type CategoryPick } from '../lib/chart';
-import { blockedTotal, percent, registrableDomain, totalRequests, type TabStats } from '../lib/stats';
+import { blockedTotal, percent, totalRequests, type TabStats } from '../lib/stats';
 import { Select } from './select';
-import { isThirdParty } from '../lib/siterules';
-import { GridToggle, type SiteRules } from './siterules';
 import { Banner, Switch } from './components';
 import { Segmented } from './cookies/kit';
 
 const nf = (n: number) => n.toLocaleString('en-US');
 
 /** "On this page": the blocked count, its share of the page's requests, and each connected domain. `bare` drops the card (it sits inside the site card). */
-export function PageStats({ stats, site, sr, bare }: { stats: TabStats | undefined; site?: string; sr?: SiteRules; bare?: boolean }) {
+export function PageStats({ stats, bare }: { stats: TabStats | undefined; bare?: boolean }) {
   if (!stats) return null;
   const hosts = Object.entries(stats.hosts).sort((a, b) => b[1].blocked - a[1].blocked || b[1].allowed - a[1].allowed || a[0].localeCompare(b[0]));
   const body = (
@@ -30,7 +28,6 @@ export function PageStats({ stats, site, sr, bare }: { stats: TabStats | undefin
                   <td class="hn">{h}</td>
                   <td class={c.blocked ? 'bl' : 'muted'}>{c.blocked}</td>
                   <td class="muted">{c.allowed}</td>
-                  {sr && site && <td>{isThirdParty(h, site, registrableDomain) && <GridToggle host={h} site={site} sr={sr} />}</td>}
                 </tr>
               ))}
             </tbody>

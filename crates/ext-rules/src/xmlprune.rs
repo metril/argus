@@ -10,8 +10,7 @@
 
 use std::borrow::Cow;
 
-pub const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
-const MAX_NODES: usize = 200_000;
+const MAX_NODES: usize = 1_000_000;
 const MAX_DEPTH: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -370,7 +369,7 @@ fn descendants(nodes: &[Node], id: usize, out: &mut Vec<usize>) {
 /// Remove the elements selected by `specs`. Returns the input untouched when nothing matches, the
 /// body is too large, or it is too deeply nested / malformed to scan.
 pub fn apply_xmlprune<'a>(body: &'a [u8], specs: &[&XmlPrune]) -> Cow<'a, [u8]> {
-    if body.len() > MAX_XML_BYTES || specs.is_empty() {
+    if body.len() > crate::limits::body_cap() || specs.is_empty() {
         return Cow::Borrowed(body);
     }
     let Ok(src) = std::str::from_utf8(body) else {
@@ -384,6 +383,8 @@ pub fn apply_xmlprune<'a>(body: &'a [u8], specs: &[&XmlPrune]) -> Cow<'a, [u8]> 
         let mut set = vec![0usize];
         for step in &spec.steps {
             let mut next = Vec::new();
+            let mut seen = vec![false; nodes.len()];
+            let positional = step.preds.iter().any(|p| matches!(p, Pred::Index(_)));
             for &n in &set {
                 let cands: Vec<usize> = if step.descendant {
                     let mut v = Vec::new();
@@ -394,14 +395,21 @@ pub fn apply_xmlprune<'a>(body: &'a [u8], specs: &[&XmlPrune]) -> Cow<'a, [u8]> 
                 };
                 for c in cands {
                     // 1-based position among same-parent siblings that pass the name test
-                    let par = &nodes[nodes[c].parent];
-                    let pos = par
-                        .children
-                        .iter()
-                        .filter(|&&s| step.name.as_deref().is_none_or(|w| nodes[s].name == w))
-                        .position(|&s| s == c)
-                        .map_or(0, |p| p + 1);
-                    if step_matches(src, &nodes, c, step, pos) && !next.contains(&c) {
+                    if seen[c] {
+                        continue;
+                    }
+                    let pos = if positional {
+                        nodes[nodes[c].parent]
+                            .children
+                            .iter()
+                            .filter(|&&s| step.name.as_deref().is_none_or(|w| nodes[s].name == w))
+                            .position(|&s| s == c)
+                            .map_or(0, |p| p + 1)
+                    } else {
+                        0
+                    };
+                    if step_matches(src, &nodes, c, step, pos) {
+                        seen[c] = true;
                         next.push(c);
                     }
                 }
@@ -496,5 +504,14 @@ mod tests {
         for bad in ["", "//a[", "//a[foo()]", "//a/@b", "//a[0]"] {
             assert!(XmlPrune::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn xmlprune_1m_nodes() {
+        let doc = format!("<r>{}<ad/></r>", "<i/>".repeat(900_000));
+        let p = XmlPrune::parse("//ad").unwrap();
+        let out = apply_xmlprune(doc.as_bytes(), &[&p]);
+        assert!(matches!(out, Cow::Owned(_)));
+        assert!(!String::from_utf8_lossy(&out).contains("<ad"));
     }
 }

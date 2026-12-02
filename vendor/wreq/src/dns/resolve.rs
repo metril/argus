@@ -1,3 +1,4 @@
+// Modified by Argus: `FixedAddrs` (request address override).
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -148,5 +149,15 @@ impl Resolve for DnsResolverWithOverrides {
             }
             None => self.dns_resolver.resolve(name),
         }
+    }
+}
+
+/// A resolver that answers every name with the same addresses (request address override).
+pub(crate) struct FixedAddrs(pub(crate) Arc<[SocketAddr]>);
+
+impl Resolve for FixedAddrs {
+    fn resolve(&self, _: Name) -> Resolving {
+        let addrs: Addrs = Box::new(self.0.to_vec().into_iter());
+        Box::pin(std::future::ready(Ok(addrs)))
     }
 }

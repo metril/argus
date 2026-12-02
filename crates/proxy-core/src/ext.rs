@@ -181,6 +181,8 @@ pub struct ExtGens {
     own_resp: bool,
     /// The request's final network verdict came from the own engine (it was the one that matched).
     own_verdict: bool,
+    /// The client's browser variant (see `filter_engine::variant`; 0: unknown).
+    variant: u8,
 }
 
 impl ExtGens {
@@ -200,7 +202,16 @@ impl ExtGens {
             own_req,
             own_resp,
             own_verdict,
+            variant: 0,
         }
+    }
+
+    /// The same snapshot for a client of browser `variant`: every layer view it gives judges the
+    /// client's requests with it.
+    #[must_use]
+    pub fn with_variant(mut self, variant: u8) -> Self {
+        self.variant = variant;
+        self
     }
 
     fn own_index(&self) -> Option<&ExtIndex> {
@@ -213,17 +224,18 @@ impl ExtGens {
             self.base.aux::<ExtIndex>(),
             self.own_index().filter(|_| self.own_req),
         )
+        .with_variant(self.variant)
     }
 
     /// The own index alone (when it acts on requests), for what only the own layer's exceptions
     /// decide.
     pub fn own_layers(&self) -> ExtLayers<'_> {
-        ExtLayers::pair(None, self.own_index().filter(|_| self.own_req))
+        ExtLayers::pair(None, self.own_index().filter(|_| self.own_req)).with_variant(self.variant)
     }
 
     /// The lists' index alone.
     pub fn lists_layers(&self) -> ExtLayers<'_> {
-        ExtLayers::pair(self.base.aux::<ExtIndex>(), None)
+        ExtLayers::pair(self.base.aux::<ExtIndex>(), None).with_variant(self.variant)
     }
 
     /// The same for judging a response (and the page it carries).
@@ -232,6 +244,7 @@ impl ExtGens {
             self.base.aux::<ExtIndex>(),
             self.own_index().filter(|_| self.own_resp),
         )
+        .with_variant(self.variant)
     }
 
     /// Whose `@@` exception `verdict` holds, if any.

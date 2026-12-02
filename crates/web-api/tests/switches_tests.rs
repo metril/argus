@@ -333,21 +333,22 @@ async fn import_reports_skipped() {
     let r = admin.put(T).json(&json!({"text": text})).await;
     r.assert_status_ok();
     let v: Value = r.json();
-    assert_eq!(v["applied"], 3);
-    assert_eq!(v["skipped_count"], 5);
+    assert_eq!(v["applied"], 6);
+    assert_eq!(v["skipped_count"], 2);
     let skipped = v["skipped"].as_array().unwrap();
-    assert_eq!(skipped.len(), 5);
-    assert_eq!(skipped[0]["line"], 1);
+    assert_eq!(skipped.len(), 2);
+    assert_eq!(skipped[0]["line"], 6);
     assert!(skipped[0]["reason"]
         .as_str()
         .unwrap()
-        .contains("dynamic filtering"));
-    assert!(skipped[4]["reason"].as_str().unwrap().contains("host"));
-    // `behind-the-scene` is kept and exported; the dynamic rules are not stored
+        .contains("no-strict-blocking"));
+    assert!(skipped[1]["reason"].as_str().unwrap().contains("host"));
+    // `behind-the-scene` is kept and exported; the dynamic rules follow the switches
     let g: Value = admin.get(T).await.json();
     assert_eq!(
         g["text"],
-        "no-csp-reports: * true\nno-large-media: behind-the-scene false\nno-popups: ok.test true\n"
+        "no-csp-reports: * true\nno-large-media: behind-the-scene false\nno-popups: ok.test true\n\
+         * * 3p-script block\nbehind-the-scene * * noop\nexample.com * * allow\n"
     );
     // merge keeps, replace replaces
     admin
@@ -361,11 +362,26 @@ async fn import_reports_skipped() {
             .unwrap()
             .lines()
             .count(),
-        4
+        7
     );
+    // a switch-only replace (no scope, as an older client sends) keeps the dynamic rules
     admin
         .put(T)
-        .json(&json!({"text": "no-scripting: r.test true", "mode": "replace"}))
+        .json(&json!({"text": "no-scripting: s.test true", "mode": "replace"}))
+        .await
+        .assert_status_ok();
+    let t = admin.get(T).await.json::<Value>()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        t.contains("no-scripting: s.test true") && t.contains("* * 3p-script block"),
+        "{t}"
+    );
+    // the whole-text replace replaces both
+    admin
+        .put(T)
+        .json(&json!({"text": "no-scripting: r.test true", "mode": "replace", "scope": "all"}))
         .await
         .assert_status_ok();
     assert_eq!(
@@ -392,7 +408,7 @@ async fn import_reports_skipped() {
         .collect();
     let r = admin
         .put(T)
-        .json(&json!({"text": many, "mode": "replace"}))
+        .json(&json!({"text": many, "mode": "replace", "scope": "all"}))
         .await;
     r.assert_status_ok();
     let v: Value = r.json();

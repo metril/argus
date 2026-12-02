@@ -219,10 +219,11 @@ disabled or the password is wrong.
 - `GET /lists/{id}/lines?status=&q=&cursor=&limit=&profile=` (and `GET /rules/custom/lines`, which
   needs `rules:read` like `GET /rules/custom`): every source line of the list's cached text with
   the build's verdict: `comment`, `inactive` (false `!#if` branch),
-  `network`, `cosmetic`, `extended` (with `kind`, `state`, `reason`), `duplicate` / `covered`
+  `network`, `cosmetic`, `extended` (with `kind`, `state`, `reason`; AdGuard Home DNS rules are kind `dns`, state `enforced` or `not_applicable`), `duplicate` / `covered`
   (with the `list` that already provides it), `disabled` (a domain rule a `$badfilter` rule switches off; for engine rules the build keeps no
   per-rule record of `$badfilter`, so those show as `network`), `unsupported`, `invalid` (with
-  `stage`). `$popup` and `$popunder` rules report the extended state `enforced` only while an
+  `stage`). A line in an `!#if env_firefox`-style branch that holds for some browsers only has
+  `variant` (`firefox, safari-mobile`); lines of a false branch for every browser are `inactive`. `$popup` and `$popunder` rules report the extended state `enforced` only while an
   extension session is connected: with none, `state` is `needs_extension`, and a `$popunder` rule
   reads `turned_off` while `close_popups` (`PUT /config`, default true) is off. These two states
   are shown on the line only; the `status` filter and `counts` keep the build's `enforced`.
@@ -401,8 +402,8 @@ device selects a profile by address or CIDR prefix, or by a device token. Ids ar
 |---|---|---|
 | `GET`, `POST /profiles` | `profiles:read` / `profiles:write` | List / create (`name`, `description`, `lists`, `rules`). |
 | `GET`, `PUT`, `DELETE /profiles/{profile_id}` | read / write | Get / update (omitted fields unchanged) / delete. Delete returns 409 while devices use the profile. |
-| `GET`, `POST /devices` | `devices:read` / `devices:write` | List / create (`name`, `profile_id`, `ips`). |
-| `GET`, `PUT`, `DELETE /devices/{device_id}` | read / write | Get / update name, profile or addresses / delete. |
+| `GET`, `POST /devices` | `devices:read` / `devices:write` | List / create (`name`, `profile_id`, `ips`, `tags`). |
+| `GET`, `PUT`, `DELETE /devices/{device_id}` | read / write | Get / update name, profile, addresses or tags / delete. A device's `tags` are client tags that DNS rules with `$ctag=` match (`device_phone`, `os_android`, `user_child`, ...; the list is in `docs/PROFILES.md`); an unknown or repeated tag is 400. |
 | `POST /devices/{device_id}/token` | `devices:write` | Issue a token (replaces the current one). The response, `201 {"token": ...}` with `Cache-Control: no-store`, is the only place it ever appears. Use it as `http://device:<token>@<proxy-host>:<port>`. |
 | `DELETE /devices/{device_id}/token` | `devices:write` | Revoke the token. |
 

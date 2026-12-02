@@ -964,6 +964,33 @@ pub async fn build_state_full(
     // Stats live in the shared engine; the handle is cheap to clone and thread-safe.
     let filter_stats = shared_engine.stats_handle();
 
+    // One-shot: the extension's old per-site grid wrote `||host^$domain=site` custom rules; they
+    // become dynamic rules (`site host * block|allow`) of the default profile.
+    {
+        let (store, ps) = (list_service.store().clone(), profiles.clone());
+        let moved = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let cur = store.get_custom_rules().map_err(|e| e.to_string())?;
+            match ps.switches().migrate_grid_rules(0, &cur) {
+                Ok(Some(kept)) if kept != cur => {
+                    store.set_custom_rules(&kept).map_err(|e| e.to_string())?;
+                    Ok(true)
+                }
+                Ok(_) => Ok(false),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await;
+        match moved {
+            Ok(Ok(true)) => {
+                tracing::info!("Grid rules moved from the custom rules to the dynamic rules");
+                list_service.trigger();
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => tracing::warn!("Grid rules could not be migrated: {e}"),
+            Err(e) => tracing::warn!("Grid rules migration failed: {e}"),
+        }
+    }
+
     Ok(Arc::new(AppState {
         #[cfg(any(test, feature = "test-hooks"))]
         fail_collection_write_at: std::sync::atomic::AtomicUsize::new(usize::MAX),

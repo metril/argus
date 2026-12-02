@@ -147,8 +147,8 @@ e2e_test!(
     oversized_body_passes_through_untouched_and_is_counted,
     rules = ["||ext.test^$replace=/adsbygoogle/noads/"],
     |env| {
-        // Streamed (no Content-Length), 3.5 MiB: over the 3 MiB `$replace` cap.
-        let total = 3 * 1024 * 1024 + 512 * 1024;
+        // Streamed (no Content-Length), 10.5 MiB: over the 10 MiB body cap.
+        let total = 10 * 1024 * 1024 + 512 * 1024;
         env.origin.route(
             "/big.js",
             MockResponse::streaming(

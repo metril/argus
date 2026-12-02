@@ -1,4 +1,4 @@
-// Modified by Argus: `RequestBuilder::connect_gate` (connect gate).
+// Modified by Argus: `RequestBuilder::connect_gate` (connect gate); `RequestBuilder::connect_addrs` (request address override).
 use std::{
     convert::TryFrom,
     fmt,
@@ -799,6 +799,28 @@ impl RequestBuilder {
     pub fn connect_gate(mut self, gate: crate::ConnectGate) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             req.extensions_mut().insert(gate);
+        }
+        self
+    }
+
+    /// Connect to `addrs` instead of resolving the request's host (request address override).
+    ///
+    /// The addresses are tried like a resolver's answer (a port of 0 takes the URI's port); the
+    /// client's DNS resolver is not asked. The URI keeps the host name, so SNI, certificate
+    /// verification and the `Host` header are unchanged. The addresses are part of the pool key:
+    /// a connection made for them is never reused by a request that names others (or none), and
+    /// the TLS session cache is not split by them. With an HTTP CONNECT or SOCKS proxy the
+    /// addresses are the ones the proxy is asked to reach (resolved locally); a proxy that
+    /// resolves names itself (`socks5h`, `socks4a`, HTTP CONNECT) is sent the address instead of
+    /// the name, and plain HTTP is then tunnelled rather than sent in absolute form. An empty
+    /// list is no override.
+    pub fn connect_addrs(mut self, addrs: Vec<std::net::SocketAddr>) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            if !addrs.is_empty() {
+                req.config_mut::<RequestOptions>()
+                    .get_or_insert_default()
+                    .connect_addrs = Some(addrs.into());
+            }
         }
         self
     }

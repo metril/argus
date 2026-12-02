@@ -284,6 +284,14 @@ pub struct ProxyConfigResponse {
     /// Entries kept by the request log (per ring, about 1 KB each).
     #[serde(default = "default_request_log_capacity")]
     pub request_log_capacity: u32,
+    /// Largest response body, in MiB, that body rules and content-dependent HTML removals
+    /// buffer; a larger one goes through untouched.
+    #[serde(default = "default_rewrite_max_body_mib")]
+    pub rewrite_max_body_mib: u32,
+    /// Memory, in MiB, all responses being rewritten may hold at once; when it is spent a
+    /// response goes through untouched.
+    #[serde(default = "default_rewrite_memory_mib")]
+    pub rewrite_memory_mib: u32,
     /// Inject userscripts into pages. Off: installed scripts are kept but never run.
     #[serde(default)]
     pub userscripts_enabled: bool,
@@ -594,6 +602,12 @@ pub struct StealthDto {
     pub block_location: bool,
     pub block_flash: bool,
     pub block_java: bool,
+    /// Split the first bytes of upstream connections inside the host name (anti-DPI).
+    #[serde(default)]
+    pub protect_dpi: bool,
+    /// Add tiny stable per-site noise to canvas and WebGL pixel reads.
+    #[serde(default)]
+    pub block_fingerprinting: bool,
 }
 
 /// Partial update of [`StealthDto`]; omitted fields keep their value. Applied live.
@@ -622,6 +636,8 @@ pub struct StealthUpdate {
     pub block_location: Option<bool>,
     pub block_flash: Option<bool>,
     pub block_java: Option<bool>,
+    pub protect_dpi: Option<bool>,
+    pub block_fingerprinting: Option<bool>,
 }
 
 /// A listener's effective switches (its own setting, else the global one).
@@ -765,6 +781,13 @@ pub struct UpdateProxyConfigRequest {
     /// it shrinks.
     #[cfg_attr(feature = "server", validate(range(min = 100, max = 500000)))]
     pub request_log_capacity: Option<u32>,
+    /// Largest body, in MiB (1 to 64), that body rules buffer; applied live.
+    #[cfg_attr(feature = "server", validate(range(min = 1, max = 64)))]
+    pub rewrite_max_body_mib: Option<u32>,
+    /// Memory, in MiB (32 to 4096), all responses being rewritten may hold at once; applied
+    /// live.
+    #[cfg_attr(feature = "server", validate(range(min = 32, max = 4096)))]
+    pub rewrite_memory_mib: Option<u32>,
     /// Inject userscripts into pages; applied live, from the next document.
     pub userscripts_enabled: Option<bool>,
     /// Record cookie names and attributes seen in transit; applied live.
@@ -777,6 +800,14 @@ fn default_block_response() -> String {
 
 fn default_request_log_capacity() -> u32 {
     1000
+}
+
+fn default_rewrite_max_body_mib() -> u32 {
+    10
+}
+
+fn default_rewrite_memory_mib() -> u32 {
+    256
 }
 
 /// Connection statistics.
@@ -822,6 +853,9 @@ pub struct FaultStats {
     /// parsed page, since start. The log names the most frequent host of each interval.
     #[serde(default)]
     pub html_filter_skips: HtmlFilterSkips,
+    /// Responses whose body rules did not run for lack of room, since start.
+    #[serde(default)]
+    pub rewrite_skips: RewriteSkips,
 }
 
 /// Why documents went through without their parsed-document HTML filters.
@@ -840,6 +874,16 @@ pub struct HtmlFilterSkips {
     pub encoding: u64,
     /// The filter job did not finish.
     pub failed: u64,
+}
+
+/// Why responses were left unrewritten although a body rule wanted them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RewriteSkips {
+    /// The body was larger than the body cap (`rewrite_max_body_mib`).
+    pub over_cap: u64,
+    /// The rewrite memory budget (`rewrite_memory_mib`) was spent.
+    pub over_budget: u64,
 }
 
 /// Proxy statistics response.

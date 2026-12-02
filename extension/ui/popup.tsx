@@ -11,6 +11,8 @@ import { PageStats, StatsView, ScopeNotice, SiteNotes, SiteToggle, useSiteSwitch
 import { Segmented } from './cookies/kit';
 import { SiteBypassRow, useSiteBypass } from './sitebypass';
 import { SiteRulesCard, useSiteRules } from './siterules';
+import { MatrixCard, useMatrix } from './matrix';
+import { matrixHosts } from '../lib/matrix';
 import { SiteSwitchesCard, useDeviceProfile, useLargeMedia, useSiteSwitches } from './siteswitches';
 import { switchHost } from '../lib/switches';
 import { holdSwitchPort } from '../lib/switchreload';
@@ -127,6 +129,7 @@ export function App() {
   const profile = useDeviceProfile(signed ? s : null, () => setNeedScope(true));
   // Per profile: the device's own (a switch read or written for the wrong profile would be someone else's setting).
   const pid = profile.k === 'ok' ? profile.id : profile.k === 'loading' ? undefined : null;
+  const mx = useMatrix(signed ? s : null, pid, siteKey, matrixHosts(stats?.hosts ?? {}, siteKey, registrableDomain), () => setNeedScope(true));
   const sw = useSiteSwitch(s ?? { argusUrl: '', token: '' }, signed ? siteKey : '', () => setNeedScope(true), pid);
   const swHost = signed ? switchHost(tabUrl) : '';
   const sws = useSiteSwitches(s ?? { argusUrl: '', token: '' }, swHost, pid ?? undefined, async (h) => {
@@ -163,9 +166,9 @@ export function App() {
           right={site ? <SiteToggle site={site} st={sw} /> : undefined}
           foot={<SiteNotes st={sw} reload={() => { if (tabId !== undefined) void browser.tabs.reload(tabId); window.close(); }} />}
         >
-          {r.site.kind !== 'none' && <PageStats stats={stats} site={site} sr={sr} bare />}
+          {r.site.kind !== 'none' && <PageStats stats={stats} bare />}
         </SiteCard>
-        {r.site.kind === 'none' && <PageStats stats={stats} site={site} sr={sr} />}
+        {r.site.kind === 'none' && <PageStats stats={stats} />}
         <div class="pgrid" data-testid="actions">
           <button type="button" class="btn" data-testid="open-logger" disabled={tabId === undefined} onClick={() => { if (tabId !== undefined) { void browser.tabs.create({ url: `${browser.runtime.getURL('/logger.html' as any)}#tab=${tabId}` }); window.close(); } }}>Open logger</button>
           <button type="button" class="btn" data-testid="open-cookies" disabled={tabId === undefined} onClick={() => { if (tabId !== undefined) { void browser.tabs.create({ url: `${browser.runtime.getURL('/cookies.html' as any)}#tab=${tabId}` }); window.close(); } }}><Icon n="cookie" size={14} />Cookies</button>
@@ -184,6 +187,7 @@ export function App() {
             reload={() => { void (tabId !== undefined ? browser.runtime.sendMessage({ type: 'switch-reload', tabId, popup: POPUP_ID }) : Promise.resolve()).catch(() => undefined).finally(() => window.close()); }}
           />
         )}
+        {site && <MatrixCard site={site} st={mx} />}
         {site && <SiteRulesCard site={site} sr={sr} />}
         <Scripts state={menu} reload={() => setN(n + 1)} />
         <section class="sec">

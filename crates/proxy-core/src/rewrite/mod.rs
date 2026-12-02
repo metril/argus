@@ -15,6 +15,7 @@
 //! response for a [`ResponseTransforms`]; the pipeline applies whatever is present. The built-in
 //! cosmetic injection is independent of it.
 
+pub mod budget;
 pub mod charset;
 pub mod codec;
 pub mod html;
@@ -73,7 +74,7 @@ pub enum HeaderEdit {
 pub trait BodyTransform: Send + Sync {
     /// Largest decoded body to buffer.
     fn max_body_bytes(&self) -> usize {
-        4 * 1024 * 1024
+        ext_rules::body_cap()
     }
     /// Whether to look at a body with this (lowercased, parameter-free) media type.
     fn applies_to(&self, media_type: &str) -> bool {

@@ -477,6 +477,7 @@ impl ProxyControl {
         self.ctx.set_request_timeout(std::time::Duration::from_secs(
             config.performance.request_timeout_secs,
         ));
+        crate::rewrite::budget::apply_settings(&config.performance);
         self.load_manager
             .set_max_connections(match config.performance.max_connections {
                 0 => crate::load_manager::derive_max_connections(),
@@ -1036,6 +1037,7 @@ impl ProxyServer {
         ctx.set_request_timeout(std::time::Duration::from_secs(
             config.performance.request_timeout_secs,
         ));
+        crate::rewrite::budget::apply_settings(&config.performance);
 
         // Initialize MITM handler if enabled
         let mitm_handler = if config.any_listener(|f| f.mitm) {

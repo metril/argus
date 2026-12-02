@@ -5,6 +5,7 @@ pub mod certstore;
 pub mod config;
 pub mod control_bridge;
 pub mod db;
+pub mod dynamic;
 pub mod env;
 pub mod error;
 pub mod faults;

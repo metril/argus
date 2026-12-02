@@ -11,8 +11,6 @@ use std::borrow::Cow;
 
 use crate::re::{Budget, JsFlags, JsRegex};
 
-pub const MAX_HLS_BYTES: usize = 2 * 1024 * 1024;
-
 #[derive(Debug, Clone)]
 pub struct HlsPrune {
     /// The option value as written.
@@ -86,7 +84,7 @@ pub fn apply_hls_with<'a>(
     specs: &[&HlsPrune],
     budget: &mut Budget,
 ) -> Cow<'a, [u8]> {
-    if body.len() > MAX_HLS_BYTES || specs.is_empty() {
+    if body.len() > crate::limits::body_cap() || specs.is_empty() {
         return Cow::Borrowed(body);
     }
     let Ok(text) = std::str::from_utf8(body) else {

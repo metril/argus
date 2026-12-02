@@ -1,3 +1,4 @@
+// Modified by Argus: `RequestOptions::connect_addrs` (request address override).
 use std::{
     sync::Arc,
     task::{Context, Poll},
@@ -29,6 +30,9 @@ pub(crate) struct RequestOptions {
     pub http1_options: Option<Http1Options>,
     pub http2_options: Option<Http2Options>,
     pub socket_bind_options: Option<SocketBindOptions>,
+    /// Addresses the connection is made to instead of resolving the host (request address
+    /// override); a pool key part.
+    pub connect_addrs: Option<Arc<[std::net::SocketAddr]>>,
 }
 
 /// Configuration for the [`ConfigService`].

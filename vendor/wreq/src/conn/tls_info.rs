@@ -1,3 +1,4 @@
+// Modified by Argus: `TlsInfoFactory` for the DPI-split stream wrapper (DPI split).
 use bytes::Bytes;
 use tokio_btls::SslStream;
 
@@ -45,3 +46,6 @@ impl<T: TlsInfoFactory> TlsInfoFactory for MaybeHttpsStream<T> {
         }
     }
 }
+
+// The DPI-split wrapper carries no TLS state of its own.
+impl<T> TlsInfoFactory for crate::dpi::SplitFirstWrite<T> {}

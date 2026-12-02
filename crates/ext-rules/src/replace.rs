@@ -20,9 +20,6 @@ use std::borrow::Cow;
 
 use crate::re::{Budget, JsBytesRegex, JsFlags};
 
-/// AdGuard documents a 3 MB limit for `$replace`; the same cap bounds every regex body rewrite.
-pub const MAX_REPLACE_BYTES: usize = 3 * 1024 * 1024;
-
 /// A parsed `/regex/replacement/flags` value.
 #[derive(Debug, Clone)]
 pub struct ReplaceSpec {
@@ -188,7 +185,7 @@ impl ReplaceSpec {
     }
 }
 
-/// Apply `spec` to a response body. Bodies over [`MAX_REPLACE_BYTES`] are returned untouched.
+/// Apply `spec` to a response body. Bodies over the body cap are returned untouched.
 pub fn apply_replace<'a>(body: &'a [u8], spec: &ReplaceSpec) -> Cow<'a, [u8]> {
     apply_replace_with(body, spec, &mut Budget::new())
 }
@@ -199,7 +196,7 @@ pub fn apply_replace_with<'a>(
     spec: &ReplaceSpec,
     budget: &mut Budget,
 ) -> Cow<'a, [u8]> {
-    if body.len() > MAX_REPLACE_BYTES {
+    if body.len() > crate::limits::body_cap() {
         return Cow::Borrowed(body);
     }
     budget.allow_bytes(body.len());
@@ -336,12 +333,22 @@ mod tests {
 
     #[test]
     fn caps_and_binary() {
-        let big = vec![b'a'; MAX_REPLACE_BYTES + 1];
+        let big = vec![b'a'; crate::limits::body_cap() + 1];
         let s = ReplaceSpec::parse("/a/b/").unwrap();
         assert!(matches!(apply_replace(&big, &s), Cow::Borrowed(_)));
         let bin = [0xff, b'a', 0xfe];
         assert_eq!(&*apply_replace(&bin, &s), &[0xff, b'b', 0xfe]);
         assert!(is_textual_content_type("text/html; charset=utf-8"));
         assert!(!is_textual_content_type("image/png"));
+    }
+
+    #[test]
+    fn replace_applies_at_9_mib() {
+        let mut body = vec![b'a'; 9 << 20];
+        body[(9 << 20) - 1] = b'x';
+        let s = ReplaceSpec::parse("/x/y/").unwrap();
+        let out = apply_replace(&body, &s);
+        assert!(matches!(out, Cow::Owned(_)));
+        assert_eq!(out[(9 << 20) - 1], b'y');
     }
 }

@@ -234,14 +234,31 @@ pub struct BuiltSet {
     pub reports: Vec<ListReport>,
     /// The list of each compiled engine rule, keyed by the converted rule text.
     pub origins: crate::origins::RuleOrigins,
+    /// Rules of `!#if env_firefox`-style branches, one compiled overlay per variant mask (see
+    /// [`crate::variant`]); empty for a build with no such branch.
+    pub variants: Vec<crate::variantset::VariantSource>,
+    /// The `#@#+js()` exception lines of the rules every variant gets (kept with `variants`).
+    pub base_sx: Vec<String>,
 }
 
 impl BuiltSet {
+    /// What the generation carries besides the engine: the variant overlays and the DNS rules.
+    pub fn extras(&self) -> crate::variantset::GenExtras {
+        crate::variantset::GenExtras {
+            variants: crate::variantset::VariantSet::new(
+                self.variants.clone(),
+                self.base_sx.clone(),
+            ),
+            dns: std::sync::Arc::new(crate::dnsrules::DnsRules::from_ext(&self.ext)),
+        }
+    }
+
     /// Build the live engine from the blob and install everything (engine, domain set, extended
     /// rules, IP filter) into `engine`. Returns the per-list reports. CPU-bound.
     pub fn install_into(self, engine: &crate::SharedEngine) -> Vec<ListReport> {
         let live = crate::build_engine(&self.blob, &engine.resources());
-        engine.install_set_full(
+        let extras = self.extras();
+        engine.install_set_extras(
             std::sync::Arc::new(self.blob),
             std::sync::Arc::new(self.specific),
             live,
@@ -250,6 +267,7 @@ impl BuiltSet {
             std::sync::Arc::new(self.ip),
             std::sync::Arc::new(self.domains),
             std::sync::Arc::new(self.origins),
+            extras,
         );
         self.reports
     }
@@ -404,6 +422,10 @@ pub fn build_set_checked(
         }
     }
 
+    // Rules written for some browsers only are compiled apart (see [`crate::variant`]).
+    let mut variant_build =
+        crate::variantbuild::build(&mut converted, inputs, known_redirects, scriptlet_policy);
+
     // Pure domain rules go to the compact domain set (deduplicated there); only the rest is
     // text-deduplicated and compiled into the engine.
     let list_ids: Vec<String> = inputs.iter().map(|i| i.id.clone()).collect();
@@ -427,7 +449,13 @@ pub fn build_set_checked(
         deduped
             .iter()
             .enumerate()
-            .flat_map(|(li, (t, _))| t.lines().map(move |l| (li, l))),
+            .flat_map(|(li, (t, _))| t.lines().map(move |l| (li, l)))
+            .chain(
+                variant_build
+                    .texts
+                    .iter()
+                    .flat_map(|(li, t)| t.lines().map(move |l| (*li, l))),
+            ),
     );
     // The user's lines after `!#if` evaluation, as the converter sees them.
     let user_text: Vec<String> = inputs
@@ -444,8 +472,39 @@ pub fn build_set_checked(
 
     let texts: Vec<&str> = deduped.iter().map(|(t, _)| t.as_str()).collect();
     let trusted: Vec<bool> = inputs.iter().map(|i| i.trusted).collect();
-    let compiled = compile_lists_checked(&texts, &trusted, known_redirects, scriptlet_policy);
+    let mut compiled = compile_lists_checked(&texts, &trusted, known_redirects, scriptlet_policy);
     drop(texts);
+    // What the overlays' rules made of each list counts in the list's report.
+    for (li, o) in std::mem::take(&mut variant_build.per_list) {
+        let s = &mut compiled.per_list[li];
+        s.network += o.network;
+        s.cosmetic += o.cosmetic;
+        s.ext += o.ext;
+        s.rejected += o.rejected;
+        s.redirect_missing += o.redirect_missing;
+        s.scriptlet_missing += o.scriptlet_missing;
+        s.scriptlet_needs_trust += o.scriptlet_needs_trust;
+        for (dst, src) in [
+            (&mut s.redirect_missing_names, o.redirect_missing_names),
+            (&mut s.scriptlet_missing_names, o.scriptlet_missing_names),
+            (
+                &mut s.scriptlet_needs_trust_names,
+                o.scriptlet_needs_trust_names,
+            ),
+        ] {
+            for n in src {
+                if dst.len() < 8 && !dst.contains(&n) {
+                    dst.push(n);
+                }
+            }
+        }
+        for (e, r) in o.errors.into_iter().zip(o.error_rules) {
+            if s.errors.len() < MAX_ERRORS {
+                s.errors.push(e);
+                s.error_rules.push(r);
+            }
+        }
+    }
     let engine_network = compiled.per_list.iter().any(|c| c.network > 0);
     let domain_build = routed
         .builder
@@ -572,6 +631,12 @@ pub fn build_set_checked(
         ip_block.extend(c.ip_block);
         ip_allow.extend(c.ip_allow);
     }
+    // Extended rules of the overlays carry their variant mask.
+    ext.extend(variant_build.ext.drain(..).map(|(li, mut e)| {
+        e.list = inputs[li].id.clone();
+        e.adguard = is_adguard_origin(&inputs[li]);
+        e
+    }));
     BuiltSet {
         blob: compiled.blob,
         specific: compiled.specific,
@@ -580,6 +645,8 @@ pub fn build_set_checked(
         ip: IpFilter::from_ranges(&ip_block, &ip_allow),
         reports,
         origins,
+        variants: variant_build.sources,
+        base_sx: variant_build.base_sx,
     }
 }
 

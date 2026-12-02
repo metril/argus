@@ -83,6 +83,8 @@ pub mod tables {
     pub const DEVICE_TOKENS: TableDefinition<&[u8], u64> = TableDefinition::new("device_tokens");
     /// profile id (0 is the default profile) -> JSON per-site switches ("My rules").
     pub const SWITCHES: TableDefinition<u64, &[u8]> = TableDefinition::new("switches");
+    /// profile id (0 is the default profile) -> JSON permanent dynamic filtering and URL rules.
+    pub const DYNAMIC: TableDefinition<u64, &[u8]> = TableDefinition::new("dynamic_rules");
 }
 
 /// Database error.
@@ -471,6 +473,7 @@ fn init_schema(db: &Database, path: &Path) -> Result<(), DbError> {
         txn.open_table(DEVICES)?;
         txn.open_table(DEVICE_TOKENS)?;
         txn.open_table(SWITCHES)?;
+        txn.open_table(DYNAMIC)?;
         let mut meta = txn.open_table(META)?;
         let found = meta
             .get("schema_version")?

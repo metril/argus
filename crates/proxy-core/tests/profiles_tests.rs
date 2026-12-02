@@ -66,6 +66,8 @@ fn config(port: u16, require_token: bool) -> ProxyConfig {
             connection_timeout_secs: 5,
             request_timeout_secs: 10,
             connection_rate_limit: Some(1000),
+            rewrite_max_body_mib: 10,
+            rewrite_memory_mib: 256,
         },
         adblock: AdblockSettings::default(),
         userscripts: UserscriptSettings::default(),

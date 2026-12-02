@@ -1,6 +1,7 @@
-// Modified by Argus: `ConnectionDescriptor::session_id` (per-device TLS session cache, patch 3) and `ConnectionId::in_request_group` (pool eviction, patch 4) and `ConnectionDescriptor::fresh` (patch 6) and `resend_descriptor`.
+// Modified by Argus: `ConnectionDescriptor::session_id` (per-device TLS session cache, patch 3) and `ConnectionId::in_request_group` (pool eviction, patch 4) and `ConnectionDescriptor::fresh` (patch 6) and `resend_descriptor` and `ConnectionDescriptor::dpi_split` (DPI split) and `ConnectionDescriptor::connect_addrs` (request address override).
 use std::{
     hash::{BuildHasher, Hash, Hasher},
+    net::SocketAddr,
     num::NonZeroU64,
     sync::{
         Arc, LazyLock,
@@ -42,6 +43,9 @@ pub(crate) struct ConnectionDescriptor {
     socket_bind: Option<SocketBindOptions>,
     connection_id: ConnectionId,
     session_id: ConnectionId,
+    dpi_split: bool,
+    /// Where to connect instead of resolving the host (request address override).
+    connect_addrs: Option<Arc<[SocketAddr]>>,
 }
 
 // ===== impl ConnectionId =====
@@ -89,13 +93,16 @@ impl ConnectionDescriptor {
         version: Option<Version>,
         tls_options: Option<TlsOptions>,
         socket_bind: Option<SocketBindOptions>,
+        connect_addrs: Option<Arc<[SocketAddr]>>,
     ) -> ConnectionDescriptor {
+        let dpi_split = group.dpi_split_on();
         let (connection_id, session_id) = {
             group
                 .uri(uri.clone())
                 .version(version)
                 .proxy(proxy.clone())
-                .socket_bind(socket_bind.clone());
+                .socket_bind(socket_bind.clone())
+                .connect_addrs(connect_addrs.clone());
             let session = group.session_scope();
             (
                 ConnectionId(Arc::new((group, AtomicU64::new(u64::MIN)))),
@@ -111,7 +118,21 @@ impl ConnectionDescriptor {
             socket_bind,
             connection_id,
             session_id,
+            dpi_split,
+            connect_addrs,
         }
+    }
+
+    /// Whether the first write of the connection is to be split (see [`Group::dpi_split`]).
+    #[inline]
+    pub(crate) fn dpi_split(&self) -> bool {
+        self.dpi_split
+    }
+
+    /// The same descriptor without the DPI split (a connection to a proxy, not to the origin).
+    pub(crate) fn without_dpi_split(mut self) -> ConnectionDescriptor {
+        self.dpi_split = false;
+        self
     }
 
     /// The same descriptor under a unique pool key: its connection is a new one, never an idle
@@ -136,6 +157,19 @@ impl ConnectionDescriptor {
     #[inline]
     pub(crate) fn id(&self) -> ConnectionId {
         self.connection_id.clone()
+    }
+
+    /// The addresses to connect to instead of resolving the host, if the request names some.
+    #[inline]
+    pub(crate) fn connect_addrs(&self) -> Option<&Arc<[SocketAddr]>> {
+        self.connect_addrs.as_ref()
+    }
+
+    /// Takes the address override out of the descriptor (the pool key keeps it): for a
+    /// connection whose first hop is a proxy, which must not be sent to the override.
+    #[inline]
+    pub(crate) fn take_connect_addrs(&mut self) -> Option<Arc<[SocketAddr]>> {
+        self.connect_addrs.take()
     }
 
     /// Returns a reference to the [`Uri`].
@@ -195,7 +229,60 @@ pub(crate) mod tests {
             None,
             None,
             None,
+            None,
         )
+    }
+
+    fn with_addrs(addrs: &[&str]) -> ConnectionDescriptor {
+        ConnectionDescriptor::new(
+            Uri::from_static("https://example.test/"),
+            Group::default(),
+            None,
+            None,
+            None,
+            None,
+            (!addrs.is_empty()).then(|| addrs.iter().map(|a| a.parse().unwrap()).collect()),
+        )
+    }
+
+    #[test]
+    fn wreq_connect_addrs_pool_key() {
+        let (none, a, a2, b) = (
+            with_addrs(&[]),
+            with_addrs(&["192.0.2.1:0"]),
+            with_addrs(&["192.0.2.1:0"]),
+            with_addrs(&["192.0.2.2:0"]),
+        );
+        // The addresses are part of the pool key: only requests naming the same ones share a
+        // connection, and none shares with a request that names none.
+        assert_eq!(a.id(), a2.id());
+        assert_ne!(a.id(), b.id());
+        assert_ne!(a.id(), none.id());
+        // They do not split the TLS session cache: the host is the same.
+        assert_eq!(a.session_id(), b.session_id());
+        assert_eq!(a.session_id(), none.session_id());
+    }
+
+    #[test]
+    fn dpi_group_not_pooled_with_plain() {
+        let make = |g: Group| {
+            ConnectionDescriptor::new(Uri::from_static("https://example.test/"), g, None, None, None, None, None)
+        };
+        let plain = make(Group::new("c1"));
+        let split = make(Group::new("c1").dpi_split(true));
+        assert!(!plain.dpi_split() && split.dpi_split());
+        assert_ne!(plain.id(), split.id(), "must not share the pool key");
+        // As the request group nested in the client's own group, the way a request carries it.
+        let mut outer = Group::default();
+        outer.request(Group::new("c1").dpi_split(true));
+        let mut outer_plain = Group::default();
+        outer_plain.request(Group::new("c1"));
+        assert!(make(outer.clone()).dpi_split());
+        assert_ne!(make(outer).id(), make(outer_plain).id());
+        // Turned off again, it is the plain group.
+        assert_eq!(make(Group::new("c1").dpi_split(true).dpi_split(false)).id(), plain.id());
+        assert!(!split.clone().without_dpi_split().dpi_split());
+        assert!(!split.fresh().dpi_split() == false, "a re-send keeps the split");
     }
 
     #[test]

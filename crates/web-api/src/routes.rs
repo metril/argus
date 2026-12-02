@@ -10,8 +10,8 @@ use utoipa_axum::{
 };
 
 use crate::handlers::{
-    audit, auth, bypass, certificate, certs, devices, dns, downloads, ext, health, lines, lists,
-    policy, profiles, proxy, rules, stats, switches, tokens, users, userscripts, webui_tls,
+    audit, auth, bypass, certificate, certs, devices, dns, downloads, dynamic, ext, health, lines,
+    lists, policy, profiles, proxy, rules, stats, switches, tokens, users, userscripts, webui_tls,
 };
 use crate::state::AppState;
 
@@ -112,6 +112,13 @@ pub fn api_router() -> OpenApiRouter<Arc<AppState>> {
             switches::get_my_rules_settings,
             switches::put_my_rules_settings
         ))
+        // dynamic filtering and URL rules ("the matrix")
+        .routes(
+            routes!(dynamic::get_dynamic, dynamic::put_dynamic)
+                .layer(DefaultBodyLimit::max(dynamic::MAX_BODY_BYTES)),
+        )
+        .routes(routes!(dynamic::commit_dynamic))
+        .routes(routes!(dynamic::revert_dynamic))
         .routes(routes!(lists::list_ext_rules))
         .routes(routes!(rules::validate))
         .routes(routes!(rules::test_url))
@@ -241,6 +248,9 @@ pub fn api_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(ext::profile))
         .routes(routes!(ext::cookie_provenance))
         .routes(routes!(ext::post_rule, ext::get_rules))
+        .routes(routes!(dynamic::get_matrix, dynamic::put_matrix))
+        .routes(routes!(dynamic::commit_matrix))
+        .routes(routes!(dynamic::revert_matrix))
         // audit
         .routes(routes!(audit::list_audit))
 }

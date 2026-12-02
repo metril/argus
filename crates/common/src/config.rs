@@ -108,6 +108,16 @@ pub struct StealthSettings {
     /// Makes `navigator.javaEnabled()` false; browsers no longer run Java applets.
     #[serde(default = "on")]
     pub block_java: bool,
+    /// Protect from DPI: the first bytes of a connection to an origin (the TLS ClientHello, or a
+    /// plain HTTP request) go out in two TCP segments, cut inside the host name, so a middlebox
+    /// that matches names in the first packet misses it. Off by default. Not used when Argus
+    /// reaches the origin through an upstream proxy.
+    #[serde(default)]
+    pub protect_dpi: bool,
+    /// Block fingerprinting: canvas and WebGL pixel reads get a tiny, stable per-site change so
+    /// the same device does not read the same pixels on every site. Off by default.
+    #[serde(default)]
+    pub block_fingerprinting: bool,
 }
 
 fn default_3p_cookie_minutes() -> u32 {
@@ -143,6 +153,8 @@ impl Default for StealthSettings {
             block_location: false,
             block_flash: true,
             block_java: true,
+            protect_dpi: false,
+            block_fingerprinting: false,
         }
     }
 }
@@ -668,6 +680,50 @@ pub struct PerformanceSettings {
     /// unlimited must be asked for explicitly with `0`.
     #[serde(default = "default_connection_rate_limit")]
     pub connection_rate_limit: Option<u32>,
+    /// Largest response body, in MiB, that body rules (`$replace`, `$jsonprune`, `$xmlprune`,
+    /// `$hls`) and content-dependent HTML removals buffer; a larger one is passed through
+    /// untouched. Applied live; 1 to 64.
+    #[serde(default = "default_rewrite_max_body_mib")]
+    pub rewrite_max_body_mib: usize,
+    /// Memory, in MiB, all responses being rewritten may hold at once (their buffered bodies).
+    /// When it is spent a response is passed through untouched; nothing waits. Applied live; 32
+    /// to 4096.
+    #[serde(default = "default_rewrite_memory_mib")]
+    pub rewrite_memory_mib: usize,
+}
+
+/// Smallest and largest accepted `performance.rewrite_max_body_mib`.
+pub const REWRITE_MAX_BODY_MIB_RANGE: std::ops::RangeInclusive<usize> = 1..=64;
+/// Smallest and largest accepted `performance.rewrite_memory_mib`.
+pub const REWRITE_MEMORY_MIB_RANGE: std::ops::RangeInclusive<usize> = 32..=4096;
+
+pub fn default_rewrite_max_body_mib() -> usize {
+    10
+}
+
+pub fn default_rewrite_memory_mib() -> usize {
+    256
+}
+
+impl PerformanceSettings {
+    /// `Err` with a message unless the rewrite limits are in range.
+    pub fn validate_rewrite(&self) -> Result<(), String> {
+        if !REWRITE_MAX_BODY_MIB_RANGE.contains(&self.rewrite_max_body_mib) {
+            return Err(format!(
+                "rewrite_max_body_mib: use {} to {}",
+                REWRITE_MAX_BODY_MIB_RANGE.start(),
+                REWRITE_MAX_BODY_MIB_RANGE.end()
+            ));
+        }
+        if !REWRITE_MEMORY_MIB_RANGE.contains(&self.rewrite_memory_mib) {
+            return Err(format!(
+                "rewrite_memory_mib: use {} to {}",
+                REWRITE_MEMORY_MIB_RANGE.start(),
+                REWRITE_MEMORY_MIB_RANGE.end()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Default for `performance.connection_rate_limit` (connections per second).
@@ -1087,6 +1143,8 @@ impl Default for ProxyConfig {
                 connection_timeout_secs: 30,
                 request_timeout_secs: 60,
                 connection_rate_limit: Some(10_000),
+                rewrite_max_body_mib: default_rewrite_max_body_mib(),
+                rewrite_memory_mib: default_rewrite_memory_mib(),
             },
             adblock: AdblockSettings::default(),
             userscripts: UserscriptSettings::default(),
@@ -1212,6 +1270,9 @@ impl ProxyConfig {
         }
         validate_request_log_capacity(cfg.adblock.request_log_capacity)
             .map_err(|e| ConfigError::Parse(format!("[adblock] {e}")))?;
+        cfg.performance
+            .validate_rewrite()
+            .map_err(|e| ConfigError::Parse(format!("[performance] {e}")))?;
         Ok(cfg)
     }
 
@@ -1436,6 +1497,21 @@ mod tests {
             assert!(with(bad).is_err(), "{bad}");
             assert!(validate_request_log_capacity(bad).is_err());
         }
+    }
+
+    #[test]
+    fn rewrite_limits_default_and_are_bounded() {
+        let d = ProxyConfig::default().performance;
+        assert_eq!((d.rewrite_max_body_mib, d.rewrite_memory_mib), (10, 256));
+        let with = |body: usize, mem: usize| {
+            let mut c = ProxyConfig::default();
+            c.performance.rewrite_max_body_mib = body;
+            c.performance.rewrite_memory_mib = mem;
+            ProxyConfig::from_toml(&toml::to_string_pretty(&c).unwrap())
+        };
+        assert!(with(1, 32).is_ok() && with(64, 4096).is_ok());
+        assert!(with(0, 256).is_err() && with(65, 256).is_err());
+        assert!(with(10, 31).is_err() && with(10, 4097).is_err());
     }
 
     #[test]

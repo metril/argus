@@ -200,6 +200,9 @@ impl ExtIndex {
         }
         idx.candidates(ctx, |i| {
             let r = &self.rules[i as usize];
+            if r.variants != 0 && r.variants & ctx.variant == 0 {
+                return;
+            }
             if let Some(n) = &r.net {
                 if ctx.kind_ok(r, n) && ctx.matches(n) && !out.contains(&i) {
                     out.push(i);
@@ -619,7 +622,12 @@ impl ExtIndex {
             super::response::userscripts_off(ids.iter().map(|&i| &self.rules[i as usize]));
         if is_html {
             let pq = crate::util::path_and_query(ctx.url);
-            ids.extend(self.ref_dom_ids(rf, ctx.url, &ctx.host, &pq));
+            let mut dom = self.ref_dom_ids(rf, ctx.url, &ctx.host, &pq);
+            dom.retain(|&i| {
+                let v = self.rules[i as usize].variants;
+                v == 0 || v & ctx.variant != 0
+            });
+            ids.extend(dom);
         }
         if ids.is_empty() {
             return plan;
@@ -672,13 +680,12 @@ impl ExtIndex {
                     }
                 }
                 Action::Replace(s)
-                    if is_textual_content_type(&mime)
-                        && fits(clen, crate::replace::MAX_REPLACE_BYTES) =>
+                    if is_textual_content_type(&mime) && fits(clen, crate::limits::body_cap()) =>
                 {
                     plan.body.push(BodyTransform::Replace(s))
                 }
                 Action::JsonPrune(s)
-                    if mime.contains("json") && fits(clen, crate::jsonprune::MAX_JSON_BYTES) =>
+                    if mime.contains("json") && fits(clen, crate::limits::body_cap()) =>
                 {
                     match plan.body.iter_mut().find_map(|t| {
                         if let BodyTransform::JsonPrune(v) = t {
@@ -692,7 +699,7 @@ impl ExtIndex {
                     }
                 }
                 Action::XmlPrune(s)
-                    if mime.contains("xml") && fits(clen, crate::xmlprune::MAX_XML_BYTES) =>
+                    if mime.contains("xml") && fits(clen, crate::limits::body_cap()) =>
                 {
                     match plan.body.iter_mut().find_map(|t| {
                         if let BodyTransform::XmlPrune(v) = t {
@@ -706,7 +713,7 @@ impl ExtIndex {
                     }
                 }
                 Action::Hls(s)
-                    if mime.contains("mpegurl") && fits(clen, crate::hls::MAX_HLS_BYTES) =>
+                    if mime.contains("mpegurl") && fits(clen, crate::limits::body_cap()) =>
                 {
                     match plan.body.iter_mut().find_map(|t| {
                         if let BodyTransform::Hls(v) = t {

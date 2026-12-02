@@ -495,6 +495,37 @@ e2e_test!(
     }
 );
 
+// A windows-1251 page: `$replace` and the element hiding both act and the Cyrillic text stays
+// byte-exact in its own encoding.
+e2e_test!(
+    cp1251_replace_and_hide,
+    rules = ["rw.test##.ad", "||rw.test^$replace=/foo/bar/"],
+    |env| {
+        let page = "<html><head><meta charset=\"windows-1251\"></head><body><p>foo \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}</p><div class=ad>\u{440}\u{435}\u{43a}\u{43b}\u{430}\u{43c}\u{430}</div></body></html>";
+        let bytes = encoding_rs::WINDOWS_1251.encode(page).0.into_owned();
+        env.origin.route(
+            "/cp",
+            MockResponse::ok(bytes).header("content-type", "text/html; charset=windows-1251"),
+        );
+        for v in VERSIONS {
+            let r = get_doc(&env, v, "/cp", &[]).await;
+            let ct = r.headers()["content-type"].to_str().unwrap().to_string();
+            assert!(!ct.contains("utf-8"), "charset header untouched: {ct}");
+            let out = r.bytes().await.unwrap().to_vec();
+            let (text, _, bad) = encoding_rs::WINDOWS_1251.decode(&out);
+            assert!(!bad);
+            assert!(
+                text.contains("<p>bar \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}</p>"),
+                "replaced, text intact: {text}"
+            );
+            assert!(
+                text.contains("__adblock_cosmetic"),
+                "the hiding rule is injected: {text}"
+            );
+        }
+    }
+);
+
 e2e_test!(
     utf16_is_transcoded_with_consistent_declarations,
     rules = AD,

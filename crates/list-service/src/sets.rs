@@ -227,7 +227,8 @@ impl ListService {
         .map_err(|e| Error::Other(format!("compile task failed: {e}")))??;
         // The library goes in with the rules compiled under it, never before.
         target.adopt_library(library, report);
-        target.install_set_full(
+        let extras = built.extras();
+        target.install_set_extras(
             Arc::new(built.blob),
             Arc::new(built.specific),
             engine,
@@ -236,6 +237,7 @@ impl ListService {
             Arc::new(built.ip),
             Arc::new(built.domains),
             Arc::new(built.origins),
+            extras,
         );
         crate::service::warm_genericblock(target).await;
         self.sets.builds.fetch_add(1, Ordering::AcqRel);

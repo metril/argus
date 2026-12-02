@@ -85,6 +85,8 @@ fn test_custom_config() {
             connection_timeout_secs: 15,
             request_timeout_secs: 30,
             connection_rate_limit: Some(500),
+            rewrite_max_body_mib: 10,
+            rewrite_memory_mib: 256,
         },
         adblock: AdblockSettings::default(),
         userscripts: UserscriptSettings::default(),

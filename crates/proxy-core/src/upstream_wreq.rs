@@ -348,6 +348,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_address_override_reaches_a_name_resolving_proxy_as_the_address() {
+        let server = tls_server().await;
+        let (proxy_addr, heads) = connect_proxy().await;
+        let (hook, _) = recording_hook(Ok(()));
+        let resolver = Arc::new(StubResolver::default());
+        // No `resolve_locally`: the proxy would resolve the name itself, dropping the override.
+        let proxy = Proxy::all(format!("http://{proxy_addr}")).unwrap();
+        let client =
+            build_wreq_client(None, Some(hook), Some(resolver.clone()), Some(proxy)).unwrap();
+        let port = server.addr.port();
+        let res = client
+            .get(format!("https://{NAME}:{port}/"))
+            .connect_addrs(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 200);
+        assert_eq!(
+            heads.lock().unwrap()[0].lines().next().unwrap(),
+            format!("CONNECT 127.0.0.1:{port} HTTP/1.1")
+        );
+        // The name stays the SNI and the Host.
+        assert_eq!(
+            *server.seen.sni.lock().unwrap(),
+            vec![Some(NAME.to_string())]
+        );
+        let req = server.seen.requests.lock().unwrap()[0].to_lowercase();
+        assert!(req.contains(&format!("host: {NAME}:{port}")), "{req}");
+    }
+
+    #[tokio::test]
     async fn resolve_locally_tunnels_plain_http_via_connect() {
         // Plain-HTTP origin that records its request head.
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();

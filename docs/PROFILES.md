@@ -78,6 +78,56 @@ default profile.
 with `407`. It does not affect transparent mode. Revoking a token takes effect on open
 connections at their next request.
 
+## Device tags and DNS rules
+
+A device has a name, its addresses and, optionally, tags. A DNS list (AdGuard Home syntax, or any
+list that uses its modifiers) can scope a rule to devices:
+
+- `$client=` takes quoted device names (`'Frank\'s laptop'`, a quote inside a name is escaped with
+  `\`), addresses and prefixes (`192.168.0.0/24`), separated by `|`; a `~` in front excludes. A
+  device matches by its name and by its single addresses (and by the address the connection comes
+  from); a connection that belongs to no device only has its address.
+- `$ctag=` takes tags, separated by `|`, with `~` to exclude. Tags are fixed (as in AdGuard Home):
+  `device_audio`, `device_camera`, `device_gameconsole`, `device_laptop`, `device_nas`, `device_pc`,
+  `device_phone`, `device_printer`, `device_securityalarm`, `device_tablet`, `device_tv`,
+  `device_other`, `os_android`, `os_ios`, `os_linux`, `os_macos`, `os_windows`, `os_other`,
+  `user_admin`, `user_regular`, `user_child`. A device with no tags matches no positive `$ctag` and
+  every `~` one. Set a device's tags on the Devices page or with `tags` in `POST /devices` and
+  `PUT /devices/{id}`; an unknown or repeated tag is refused with 400.
+
+What the rules do (AdGuard Home semantics, enforced where Argus connects to the host):
+
+- `$dnsrewrite=` makes the request connect to the rewritten address; several rewrites of a host
+  combine (all their A and AAAA addresses, a CNAME replaces them). A rewrite to a name resolves
+  that name once (its own rules are not asked again). `NXDOMAIN`, `REFUSED`, `SERVFAIL` and the
+  other response codes fail the request like a failed lookup. `@@...$dnsrewrite` cancels all
+  rewrites of the host, `@@...$dnsrewrite=1.2.3.4` the ones with that value; a plain `@@` rule does
+  not cancel a rewrite. A rewrite outranks blocking. The rewritten addresses go through the
+  destination policy like any resolved address.
+- `$dnstype=A` or `AAAA` removes that family from the addresses the request may use (both: the host
+  is blocked). Other record types (`MX`, `TXT`, `HTTPS`, ...) are not applicable: Argus is not asked
+  for them, and the Rules view says so.
+- `$client`, `$ctag`, `$important`, `$badfilter` and `$denyallow` (a host the rule does not apply to,
+  judged against the request's host) scope or order the rules as in AdGuard Home. A profile's own
+  rules are asked first; when they say anything about a host their answer is used instead of the
+  lists'.
+
+Rules of a list that do not use these modifiers are unchanged.
+
+## List variants
+
+A list can write rules for some browsers only (`!#if env_firefox`, `env_edge`, `env_safari`,
+`env_mobile`, `env_chromium`, and AdGuard's `adguard_ext_*` tokens; expressions with `&&`, `||` and
+`!` work). Argus reads the browser (Chrome, Edge, Firefox, Safari; desktop or mobile) from the
+connection's first request that names one (`Sec-CH-UA`, `User-Agent`, `Sec-CH-UA-Mobile`) and judges
+that connection's requests with the rules of that browser; a client it cannot tell is Chrome on
+desktop. Edge counts for `env_edge` and `env_chromium`. Rules for every browser are built as always;
+the rest are built apart, one overlay per set of browsers, and a request is judged by the base rules
+and by every overlay that holds its browser: either may block (an `$important` block wins), an
+exception of either cancels a plain block of the other, and a `$badfilter` written for some
+browsers only keeps the rule for the others. A list with no such branch has no overlay. Your own
+rules take part the same way.
+
 ## Rule limits
 
 A profile's own rules support network, cosmetic and exception rules, and every extended rule
@@ -367,8 +417,9 @@ prefix need `rules:write`. The audit entry names the site, the switch and its ne
 every entry of the profile (`host`, `switch`, `on`; `*` first, then by host, then in the switches'
 order; the reserved `behind-the-scene` scope is left out) with `large_media_kib` and the site
 limit `max_sites`. Also `GET`/`PUT /my-rules/text` (uBO
-"My rules" text, import as merge or replace; dynamic filtering lines, URL rules and unsupported
-switches are reported as skipped; `behind-the-scene` lines are kept and never apply; at most
+"My rules" text, the switches and the permanent dynamic filtering and URL rules in one text,
+import as merge or replace; unsupported switches and lines that are no rule are reported as
+skipped; `behind-the-scene` switch lines are kept and never apply; at most
 256 KiB and 4096 sites) and `GET`/`PUT /my-rules/settings` (`large_media_kib`, default 50). Each
 takes `?profile=`.
 
@@ -380,6 +431,73 @@ switch (and when `no-popups` does nothing because Settings has Close pop-ups off
 site or the switch of an entry saves the new entry first and then removes the old one, so a failed
 save never loses a rule. The same tab sets the large-media threshold. An empty table reads "No
 switches yet. Sites follow your filters."
+
+## Dynamic filtering and URL rules ("My rules")
+
+Each profile also has uBlock Origin's dynamic filtering (the matrix) and URL rules, a faithful port
+of uBO's `dynamic-net-filtering.js` and `url-net-filtering.js`. A rule is `source destination type
+action` (hosts) or `source URL type action` (URL rules):
+
+```
+example.com * 3p-script block          # on example.com, block third-party scripts
+* * 3p block                           # everywhere, block third-party requests
+example.com cdn.test * allow           # on example.com, allow cdn.test (and its subdomains)
+* * inline-script block                # forbid inline script everywhere
+behind-the-scene * * noop              # requests that belong to no page
+example.com https://x.test/lib/ script allow   # a URL rule: the longest matching prefix wins
+```
+
+Types are `*`, `image`, `3p`, `inline-script`, `1p-script`, `3p-script` and `3p-frame`; a rule for a
+specific destination takes the type `*`. Actions are `block`, `allow` and `noop`. Sources and
+destinations are hosts (IDNs as punycode, lowercase), `*`, or a parent domain, which covers its
+subdomains; an IPv4 source broadens one number at a time.
+
+How a request is judged, as in uBO: the URL rules first (the source host, then each parent domain,
+then `*`; under one source the exact type, then `*`; the longest matching URL prefix), and a hit of
+any action, `noop` included, ends it. Without a URL hit the matrix decides: a rule for the
+destination host or one of its parent domains (any type), then, for a third-party request, the
+`3p-script` (scripts) or `3p-frame` (frames and objects) cell and the `3p` cell, for a first-party
+script the `1p-script` cell, then the cell of the request's own type (`image`), then `* * *`; for
+each cell the source chain is walked from the page's host to `*`. The first non-empty cell wins,
+`noop` too, so a narrower `noop` hides a broader `block`. Party is by registrable domain. What the
+action does:
+
+- `block` blocks the request whatever the lists say; an exception does not help. A `$redirect`
+  resource a list would serve for the request still answers it (uBO's redirect-rule). The log names
+  the rule (`example.com * 3p-script block`).
+- `allow` lifts a block of the lists, `$important` rules included.
+- `noop` leaves the decision to the lists.
+- `inline-script` `block` adds a `script-src` policy to the page's documents and frames that
+  forbids inline code, event handlers and `javascript:` URLs while external scripts run
+  (`script-src 'unsafe-eval' * blob: data:`, plus the nonce of Argus's own scripts).
+
+The matrix judges what a page loads, not the page itself: top-level documents are never judged. A
+request that names no page (no `Referer` or `Origin` and a cross-site fetch) is judged under
+`behind-the-scene`. It applies to WebSocket handshakes and to the canonical name a CNAME uncloaking
+finds. A profile with no rules pays one atomic load per request.
+
+Each profile has two layers. The permanent rules are stored (and are what My rules exports); the
+session rules are what requests are judged by. An edit in the extension's popup changes the session
+and is live at once; its padlock (`POST /ext/matrix/commit`) makes the session permanent and Revert
+drops it. The dashboard's Filters > Site switches > "Dynamic rules" shows both columns, their
+difference, Commit and Revert, and imports and exports the whole My rules text. Replacing the
+permanent layer (or importing My rules text) resets the session to it; an import that merges keeps
+uncommitted session edits.
+
+The extension's popup shows the matrix of the page: a global and a local (this site) column, rows
+for the request types and for the hosts the page has seen, grouped by registrable domain. A click on
+a cell cycles block, allow, noop and no rule; an inherited rule is drawn dashed.
+
+API (each takes `?profile=`): `GET /my-rules/dynamic` (`rules:read`: `permanent`, `session`,
+`dirty`), `PUT /my-rules/dynamic` (`rules:write`; body `{"layer": "session"|"permanent", "text":
+...}`, at most 256 KiB and 50000 rules, lines that are no rule are reported as skipped),
+`POST /my-rules/dynamic/commit` and `/revert` (`rules:write`); for the extension (`rules:ext`, or
+`rules:read` / `rules:write`) `GET /ext/matrix?site=&hosts=a,b` (the rows with each cell's own rule
+and the rule in force), `PUT /ext/matrix` (one cell; the column is `*` or the site; no `action`
+clears it), `POST /ext/matrix/commit` and `/revert`. The old per-site grid of the popup wrote custom
+rules `||host^$domain=site` and `@@||host^$domain=site`; once, at the first start of this version,
+those exact lines move out of the custom rules into the default profile's permanent rules as `site
+host * block|allow`.
 
 ## Editing and rebuilding
 

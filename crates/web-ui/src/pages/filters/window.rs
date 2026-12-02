@@ -264,6 +264,7 @@ mod tests {
             stage: None,
             list: None,
             of_line: None,
+            variant: None,
             ip: false,
         }
     }

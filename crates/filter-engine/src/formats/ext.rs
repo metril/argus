@@ -46,6 +46,9 @@ pub enum ExtKind {
     /// `$denyallow`: no exact native translation exists (an exception would also unblock the
     /// hosts for unrelated rules), so every such rule is handed off.
     DenyAllow,
+    /// AdGuard Home DNS rule (`$dnsrewrite`, `$dnstype`, `$client`, `$ctag`, a hostlike
+    /// `$denyallow`): enforced on the host of a request (see [`crate::dnsrules`]).
+    Dns,
     /// Cosmetic rule scoped by page location rather than a hostname list: `[$path=…]`, regex
     /// domains (`[$domain=/re/]`) and regex hostnames (`/re/##sel`).
     CosmeticLocation,
@@ -83,6 +86,7 @@ impl ExtKind {
             Self::Header => "header",
             Self::To => "to",
             Self::DenyAllow => "denyallow",
+            Self::Dns => "dns",
             Self::CosmeticLocation => "cosmetic-location",
             Self::HtmlFilter => "html-filter",
             Self::JsInject => "js-inject",
@@ -115,6 +119,10 @@ pub struct ExtRule {
     /// whose two dialects differ are read the AdGuard way (`$replace` without `g` is global).
     #[serde(default)]
     pub adguard: bool,
+    /// The browser variants the rule applies to (see [`crate::variant`]); 0 is every one. Set for
+    /// a rule written inside an `!#if env_firefox`-style branch.
+    #[serde(default)]
+    pub variants: u8,
 }
 
 impl ExtRule {
@@ -126,6 +134,7 @@ impl ExtRule {
             list: String::new(),
             trusted: false,
             adguard: false,
+            variants: 0,
         }
     }
 }

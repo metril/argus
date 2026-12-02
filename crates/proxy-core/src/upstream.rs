@@ -671,6 +671,9 @@ pub struct UpstreamRequest {
     body: Option<UpstreamBody>,
     scope: Option<UpstreamScope>,
     gate: Option<wreq::ConnectGate>,
+    dpi: bool,
+    /// Connect to these addresses instead of resolving the host (a DNS rewrite).
+    addrs: Vec<SocketAddr>,
 }
 
 /// A connect gate refused the connection: the address actually connected to matched an
@@ -702,6 +705,8 @@ impl UpstreamClient {
             body: None,
             scope: None,
             gate: None,
+            dpi: false,
+            addrs: Vec::new(),
         }
     }
 
@@ -743,10 +748,26 @@ impl UpstreamRequest {
         self
     }
 
+    /// Connect to `ips` (port taken from the URL) instead of resolving the host: a DNS rewrite
+    /// (see `crate::dnspolicy`). The caller has judged them against the destination policy.
+    /// The URL keeps the name, so SNI, certificate verification and `Host` are unchanged.
+    pub fn connect_addrs(mut self, ips: &[IpAddr]) -> Self {
+        self.addrs = ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect();
+        self
+    }
+
     /// Pool this request's upstream connection with its downstream connection's other requests
     /// (the shared client).
     pub fn scope(mut self, scope: UpstreamScope) -> Self {
         self.scope = Some(scope);
+        self
+    }
+
+    /// Open this request's connection with its first bytes split inside the host name (Stealth's
+    /// "Protect from DPI"). The connection is pooled apart from plain ones. The caller leaves it
+    /// off when the connection goes through an upstream proxy.
+    pub fn dpi_split(mut self, on: bool) -> Self {
+        self.dpi = on;
         self
     }
 
@@ -809,6 +830,8 @@ impl UpstreamRequest {
             body,
             scope,
             gate,
+            dpi,
+            addrs,
             ..
         } = self;
         // Replayable: no body, or one fully buffered (and small); never a stream. Being
@@ -829,7 +852,9 @@ impl UpstreamRequest {
             scope.as_ref(),
             "",
             gate.as_ref(),
+            &addrs,
             ta.plain_first,
+            dpi,
         )
         .await;
         // A certificate failure of a handshake that sent `trust_anchors` gets one more handshake
@@ -846,7 +871,9 @@ impl UpstreamRequest {
                     scope.as_ref(),
                     "",
                     gate.as_ref(),
+                    &addrs,
                     true,
+                    dpi,
                 )
                 .await;
                 return ta.finish(r);
@@ -876,7 +903,9 @@ impl UpstreamRequest {
                     scope.as_ref(),
                     &suffix,
                     gate.as_ref(),
+                    &addrs,
                     ta.plain_first,
+                    dpi,
                 )
                 .await;
                 // Used once: its connection serves this response and is not pooled for others.
@@ -913,7 +942,9 @@ impl UpstreamRequest {
             self.headers.clone(),
             self.scope.as_ref(),
             self.gate.as_ref(),
+            &self.addrs,
             ta.plain_first,
+            self.dpi,
         )
         .await;
         match first {
@@ -927,7 +958,9 @@ impl UpstreamRequest {
                         self.headers,
                         self.scope.as_ref(),
                         self.gate.as_ref(),
+                        &self.addrs,
                         true,
+                        self.dpi,
                     )
                     .await,
                 )
@@ -937,6 +970,7 @@ impl UpstreamRequest {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 /// One upgrade handshake attempt; `plain`: without the `trust_anchors` extension.
 async fn upgrade_once(
     client: &UpstreamClient,
@@ -945,7 +979,9 @@ async fn upgrade_once(
     headers: hyper::HeaderMap,
     scope: Option<&UpstreamScope>,
     gate: Option<&wreq::ConnectGate>,
+    addrs: &[SocketAddr],
     plain: bool,
+    dpi: bool,
 ) -> std::result::Result<(UpstreamResponse, Option<wreq::Upgraded>), UpstreamError> {
     use futures_util::StreamExt;
     let (UpstreamClient::Wreq(c, _) | UpstreamClient::WreqPlain(c)) = client;
@@ -956,8 +992,11 @@ async fn upgrade_once(
     if let Some(g) = gate {
         rb = rb.connect_gate(g.clone());
     }
-    if let Some(s) = scope {
-        rb = rb.group(s.group(""));
+    if !addrs.is_empty() {
+        rb = rb.connect_addrs(addrs.to_vec());
+    }
+    if let Some(g) = request_group(scope, "", dpi) {
+        rb = rb.group(g);
     }
     if browser {
         rb = rb.emulation(profile_emulation(&profile, plain));
@@ -1116,7 +1155,9 @@ async fn send_once(
     scope: Option<&UpstreamScope>,
     suffix: &str,
     gate: Option<&wreq::ConnectGate>,
+    addrs: &[SocketAddr],
     plain: bool,
+    dpi: bool,
 ) -> std::result::Result<UpstreamResponse, UpstreamError> {
     use futures_util::StreamExt;
     match client {
@@ -1131,10 +1172,11 @@ async fn send_once(
             if let Some(g) = gate {
                 rb = rb.connect_gate(g.clone());
             }
-            match scope {
-                Some(s) => rb = rb.group(s.group(suffix)),
-                None if !suffix.is_empty() => rb = rb.group(wreq::Group::new(suffix.to_string())),
-                None => {}
+            if !addrs.is_empty() {
+                rb = rb.connect_addrs(addrs.to_vec());
+            }
+            if let Some(g) = request_group(scope, suffix, dpi) {
+                rb = rb.group(g);
             }
             if browser {
                 rb = rb.emulation(profile_emulation(&profile, plain));
@@ -1303,6 +1345,17 @@ impl std::fmt::Debug for UpstreamResponse {
 }
 
 impl UpstreamResponse {
+    /// A `200` with this body and no headers (unit tests of the rewrite pipeline).
+    #[cfg(test)]
+    pub(crate) fn synthetic(body: BodyStream) -> Self {
+        Self {
+            status: hyper::StatusCode::OK,
+            headers: hyper::HeaderMap::new(),
+            peer_cert: None,
+            body,
+        }
+    }
+
     pub fn status(&self) -> hyper::StatusCode {
         self.status
     }
@@ -1459,6 +1512,21 @@ impl wreq::tls::session::TlsSessionCache for BoundedSessionCache {
         }
         let _ = at;
         Some(s)
+    }
+}
+
+/// The pool group of a request: its downstream connection's (with `suffix` for a retry), and
+/// apart from every plain one when the first bytes are to be split.
+fn request_group(scope: Option<&UpstreamScope>, suffix: &str, dpi: bool) -> Option<wreq::Group> {
+    let g = match scope {
+        Some(s) => Some(s.group(suffix)),
+        None if !suffix.is_empty() => Some(wreq::Group::new(suffix.to_string())),
+        None => None,
+    };
+    if dpi {
+        Some(g.unwrap_or_default().dpi_split(true))
+    } else {
+        g
     }
 }
 

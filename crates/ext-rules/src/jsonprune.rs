@@ -14,7 +14,6 @@
 
 use std::borrow::Cow;
 
-pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 
 // ---- JSON model --------------------------------------------------------------------------------
@@ -728,9 +727,9 @@ fn prune(node: &mut J, steps: &[Step], removed: &mut usize) {
 }
 
 /// Apply `$jsonprune` specs to a JSON body. Returns the input untouched when the body is not valid
-/// JSON, exceeds [`MAX_JSON_BYTES`] / the nesting limit, or nothing matched.
+/// JSON, exceeds the body cap / the nesting limit, or nothing matched.
 pub fn apply_jsonprune<'a>(body: &'a [u8], specs: &[&JsonPrune]) -> Cow<'a, [u8]> {
-    if body.len() > MAX_JSON_BYTES || specs.is_empty() {
+    if body.len() > crate::limits::body_cap() || specs.is_empty() {
         return Cow::Borrowed(body);
     }
     // Tolerate a UTF-8 BOM.
@@ -825,7 +824,7 @@ mod tests {
             apply_jsonprune(deep.as_bytes(), &[&p]),
             Cow::Borrowed(_)
         ));
-        let big = vec![b' '; MAX_JSON_BYTES + 1];
+        let big = vec![b' '; crate::limits::body_cap() + 1];
         assert!(matches!(apply_jsonprune(&big, &[&p]), Cow::Borrowed(_)));
     }
 
@@ -842,5 +841,15 @@ mod tests {
         ] {
             assert!(JsonPrune::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn jsonprune_applies_at_9_mib() {
+        let pad = "a".repeat(9 << 20);
+        let doc = format!(r#"{{"ad":1,"pad":"{pad}"}}"#);
+        let p = JsonPrune::parse("$.ad").unwrap();
+        let out = apply_jsonprune(doc.as_bytes(), &[&p]);
+        assert!(matches!(out, Cow::Owned(_)));
+        assert!(!out.starts_with(br#"{"ad""#));
     }
 }

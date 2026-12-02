@@ -1,3 +1,4 @@
+// Modified by Argus: export `FixedAddrs` (request address override).
 //! DNS resolution
 
 use std::{
@@ -16,7 +17,7 @@ pub use self::{
     resolve::{Addrs, IntoResolve, Name, Resolve, Resolving},
 };
 pub(crate) use self::{
-    resolve::{DnsResolverWithOverrides, DynResolver},
+    resolve::{DnsResolverWithOverrides, DynResolver, FixedAddrs},
     sealed::{DnsResolver, resolve},
 };
 

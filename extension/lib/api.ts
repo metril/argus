@@ -1,5 +1,6 @@
 import type { components } from './api-schema';
 import { apiBackoff, parseRetryAfter } from './backoff';
+import type { cellBody, Matrix } from './matrix';
 
 export type CertInfo = components['schemas']['CertInfo'];
 
@@ -186,5 +187,19 @@ export const fetchExtLog = (s: Settings, sid: string, since: number) =>
   call<{ next: number; entries: LogEntry[] }>(s, 'GET', `/ext/log?since=${since}`, undefined, { headers: { 'X-Argus-Session': sid } });
 export const postExtRule = (s: Settings, op: 'add' | 'remove', rule: string) =>
   call<{ rule_count: number; changed: boolean }>(s, 'POST', '/ext/rules', undefined, { body: { op, rule } });
+const matrixQuery = (profile: string, site: string, hosts: readonly string[]) =>
+  `?profile=${encodeURIComponent(profile)}&site=${encodeURIComponent(site)}&hosts=${encodeURIComponent(hosts.join(','))}`;
+/** The popup's dynamic filtering matrix of the device's profile: the types and the given hosts, global and local columns. */
+export const fetchMatrix = (s: Settings, profile: string, site: string, hosts: readonly string[], signal?: AbortSignal) =>
+  call<Matrix>(s, 'GET', `/ext/matrix${matrixQuery(profile, site, hosts)}`, signal);
+/** Sets or clears one matrix cell in the session layer (live at once, not yet permanent). */
+export const putMatrixCell = (s: Settings, profile: string, body: ReturnType<typeof cellBody>) =>
+  call<Matrix>(s, 'PUT', `/ext/matrix?profile=${encodeURIComponent(profile)}`, undefined, { body });
+/** The padlock: makes the session rules permanent. */
+export const commitMatrix = (s: Settings, profile: string, site: string, hosts: readonly string[]) =>
+  call<Matrix>(s, 'POST', `/ext/matrix/commit${matrixQuery(profile, site, hosts)}`);
+/** Drops the session edits. */
+export const revertMatrix = (s: Settings, profile: string, site: string, hosts: readonly string[]) =>
+  call<Matrix>(s, 'POST', `/ext/matrix/revert${matrixQuery(profile, site, hosts)}`);
 export const fetchSiteRules = (s: Settings, site: string) =>
   call<{ site: string; rules: { rule: string; exclusive: boolean }[] }>(s, 'GET', `/ext/rules?site=${encodeURIComponent(site)}`);

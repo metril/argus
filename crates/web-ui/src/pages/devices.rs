@@ -79,6 +79,7 @@ pub fn DevicesPage() -> impl IntoView {
     let name = RwSignal::new(String::new());
     let profile_id = RwSignal::new("0".to_string());
     let addresses = RwSignal::new(String::new());
+    let tags = RwSignal::new(String::new());
 
     // One-time token dialog: (device name, raw token)
     let show_token = RwSignal::new(false);
@@ -179,6 +180,7 @@ pub fn DevicesPage() -> impl IntoView {
                 .unwrap_or_else(|| "0".into()),
         );
         addresses.set(String::new());
+        tags.set(String::new());
         show_edit.set(true);
     };
     let open_edit = move |d: DeviceDto| {
@@ -186,6 +188,7 @@ pub fn DevicesPage() -> impl IntoView {
         name.set(d.name.clone());
         profile_id.set(d.profile_id.clone());
         addresses.set(d.ips.join("\n"));
+        tags.set(d.tags.join(" "));
         show_edit.set(true);
     };
 
@@ -195,6 +198,12 @@ pub fn DevicesPage() -> impl IntoView {
             profile_id.get_untracked(),
             parse_addresses(&addresses.get_untracked()),
         );
+        let device_tags: Vec<String> = tags
+            .get_untracked()
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
         if n.trim().is_empty() {
             app.get_value().error("Give the device a name");
             return;
@@ -211,6 +220,7 @@ pub fn DevicesPage() -> impl IntoView {
                             name: Some(n),
                             profile_id: Some(p),
                             ips: Some(ips),
+                            tags: Some(device_tags),
                         },
                     )
                     .await
@@ -220,6 +230,7 @@ pub fn DevicesPage() -> impl IntoView {
                         name: n,
                         profile_id: p,
                         ips,
+                        tags: device_tags,
                     })
                     .await
                     .map(|_| "Device created"),
@@ -452,6 +463,19 @@ pub fn DevicesPage() -> impl IntoView {
                         "One address or CIDR prefix per line. Leave empty for a token-only device."
                     </p>
                 </div>
+                <div class="field">
+                    <label for="dev-tags">"Tags"</label>
+                    <input id="dev-tags" class="input mono" type="text" spellcheck="false" autocomplete="off"
+                        placeholder="device_phone os_android user_child"
+                        prop:value=move || tags.get()
+                        on:input=move |ev| tags.set(event_target_value(&ev)) />
+                    <p class="hint">
+                        "Space-separated. Lists with DNS rules (AdGuard Home's $ctag) apply to a device by its tags: \
+                         device_audio, device_camera, device_gameconsole, device_laptop, device_nas, device_pc, \
+                         device_phone, device_printer, device_securityalarm, device_tablet, device_tv, device_other, \
+                         os_android, os_ios, os_linux, os_macos, os_windows, os_other, user_admin, user_regular, user_child."
+                    </p>
+                </div>
                 <div class="row-gap">
                     <button class="btn" on:click=move |_| show_edit.set(false)>"Cancel"</button>
                     <button class="btn primary" disabled=move || busy.get() on:click=save>"Save"</button>
@@ -506,6 +530,7 @@ mod tests {
             name: "<b>x</b>".into(),
             profile_id: "0".into(),
             ips: vec![],
+            tags: vec![],
             has_token: has,
             token_hint: hint.map(str::to_string),
             last_seen: None,

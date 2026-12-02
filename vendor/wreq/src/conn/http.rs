@@ -1,3 +1,4 @@
+// Modified by Argus: `HttpConnector::with_resolver` (request address override).
 use std::{
     future::Future,
     marker::PhantomData,
@@ -169,6 +170,18 @@ impl<R, S> HttpConnector<R, S> {
             }),
             resolver,
             connector,
+        }
+    }
+
+    /// The same connector resolving through `resolver` (request address override).
+    pub(crate) fn with_resolver<R2>(&self, resolver: R2) -> HttpConnector<R2, S>
+    where
+        S: Clone,
+    {
+        HttpConnector {
+            options: self.options.clone(),
+            resolver,
+            connector: self.connector.clone(),
         }
     }
 

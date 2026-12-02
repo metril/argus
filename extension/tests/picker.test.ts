@@ -3,7 +3,7 @@ import { ARM_TTL_MS, Arming } from '../lib/arming';
 import { candidates, cosmeticRule, resourceRule, resourceUrl, specificForAllSites } from '../lib/pickercore';
 import { handlePickerMessage } from '../lib/pickerbg';
 import { isTrustedClick, startPicker } from '../lib/pickerui';
-import { dropSite, gridRule, gridState, resetSite, setGridState, type SiteRule } from '../lib/siterules';
+import { dropSite, resetSite, type SiteRule } from '../lib/siterules';
 
 const area = () => { const m: Record<string, unknown> = {}; return { get: async (k: string) => (k in m ? { [k]: m[k] } : {}), set: async (o: Record<string, unknown>) => { Object.assign(m, o); }, remove: async (k: string) => { delete m[k]; } }; };
 
@@ -133,19 +133,9 @@ describe('background guards', () => {
   });
 });
 
-describe('grid state and reset', () => {
+describe('site rules reset', () => {
   const sr = (rule: string, exclusive = true): SiteRule => ({ rule, exclusive });
   const rules = [sr('||ads.x.com^$domain=a.com'), sr('@@||cdn.y.com^$domain=a.com'), sr('||other.com^$domain=b.com')];
-  const strs = rules.map((r) => r.rule);
-  it('reflects existing rules, ignoring other options and extra domains', () => {
-    expect(gridState(strs, 'ads.x.com', 'a.com')).toBe('block');
-    expect(gridState(strs, 'CDN.y.com', 'a.com')).toBe('allow');
-    expect(gridState(strs, 'other.com', 'a.com')).toBe('default');
-    expect(gridState(['||h.com^$third-party,domain=a.com'], 'h.com', 'a.com')).toBe('block');
-    expect(gridState(['||h.com^$domain=b.com|a.com,script'], 'h.com', 'a.com')).toBe('block');
-    expect(gridState(['||h.com^$domain=ba.com'], 'h.com', 'a.com')).toBe('default');
-    expect(gridRule('Ads.X.com', 'a.com', 'block')).toBe('||ads.x.com^$domain=a.com');
-  });
   it('drops a site from a rule', () => {
     expect(dropSite('||h.com^$domain=a.com|b.com', 'a.com')).toBe('||h.com^$domain=b.com');
     expect(dropSite('||h.com^$script,domain=b.com|a.com', 'a.com')).toBe('||h.com^$script,domain=b.com');
@@ -153,28 +143,6 @@ describe('grid state and reset', () => {
     expect(dropSite('a.com##.x', 'a.com')).toBeNull();
     expect(dropSite('||h.com^$domain=a.com', 'a.com')).toBeNull();
     expect(dropSite('##.x', 'a.com')).toBe('##.x');
-  });
-  it('moves between states, removing the old rule', async () => {
-    const calls: string[] = [];
-    const post = async (op: 'add' | 'remove', r: string) => { calls.push(`${op} ${r}`); return { ok: true }; };
-    const out = await setGridState(post, rules, 'ads.x.com', 'a.com', 'allow');
-    expect(calls).toEqual(['remove ||ads.x.com^$domain=a.com', 'add @@||ads.x.com^$domain=a.com']);
-    expect(gridState(out!.map((r) => r.rule), 'ads.x.com', 'a.com')).toBe('allow');
-    calls.length = 0;
-    const d = await setGridState(post, rules, 'ads.x.com', 'a.com', 'default');
-    expect(calls).toEqual(['remove ||ads.x.com^$domain=a.com']);
-    expect(gridState(d!.map((r) => r.rule), 'ads.x.com', 'a.com')).toBe('default');
-    expect(await setGridState(async () => ({ ok: false }), rules, 'n.com', 'a.com', 'block')).toBeUndefined();
-  });
-  it('a toggle does not duplicate a rule that already says it', async () => {
-    const calls: string[] = [];
-    const post = async (op: 'add' | 'remove', r: string) => { calls.push(`${op} ${r}`); return { ok: true }; };
-    const shared = [sr('||h.com^$third-party,domain=a.com|b.com', false)];
-    expect((await setGridState(post, shared, 'h.com', 'a.com', 'block'))!.length).toBe(1);
-    expect(calls).toEqual([]);
-    const out = await setGridState(post, shared, 'h.com', 'a.com', 'allow');
-    expect(calls).toEqual(['add ||h.com^$third-party,domain=b.com', 'remove ||h.com^$third-party,domain=a.com|b.com', 'add @@||h.com^$domain=a.com']);
-    expect(out!.map((r) => r.rule)).toEqual(['@@||h.com^$domain=a.com']);
   });
   it('reset removes exclusive rules, rewrites shared ones and keeps what failed', async () => {
     const calls: string[] = [];

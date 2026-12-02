@@ -3,12 +3,12 @@
 use std::borrow::Cow;
 
 use crate::headers::{find, HeaderEdit};
-use crate::hls::{apply_hls_with, HlsPrune, MAX_HLS_BYTES};
-use crate::jsonprune::{apply_jsonprune, JsonPrune, MAX_JSON_BYTES};
+use crate::hls::{apply_hls_with, HlsPrune};
+use crate::jsonprune::{apply_jsonprune, JsonPrune};
 use crate::parse::{HtmlRemoval, Injection};
 use crate::re::Budget;
-use crate::replace::{apply_replace_with, ReplaceSpec, MAX_REPLACE_BYTES};
-use crate::xmlprune::{apply_xmlprune, XmlPrune, MAX_XML_BYTES};
+use crate::replace::{apply_replace_with, ReplaceSpec};
+use crate::xmlprune::{apply_xmlprune, XmlPrune};
 
 /// Index of an active rule inside an [`crate::ExtIndex`].
 pub type RuleId = u32;
@@ -191,6 +191,10 @@ pub struct RequestInfo<'a> {
     /// request that is handed the same [`crate::SharedBudget`] draws on one time and attempt
     /// bound, not one each; `None`: this evaluation gets its own.
     pub budget: Option<&'a crate::SharedBudget>,
+    /// The browser variant of the client (one bit of `filter_engine::variant`; 0: unknown, taken
+    /// for Chromium on desktop). A rule written for some variants only (`!#if env_firefox`)
+    /// applies to a request of a variant it holds.
+    pub variant: u8,
 }
 
 impl<'a> RequestInfo<'a> {
@@ -211,6 +215,7 @@ impl<'a> RequestInfo<'a> {
             page_off: PageOff::No,
             page_mask: [0; 2],
             budget: None,
+            variant: 0,
         }
     }
 }
@@ -326,10 +331,10 @@ impl BodyTransform<'_> {
     /// Largest body this transform will touch.
     pub fn limit(&self) -> usize {
         match self {
-            Self::Replace(_) => MAX_REPLACE_BYTES,
-            Self::JsonPrune(_) => MAX_JSON_BYTES,
-            Self::XmlPrune(_) => MAX_XML_BYTES,
-            Self::Hls(_) => MAX_HLS_BYTES,
+            Self::Replace(_) => crate::limits::body_cap(),
+            Self::JsonPrune(_) => crate::limits::body_cap(),
+            Self::XmlPrune(_) => crate::limits::body_cap(),
+            Self::Hls(_) => crate::limits::body_cap(),
         }
     }
     pub fn apply<'b>(&self, body: &'b [u8]) -> Cow<'b, [u8]> {

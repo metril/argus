@@ -231,6 +231,8 @@ block_response = "fail"
 [performance]
 max_connections = 0          # 0 = derive from the soft RLIMIT_NOFILE (3 fds per connection plus a reserve; the soft limit is raised to the hard limit first)
 connection_rate_limit = 10000  # new connections per second; a missing key means 10000, 0 = unlimited
+rewrite_max_body_mib = 10    # largest response body (1-64 MiB) the body rules and content-dependent HTML removals buffer; larger ones pass through untouched. Applied live
+rewrite_memory_mib = 256     # memory (32-4096 MiB) all responses being rewritten may hold at once; when spent, a response passes through untouched, nothing waits. Applied live
 
 [mitm]
 enabled = true
@@ -371,8 +373,8 @@ Every row below also applies from a profile's own rules (a non-default profile's
 | Modifier / syntax | Status | Needs a trusted list |
 | --- | --- | --- |
 | Network rules, `@@`, `$important`, `$badfilter`, `$redirect`, `$removeparam`, `$generichide`, cosmetic `##` | enforced (engine) | no |
-| `$replace` (text bodies up to 3 MiB; on HTML it runs first, see below) | enforced | yes |
-| `$jsonprune` (up to 4 MiB), `$xmlprune` (up to 4 MiB), `$hls` (up to 2 MiB) | enforced | no |
+| `$replace` (text bodies up to the body cap, 10 MiB by default; on HTML it runs first, see below) | enforced | yes |
+| `$jsonprune`, `$xmlprune` (up to 1 000 000 elements), `$hls` (all up to the body cap) | enforced | no |
 | `$removeheader` (response and `request:`; forbidden list refused) | enforced | no |
 | `$cookie` (removal on requests; removal and attribute edits on `Set-Cookie`) | enforced | no |
 | `$permissions` (documents) | enforced | no |
@@ -396,12 +398,14 @@ Every row below also applies from a profile's own rules (a non-default profile's
 | `[$url=pattern]` page scope of cosmetic rules and scriptlets (AdGuard; a basic-rule pattern or `/regex/` against the document's whole URL, alone or with `$domain` / `$path`) | enforced | no |
 | `$app=`, `[$app=]` (AdGuard; the process that sent the request) | a list of applications: shown as not enforced, the rule is inert (a proxy cannot see the process); a list of `~` exclusions applies as if `$app` were absent | n/a |
 | `@@...$extension` (AdGuard; switches off all userscripts, or the named ones, `~"name"` all but those) | enforced for Argus userscripts, by their `@name` (a `$document` exception does not reach userscripts) | no |
+| My rules: uBlock Origin's dynamic filtering (`src des type action`: types `*`, `image`, `3p`, `inline-script`, `1p-script`, `3p-script`, `3p-frame`; `block`, `allow`, `noop`) and URL rules (`src url type action`) | enforced per profile, ahead of every list: `block` blocks whatever a list says (an exception does not help), `allow` lifts a block (`$important` too), `noop` leaves it to the lists. A narrower hit stops the walk, `noop` included; party is by registrable domain; a request with no page is judged under `behind-the-scene`; top-level documents are not judged; `inline-script` block adds a `script-src` policy that forbids inline code. Edits made in the extension's popup apply at once (the session) and become permanent with its padlock; the dashboard (Filters > Site switches) edits both layers and imports and exports uBO's My rules text. See `docs/PROFILES.md` | no |
 | `#%#` JavaScript | enforced (runs before page scripts, after the boot runtime) | yes |
 | AdGuard scriptlets (all 101 documented, with every alias; AdGuard Scriptlets 2.6.0 bundled) | enforced: the ones uBO also has run uBO's code unless a rule's arguments are ones only AdGuard's code reads as documented, the rest AdGuard's own (`+js(ag:<name>)`); `trusted-*` need a trusted list | yes |
 | ABP snippets (`#$#`) | enforced for the ten names AdGuard implements (`abort-current-inline-script`, `abort-on-property-read`/`-write`, `abort-on-stack-trace`, `json-prune`, `log`, `prevent-listener`, `cookie-remover`, `strip-fetch-query-parameter`, `override-property-read`), one scriptlet per `;`-separated call, no trust needed; any other name is unsupported (neither uBO nor AdGuard has it), `log-addEventListener` still runs from a trusted list | yes |
 | Extended CSS the engine rejected (`#?#`, `#$?#`) | partial: in-page evaluator (`:has-text`, `:matches-css*`, `:matches-attr`, `:matches-path`, `:min-text-length`, `:upward`, `:xpath`) | no |
 | `$popup` | parsed only (no opener information in request headers) | n/a |
-| `$stealth` and other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
+| `@@...$stealth[=options]` | enforced: turns the listed Stealth Mode options off for the page (see Stealth Mode below) | yes |
+| other unknown options | parsed only, listed as `unsupported` in `GET /rules/ext` | n/a |
 
 **Request context (`top=`, `requestheader=`, `$network`).** Sources checked: uBlock Origin
 `static-net-filtering.js` (`FilterTopDomain*` read `$topHostname = fctxt.getTabHostname()`;
@@ -479,8 +483,10 @@ runs before `$urltransform`.
 document, `$replace` runs on the decoded text, and the HTML stages (content-dependent removals,
 `##^`, cosmetic and script injection) see its result; non-HTML bodies go decode, transform
 (`$replace`, `$jsonprune`, `$xmlprune`, `$hls`, in list order), re-encode. Bodies over a
-transform's cap (or documents over 4 MiB when buffering is needed) pass through untouched and are
-counted. By default `Cache-Control: no-transform` is ignored (many CDNs send it on everything); with
+body cap (`performance.rewrite_max_body_mib`, 10 MiB by default, in Settings and applied live), or
+that arrive when the rewrite memory budget (`performance.rewrite_memory_mib`, 256 MiB by default, shared by every response being
+rewritten; it never makes a response wait) is spent, pass through untouched, are counted
+(`faults.rewrite_skips` in `GET /stats/proxy`: `over_cap`, `over_budget`) and are noted in the log. A body above 1 MiB is transformed off the connection's async worker. By default `Cache-Control: no-transform` is ignored (many CDNs send it on everything); with
 `adblock.respect_no_transform = true` it skips all body work (header edits still apply). Documents are recognised from `Sec-Fetch-Dest`, else from
 `Sec-Fetch-Mode: navigate`, `Upgrade-Insecure-Requests: 1` or an `Accept` listing `text/html`.
 
@@ -543,7 +549,7 @@ Replace content in responses using regex:
 
 **Limitations**:
 - Only applies to text content types (HTML, JS, CSS, JSON)
-- Maximum decoded response size: 3 MiB (larger bodies pass through untouched)
+- Maximum decoded response size: the body cap, 10 MiB by default (`performance.rewrite_max_body_mib`; larger bodies pass through untouched)
 - Rules from trusted lists only (see below)
 
 ### Exception Rules
@@ -557,6 +563,15 @@ Disable modifiers for specific domains:
 # Disable specific removeheader rule
 @@||example.com^$removeheader=refresh
 ```
+
+## Stealth Mode: DPI and fingerprinting
+
+Two options of Stealth Mode (Settings, Stealth Mode; off by default, applied live, each needs the master switch):
+
+- **Protect from DPI** (`protect_dpi`, `$stealth=dpi`): the first bytes of a connection to a site (the TLS ClientHello of decrypted traffic and of tunnelled hosts, or the head of a plain HTTP request) leave in two TCP segments, cut inside the host name (SNI or `Host:`), so a network box that matches the name in the first packet misses it. It does not guarantee protection against every DPI system, and it is not used when Argus connects through an upstream proxy. Connections made this way are pooled apart from plain ones. Built into the vendored upstream client (see `docs/UPSTREAM-TLS.md`).
+- **Block fingerprinting** (`block_fingerprinting`, `$stealth=fingerprinting`): pixel reads from a canvas (`getImageData`, `toDataURL`, `toBlob`, `OffscreenCanvas.convertToBlob`) and from WebGL (`readPixels`) get a tiny, stable change: about one pixel in eight has the lowest bit of one colour flipped. The change depends on the site (a keyed hash of its registrable domain, key random per process) so it is the same on every read until Argus restarts and different on each site. AdGuard's option covers canvas only; this also covers WebGL reads. Canvases drawn in web workers (other than `OffscreenCanvas.convertToBlob` in the page) and WebGPU are not covered; web apps that save a canvas may get a slightly different image. Done by the in-page script, so it needs HTML pages that Argus may add a script to.
+
+`@@||example.org^$stealth=dpi` and `@@||example.org^$stealth=fingerprinting` (or a bare `@@...$stealth`) turn them off for a site.
 
 ## Cosmetic Filtering
 

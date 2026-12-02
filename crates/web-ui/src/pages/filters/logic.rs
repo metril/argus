@@ -627,6 +627,15 @@ pub fn invalid_text(reason: &str) -> String {
 /// the list the line belongs to (empty for My rules); a duplicate of an earlier line of that same
 /// list reads "Same as line N".
 pub fn verdict(l: &ListLine, allowlist: bool, own_list: &str) -> Verdict {
+    let mut v = verdict_of(l, allowlist, own_list);
+    // A rule of an `!#if env_firefox`-style branch is only for those browsers.
+    if let Some(who) = l.variant.as_deref() {
+        v.text = format!("{} \u{b7} active for {who}", v.text);
+    }
+    v
+}
+
+fn verdict_of(l: &ListLine, allowlist: bool, own_list: &str) -> Verdict {
     let reason = l.reason.as_deref().unwrap_or("").trim().to_string();
     let syn = syntax(&l.rule);
     let mk = |pill: &'static str, text: String, tone: Tone, raw: &str| Verdict {
@@ -776,6 +785,7 @@ pub fn line_from_validate(r: &RuleLineResult) -> ListLine {
         stage: None,
         list: None,
         of_line: None,
+        variant: None,
         ip: false,
     };
     match r.outcome.as_str() {
@@ -1479,6 +1489,7 @@ mod tests {
             stage: None,
             list: None,
             of_line: None,
+            variant: None,
             ip: false,
         }
     }

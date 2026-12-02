@@ -2,6 +2,7 @@
 //! chosen in the navbar. A table of the entries, an Add / Edit drawer, a "Check a site" box that
 //! says what is in force for one site, and the large-media threshold.
 
+use super::dynamic::DynamicRulesCard;
 use super::switches_logic::{
     apply_if_current, check_rows, describe, error_text, host_groups, host_hint, matches, name,
     parse_kib, plan_in, replaces, sort_rows, state_text, summary, Hint, Origin, Step, EMPTY, KINDS,
@@ -434,6 +435,7 @@ pub fn SwitchesTab() -> impl IntoView {
                 <button type="button" class="btn primary" disabled=move || kib_busy.get() || !kib_dirty() on:click=save_kib>"Save"</button>
             </div>
         </div>
+        <DynamicRulesCard reload=reload />
         <Drawer open=open title=Signal::derive(move || if editing.get().is_some() { "Edit switch".to_string() } else { "Add switch".to_string() })
             footer=std::sync::Arc::new({
                 let save = save.clone();

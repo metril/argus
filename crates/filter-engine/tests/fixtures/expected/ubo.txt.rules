@@ -1,4 +1,3 @@
-||chromium-only.example^
 ||ublock.example^
 ||included.example^
 example.com##+js(abort-on-property-read, foo)
