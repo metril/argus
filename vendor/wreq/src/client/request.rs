@@ -810,8 +810,10 @@ impl RequestBuilder {
     /// verification and the `Host` header are unchanged. The addresses are part of the pool key:
     /// a connection made for them is never reused by a request that names others (or none), and
     /// the TLS session cache is not split by them. With an HTTP CONNECT or SOCKS proxy the
-    /// addresses are the ones the proxy is asked to reach (resolved locally); with a proxy that
-    /// resolves the name itself they do not apply. An empty list is no override.
+    /// addresses are the ones the proxy is asked to reach (resolved locally); a proxy that
+    /// resolves names itself (`socks5h`, `socks4a`, HTTP CONNECT) is sent the address instead of
+    /// the name, and plain HTTP is then tunnelled rather than sent in absolute form. An empty
+    /// list is no override.
     pub fn connect_addrs(mut self, addrs: Vec<std::net::SocketAddr>) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             if !addrs.is_empty() {

@@ -48,15 +48,20 @@ fn scope(source: &str) -> String {
 }
 
 /// Let the profile's dynamic rules have their say on `verdict`, the static one for the request
-/// to `url` made by the page at `source`. Returns the rule text when a block or allow applied.
+/// to `url` made by the page at `source`. Returns the action and rule text when a block or allow
+/// applied. An `allow` skips every static block, the extended rules' too: callers consult the
+/// returned action. No dynamic rule applies where filtering is switched off for the page.
 pub(crate) fn apply(
     profile: &Profile,
     url: &str,
     source: &str,
     rtype: RequestType,
     verdict: &mut MatchResult,
-) -> Option<String> {
+) -> Option<(Action, String)> {
     if rtype == RequestType::Document {
+        return None;
+    }
+    if source.contains("://") && crate::filtering::site_off(profile, source) {
         return None;
     }
     let cell = profile.switches.as_ref()?;
@@ -76,16 +81,14 @@ pub(crate) fn apply(
             } else {
                 *verdict = MatchResult::blocked(rule.clone());
             }
-            Some(rule)
+            Some((Action::Block, rule))
         }
         Action::Allow => {
             let rule = hit.rule();
             if verdict.blocked {
                 *verdict = MatchResult::allowed_by_exception(rule.clone());
-                Some(rule)
-            } else {
-                None
             }
+            Some((Action::Allow, rule))
         }
     }
 }
@@ -186,7 +189,7 @@ mod tests {
         ty: RequestType,
     ) -> (MatchResult, Option<String>) {
         let mut v = p.engine.check(url, source, ty.as_str());
-        let r = apply(p, url, source, ty, &mut v);
+        let r = apply(p, url, source, ty, &mut v).map(|(_, r)| r);
         (v, r)
     }
 
@@ -222,6 +225,52 @@ mod tests {
     }
 
     #[test]
+    fn a_site_switched_off_gets_no_dynamic_filtering() {
+        let p = profile(
+            "news.test ads.test * block\n",
+            "||other.test^\n@@$domain=news.test\n",
+        );
+        assert!(crate::filtering::site_off(&p, PAGE));
+        let (v, r) = judge(&p, "https://ads.test/a.js", PAGE, RequestType::Script);
+        assert!(
+            !v.blocked && r.is_none(),
+            "no dynamic rule where filtering is off"
+        );
+        // another page is still judged
+        let (v, _) = judge(
+            &p,
+            "https://ads.test/a.js",
+            "https://else.test/",
+            RequestType::Script,
+        );
+        assert!(!v.blocked, "(no rule for else.test)");
+        let p2 = profile("else.test ads.test * block\n", "");
+        let (v, _) = judge(
+            &p2,
+            "https://ads.test/a.js",
+            "https://else.test/",
+            RequestType::Script,
+        );
+        assert!(v.blocked);
+    }
+
+    #[test]
+    fn allow_is_reported_even_when_static_filtering_did_not_block() {
+        // The extended rules may block what the engine does not; the caller needs the action.
+        let p = profile("news.test ads.test * allow\n", "||other.test^\n");
+        let mut v = p.engine.check("https://ads.test/a.js", PAGE, "script");
+        assert!(!v.blocked);
+        let r = apply(
+            &p,
+            "https://ads.test/a.js",
+            PAGE,
+            RequestType::Script,
+            &mut v,
+        );
+        assert_eq!(r.map(|(a, _)| a), Some(Action::Allow));
+    }
+
+    #[test]
     fn block_beats_static_exception() {
         let p = profile("news.test * 3p block\n", "@@||cdn.test^\n");
         let (v, r) = judge(&p, "https://cdn.test/a.js", PAGE, RequestType::Script);
@@ -252,7 +301,8 @@ mod tests {
             PAGE,
             RequestType::Script,
             &mut v,
-        );
+        )
+        .map(|(_, r)| r);
         assert_eq!(r.as_deref(), Some("news.test ads.test * block"));
         assert!(v.blocked && v.redirect.is_some());
         assert_eq!(

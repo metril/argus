@@ -364,9 +364,24 @@ async fn import_reports_skipped() {
             .count(),
         7
     );
+    // a switch-only replace (no scope, as an older client sends) keeps the dynamic rules
     admin
         .put(T)
-        .json(&json!({"text": "no-scripting: r.test true", "mode": "replace"}))
+        .json(&json!({"text": "no-scripting: s.test true", "mode": "replace"}))
+        .await
+        .assert_status_ok();
+    let t = admin.get(T).await.json::<Value>()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        t.contains("no-scripting: s.test true") && t.contains("* * 3p-script block"),
+        "{t}"
+    );
+    // the whole-text replace replaces both
+    admin
+        .put(T)
+        .json(&json!({"text": "no-scripting: r.test true", "mode": "replace", "scope": "all"}))
         .await
         .assert_status_ok();
     assert_eq!(
@@ -393,7 +408,7 @@ async fn import_reports_skipped() {
         .collect();
     let r = admin
         .put(T)
-        .json(&json!({"text": many, "mode": "replace"}))
+        .json(&json!({"text": many, "mode": "replace", "scope": "all"}))
         .await;
     r.assert_status_ok();
     let v: Value = r.json();

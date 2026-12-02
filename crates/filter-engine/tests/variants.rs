@@ -265,3 +265,53 @@ fn variant_scriptlet_washingtonpost() {
         .injected_script
         .is_empty());
 }
+
+#[test]
+fn an_exception_in_any_overlay_cancels_a_block_of_another_overlay() {
+    // Two overlays the Firefox browser sees (different masks): one blocks, one excepts, in
+    // either order of appearance; the base holds nothing.
+    for lists in [
+        "!#if env_firefox\n||x.test^\n!#endif\n!#if env_firefox || env_safari\n@@||x.test^\n!#endif\n",
+        "!#if env_firefox || env_safari\n@@||x.test^\n!#endif\n!#if env_firefox\n||x.test^\n!#endif\n",
+    ] {
+        let e = engine(&[lists]);
+        let r = check(&e, "x.test", FIREFOX);
+        assert!(!r.blocked && r.exception_rule.is_some(), "{lists}: {r:?}");
+    }
+    // `$important` still wins over the other overlay's exception.
+    let e = engine(&[
+        "!#if env_firefox\n||x.test^$important\n!#endif\n!#if env_firefox || env_safari\n@@||x.test^\n!#endif\n",
+    ]);
+    assert!(blocked(&e, "x.test", FIREFOX));
+    // An overlay's block is cancelled by the base's exception whichever overlay holds it.
+    let e = engine(&[
+        "@@||x.test^\n!#if env_firefox\n||x.test^\n!#endif\n!#if env_firefox || env_safari\n||x.test^\n!#endif\n",
+    ]);
+    assert!(!blocked(&e, "x.test", FIREFOX));
+}
+
+#[test]
+fn variant_overlays_reach_generic_class_and_id_hiding() {
+    let e = engine(&[
+        "##.base\n!#if env_firefox\n##.ff\n###ffid\n!#endif\n!#if env_safari\nsite.test#@#.base\n!#endif\n",
+    ]);
+    let sel = |v| {
+        e.dynamic_hide_selectors(
+            "https://site.test/",
+            &["base".into(), "ff".into()],
+            &["ffid".into()],
+            v,
+        )
+    };
+    let ff = sel(FIREFOX);
+    assert!(
+        ff.contains(&".ff".to_string()) && ff.contains(&"#ffid".to_string()),
+        "{ff:?}"
+    );
+    assert!(ff.contains(&".base".to_string()), "{ff:?}");
+    let ch = sel(CHROMIUM);
+    assert!(!ch.contains(&".ff".to_string()) && ch.contains(&".base".to_string()));
+    // Safari's overlay excepts the base's generic hide.
+    let sf = sel(SAFARI);
+    assert!(!sf.contains(&".base".to_string()), "{sf:?}");
+}

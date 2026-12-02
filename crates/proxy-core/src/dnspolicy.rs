@@ -89,17 +89,43 @@ fn verdict_for(
         .map_or(DnsVerdict::NoMatch, |l| l.decide(name, &client))
 }
 
+/// [`verdict_for`], with the network engine's exception taken into account: a plain `@@||host^`
+/// of the engine cancels a DNS block or family filter, unless that rule is `$important` (AdGuard
+/// Home's semantics). A rewrite is never cancelled by it.
+fn judged(
+    t: &(Option<Arc<DnsRules>>, Option<Arc<DnsRules>>),
+    rctx: &RequestCtx,
+    name: &str,
+    excepted: &(dyn Fn() -> bool + Sync),
+) -> DnsVerdict {
+    match verdict_for(t, rctx, name) {
+        // Asked only when a cancellable rule applies (the engine lookup is not free).
+        DnsVerdict::Block {
+            important: false, ..
+        }
+        | DnsVerdict::TypeFilter {
+            important: false, ..
+        } if excepted() => DnsVerdict::NoMatch,
+        v => v,
+    }
+}
+
 /// The rule that blocks `host` for the device of `rctx`, when one does (no resolution needed: a
 /// rewrite or a family filter is [`effect`]'s). Costs two length tests for a profile with no DNS
 /// rules.
-pub fn block_rule(profile: &Profile, rctx: &RequestCtx, host: &str) -> Option<String> {
+pub fn block_rule(
+    profile: &Profile,
+    rctx: &RequestCtx,
+    host: &str,
+    excepted: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
     let t = tables(profile);
     if t.0.is_none() && t.1.is_none() {
         return None;
     }
     let name = name_of(host)?;
-    match verdict_for(&t, rctx, &name) {
-        DnsVerdict::Block { rule } => Some(rule),
+    match judged(&t, rctx, &name, excepted) {
+        DnsVerdict::Block { rule, .. } => Some(rule),
         _ => None,
     }
 }
@@ -129,6 +155,7 @@ pub async fn effect(
     rctx: &RequestCtx,
     host: &str,
     dns: Option<&CachedResolver>,
+    excepted: &(dyn Fn() -> bool + Sync),
 ) -> DnsEffect {
     let t = tables(profile);
     if t.0.is_none() && t.1.is_none() {
@@ -137,13 +164,14 @@ pub async fn effect(
     let Some(name) = name_of(host) else {
         return DnsEffect::None;
     };
-    match verdict_for(&t, rctx, &name) {
+    match judged(&t, rctx, &name, excepted) {
         DnsVerdict::NoMatch | DnsVerdict::Allow { .. } => DnsEffect::None,
-        DnsVerdict::Block { rule } => DnsEffect::Block { rule },
+        DnsVerdict::Block { rule, .. } => DnsEffect::Block { rule },
         DnsVerdict::TypeFilter {
             drop_a,
             drop_aaaa,
             rule,
+            ..
         } => {
             let all = match lookup(dns, &name).await {
                 Ok(a) => a,

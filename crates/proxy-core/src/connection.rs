@@ -307,6 +307,25 @@ impl ConnectionHandler {
         true
     }
 
+    /// Does an exception of the connection's profile cover the host (`@@||host^`)? It cancels a
+    /// DNS block that is not `$important`.
+    fn host_excepted(&self, target: &ConnectionTarget) -> bool {
+        let rctx = self.conn.current(
+            self.shared.ctx.profiles(),
+            self.shared.ctx.require_device_token(),
+        );
+        let profile = rctx.profile.load();
+        if !profile.engine.is_enabled() || !rctx.adblock_on() {
+            return false;
+        }
+        crate::filtering::engine_excepts(
+            &profile,
+            &format!("https://{}/", target.host),
+            "",
+            "other",
+        )
+    }
+
     /// [`Self::host_blocked`] for the canonical name `target.host` resolves to (CNAME
     /// uncloaking, see [`crate::cname`]): the hostname-level check of a tunnel that is not
     /// intercepted. A block is logged with the reason `cname:<canonical>` and counted under the rule that matched.
@@ -973,6 +992,7 @@ impl ConnectionHandler {
                 &rctx,
                 &target.host,
                 ctx.dns().as_deref(),
+                &|| self.host_excepted(&target),
             )
             .await;
             let verdict = match dns_effect {
@@ -986,15 +1006,13 @@ impl ConnectionHandler {
                         .unwrap_or_default();
                     let mut v = EvVerdict::Unknown;
                     for ip in &ok {
-                        let probed = crate::ev::probe(
-                            &target.host,
-                            SocketAddr::new(*ip, target.port),
-                            limit,
-                            ctx.proxy_handle().load().as_deref(),
-                        )
-                        .await;
-                        if let Some(ev) = probed {
-                            v = if ev { EvVerdict::Ev } else { EvVerdict::NotEv };
+                        // Cached per (name, address): a rewritten name is probed once, not on
+                        // every CONNECT.
+                        let one = ctx
+                            .ev_verdict_at(&target.host, *ip, target.port, limit)
+                            .await;
+                        if one != EvVerdict::Unknown {
+                            v = one;
                             break;
                         }
                     }
@@ -1184,7 +1202,15 @@ impl ConnectionHandler {
                 .conn
                 .current(ctx.profiles(), ctx.require_device_token());
             let prof = rctx.profile.load_full();
-            match crate::dnspolicy::effect(&prof, &rctx, &target.host, ctx.dns().as_deref()).await {
+            match crate::dnspolicy::effect(
+                &prof,
+                &rctx,
+                &target.host,
+                ctx.dns().as_deref(),
+                &|| self.host_excepted(target),
+            )
+            .await
+            {
                 crate::dnspolicy::DnsEffect::None => {}
                 crate::dnspolicy::DnsEffect::Block { rule } => {
                     self.log_connection(

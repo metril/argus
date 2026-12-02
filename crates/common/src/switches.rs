@@ -298,6 +298,19 @@ pub enum ImportMode {
     Replace,
 }
 
+/// What an import touches besides the switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportScope {
+    /// The switches only: dynamic rules and uncommitted session edits are never removed (the
+    /// text's own dynamic lines, if any, are merged in). What a client that knows nothing of
+    /// dynamic filtering means.
+    #[default]
+    Switches,
+    /// The whole My rules text: with [`ImportMode::Replace`] the permanent and the session
+    /// dynamic layers are replaced too.
+    All,
+}
+
 /// The editable switch set of one profile.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SwitchRules {
@@ -800,6 +813,18 @@ impl SwitchStore {
 
     /// Import uBO text into profile `id`.
     pub fn import(&self, id: u64, text: &str, mode: ImportMode) -> Result<ImportReport> {
+        self.import_scoped(id, text, mode, ImportScope::All)
+    }
+
+    /// [`Self::import`] with an explicit `scope`: only [`ImportScope::All`] replaces the dynamic
+    /// rules on a replace.
+    pub fn import_scoped(
+        &self,
+        id: u64,
+        text: &str,
+        mode: ImportMode,
+        scope: ImportScope,
+    ) -> Result<ImportReport> {
         let (rules, dynr, report) = SwitchRules::parse_all(text)?;
         self.modify(id, |s| {
             match mode {
@@ -808,7 +833,11 @@ impl SwitchStore {
             }
             Ok(())
         })?;
-        self.dynamic_import(id, &dynr, mode)?;
+        let dyn_mode = match scope {
+            ImportScope::All => mode,
+            ImportScope::Switches => ImportMode::Merge,
+        };
+        self.dynamic_import(id, &dynr, dyn_mode)?;
         Ok(report)
     }
 
@@ -884,6 +913,41 @@ mod tests {
         drop(c);
         let again = SwitchStore::open(&db);
         assert_eq!(again.cell(0).epoch(), 2, "stored");
+    }
+
+    /// A switches-only replace (an older client) keeps the dynamic rules; the whole-text one
+    /// replaces them.
+    #[test]
+    fn a_switch_only_replace_keeps_dynamic_rules() {
+        let (_dir, _db, s) = store();
+        s.import(
+            0,
+            "no-popups: a.test true\nnews.test * * block\n",
+            ImportMode::Replace,
+        )
+        .unwrap();
+        s.import_scoped(
+            0,
+            "no-scripting: b.test true\n",
+            ImportMode::Replace,
+            ImportScope::Switches,
+        )
+        .unwrap();
+        let t = s.export_text(0).unwrap();
+        assert!(t.contains("news.test * * block"), "{t}");
+        assert!(
+            t.contains("no-scripting: b.test true") && !t.contains("a.test"),
+            "{t}"
+        );
+        s.import_scoped(
+            0,
+            "no-scripting: b.test true\n",
+            ImportMode::Replace,
+            ImportScope::All,
+        )
+        .unwrap();
+        let t = s.export_text(0).unwrap();
+        assert!(!t.contains("news.test"), "{t}");
     }
 
     #[test]

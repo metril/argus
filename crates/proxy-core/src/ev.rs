@@ -184,6 +184,23 @@ impl EvCache {
             .await
     }
 
+    /// [`Self::verdict`] for one address of the name (a DNS rule rewrote it): kept per
+    /// `host@address:port`, so a rewritten name is probed once, not on every connection.
+    pub async fn verdict_at<F>(
+        &self,
+        host: &str,
+        ip: std::net::IpAddr,
+        port: u16,
+        check: F,
+    ) -> EvVerdict
+    where
+        F: std::future::Future<Output = EvVerdict>,
+    {
+        self.cache
+            .get_with(format!("{}@{ip}:{port}", host.to_ascii_lowercase()), check)
+            .await
+    }
+
     pub fn clear(&self) {
         self.cache.invalidate_all();
     }
@@ -397,5 +414,32 @@ mod tests {
             ctx.ev_verdict("127.0.0.1", ev, limit).await,
             EvVerdict::NotEv
         );
+    }
+
+    #[tokio::test]
+    async fn rewritten_addresses_are_probed_once_per_name_and_address() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let c = EvCache::default();
+        let n = AtomicUsize::new(0);
+        let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let b: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        for _ in 0..3 {
+            let v = c
+                .verdict_at("Host.test", a, 443, async {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    EvVerdict::Ev
+                })
+                .await;
+            assert_eq!(v, EvVerdict::Ev);
+        }
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        let v = c
+            .verdict_at("host.test", b, 443, async {
+                n.fetch_add(1, Ordering::SeqCst);
+                EvVerdict::NotEv
+            })
+            .await;
+        assert_eq!(v, EvVerdict::NotEv);
+        assert_eq!(n.load(Ordering::SeqCst), 2);
     }
 }

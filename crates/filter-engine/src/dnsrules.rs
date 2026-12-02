@@ -646,13 +646,15 @@ pub enum DnsVerdict {
     NoMatch,
     /// An exception covers the host: nothing is changed.
     Allow { rule: String },
-    /// The name does not resolve.
-    Block { rule: String },
+    /// The name does not resolve. `important`: the rule is `$important`, so not even an
+    /// exception of another engine (a plain `@@||host^` of a network list) cancels it.
+    Block { rule: String, important: bool },
     /// Only the other address family resolves.
     TypeFilter {
         drop_a: bool,
         drop_aaaa: bool,
         rule: String,
+        important: bool,
     },
     /// The name resolves to `addrs`, or to `cname`'s, or fails with `rcode`.
     Rewrite {
@@ -881,6 +883,7 @@ fn basic_verdict(basic: &[&DnsRule]) -> DnsVerdict {
     match (blocked[0], blocked[1]) {
         (true, true) => DnsVerdict::Block {
             rule: rule_of[0].map(|r| r.raw.clone()).unwrap_or_default(),
+            important: rule_of.iter().flatten().any(|r| r.important),
         },
         (a, b) if a || b => DnsVerdict::TypeFilter {
             drop_a: a,
@@ -888,6 +891,7 @@ fn basic_verdict(basic: &[&DnsRule]) -> DnsVerdict {
             rule: rule_of[usize::from(b)]
                 .map(|r| r.raw.clone())
                 .unwrap_or_default(),
+            important: rule_of.iter().flatten().any(|r| r.important),
         },
         _ => exc_rule.map_or(DnsVerdict::NoMatch, |r| DnsVerdict::Allow {
             rule: r.raw.clone(),

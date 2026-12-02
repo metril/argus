@@ -446,7 +446,7 @@
  use std::{
      convert::TryFrom,
      fmt,
-@@ -792,6 +793,35 @@
+@@ -792,6 +793,37 @@
          }
          self
      }
@@ -467,8 +467,10 @@
 +    /// verification and the `Host` header are unchanged. The addresses are part of the pool key:
 +    /// a connection made for them is never reused by a request that names others (or none), and
 +    /// the TLS session cache is not split by them. With an HTTP CONNECT or SOCKS proxy the
-+    /// addresses are the ones the proxy is asked to reach (resolved locally); with a proxy that
-+    /// resolves the name itself they do not apply. An empty list is no override.
++    /// addresses are the ones the proxy is asked to reach (resolved locally); a proxy that
++    /// resolves names itself (`socks5h`, `socks4a`, HTTP CONNECT) is sent the address instead of
++    /// the name, and plain HTTP is then tunnelled rather than sent in absolute form. An empty
++    /// list is no override.
 +    pub fn connect_addrs(mut self, addrs: Vec<std::net::SocketAddr>) -> RequestBuilder {
 +        if let Ok(ref mut req) = self.request {
 +            if !addrs.is_empty() {
@@ -642,18 +644,36 @@
          let proxy = proxy.into();
  
          trace!("connect with maybe proxy: {:?}", proxy);
-@@ -344,8 +354,8 @@
+@@ -340,12 +350,24 @@
+             connector.no_alpn();
+         }
  
-         // Re-enable Nagle's algorithm if it was disabled earlier
+-        let io = connector.call(descriptor).await?;
++        let mut io = connector.call(descriptor).await?;
+ 
+-        // Re-enable Nagle's algorithm if it was disabled earlier
++        // Re-enable Nagle's algorithm if it was disabled earlier. Modified by Argus (DPI split):
++        // a plain HTTP stream is still to write its two halves (the TLS handshake of an https one
++        // has written its hello), so Nagle comes back only after them.
          if_tokio_rt!(block:{
 -            if is_https && !self.config.nodelay {
 -                io.as_ref().set_nodelay(false)?;
-+            if (is_https || split) && !self.config.nodelay {
-+                io.as_ref().get_ref().set_nodelay(false)?;
++            if !self.config.nodelay {
++                match &mut io {
++                    MaybeHttpsStream::Http(s) if split => {
++                        s.after_split(|inner| {
++                            let _ = inner.set_nodelay(false);
++                        });
++                    }
++                    _ if is_https || split => {
++                        io.as_ref().get_ref().set_nodelay(false)?;
++                    }
++                    _ => {}
++                }
              }
          });
  
-@@ -354,10 +364,18 @@
+@@ -354,10 +376,23 @@
  
      async fn connect_via_proxy(
          self,
@@ -666,14 +686,33 @@
          let uri = descriptor.uri().clone();
 +        // The address override is for the origin, never for the proxy's own address: the proxy
 +        // is dialled as configured, the origin's address comes from the override.
-+        let target_resolver = match descriptor.take_connect_addrs() {
++        let override_addrs = descriptor.take_connect_addrs();
++        let aimed = override_addrs.is_some();
++        let target_resolver = match override_addrs {
 +            Some(addrs) => DynResolver::new(Arc::new(crate::dns::FixedAddrs(addrs))),
 +            None => self.resolver.clone(),
 +        };
++        // Modified by Argus: with an address override the proxy is sent the address, never the
++        // name: a proxy that resolves names itself (socks5h, socks4a, HTTP CONNECT) would drop it.
++        // The descriptor keeps the name for SNI, verification and the Host header.
  
          match proxy {
              Intercepted::Proxy(proxy) => {
-@@ -383,7 +401,7 @@
+@@ -370,9 +405,11 @@
+ 
+                     if let Some((version, dns_resolve)) = match proxy_uri.scheme_str() {
+                         Some("socks4") => Some((Version::V4, DnsResolve::Local)),
+-                        Some("socks4a") => Some((Version::V4, DnsResolve::Remote)),
++                        Some("socks4a") if !aimed => Some((Version::V4, DnsResolve::Remote)),
++                        Some("socks4a") => Some((Version::V4, DnsResolve::Local)),
+                         Some("socks5") => Some((Version::V5, DnsResolve::Local)),
+-                        Some("socks5h") => Some((Version::V5, DnsResolve::Remote)),
++                        Some("socks5h") if !aimed => Some((Version::V5, DnsResolve::Remote)),
++                        Some("socks5h") => Some((Version::V5, DnsResolve::Local)),
+                         _ => None,
+                     } {
+                         trace!("connecting via SOCKS proxy: {:?}", proxy_uri);
+@@ -383,7 +420,7 @@
                              let mut socks = SocksConnector::new(
                                  proxy_uri,
                                  self.http.clone(),
@@ -682,18 +721,18 @@
                              );
                              socks.set_auth(proxy.raw_auth());
                              socks.set_version(version);
-@@ -410,7 +428,9 @@
+@@ -410,7 +447,9 @@
                      }
                  }
  
 -                if is_https {
 +                // `resolve_locally` tunnels plain http too (never absolute-form).
-+                let resolve_locally = proxy.resolve_locally();
++                let resolve_locally = proxy.resolve_locally() || aimed;
 +                if is_https || resolve_locally {
                      trace!("tunneling over HTTP(s) proxy: {:?}", proxy_uri);
  
                      // Build an HTTPS connector.
-@@ -431,11 +451,19 @@
+@@ -431,11 +470,19 @@
                              tunnel = tunnel.with_headers(headers.clone());
                          }
  
@@ -715,7 +754,7 @@
                      let io = connector
                          .call(EstablishedConn::new(tunneled, descriptor))
                          .await?;
-@@ -531,6 +559,36 @@
+@@ -531,6 +578,36 @@
      }
  }
  
@@ -1301,7 +1340,7 @@
  #![deny(unused)]
  #![deny(unsafe_code)]
  #![deny(missing_docs)]
-@@ -315,6 +316,327 @@
+@@ -315,6 +316,389 @@
  
  #[cfg(feature = "cookies")]
  pub mod cookie;
@@ -1414,10 +1453,22 @@
 +
 +/// A stream whose first write is cut in two (see the [module](self)). Reads, flushes and every
 +/// later write pass through.
-+#[derive(Debug)]
 +pub struct SplitFirstWrite<T> {
 +    inner: T,
 +    armed: bool,
++    /// The first write was cut: the next one is the rest of it.
++    rest_pending: bool,
++    /// Run once the two writes are done (see [`Self::after_split`]).
++    after: Option<Box<dyn FnOnce(&T) + Send + Sync>>,
++}
++
++impl<T: std::fmt::Debug> std::fmt::Debug for SplitFirstWrite<T> {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("SplitFirstWrite")
++            .field("inner", &self.inner)
++            .field("armed", &self.armed)
++            .finish()
++    }
 +}
 +
 +impl<T> SplitFirstWrite<T> {
@@ -1426,6 +1477,25 @@
 +        SplitFirstWrite {
 +            inner,
 +            armed: enabled,
++            rest_pending: false,
++            after: None,
++        }
++    }
++
++    /// Run `f` on the wrapped stream once the first write is through, both halves of it when it
++    /// is cut (a socket option that must hold while they go out, `TCP_NODELAY`, can be restored
++    /// then). Runs at once on a transparent wrapper.
++    pub fn after_split(&mut self, f: impl FnOnce(&T) + Send + Sync + 'static) {
++        if self.armed || self.rest_pending {
++            self.after = Some(Box::new(f));
++        } else {
++            f(&self.inner);
++        }
++    }
++
++    fn split_done(&mut self) {
++        if let Some(f) = self.after.take() {
++            f(&self.inner);
 +        }
 +    }
 +
@@ -1463,7 +1533,13 @@
 +    ) -> Poll<io::Result<usize>> {
 +        let this = &mut *self;
 +        if !this.armed {
-+            return Pin::new(&mut this.inner).poll_write(cx, buf);
++            let r = Pin::new(&mut this.inner).poll_write(cx, buf);
++            // The rest of the cut write is through (or the stream failed): done.
++            if this.rest_pending && r.is_ready() {
++                this.rest_pending = false;
++                this.split_done();
++            }
++            return r;
 +        }
 +        let cut = split_point(buf);
 +        let part = cut.map_or(buf, |c| &buf[..c]);
@@ -1472,6 +1548,9 @@
 +            this.armed = false;
 +            if cut.is_some() && matches!(r, Poll::Ready(Ok(_))) {
 +                SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                this.rest_pending = true;
++            } else {
++                this.split_done();
 +            }
 +        }
 +        r
@@ -1490,7 +1569,7 @@
 +        cx: &mut Context<'_>,
 +        bufs: &[io::IoSlice<'_>],
 +    ) -> Poll<io::Result<usize>> {
-+        if self.armed {
++        if self.armed || self.rest_pending {
 +            let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
 +            return self.poll_write(cx, first);
 +        }
@@ -1498,7 +1577,7 @@
 +    }
 +
 +    fn is_write_vectored(&self) -> bool {
-+        !self.armed && self.inner.is_write_vectored()
++        !self.armed && !self.rest_pending && self.inner.is_write_vectored()
 +    }
 +}
 +
@@ -1600,6 +1679,28 @@
 +    }
 +
 +    #[tokio::test]
++    async fn the_after_hook_runs_once_both_halves_are_written() {
++        let head = b"GET /x HTTP/1.1\r\nHost: example.org\r\n\r\n";
++        let seg = Segments::default();
++        let mut s = SplitFirstWrite::new(seg.clone(), true);
++        let seen = Arc::new(Mutex::new(Vec::new()));
++        let at = seen.clone();
++        s.after_split(move |inner: &Segments| {
++            at.lock().unwrap().push(inner.0.lock().unwrap().len());
++        });
++        // The first poll_write takes only the part before the cut: the hook has not run.
++        let n = std::future::poll_fn(|cx| Pin::new(&mut s).poll_write(cx, head))
++            .await
++            .unwrap();
++        assert!(n < head.len());
++        assert!(seen.lock().unwrap().is_empty(), "the rest is still to go");
++        s.write_all(&head[n..]).await.unwrap();
++        assert_eq!(*seen.lock().unwrap(), vec![2], "ran after the second write, once");
++        s.write_all(b"more").await.unwrap();
++        assert_eq!(seen.lock().unwrap().len(), 1);
++    }
++
++    #[tokio::test]
 +    async fn clienthello_split_two_segments() {
 +        let host = "split.example.net";
 +        let hello = client_hello(host);
@@ -1629,7 +1730,7 @@
  pub mod dns;
  pub mod header;
  pub mod redirect;
-@@ -335,7 +657,7 @@
+@@ -335,7 +719,7 @@
          upgrade::Upgraded,
      },
      error::{Error, Result},

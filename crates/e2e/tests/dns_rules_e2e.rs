@@ -210,3 +210,41 @@ async fn tunnel_uses_rewritten_addr() {
     install(&env, "||pinned.test^$dnsrewrite=NXDOMAIN\n");
     assert!(direct.try_get(&url("pinned.test")).await.is_err());
 }
+
+/// Install a DNS list and a network list (whose plain `@@||host^` is an engine exception).
+fn install_both(env: &TestEnv, dns: &str, net: &str) {
+    let input = |id: &str, content: &str, format| ListInput {
+        id: id.into(),
+        content: content.into(),
+        format,
+        ..Default::default()
+    };
+    build_set(&[
+        input("dns", dns, ListFormat::AdguardHome),
+        input("net", net, ListFormat::Auto),
+    ])
+    .install_into(&env.proxy.engine);
+}
+
+#[tokio::test]
+async fn a_plain_engine_exception_cancels_a_dns_block_but_not_an_important_one() {
+    let env = env().await;
+    install_both(&env, "||real.test^$dnstype=A|AAAA\n", "@@||real.test^\n");
+    assert_eq!(
+        ok_body(&env, "real.test").await.as_deref(),
+        Some("origin-body"),
+        "the exception cancels the block"
+    );
+    install_both(&env, "||real.test^$dnstype=A|AAAA\n", "");
+    assert_eq!(ok_body(&env, "real.test").await, None, "blocked without it");
+    install_both(
+        &env,
+        "||real.test^$dnstype=A|AAAA,important\n",
+        "@@||real.test^\n",
+    );
+    assert_eq!(
+        ok_body(&env, "real.test").await,
+        None,
+        "`$important` is not cancelled"
+    );
+}

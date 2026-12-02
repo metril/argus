@@ -134,7 +134,7 @@ e2e_test!(
         // one text carries the switches and the dynamic rules; import replaces both layers
         let imp = api
         .put("/my-rules/text")
-        .json(&json!({"text": "no-popups: * true\nrw.test * image block\nrw.test https://x.test/ * allow\nbogus line\n", "mode": "replace"}))
+        .json(&json!({"text": "no-popups: * true\nrw.test * image block\nrw.test https://x.test/ * allow\nbogus line\n", "mode": "replace", "scope": "all"}))
         .await;
         assert_eq!(imp.status_code(), 200, "{}", imp.text());
         let imp = imp.json::<Value>();
@@ -148,6 +148,17 @@ e2e_test!(
             "no-popups: * true\nrw.test * image block\nrw.test https://x.test/ * allow\n"
         );
         assert!(!was_blocked(&script(&env, "cdn.test", "/a.js").await));
+        // an older client's replace (no scope) is for the switches: the dynamic rules stay
+        let old = api
+            .put("/my-rules/text")
+            .json(&json!({"text": "no-popups: x.test true\n", "mode": "replace"}))
+            .await;
+        assert_eq!(old.status_code(), 200, "{}", old.text());
+        let t = api.get("/my-rules/text").await.json::<Value>();
+        assert_eq!(
+            t["text"],
+            "no-popups: x.test true\nrw.test * image block\nrw.test https://x.test/ * allow\n"
+        );
         // a bad body
         let bad = api
             .put("/my-rules/dynamic")
@@ -320,5 +331,36 @@ e2e_test!(
             .clone()
             .unwrap();
         assert!(cell.dynamic().is_none());
+    }
+);
+
+e2e_test!(
+    allow_also_lifts_extended_blocks_important_ones_too,
+    rules = [
+        "/ext.js$script,denyallow=cdn.test",
+        "/extimp.js$script,denyallow=cdn.test,important"
+    ],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/ext.js", js("1"));
+        env.origin.route("/extimp.js", js("2"));
+        assert!(was_blocked(&script(&env, "ads.test", "/ext.js").await));
+        assert!(was_blocked(&script(&env, "ads.test", "/extimp.js").await));
+        put_rules(&api, "session", "rw.test ads.test * allow\n").await;
+        assert!(!was_blocked(&script(&env, "ads.test", "/ext.js").await));
+        assert!(!was_blocked(&script(&env, "ads.test", "/extimp.js").await));
+        // another host is still judged by the extended rules
+        assert!(was_blocked(&script(&env, "other.test", "/ext.js").await));
+    }
+);
+
+e2e_test!(
+    no_dynamic_rule_applies_where_filtering_is_off_for_the_page,
+    rules = ["@@$domain=rw.test"],
+    |env| {
+        let api = env.proxy.api().await;
+        env.origin.route("/a.js", js("1"));
+        put_rules(&api, "session", "rw.test cdn.test * block\n").await;
+        assert!(!was_blocked(&script(&env, "cdn.test", "/a.js").await));
     }
 );

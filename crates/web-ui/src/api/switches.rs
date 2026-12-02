@@ -124,6 +124,8 @@ pub async fn import_my_rules(
             &api_types::ImportMyRules {
                 text: text.to_string(),
                 mode,
+                // The page's text is the whole My rules text, dynamic lines included.
+                scope: api_types::ImportScope::All,
             },
         )
         .await

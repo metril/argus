@@ -425,10 +425,22 @@ fn host_value_range(b: &[u8]) -> Option<(usize, usize)> {
 
 /// A stream whose first write is cut in two (see the [module](self)). Reads, flushes and every
 /// later write pass through.
-#[derive(Debug)]
 pub struct SplitFirstWrite<T> {
     inner: T,
     armed: bool,
+    /// The first write was cut: the next one is the rest of it.
+    rest_pending: bool,
+    /// Run once the two writes are done (see [`Self::after_split`]).
+    after: Option<Box<dyn FnOnce(&T) + Send + Sync>>,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SplitFirstWrite<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplitFirstWrite")
+            .field("inner", &self.inner)
+            .field("armed", &self.armed)
+            .finish()
+    }
 }
 
 impl<T> SplitFirstWrite<T> {
@@ -437,6 +449,25 @@ impl<T> SplitFirstWrite<T> {
         SplitFirstWrite {
             inner,
             armed: enabled,
+            rest_pending: false,
+            after: None,
+        }
+    }
+
+    /// Run `f` on the wrapped stream once the first write is through, both halves of it when it
+    /// is cut (a socket option that must hold while they go out, `TCP_NODELAY`, can be restored
+    /// then). Runs at once on a transparent wrapper.
+    pub fn after_split(&mut self, f: impl FnOnce(&T) + Send + Sync + 'static) {
+        if self.armed || self.rest_pending {
+            self.after = Some(Box::new(f));
+        } else {
+            f(&self.inner);
+        }
+    }
+
+    fn split_done(&mut self) {
+        if let Some(f) = self.after.take() {
+            f(&self.inner);
         }
     }
 
@@ -474,7 +505,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SplitFirstWrite<T> {
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         if !this.armed {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
+            let r = Pin::new(&mut this.inner).poll_write(cx, buf);
+            // The rest of the cut write is through (or the stream failed): done.
+            if this.rest_pending && r.is_ready() {
+                this.rest_pending = false;
+                this.split_done();
+            }
+            return r;
         }
         let cut = split_point(buf);
         let part = cut.map_or(buf, |c| &buf[..c]);
@@ -483,6 +520,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SplitFirstWrite<T> {
             this.armed = false;
             if cut.is_some() && matches!(r, Poll::Ready(Ok(_))) {
                 SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                this.rest_pending = true;
+            } else {
+                this.split_done();
             }
         }
         r
@@ -501,7 +541,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SplitFirstWrite<T> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if self.armed {
+        if self.armed || self.rest_pending {
             let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
             return self.poll_write(cx, first);
         }
@@ -509,7 +549,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SplitFirstWrite<T> {
     }
 
     fn is_write_vectored(&self) -> bool {
-        !self.armed && self.inner.is_write_vectored()
+        !self.armed && !self.rest_pending && self.inner.is_write_vectored()
     }
 }
 
@@ -608,6 +648,28 @@ mod tests {
         assert_eq!(split_point(b"GET / HTTP/1.1\r\nAccept: x\r\n\r\n"), None, "no Host");
         assert_eq!(split_point(b"\x00\x01\x02 not a protocol"), None);
         assert_eq!(split_point(b"GET / HTTP/1.1\r\n\r\nHost: late\r\n"), None, "after the head");
+    }
+
+    #[tokio::test]
+    async fn the_after_hook_runs_once_both_halves_are_written() {
+        let head = b"GET /x HTTP/1.1\r\nHost: example.org\r\n\r\n";
+        let seg = Segments::default();
+        let mut s = SplitFirstWrite::new(seg.clone(), true);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let at = seen.clone();
+        s.after_split(move |inner: &Segments| {
+            at.lock().unwrap().push(inner.0.lock().unwrap().len());
+        });
+        // The first poll_write takes only the part before the cut: the hook has not run.
+        let n = std::future::poll_fn(|cx| Pin::new(&mut s).poll_write(cx, head))
+            .await
+            .unwrap();
+        assert!(n < head.len());
+        assert!(seen.lock().unwrap().is_empty(), "the rest is still to go");
+        s.write_all(&head[n..]).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![2], "ran after the second write, once");
+        s.write_all(b"more").await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

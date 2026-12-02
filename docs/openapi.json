@@ -4188,6 +4188,10 @@
           "mode": {
             "$ref": "#/components/schemas/ImportMode"
           },
+          "scope": {
+            "$ref": "#/components/schemas/ImportScope",
+            "description": "What a `replace` replaces (default `switches`: the dynamic rules stay)."
+          },
           "text": {
             "type": "string"
           }
@@ -4259,6 +4263,14 @@
           "status"
         ],
         "type": "object"
+      },
+      "ImportScope": {
+        "description": "What an import replaces besides the switches.",
+        "enum": [
+          "switches",
+          "all"
+        ],
+        "type": "string"
       },
       "ImportUserscriptsResponse": {
         "description": "Import outcome.",
@@ -19564,7 +19576,7 @@
             ]
           }
         ],
-        "summary": "Import uBlock Origin \"My rules\" text (at most 256 KiB, 4096 sites): merge it into the\nswitches and dynamic rules or replace them (the permanent and the session layer both).\nUnsupported switches and lines that are no rule are reported as skipped and not stored;\n`behind-the-scene` switch lines are kept and never apply.",
+        "summary": "Import uBlock Origin \"My rules\" text (at most 256 KiB, 4096 sites): merge it into the\nswitches and dynamic rules or replace them (with `scope` `all`, the permanent and the session\ndynamic layer both; the default scope `switches` leaves the dynamic rules alone).\nUnsupported switches and lines that are no rule are reported as skipped and not stored;\n`behind-the-scene` switch lines are kept and never apply.",
         "tags": [
           "rules"
         ]

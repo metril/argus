@@ -350,12 +350,24 @@ impl ConnectorService {
             connector.no_alpn();
         }
 
-        let io = connector.call(descriptor).await?;
+        let mut io = connector.call(descriptor).await?;
 
-        // Re-enable Nagle's algorithm if it was disabled earlier
+        // Re-enable Nagle's algorithm if it was disabled earlier. Modified by Argus (DPI split):
+        // a plain HTTP stream is still to write its two halves (the TLS handshake of an https one
+        // has written its hello), so Nagle comes back only after them.
         if_tokio_rt!(block:{
-            if (is_https || split) && !self.config.nodelay {
-                io.as_ref().get_ref().set_nodelay(false)?;
+            if !self.config.nodelay {
+                match &mut io {
+                    MaybeHttpsStream::Http(s) if split => {
+                        s.after_split(|inner| {
+                            let _ = inner.set_nodelay(false);
+                        });
+                    }
+                    _ if is_https || split => {
+                        io.as_ref().get_ref().set_nodelay(false)?;
+                    }
+                    _ => {}
+                }
             }
         });
 
@@ -372,10 +384,15 @@ impl ConnectorService {
         let uri = descriptor.uri().clone();
         // The address override is for the origin, never for the proxy's own address: the proxy
         // is dialled as configured, the origin's address comes from the override.
-        let target_resolver = match descriptor.take_connect_addrs() {
+        let override_addrs = descriptor.take_connect_addrs();
+        let aimed = override_addrs.is_some();
+        let target_resolver = match override_addrs {
             Some(addrs) => DynResolver::new(Arc::new(crate::dns::FixedAddrs(addrs))),
             None => self.resolver.clone(),
         };
+        // Modified by Argus: with an address override the proxy is sent the address, never the
+        // name: a proxy that resolves names itself (socks5h, socks4a, HTTP CONNECT) would drop it.
+        // The descriptor keeps the name for SNI, verification and the Host header.
 
         match proxy {
             Intercepted::Proxy(proxy) => {
@@ -388,9 +405,11 @@ impl ConnectorService {
 
                     if let Some((version, dns_resolve)) = match proxy_uri.scheme_str() {
                         Some("socks4") => Some((Version::V4, DnsResolve::Local)),
-                        Some("socks4a") => Some((Version::V4, DnsResolve::Remote)),
+                        Some("socks4a") if !aimed => Some((Version::V4, DnsResolve::Remote)),
+                        Some("socks4a") => Some((Version::V4, DnsResolve::Local)),
                         Some("socks5") => Some((Version::V5, DnsResolve::Local)),
-                        Some("socks5h") => Some((Version::V5, DnsResolve::Remote)),
+                        Some("socks5h") if !aimed => Some((Version::V5, DnsResolve::Remote)),
+                        Some("socks5h") => Some((Version::V5, DnsResolve::Local)),
                         _ => None,
                     } {
                         trace!("connecting via SOCKS proxy: {:?}", proxy_uri);
@@ -429,7 +448,7 @@ impl ConnectorService {
                 }
 
                 // `resolve_locally` tunnels plain http too (never absolute-form).
-                let resolve_locally = proxy.resolve_locally();
+                let resolve_locally = proxy.resolve_locally() || aimed;
                 if is_https || resolve_locally {
                     trace!("tunneling over HTTP(s) proxy: {:?}", proxy_uri);
 

@@ -589,6 +589,22 @@ impl SharedEngine {
         Ok(n)
     }
 
+    /// Does an exception rule (`@@...`) of this engine match `q`? The engine itself reports an
+    /// exception only inside a verdict that would otherwise block; this asks for it alone.
+    pub fn request_exception(&self, q: &Query<'_>) -> bool {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        q.request().is_some_and(|request| {
+            self.engine
+                .load()
+                .engine
+                .check_network_request_subset(request, true, true)
+                .exception
+                .is_some()
+        })
+    }
+
     /// The `$redirect-rule` resource this engine would answer `q` with if something else blocked
     /// it, as a `data:` URI (`None`: no such rule, an exception covers the request, or the
     /// resource is missing or a scriptlet). The engine itself reports it only inside a verdict it
@@ -1178,9 +1194,38 @@ impl SharedEngine {
         page_url: &str,
         classes: &[String],
         ids: &[String],
+        variant: u8,
     ) -> Vec<String> {
         if !self.enabled.load(Ordering::Relaxed) {
             return Vec::new();
+        }
+        let g = self.generation();
+        if g.has_variants() {
+            // The overlays the browser sees add generic hides, and their exceptions and
+            // `generichide` apply to the base's too.
+            let mut res = self.with_engine(|e| e.url_cosmetic_resources(page_url));
+            let engines = self.variant_engines(&g, variant);
+            let extra: Vec<_> = engines
+                .iter()
+                .map(|e| e.url_cosmetic_resources(page_url))
+                .collect();
+            for r in &extra {
+                res.generichide |= r.generichide;
+                res.exceptions.extend(r.exceptions.iter().cloned());
+            }
+            if res.generichide {
+                return Vec::new();
+            }
+            let mut out =
+                self.with_engine(|e| e.hidden_class_id_selectors(classes, ids, &res.exceptions));
+            for e in &engines {
+                for s in e.hidden_class_id_selectors(classes, ids, &res.exceptions) {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+            return out;
         }
         self.with_engine(|engine| {
             let res = engine.url_cosmetic_resources(page_url);
@@ -2021,6 +2066,7 @@ mod tests {
             "https://example.com/page",
             &["generic-ad".to_string()],
             &[],
+            0,
         );
         assert!(
             dyn_sel.iter().any(|s| s.contains(".generic-ad")),

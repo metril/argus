@@ -294,7 +294,8 @@ pub async fn get_my_rules_text(
 }
 
 /// Import uBlock Origin "My rules" text (at most 256 KiB, 4096 sites): merge it into the
-/// switches and dynamic rules or replace them (the permanent and the session layer both).
+/// switches and dynamic rules or replace them (with `scope` `all`, the permanent and the session
+/// dynamic layer both; the default scope `switches` leaves the dynamic rules alone).
 /// Unsupported switches and lines that are no rule are reported as skipped and not stored;
 /// `behind-the-scene` switch lines are kept and never apply.
 #[utoipa::path(
@@ -317,8 +318,18 @@ pub async fn put_my_rules_text(
         api_types::ImportMode::Merge => sw::ImportMode::Merge,
         api_types::ImportMode::Replace => sw::ImportMode::Replace,
     };
+    let scope = match req.scope {
+        api_types::ImportScope::Switches => sw::ImportScope::Switches,
+        api_types::ImportScope::All => sw::ImportScope::All,
+    };
     let (st, id) = (state.clone(), profile.id);
-    let rep = blocking(move || Ok(st.profiles.switches().import(id, &req.text, mode)?)).await?;
+    let rep = blocking(move || {
+        Ok(st
+            .profiles
+            .switches()
+            .import_scoped(id, &req.text, mode, scope)?)
+    })
+    .await?;
     info!(
         "My rules imported ({} stored, {} skipped, {:?}) into profile {} by {}",
         rep.applied, rep.skipped_count, mode, profile.id, p.username

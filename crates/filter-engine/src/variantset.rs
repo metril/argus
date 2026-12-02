@@ -176,68 +176,59 @@ impl GenExtras {
 use crate::matcher::{MatchResult, RequestMatcher};
 use crate::shared::{Cosmetics, Generation, Query, SharedEngine};
 
-/// What the overlay verdict `o` makes of the verdict `cur` (see [`SharedEngine::merge_variants`]).
-fn merge_pair(
-    base_engine: &AdblockEngine,
-    overlay: &AdblockEngine,
+/// The verdict of the base and of every overlay a browser sees, combined: any `$important` block
+/// wins; else a plain block stands only when no engine, base or overlay, holds an exception for
+/// the request (whichever engine the block or the exception is in, in whatever order they come).
+/// Redirects and rewritten URLs of any engine are kept.
+fn merge_all(
     req: &adblock::request::Request,
-    cur: MatchResult,
-    o: MatchResult,
+    mut all: Vec<(&AdblockEngine, MatchResult)>,
 ) -> MatchResult {
-    let exception_of = |e: &AdblockEngine| -> Option<String> {
-        let r = e.check_network_request_subset(req, true, true);
-        r.exception
-    };
-    match (cur.blocked, o.blocked) {
-        (false, false) => {
-            let mut r = cur;
+    let imp = all.iter().position(|(_, r)| r.blocked && r.important);
+    let Some(win) = imp.or_else(|| all.iter().position(|(_, r)| r.blocked)) else {
+        // Nobody blocks: the first verdict, with what the others add.
+        let mut it = all.into_iter().map(|(_, r)| r);
+        let mut r = it.next().unwrap_or_default();
+        for o in it {
             if r.rewritten_url.is_none() {
                 r.rewritten_url = o.rewritten_url;
             }
             if r.exception_rule.is_none() {
                 r.exception_rule = o.exception_rule;
             }
-            r
         }
-        // Both block: an `$important` block wins; the other stub is kept when the winner has none.
-        (true, true) => {
-            let (mut win, lose) = if o.important && !cur.important {
-                (o, cur)
-            } else {
-                (cur, o)
-            };
-            if win.redirect.is_none() {
-                win.redirect = lose.redirect;
-            }
-            win
-        }
-        // The overlay blocks: the base's exception cancels it unless the block is `$important`.
-        (false, true) => {
-            if o.important {
-                return o;
-            }
-            match exception_of(base_engine) {
-                Some(rule) => MatchResult::allowed_by_exception(rule),
-                None => o,
-            }
-        }
-        // The base blocks: the overlay's exception cancels it unless the block is `$important`.
-        (true, false) => {
-            if cur.important {
-                return cur;
-            }
-            match exception_of(overlay) {
-                Some(rule) => MatchResult::allowed_by_exception(rule),
-                None => cur,
+        return r;
+    };
+    if imp.is_none() {
+        // An exception is only reported by the engine that also has a block to cancel: ask each
+        // one for its exceptions alone.
+        for (e, r) in &all {
+            let exc = r
+                .exception_rule
+                .clone()
+                .or_else(|| e.check_network_request_subset(req, true, true).exception);
+            if let Some(rule) = exc {
+                return MatchResult::allowed_by_exception(rule);
             }
         }
     }
+    let mut redirect = None;
+    for (_, r) in &all {
+        if r.blocked && redirect.is_none() {
+            redirect = r.redirect.clone();
+        }
+    }
+    let mut won = all.swap_remove(win).1;
+    if won.redirect.is_none() {
+        won.redirect = redirect;
+    }
+    won
 }
 
 impl SharedEngine {
     /// `base` (the verdict of `g`'s own rules) combined with the verdicts of the overlays a
     /// browser of `variant` is also judged by (see [`crate::variant`]): either engine may block
-    /// (an `$important` block wins), an exception of either cancels the other's plain block, and
+    /// (an `$important` block wins), an exception of any of them cancels the plain blocks of all, and
     /// redirects and rewritten URLs of either are kept. A build with no overlay returns `base`
     /// at the cost of one length test.
     pub fn merge_variants(
@@ -257,12 +248,12 @@ impl SharedEngine {
         let Some(req) = q.request() else {
             return base;
         };
-        let mut cur = base;
+        let mut all: Vec<(&AdblockEngine, MatchResult)> = vec![(&g.engine, base)];
         for e in &engines {
             let o = RequestMatcher::to_match_result(e.check_network_request(req));
-            cur = merge_pair(&g.engine, e, req, cur, o);
+            all.push((e, o));
         }
-        cur
+        merge_all(req, all)
     }
 
     /// [`SharedEngine::cosmetic_for`] with the overlays a browser of `variant` sees: hides,

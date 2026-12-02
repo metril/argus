@@ -990,6 +990,8 @@ pub struct UpgradeVerdict {
     pub blocked: bool,
     /// The `$ipaddress` check to run on the connected address, when a rule can apply.
     pub ip_check: Option<Arc<ext::IpCheck>>,
+    /// The engine's verdict held an exception: it cancels a DNS block that is not `$important`.
+    pub dns_excepted: bool,
 }
 
 /// Is filtering off for the page at `url` in either of the profile's engines: the per-site
@@ -1001,6 +1003,17 @@ pub(crate) fn urlskip_suppressed(profile: &Profile, url: &str) -> bool {
         || profile.overlay.as_ref().is_some_and(|o| {
             o.site_off_with(&probe) || (o.is_enabled() && document_excepted(o, url))
         })
+}
+
+/// Does an exception of the profile's engines (the lists', or its own rules) match the request?
+/// The engine reports an exception only inside a verdict it would have blocked; this asks alone.
+pub(crate) fn engine_excepts(profile: &Profile, url: &str, source: &str, rtype: &str) -> bool {
+    let q = filter_engine::Query::new(url, source, rtype);
+    profile.engine.request_exception(&q)
+        || profile
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.request_exception(&q))
 }
 
 /// Is Argus switched off for the page at `url` (the per-site switch, in either engine)? That, and
@@ -1103,6 +1116,7 @@ pub(crate) fn dynamic_selectors(
     url: &str,
     classes: &[String],
     ids: &[String],
+    variant: u8,
 ) -> Vec<String> {
     // A `$generichide` exception of the profile's own rules switches both engines' generic hides
     // off; one of the lists' only the lists'.
@@ -1113,7 +1127,9 @@ pub(crate) fn dynamic_selectors(
     let mut out = if gens.lists_layers().generichide(url) {
         Vec::new()
     } else {
-        profile.engine.dynamic_hide_selectors(url, classes, ids)
+        profile
+            .engine
+            .dynamic_hide_selectors(url, classes, ids, variant)
     };
     let Some(ov) = &profile.overlay else {
         return out;
@@ -1121,12 +1137,12 @@ pub(crate) fn dynamic_selectors(
     if !ov.is_enabled() {
         return out;
     }
-    let cos = ov.cosmetic_for(url);
+    let cos = ov.cosmetic_for_variant(url, variant);
     if cos.generichide {
         return Vec::new();
     }
     out.retain(|s| !cos.exceptions.contains(s));
-    for s in ov.dynamic_hide_selectors(url, classes, ids) {
+    for s in ov.dynamic_hide_selectors(url, classes, ids, variant) {
         if !out.contains(&s) {
             out.push(s);
         }
@@ -2136,6 +2152,34 @@ impl ProxyContext {
             .await
     }
 
+    /// [`Self::ev_verdict`] for one address the name was rewritten to by a DNS rule, kept per
+    /// name and address.
+    pub async fn ev_verdict_at(
+        &self,
+        host: &str,
+        ip: IpAddr,
+        port: u16,
+        limit: Duration,
+    ) -> crate::ev::EvVerdict {
+        use crate::ev::EvVerdict;
+        self.ev
+            .verdict_at(host, ip, port, async {
+                match crate::ev::probe(
+                    host,
+                    std::net::SocketAddr::new(ip, port),
+                    limit,
+                    self.proxy.load().as_deref(),
+                )
+                .await
+                {
+                    Some(true) => EvVerdict::Ev,
+                    Some(false) => EvVerdict::NotEv,
+                    None => EvVerdict::Unknown,
+                }
+            })
+            .await
+    }
+
     /// Whether `host` is the reserved in-page panel host (answered by the proxy itself, never
     /// dialled).
     pub fn is_panel_host(&self, host: &str) -> bool {
@@ -2393,14 +2437,21 @@ impl ProxyContext {
                 v.list_id = hit.list.clone();
             }
         }
-        crate::dynamic::apply(&profile, url, source_url, RequestType::Websocket, &mut v);
+        let dyn_allowed = matches!(
+            crate::dynamic::apply(&profile, url, source_url, RequestType::Websocket, &mut v),
+            Some((common::dynamic::Action::Allow, _))
+        );
+        let dns_excepted =
+            v.exception_rule.is_some() || engine_excepts(&profile, url, source_url, resource_type);
         // A DNS rule that blocks the host's name blocks the handshake too.
         if !v.blocked {
             let ws_host = url::Url::parse(url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_default();
-            if let Some(rule) = crate::dnspolicy::block_rule(&profile, rctx, &ws_host) {
+            if let Some(rule) =
+                crate::dnspolicy::block_rule(&profile, rctx, &ws_host, &|| dns_excepted)
+            {
                 v = filter_engine::MatchResult::blocked(rule);
             }
         }
@@ -2421,7 +2472,7 @@ impl ProxyContext {
             )
             .blocked;
         // An extended block the network engine cannot hold (`top=`, `$requestheader`, ...).
-        let ext_block = if blocked {
+        let ext_block = if blocked || dyn_allowed {
             None
         } else {
             Some(generation.layers())
@@ -2476,9 +2527,10 @@ impl ProxyContext {
             return UpgradeVerdict {
                 blocked: true,
                 ip_check: None,
+                dns_excepted,
             };
         }
-        let ip_check = (!blocked)
+        let ip_check = (!blocked && !dyn_allowed)
             .then(|| {
                 ext::IpCheck::arm(
                     &generation,
@@ -2503,7 +2555,11 @@ impl ProxyContext {
             })
             .flatten()
             .map(Arc::new);
-        UpgradeVerdict { blocked, ip_check }
+        UpgradeVerdict {
+            blocked,
+            ip_check,
+            dns_excepted,
+        }
     }
 
     /// Answer a request a per-site switch blocks: logged and counted like a filter block, with the
@@ -2988,6 +3044,8 @@ impl ProxyContext {
         // A document the user switched ad blocking off for (see `SharedEngine::site_off`): no
         // cosmetics, scriptlets or extended rules for it.
         let mut page_off = false;
+        // The engine's verdict held an exception: it cancels a DNS block that is not `$important`.
+        let mut static_exception = false;
         // The engine generation this request is judged by (carries the ext-rule index); the
         // response is judged by the same one.
         let mut generation: Option<ext::ExtGens> = None;
@@ -3169,11 +3227,20 @@ impl ProxyContext {
                     }
                 }
                 // uBO's dynamic filtering outranks every static verdict, page exceptions included.
-                crate::dynamic::apply(&profile, &url, source, rtype, &mut verdict);
+                // An `allow` rule also stops the extended rules' blocks (`$important` ones too).
+                let dyn_allowed = matches!(
+                    crate::dynamic::apply(&profile, &url, source, rtype, &mut verdict),
+                    Some((common::dynamic::Action::Allow, _))
+                );
+                // A plain exception of the engine cancels a DNS block (AdGuard Home), unless the
+                // DNS rule is `$important`.
+                static_exception = verdict.exception_rule.is_some();
                 // A DNS rule that blocks the host's name (`$client`, `$ctag`, `$dnstype`,
                 // `$denyallow` of a DNS list): a block like any other.
                 if !verdict.blocked && !bypass_full {
-                    if let Some(rule) = crate::dnspolicy::block_rule(&profile, rctx, &host) {
+                    if let Some(rule) = crate::dnspolicy::block_rule(&profile, rctx, &host, &|| {
+                        static_exception || engine_excepts(&profile, &url, source, rtype.as_str())
+                    }) {
                         verdict = filter_engine::MatchResult::blocked(rule);
                     }
                 }
@@ -3348,7 +3415,7 @@ impl ProxyContext {
                 // Extended rules run after the engine verdict (see `crate::ext` for precedence).
                 if let Some(idx) = ext_idx {
                     let source = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
-                    let (decision, lifted_by) = decide_lifted(
+                    let (mut decision, lifted_by) = decide_lifted(
                         idx,
                         &url,
                         method.as_str(),
@@ -3375,6 +3442,13 @@ impl ProxyContext {
                     );
                     if let Some(hit) = lifted_by {
                         page_lift.get_or_insert_with(|| hit.clone());
+                    }
+                    if dyn_allowed {
+                        if let Some(d) = decision.as_mut() {
+                            d.block = None;
+                            d.redirect = None;
+                            d.redirect_rule = None;
+                        }
                     }
                     // `$urlskip`: a navigation goes to the URL the rule extracts, unless it is
                     // blocked and the rule lacks `-blocked`.
@@ -3525,7 +3599,7 @@ impl ProxyContext {
                         request_edits = d.header_edits;
                     }
                 }
-                if let Some(g) = &generation {
+                if let Some(g) = generation.as_ref().filter(|_| !dyn_allowed) {
                     let src = source_url_hinted(&headers, &url, rtype, page_hint.as_deref());
                     ip_check = ext::IpCheck::arm(
                         g,
@@ -3795,7 +3869,17 @@ impl ProxyContext {
         let mut dns_dial: Vec<IpAddr> = Vec::new();
         if !bypass_full {
             let prof = rctx.profile.load_full();
-            match crate::dnspolicy::effect(&prof, rctx, &host, self.dns().as_deref()).await {
+            match crate::dnspolicy::effect(&prof, rctx, &host, self.dns().as_deref(), &|| {
+                static_exception
+                    || engine_excepts(
+                        &prof,
+                        &url,
+                        source_url_hinted(&headers, &url, rtype, page_hint.as_deref()),
+                        rtype.as_str(),
+                    )
+            })
+            .await
+            {
                 crate::dnspolicy::DnsEffect::None => {}
                 crate::dnspolicy::DnsEffect::Block { rule } => {
                     let v = filter_engine::MatchResult::blocked(rule);
@@ -6066,17 +6150,17 @@ mod cosmetic_merge_tests {
             let p = Profile::new(1, 1, base);
             p.with_overlay(overlay_from_rules(rules).unwrap())
         };
-        let sel = |p: &Profile| super::dynamic_selectors(p, URL, &classes, &[]);
+        let sel = |p: &Profile| super::dynamic_selectors(p, URL, &classes, &[], 0);
         assert_eq!(sel(&profile("")), vec![".gen"]);
         assert!(sel(&profile("example.com#@#.gen")).is_empty());
         assert!(sel(&profile("@@||example.com^$generichide")).is_empty());
         // An overlay's own generic rule is served too, and other sites keep the base's.
         let p = profile("##.own");
-        let both = super::dynamic_selectors(&p, URL, &["gen".into(), "own".into()], &[]);
+        let both = super::dynamic_selectors(&p, URL, &["gen".into(), "own".into()], &[], 0);
         assert!(both.contains(&".gen".to_string()) && both.contains(&".own".to_string()));
         let p = profile("example.com#@#.gen");
         assert_eq!(
-            super::dynamic_selectors(&p, "https://other.test/", &classes, &[]),
+            super::dynamic_selectors(&p, "https://other.test/", &classes, &[], 0),
             vec![".gen"]
         );
     }

@@ -102,6 +102,20 @@ pub enum ImportMode {
     Replace,
 }
 
+/// What an import replaces besides the switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ImportScope {
+    /// The switches only; the dynamic rules (both layers) are left as they are, and the text's
+    /// own dynamic lines are merged in. What clients that predate dynamic filtering mean.
+    #[default]
+    Switches,
+    /// The whole My rules text: a `replace` replaces the permanent and the session dynamic
+    /// layers too.
+    All,
+}
+
 /// Switch text to import (at most 256 KiB).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -109,6 +123,9 @@ pub struct ImportMyRules {
     pub text: String,
     #[serde(default)]
     pub mode: ImportMode,
+    /// What a `replace` replaces (default `switches`: the dynamic rules stay).
+    #[serde(default)]
+    pub scope: ImportScope,
 }
 
 /// A line the import did not store.

@@ -82,7 +82,7 @@ fn device(c: &mut RequestCtx, name: &str, tags: &[&str], addrs: &[&str]) {
 }
 
 async fn effect_of(p: &Profile, c: &RequestCtx, host: &str) -> DnsEffect {
-    effect(p, c, host, Some(&resolver())).await
+    effect(p, c, host, Some(&resolver()), &|| false).await
 }
 
 #[tokio::test]
@@ -150,7 +150,7 @@ async fn dnstype_aaaa_leaves_only_v4_addresses() {
 async fn dnstype_both_families_blocks_the_name() {
     let p = profile("||dual.test^$dnstype=A|AAAA\n", None);
     let c = ctx(&p);
-    assert!(block_rule(&p, &c, "dual.test").is_some());
+    assert!(block_rule(&p, &c, "dual.test", &|| false).is_some());
     assert!(matches!(
         effect_of(&p, &c, "dual.test").await,
         DnsEffect::Block { .. }
@@ -165,22 +165,25 @@ async fn client_and_ctag_scope_the_rules_to_the_device() {
     );
     let anon = ctx(&p);
     for h in ["named.test", "net.test", "tag.test"] {
-        assert!(block_rule(&p, &anon, h).is_none(), "{h}: an unknown client");
+        assert!(
+            block_rule(&p, &anon, h, &|| false).is_none(),
+            "{h}: an unknown client"
+        );
     }
     let mut franks = ctx(&p);
     device(&mut franks, "Frank's laptop", &[], &[]);
-    assert!(block_rule(&p, &franks, "named.test").is_some());
-    assert!(block_rule(&p, &franks, "net.test").is_none());
+    assert!(block_rule(&p, &franks, "named.test", &|| false).is_some());
+    assert!(block_rule(&p, &franks, "net.test", &|| false).is_none());
     // The device's own addresses count as the client's, next to the peer address.
     let mut lan = ctx(&p);
     device(&mut lan, "x", &[], &["10.1.2.3"]);
-    assert!(block_rule(&p, &lan, "net.test").is_some());
+    assert!(block_rule(&p, &lan, "net.test", &|| false).is_some());
     let mut phone = ctx(&p);
     device(&mut phone, "p", &["device_phone"], &[]);
-    assert!(block_rule(&p, &phone, "tag.test").is_some());
+    assert!(block_rule(&p, &phone, "tag.test", &|| false).is_some());
     let mut droid = ctx(&p);
     device(&mut droid, "p", &["device_phone", "os_android"], &[]);
-    assert!(block_rule(&p, &droid, "tag.test").is_none());
+    assert!(block_rule(&p, &droid, "tag.test", &|| false).is_none());
 }
 
 #[tokio::test]
@@ -213,8 +216,37 @@ async fn a_profile_without_dns_rules_costs_nothing() {
     let p = profile("||plain.test^\n", None);
     let c = ctx(&p);
     assert_eq!(effect_of(&p, &c, "plain.test").await, DnsEffect::None);
-    assert!(block_rule(&p, &c, "plain.test").is_none());
+    assert!(block_rule(&p, &c, "plain.test", &|| false).is_none());
     // An IP literal is never a name.
     let p = profile("*$denyallow=allowed.test\n", None);
     assert_eq!(effect_of(&p, &ctx(&p), "192.0.2.1").await, DnsEffect::None);
+}
+
+#[tokio::test]
+async fn an_engine_exception_cancels_a_plain_dns_block_but_not_an_important_one() {
+    let p = profile(
+        "||plain.test^$dnstype=A|AAAA\n||tf.test^$dnstype=AAAA\n||imp.test^$dnstype=A|AAAA,important\n||rw.test^$dnsrewrite=198.51.100.9\n",
+        None,
+    );
+    let c = ctx(&p);
+    let eff = |h: &'static str, exc: bool| {
+        let (p, c) = (p.clone(), &c);
+        async move { effect(&p, c, h, Some(&resolver()), &|| exc).await }
+    };
+    assert!(block_rule(&p, &c, "plain.test", &|| false).is_some());
+    assert!(block_rule(&p, &c, "plain.test", &|| true).is_none());
+    assert_eq!(eff("plain.test", true).await, DnsEffect::None);
+    assert_eq!(eff("tf.test", true).await, DnsEffect::None);
+    assert!(matches!(
+        eff("plain.test", false).await,
+        DnsEffect::Block { .. }
+    ));
+    // `$important` survives the exception.
+    assert!(block_rule(&p, &c, "imp.test", &|| true).is_some());
+    assert!(matches!(
+        eff("imp.test", true).await,
+        DnsEffect::Block { .. }
+    ));
+    // A rewrite is cancelled by an `@@...$dnsrewrite` exception only.
+    assert!(matches!(eff("rw.test", true).await, DnsEffect::Dial { .. }));
 }

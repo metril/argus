@@ -75,11 +75,17 @@ impl Budget {
         let cur = self.0.size.swap(target, Ordering::AcqRel);
         if target >= cur {
             let mut add = target - cur;
-            let owed = self.0.debt.load(Ordering::Acquire).min(add);
-            if owed > 0 {
-                self.0.debt.fetch_sub(owed, Ordering::AcqRel);
-                add -= owed;
-            }
+            // Computed and subtracted in one step: a holder letting go meanwhile lowers the debt
+            // too, and subtracting a stale amount would wrap it.
+            let mut owed = 0;
+            let _ = self
+                .0
+                .debt
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                    owed = d.min(add);
+                    Some(d - owed)
+                });
+            add -= owed;
             self.0.sem.add_permits(add);
         } else {
             let want = cur - target;
@@ -195,6 +201,39 @@ pub fn apply_settings(perf: &common::config::PerformanceSettings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debt_never_underflows_under_concurrent_resize_and_release() {
+        for _ in 0..200 {
+            let b = Budget::with_bytes(64 * UNIT);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let holders: Vec<_> = (0..3)
+                .map(|_| {
+                    let b = b.clone();
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let mut c = b.charge();
+                            let _ = c.grow_to(8 * UNIT);
+                            c.shrink_to(UNIT);
+                            drop(c);
+                        }
+                    })
+                })
+                .collect();
+            for i in 0..400 {
+                b.resize_bytes(if i % 2 == 0 { 4 * UNIT } else { 64 * UNIT });
+                assert!(b.debt() < 1000 * UNIT, "debt wrapped");
+            }
+            stop.store(true, Ordering::Relaxed);
+            for h in holders {
+                h.join().unwrap();
+            }
+            b.resize_bytes(64 * UNIT);
+            assert_eq!(b.debt(), 0);
+            assert_eq!(b.available(), 64 * UNIT);
+        }
+    }
 
     #[test]
     fn budget_exhausted_passes_untouched() {

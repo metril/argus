@@ -266,6 +266,7 @@ async fn upgrade(
     check_url: &str,
     client: crate::upstream::UpstreamClient,
     ip_check: Option<std::sync::Arc<crate::ext::IpCheck>>,
+    dns_excepted: bool,
 ) -> Result<Response<ProxyBody>> {
     // Literals are judged here; names are judged on what they resolve to, in the client's resolver.
     if let Err(why) = ctx.policy().check_literal(&target.host, target.port) {
@@ -293,7 +294,11 @@ async fn upgrade(
     let mut dns_dial: Vec<IpAddr> = Vec::new();
     {
         let prof = rctx.profile.load_full();
-        match crate::dnspolicy::effect(&prof, rctx, &target.host, ctx.dns().as_deref()).await {
+        match crate::dnspolicy::effect(&prof, rctx, &target.host, ctx.dns().as_deref(), &|| {
+            dns_excepted
+        })
+        .await
+        {
             crate::dnspolicy::DnsEffect::None => {}
             crate::dnspolicy::DnsEffect::Block { .. } => return Ok(refused_response()),
             crate::dnspolicy::DnsEffect::Fail { rcode, rule } => {
@@ -512,6 +517,7 @@ pub async fn proxy_upgrade(
         &check_url,
         client,
         verdict.ip_check,
+        verdict.dns_excepted,
     )
     .await
 }
