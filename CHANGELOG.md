@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.19.1 — 2026-12-03
+
+- Chrome no longer shows a proxy login dialog (often over the New Tab page). Chrome's own Safe Browsing lookups follow the extension's proxy setting but cannot answer the extension port's login, and the extension never sees them. The extension now has a Direct hosts list in Options: hosts on it connect directly, without Argus (`safebrowsing.google.com` by default; add or remove hosts, `*.example.com` for subdomains, Restore default). Edits apply at once, in Chrome and Firefox.
+- The proxy logs extension sessions starting, resuming, dropping and ending, and, at most every 10 s, the login challenges it sends on the extension port (host, and whether credentials were missing or stale).
+
 ## 0.19.0 — 2026-12-01
 
 - Rewrites can now work on bigger responses and are bounded by a memory budget. `$replace`, `$jsonprune`, `$xmlprune`, `$hls` and the HTML filters that need the whole page now handle bodies up to 10 MiB (they stopped at 2 to 4 MiB), and `$xmlprune` takes documents of up to a million elements. All responses being rewritten together may hold at most 256 MiB; a response that does not fit goes through untouched instead of waiting, and big bodies are transformed off the connection's worker so other traffic is not held up. Both limits are in Settings under "Connections and limits" (largest body 1 to 64 MiB, rewrite memory 32 to 4096 MiB) and apply at once. Responses left alone because of either limit are counted in the stats (`faults.rewrite_skips`) and noted in the log.
