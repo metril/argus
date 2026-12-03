@@ -29,7 +29,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Deserialize;
-use tracing::debug;
+use tracing::info;
 use utoipa::IntoParams;
 
 use crate::auth::authz::{Actor, Principal};
@@ -268,6 +268,14 @@ async fn run_channel(state: Arc<AppState>, b: Arc<dyn ExtBridge>, mut sock: WebS
         b.close(id);
         return;
     }
+    info!(
+        "extension session {id} {} for {user}",
+        if was_resumed {
+            "resumed (same sid)"
+        } else {
+            "started (new sid)"
+        }
+    );
     state.record_ext_audit(ExtAuditEvent {
         actor: user.clone(),
         action: if was_resumed {
@@ -324,7 +332,14 @@ async fn run_channel(state: Arc<AppState>, b: Arc<dyn ExtBridge>, mut sock: WebS
     } else {
         b.detach(id);
     }
-    debug!("extension channel {id} closed");
+    info!(
+        "extension session {id} {}",
+        if hard {
+            "ended"
+        } else {
+            "channel dropped (kept for the grace period)"
+        }
+    );
     state.record_ext_audit(ExtAuditEvent {
         actor: user,
         action: if hard {

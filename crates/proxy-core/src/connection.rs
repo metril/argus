@@ -629,6 +629,8 @@ impl ConnectionHandler {
         }
         if self.conn.is_ext_listener() && !self.ext_authenticate(proxy_auth_value(&buf[..head_len]))
         {
+            let had = proxy_auth_value(&buf[..head_len]).is_some();
+            self.ext_hub().note_407(&host, had);
             let _ = stream.write_all(EXT_AUTH_REQUIRED_RAW).await;
             return Err(Error::Connection(format!(
                 "extension credentials required from {}",
@@ -1523,6 +1525,10 @@ async fn handle_request(
                 .is_some(),
         };
         if !ok {
+            let had = req
+                .headers()
+                .contains_key(hyper::header::PROXY_AUTHORIZATION);
+            hub.note_407(req.uri().host().unwrap_or(""), had);
             return Ok(ext_auth_required());
         }
     }
