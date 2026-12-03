@@ -1525,7 +1525,9 @@ async fn handle_request(
                 .is_some(),
         };
         if !ok {
-            let had = req.headers().contains_key(hyper::header::PROXY_AUTHORIZATION);
+            let had = req
+                .headers()
+                .contains_key(hyper::header::PROXY_AUTHORIZATION);
             hub.note_407(req.uri().host().unwrap_or(""), had);
             return Ok(ext_auth_required());
         }

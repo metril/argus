@@ -270,7 +270,11 @@ async fn run_channel(state: Arc<AppState>, b: Arc<dyn ExtBridge>, mut sock: WebS
     }
     info!(
         "extension session {id} {} for {user}",
-        if was_resumed { "resumed (same sid)" } else { "started (new sid)" }
+        if was_resumed {
+            "resumed (same sid)"
+        } else {
+            "started (new sid)"
+        }
     );
     state.record_ext_audit(ExtAuditEvent {
         actor: user.clone(),
@@ -330,7 +334,11 @@ async fn run_channel(state: Arc<AppState>, b: Arc<dyn ExtBridge>, mut sock: WebS
     }
     info!(
         "extension session {id} {}",
-        if hard { "ended" } else { "channel dropped (kept for the grace period)" }
+        if hard {
+            "ended"
+        } else {
+            "channel dropped (kept for the grace period)"
+        }
     );
     state.record_ext_audit(ExtAuditEvent {
         actor: user,
