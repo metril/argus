@@ -39,6 +39,43 @@ export async function saveProxyState(br: any, s: ProxyState): Promise<void> {
   await br.storage.local.set({ [KEY]: s });
 }
 
+/**
+ * Hosts the browser reaches directly, never through Argus. Chrome's own Safe Browsing service
+ * runs outside any tab, so the extension never sees its 407 and cannot answer the proxy login
+ * (Chrome would show its own dialog); it is skipped by default.
+ */
+export const DEFAULT_DIRECT_HOSTS: readonly string[] = ['safebrowsing.google.com'];
+
+const DIRECT_KEY = 'argusDirectHosts';
+
+const HOST_RE = /^(\*\.)?([a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/;
+
+/** A hostname or `*.domain` pattern, lower-cased; `null` for a URL, a port, a path, an IP-less wildcard or an empty value. */
+export function parseDirectHost(v: string): string | null {
+  const h = v.trim().toLowerCase().replace(/\.$/, '');
+  if (!h || h.length > 253 || !HOST_RE.test(h) || h === '*.') return null;
+  return h;
+}
+
+/** Stored list (`undefined`: never edited, so the default). */
+export async function loadDirectHosts(br: any): Promise<string[]> {
+  try {
+    const r = (await br.storage.local.get(DIRECT_KEY))?.[DIRECT_KEY];
+    if (Array.isArray(r)) return [...new Set(r.filter((x): x is string => typeof x === 'string').map(parseDirectHost).filter((x): x is string => !!x))];
+  } catch { /* default */ }
+  return [...DEFAULT_DIRECT_HOSTS];
+}
+
+export async function saveDirectHosts(br: any, hosts: string[]): Promise<void> {
+  await br.storage.local.set({ [DIRECT_KEY]: hosts });
+}
+
+/** Does `host` match a direct-host entry (exact, or `*.domain` for subdomains only, as Chrome matches it)? */
+export function isDirectHost(list: readonly string[], host: string): boolean {
+  const h = normHost(host);
+  return list.some((e) => (e.startsWith('*.') ? h.endsWith(e.slice(1)) : h === e));
+}
+
 function rand(n: number): string {
   const a = new Uint8Array(n);
   crypto.getRandomValues(a);
@@ -85,6 +122,7 @@ export class ProxyController {
   /** The server has told this connection whether it has an extension listener. */
   private serverKnown = false;
   private state: ProxyState = { enabled: false, stores: {} };
+  private direct: string[] = [...DEFAULT_DIRECT_HOSTS];
   private tokens = new Map<string, string>();
   private byToken = new Map<string, string>();
   private answered = new Set<string>();
@@ -108,6 +146,7 @@ export class ProxyController {
   init(): Promise<void> {
     this.ready = (async () => {
       this.state = await loadProxyState(this.d.browser);
+      this.direct = await loadDirectHosts(this.d.browser);
       const p = await this.loadSession();
       if (p) {
         this.sid = p.sid;
@@ -172,6 +211,7 @@ export class ProxyController {
   /** The stored state changed elsewhere (storage): read it again. */
   async reload() {
     this.state = await loadProxyState(this.d.browser);
+    this.direct = await loadDirectHosts(this.d.browser);
     await this.apply();
   }
 
@@ -266,7 +306,7 @@ export class ProxyController {
         rules: {
           singleProxy: { scheme: 'http', host: t.host, port: t.port },
           // Argus's own console and API (and local names) are never sent through itself.
-          bypassList: ['<local>', ...(argus ? [argus] : [])],
+          bypassList: [...new Set(['<local>', ...(argus ? [argus] : []), ...this.direct])],
         },
       };
       try {
@@ -310,7 +350,7 @@ export class ProxyController {
     if (d.url) {
       try {
         const u = new URL(d.url);
-        if (normHost(u.hostname) === normHost(await this.d.argusHost())) return { type: 'direct' };
+        if (normHost(u.hostname) === normHost(await this.d.argusHost()) || isDirectHost(this.direct, u.hostname)) return { type: 'direct' };
       } catch { /* proxy it */ }
     }
     // Fresh browser start: nothing persisted yet. Never direct: wait for the channel's welcome,

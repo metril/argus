@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ProxyController, REALM, sessionKey, statusKind } from '../lib/proxy';
+import { DEFAULT_DIRECT_HOSTS, ProxyController, isDirectHost, parseDirectHost, REALM, sessionKey, statusKind } from '../lib/proxy';
 import { parseSetCookie, storeSetCookies } from '../lib/setcookie';
 import { JOB_HEADER, StoreRelay } from '../lib/storerelay';
 import { isBroad } from '../lib/grants';
@@ -362,7 +362,7 @@ describe('ProxyController (fail closed, persisted session)', () => {
   });
   it('does not rewrite an identical setting', async () => {
     const { c, settings } = rig({ persisted });
-    settings.get.mockResolvedValue({ value: { mode: 'fixed_servers', rules: { singleProxy: { scheme: 'http', host: 'argus.local', port: 3130 }, bypassList: ['<local>', 'argus.local'] } } } as any);
+    settings.get.mockResolvedValue({ value: { mode: 'fixed_servers', rules: { singleProxy: { scheme: 'http', host: 'argus.local', port: 3130 }, bypassList: ['<local>', 'argus.local', 'safebrowsing.google.com'] } } } as any);
     await c.init();
     expect(settings.set).not.toHaveBeenCalled();
   });
@@ -427,5 +427,43 @@ describe('session storage key', () => {
   it('keeps a split-incognito instance off the regular instance\'s sid', () => {
     expect(sessionKey({ extension: { inIncognitoContext: true } })).not.toBe(sessionKey({ extension: { inIncognitoContext: false } }));
     expect(sessionKey({})).toBe(sessionKey(undefined));
+  });
+});
+
+describe('direct hosts', () => {
+  const sid = 's'.repeat(32);
+  it('default list is in the bypassList after <local> and the argus host', async () => {
+    const { c, settings } = mk(false);
+    await c.init(); await c.setServer(null, 3130); await c.setSid(sid);
+    expect((settings.set.mock.calls.at(-1) as any)[0].value.rules.bypassList).toEqual(['<local>', 'argus.local', ...DEFAULT_DIRECT_HOSTS]);
+  });
+  it('an edit in storage reapplies the bypassList (live, no reload)', async () => {
+    const { c, settings, br } = mk(false);
+    await c.init(); await c.setServer(null, 3130); await c.setSid(sid);
+    const n = settings.set.mock.calls.length;
+    await br.storage.local.set({ argusDirectHosts: ['a.test', '*.b.test'] });
+    await c.reload();
+    expect(settings.set.mock.calls.length).toBe(n + 1);
+    expect((settings.set.mock.calls.at(-1) as any)[0].value.rules.bypassList).toEqual(['<local>', 'argus.local', 'a.test', '*.b.test']);
+  });
+  it('an emptied list stays empty (not the default)', async () => {
+    const { c, settings, br } = mk(false);
+    await c.init(); await c.setServer(null, 3130); await c.setSid(sid);
+    await br.storage.local.set({ argusDirectHosts: [] });
+    await c.reload();
+    expect((settings.set.mock.calls.at(-1) as any)[0].value.rules.bypassList).toEqual(['<local>', 'argus.local']);
+  });
+  it('rejects URLs, ports, paths and empty values; accepts hostnames and *.domain', () => {
+    for (const bad of ['', '  ', 'https://a.com', 'a.com:443', 'a.com/x', '*', '*.', 'a b', '*.*.a.com', '-a.com']) expect(parseDirectHost(bad), bad).toBeNull();
+    expect(parseDirectHost(' Safebrowsing.Google.com ')).toBe('safebrowsing.google.com');
+    expect(parseDirectHost('*.example.com')).toBe('*.example.com');
+  });
+  it('Firefox route() sends listed hosts direct', async () => {
+    const { c, br } = mk(true);
+    await br.storage.local.set({ argusDirectHosts: ['a.test', '*.b.test'] });
+    await c.init(); await c.setServer(null, 3130); await c.setSid(sid);
+    for (const u of ['https://a.test/', 'https://x.b.test/']) expect(await c.route({ cookieStoreId: 'firefox-default', url: u })).toEqual({ type: 'direct' });
+    expect(await c.route({ cookieStoreId: 'firefox-default', url: 'https://xa.test/' })).toMatchObject({ type: 'socks' });
+    expect(isDirectHost(['*.b.test'], 'notb.test')).toBe(false);
   });
 });

@@ -4,6 +4,7 @@ import '../../ui/tokens.css';
 import '../../ui/ui.css';
 import { signOut } from '../../lib/auth';
 import { listGrants, revokeGrant } from '../../lib/grants';
+import { DirectHosts } from '../../ui/directhosts';
 import { BrowserCard, Icon, SignInForm } from '../../ui/components';
 import { hostLabel, isSignedIn, settings, watchSettings } from '../../ui/store';
 
@@ -88,6 +89,7 @@ function App() {
             <h2>This browser</h2>
             <BrowserCard inline sub="Filter this browser." />
           </section>
+          <DirectHosts />
           <Permissions url={s.argusUrl} />
         </>
       )}

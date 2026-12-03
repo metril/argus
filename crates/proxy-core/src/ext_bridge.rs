@@ -632,6 +632,8 @@ pub struct ExtHub {
     epoch_src: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
     /// `proxy.close_popups`, told to every session (`welcome.close_popups`, `{"t":"popups"}`).
     close_popups: AtomicBool,
+    /// Rate limit of the `407` log: unix second of the last line and the count since.
+    log407: Mutex<(u64, u64)>,
 }
 
 impl Default for ExtHub {
@@ -663,6 +665,7 @@ impl ExtHub {
             pop_judge: OnceLock::new(),
             epoch_src: OnceLock::new(),
             close_popups: AtomicBool::new(true),
+            log407: Mutex::new((0, 0)),
         }
     }
 
@@ -1086,6 +1089,22 @@ impl ExtHub {
         Some((id, sid.to_string(), rx))
     }
 
+    /// Log a `407` on the extension listener: one `info` line per 10 s with the number since.
+    pub fn note_407(&self, host: &str, had_creds: bool) {
+        let now = unix_now();
+        let mut g = self.log407.lock();
+        g.1 += 1;
+        if now >= g.0 + 10 {
+            tracing::info!(
+                "extension listener 407 x{} (last: host {host}, credentials {}, sessions {})",
+                g.1,
+                if had_creds { "stale" } else { "absent" },
+                self.inner.lock().sessions.len()
+            );
+            *g = (now, 0);
+        }
+    }
+
     /// Close the sessions whose grace ran out.
     fn reap(&self) {
         let now = Instant::now();
@@ -1099,6 +1118,7 @@ impl ExtHub {
         };
         for (id, user) in dead {
             self.close(id);
+            tracing::info!("extension session {id} expired (grace over)");
             self.audit(&user, "session_expire", Some(id.to_string()));
         }
     }
